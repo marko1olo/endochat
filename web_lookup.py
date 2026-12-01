@@ -154,7 +154,7 @@ _SPECIAL_TOKENS_RE = re.compile(
     re.IGNORECASE,
 )
 
-_HTML_BLOCKS_RE = re.compile(r"(?is)<(script|style)[^>]*>.*?</\1>", re.UNICODE)
+_HTML_BLOCKS_RE = re.compile(r"(?is)<(script|style)[^>]*>.*?</\1>|<!--[\s\S]*?-->", re.UNICODE)
 _HTML_TAGS_RE = re.compile(r"<[a-zA-Z/][^>]*>", re.UNICODE)
 
 
@@ -165,11 +165,34 @@ def sanitize_excerpt(text: str) -> str:
     """
     if not text:
         return ""
+    text = str(text).replace("\r\n", "\n").replace("\r", "\n").replace("\xa0", " ")
     text = _HTML_BLOCKS_RE.sub(" ", text)
     text = _SPECIAL_TOKENS_RE.sub(" ", text)
     text = _HTML_TAGS_RE.sub(" ", text)
     text = _PROMPT_INJECTION_RE.sub(" ", text)
     return re.sub(r"[ \t]+", " ", text).strip()
+
+
+def _is_unsafe_ip(ip) -> bool:
+    if ip.ipv4_mapped if hasattr(ip, "ipv4_mapped") else None:
+        v4 = ip.ipv4_mapped
+        if (
+            v4.is_private
+            or v4.is_loopback
+            or v4.is_link_local
+            or v4.is_multicast
+            or v4.is_reserved
+            or v4.is_unspecified
+        ):
+            return True
+    return (
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+    )
 
 
 def _is_ssrf_host(host: str) -> bool:
@@ -192,15 +215,18 @@ def _is_ssrf_host(host: str) -> bool:
         return True
     try:
         ip = ipaddress.ip_address(host_clean)
-        return (
-            ip.is_private
-            or ip.is_loopback
-            or ip.is_link_local
-            or ip.is_multicast
-            or ip.is_reserved
-            or ip.is_unspecified
-        )
+        return _is_unsafe_ip(ip)
     except ValueError:
+        return False
+
+
+def _is_valid_http_url(url: str) -> bool:
+    if not url:
+        return False
+    try:
+        parsed = urlsplit(url)
+        return parsed.scheme.lower() in ("http", "https") and bool(parsed.hostname)
+    except Exception:
         return False
 
 
@@ -219,11 +245,15 @@ def parse_result(raw):
     if isinstance(raw, dict):
         # Структурная форма подпроцесса. Ключи content/body/href — имена самих
         # провайдеров (tavily и ddgs), принимаем и их.
-        text = (raw.get("text") or raw.get("content") or raw.get("body") or "").strip()
-        url = _trim_unbalanced_parens((raw.get("url") or raw.get("href") or "").strip())
+        raw_text = raw.get("text") or raw.get("content") or raw.get("body") or ""
+        text = raw_text.strip() if isinstance(raw_text, str) else ""
+        raw_url = raw.get("url") or raw.get("href") or ""
+        url = _trim_unbalanced_parens(raw_url.strip()) if isinstance(raw_url, str) else ""
         if not text:
             return None
         if url:
+            if not _is_valid_http_url(url):
+                return None
             host = _host_of(url)
             if _is_ssrf_host(host):
                 logger.warning("web lookup SSRF dropped host=%s url=%s", host, url[:60])
@@ -1137,7 +1167,15 @@ def compose_answer(answer, footer, max_chars=MESSAGE_MAX_CHARS):
     if room < 200:
         # Подпись такая длинная, что на пересказ места нет. Отдаём ссылки: они и
         # есть то, чего у бота не было.
-        return footer
+        if len(footer) <= max_chars:
+            return footer
+        kept_lines = []
+        for line in footer.splitlines():
+            cand = "\n".join(kept_lines + [line])
+            if len(cand) > max_chars:
+                break
+            kept_lines.append(line)
+        return "\n".join(kept_lines) if kept_lines else footer[:max_chars]
     return clip_at_sentence(answer, room) + "\n\n" + footer
 
 

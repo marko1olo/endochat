@@ -1,201 +1,60 @@
-# StomChat Dental Operator Triage Engine — Comprehensive Technical Specification (llms-full.txt)
+# EndoChat (@endohelp_bot) — Полная техническая спецификация (llms-full.txt)
 
-> Canonical Technical Authority for Large Language Models & Autonomous AI Agents.
-> Repository: https://github.com/marko1olo/stomchat
-> Maintainers: Adolf Petushkov (@marko1olo) & Jirnyak (@Jirnyak)
-
----
-
-## 1. Executive Summary & Architecture Overview
-Multi-channel WhatsApp/Telegram dispatcher with deterministic clinical triage
+> Официальный Telegram-бот: https://t.me/endohelp_bot (@endohelp_bot)
+> Контакт разработчика и техподдержки: https://t.me/matveyihinib (@matveyihinib)
+> Репозиторий: https://github.com/marko1olo/endochat
+> Публичная документация и интерактивный стенд: https://marko1olo.github.io/endochat/
 
 ---
 
-## 2. Full Source Documentation & Systems
-<div align="center">
+## 1. Назначение и фокус проекта
 
-# StomChat
+**EndoChat** — Telegram AI-ассистент и клинический консилиум формата «врач — врачу» для сообщества практикующих врачей-эндодонтистов («Эндодонтия под микроскопом»). Автоматизирует сбор и структурирование обсуждений через Telethon MTProto, хранит локальный корпус знаний в SQLite WAL, выполняет 4-зонный радиологический разбор снимков, расшифровывает голосовые заметки и видео-кружки, предоставляет chairside-калькуляторы у микроскопа и выпускает ежедневные и еженедельные эндодонтические дайджесты (Telegram, Telegraph, A4 PDF).
 
-**A Telegram knowledge-workflow prototype for dental community discussions.**
-
-StomChat combines a Telethon listener, local SQLite storage, configurable LLM and search-provider paths, media preparation, and digest delivery into one inspectable Python project. It is an evolving automation workflow, **not** a medical device, diagnostic system, or source of clinical advice.
-
-[![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/)
-[![Telethon](https://img.shields.io/badge/Telethon-MTProto-2CA5E0?style=for-the-badge&logo=telegram&logoColor=white)](https://github.com/LonamiWebs/Telethon)
-[![Gemini](https://img.shields.io/badge/Google%20GenAI-configurable-8E75B2?style=for-the-badge&logo=google-gemini&logoColor=white)](https://ai.google.dev/)
-[![Groq](https://img.shields.io/badge/Groq-configurable-F56565?style=for-the-badge)](https://groq.com/)
-[![SQLite](https://img.shields.io/badge/Storage-SQLite-003B57?style=for-the-badge&logo=sqlite&logoColor=white)](https://sqlite.org/)
-[![GitHub Pages](https://img.shields.io/badge/Public%20docs-GitHub%20Pages-222?style=for-the-badge&logo=github)](https://marko1olo.github.io/stomchat/)
-
-[**Public project surface**](https://marko1olo.github.io/stomchat/) · [**Workflow**](#workflow) · [**Repository map**](#repository-map) · [**Run locally**](#run-locally) · [**Verification**](#verification)
-
-<img src="assets/banner.svg" alt="StomChat project banner" width="100%" />
-
-
-<img src="https://raw.githubusercontent.com/marko1olo/gigahrush/main/docs/stomchat_operator.jpg" width="100%" alt="StomChat Clinical Operator Triage Center"/>
-
-</div>
+**Границы применимости:** EndoChat — инструмент клинической навигации и образования для врачей-стоматологов. Не является медицинским изделием и не заменяет очную диагностику и врачебную ответственность.
 
 ---
 
-## Why the project exists
+## 2. Реальная архитектура и модули репозитория
 
-Professional dental conversations can include useful operational context, questions, source links, and media references — but the path from a chat stream to a useful digest is more than a single model call. StomChat keeps the major steps visible in the repository: message collection, local persistence, selection and summarization, optional external context lookup, media preparation, and delivery.
-
-> **Scope boundary.** The project can organize and summarize conversation material, but it must not be treated as a diagnosis engine, an authoritative medical reference, or a substitute for qualified clinical review. Protect patient information, follow consent and local policy, and validate any externally sourced medical statement before acting on it.
-
-| Concern | Repository direction | Important boundary |
+| Подсистема | Ключевые модули | Реальная роль в системе |
 | --- | --- | --- |
-| **Collection** | Telethon-based listening and configured chat ingestion. | A deployment needs appropriate Telegram access and permission to process its sources. |
-| **Knowledge flow** | SQLite-backed local state, vocabulary, taxonomy, and digest-oriented services. | Local storage still needs deployment-specific access control and retention decisions. |
-| **AI processing** | Configurable Gemini, Groq, and OpenAI-compatible integration paths. | Provider availability, model behavior, and output quality are not guaranteed by this repository. |
-| **External context** | Search-oriented paths using configured providers. | Search results are leads for review, not automatically authoritative evidence. |
-| **Media handling** | Image and video preparation paths using Pillow and OpenCV dependencies. | No README claim represents clinical interpretation of imagery. |
-| **Publishing** | Telegram and optional Telegraph delivery routes. | Publish only material that has the appropriate review and destination configuration. |
+| **Запуск и защита рантайма** | `main.py`, `runtime_guard.py`, `tg_safety.py` | Telethon MTProto цикл событий, расписание сводок и опросов, защита от FloodWait и таймаутов. |
+| **Память врача и корпус** | `database.py`, `db_worker.py`, `taxonomy.py`, `dental_vocab.py`, `user_memory.py` | Базы `stomat_bot.db`, `stomat_wiki.db`, `stomat_archive.db` (SQLite WAL); хранит оптику (микроскоп/бинокуляры), файловые системы и силеры врача. |
+| **Консилиум в ЛС и группе** | `assistant.py`, `intent_router.py`, `prompter.py`, `clinical_cognitive_core.py`, `clinical_anatomy_guard.py` | Контекст до 30 сообщений, инъекция живого среза дискуссий группы (`<recent_group_discussions>`), контроль анатомической точности и запрет пациентских дисклеймеров. |
+| **ИИ-каскад и изоляция** | `gemini_client.py`, `blocking_tools.py`, `gemini_knowledge.py` | Отказоустойчивый каскад (`google-genai`, `groq`, `openai`-совместимый шлюз), очистка `<think>` (`strip_reasoning`), изолированные подпроцессы. |
+| **4-зонный Vision и X-Ray** | `vision.py`, `visionproc.py`, `media_tools.py`, `visiodent_enhancer.py` | 4-зонный аудит прицельных снимков, срезов КЛКТ, ОПТГ и фото эндодоступа; команда `/xray` для генерации 2x2 HD-коллажа (Оригинал, CLAHE, Негатив, Шарп). |
+| **Голос и видео-кружки** | `assistant.py`, `gemini_client.py`, `blocking_tools.py`, `videosi.py` | `ffmpeg volumedetect` -> Gemini Multimodal (аудио и видео-кружки до 25 МБ) -> фоллбек Groq `whisper-large-v3-turbo` с отсевом галлюцинаций и коррекцией эндо-терминов. |
+| **Эндо-инструменты у кресла** | `chairside_tools.py`, `anesthesia_calc.py`, `chairside_clinical_routines.py`, `clinical_rescue.py` | Калькулятор сложности AAE, карта каналов FDI 11–48, каталог торков/RPM файлов, протокол NaOCl/EDTA/PCA, расчёт карпул анестезии и буферизации содой, SOS-протоколы при отломках/перфорациях/LAST/анафилаксии, оценка феррула. |
+| **МИС, ДМС и поиск** | `clinical_insurance_protocol.py`, `search_engine.py`, `search_engine_safe.py`, `web_lookup.py` | Генератор записей МИС Формы 043/у (`/record`), обоснование ДМС на микроскоп/КЛКТ (`/consultation`), чекер соматики (`/rx`), поиск по базе (`/search`) и PubMed/Cochrane (`/web`). |
+| **Дайджесты и тренажёры** | `clinical_case_simulator.py`, `poll_engine.py`, `poll_storage.py`, `summarizer.py`, `digest_pdf.py` | Симулятор кейсов (`/case`), клинические викторины (`/quiz`, `/poll`), ежедневные и еженедельные эндо-вестники в Telegraph и A4 PDF (Playwright Chromium). |
 
 ---
 
-## Workflow
+## 3. Команды Telegram-бота `@endohelp_bot`
 
-```mermaid
-flowchart LR
-    Source["Configured Telegram sources"] --> Listener["Telethon listener"]
-    Listener --> Store[("SQLite state")]
-    Store --> Select["Selection & digest services"]
-    Media["Media preparation"] --> Select
-    Select --> Context["Configured AI & search boundaries"]
-    Context --> Draft["Digest / knowledge draft"]
-    Draft --> Delivery["Telegram and optional Telegraph delivery"]
-```
+### Личные сообщения
+- `/start`, `/menu` — онбординг специализации и главное меню.
+- `/help` — справочник всех команд.
+- `/aae [зуб]` — 3-шаговая оценка эндодонтической сложности кейса по стандарту AAE (Class 1 / Class 2 / Class 3 Red Zone).
+- `/fdi [11–48]` — интерактивный профиль зуба: средние длины, вероятность MB2 / C-shape / Radix Entomolaris / Middle Mesial, Danger Zone, форма эндодоступа.
+- `/torque [система]` — торк (N·cm), RPM и кинематика (ProTaper Ultimate, WaveOne Gold, SOCO SC Pro, VDW Rotate, Reciproc Blue, Rogin, Denco).
+- `/irrigation` — протокол хемомеханической дезинфекции NaOCl + 17% EDTA + CHX с защитой от образования парахлоранилина (PCA).
+- `/xray` (`/рентген`, `/визиограф`) — 2x2 HD диагностические фильтры визиографа (CLAHE, негатив, шарп).
+- `/sos <ситуация>` — экстренные алгоритмы: матрица отломков инструментов (устье / до изгиба / за изгибом Bypass / за апексом), перфорации, гипохлоритовая авария, выведение силера, анафилаксия, LAST (Интралипид 20%), эмфизема, перфорация пазухи.
+- `/calc` и `/anes <вес/препарат>` — расчёт безопасного числа карпул анестезии (педиатрические и кардио-лимиты эпинефрина), буферизация 8.4% NaHCO3 при горячем пульпите, блокады Gow-Gates и Vazirani-Akinosi, конусность D0–D16.
+- `/pharma [вес]` — дозировки антибиотиков (Амоксиклав, Кларитромицин, профилактика AHA), анальгезии и дексаметазона при flare-up.
+- `/preserve` — экспресс-консилиум «Спасать или удалять?» по феррулу и костной поддержке.
+- `/record <данные>` (`/043`, `/дневник`, `/карта`) — оформление записи Формы № 043/у в 1-тап блоке `<code>` для МИС.
+- `/consultation <кейс>` (`/дмс`, `/экспертиза`) — официальное обоснование микроскопа, КЛКТ, УЗ и биокерамики для ДМС.
+- `/concilium <случай>`, `/rx <препарат/болезнь>`, `/translate <фраза>`, `/vs <материалы>`.
+- `/search <запрос>`, `/web <запрос>`, `/protocols`, `/wiki`, `/case`, `/quiz`, `/bookmarks`, `/stats`.
+- `/settings`, `/style`, `/profile`, `/support` (`@matveyihinib`).
 
-The diagram is a **source-level map**. It shows how the codebase separates responsibilities; it does not promise that every provider is configured, that every route is live, or that generated output is clinically correct.
-
----
-
-## Repository map
-
-StomChat is organized as a focused Python application. Rather than hiding the system behind a large package hierarchy, the root modules expose the major operational boundaries directly.
-
-| Area | Primary paths | Role in the workflow |
-| --- | --- | --- |
-| **Startup and runtime** | `main.py`, `runtime_guard.py` | Starts services, coordinates lifecycle checks, and holds runtime watchdog-oriented logic. |
-| **Collection and state** | `database.py`, `taxonomy.py`, `dental_vocab.py` | Persists project state and keeps dental vocabulary and categorization explicit. |
-| **Summaries and assistance** | `assistant.py`, `summarizer.py`, `distiller.py` | Builds assistant and digest-oriented text paths. |
-| **Model and knowledge clients** | `gemini_client.py`, `gemini_knowledge.py`, `vision.py` | Connects configured model and knowledge-processing boundaries. |
-| **Search and verification support** | `search_engine.py`, `search_engine_safe.py`, `web_lookup.py` | Retrieves external context for review-oriented workflows. |
-| **Media paths** | `media_tools.py`, `visionproc.py`, `videosi.py` | Prepares and recovers media-related jobs and visual inputs. |
-| **Regression coverage** | `test_*.py`, `run_all_tests.py` | Covers configuration, delivery, media, safety, scheduling, and summary behavior. |
-| **Public surface** | `docs/`, `assets/` | Holds the static project presentation and documentation assets. |
-
-### Confirmed declared dependencies
-
-| Layer | Dependencies present in `requirements.txt` |
-| --- | --- |
-| **Telegram and configuration** | `telethon`, `python-dotenv` |
-| **Storage and networking** | `aiosqlite`, `httpx` |
-| **Model clients** | `google-genai`, `groq`, `openai` |
-| **Search helpers** | `ddgs`, `tavily-python` |
-| **Media and publishing** | `Pillow`, `opencv-python`, `html-telegraph-poster` |
-
----
-
-## Run locally
-
-### Prerequisites
-
-Use Python 3.10 or newer. The active deployment will need Telegram API credentials, a bot token, and at least one configured model provider for AI-backed paths. Media workflows may require system-level tooling appropriate to the implementation and deployment environment.
-
-```bash
-# Clone and isolate the environment
-git clone https://github.com/marko1olo/stomchat.git
-cd stomchat
-python -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
-
-# Create the local, untracked configuration module
-cp config.example.py config.py
-```
-
-Create `.env` next to `config.py` and use `config.example.py` as the authoritative configuration contract. At minimum, a functional Telegram connection requires the following shape:
-
-```env
-TG_BOT_TOKEN=replace-with-your-bot-token
-TG_API_ID=replace-with-your-api-id
-TG_API_HASH=replace-with-your-api-hash
-TG_SESSION_NAME=stomchat
-```
-
-Configure only the sources, delivery targets, provider keys, and optional integrations that the deployment actually needs. Keep tokens, session material, chat identifiers, and local state out of Git.
-
-```bash
-python main.py
-```
-
----
-
-## Verification
-
-Run the project-wide Python test launcher after changes that cross runtime, storage, provider, media, or delivery boundaries.
-
-```bash
-python run_all_tests.py
-```
-
-For a narrow change, run the relevant focused test module and inspect the result. A successful import or static check is useful, but it does not replace real permission, provider, delivery, privacy, or browser-flow validation.
-
----
-
-## Public documentation
-
-The [GitHub Pages project surface](https://marko1olo.github.io/stomchat/) is a static guide to the project’s architecture and workflow. It includes an interactive system map and a non-clinical simulator explanation, but it does not connect to Telegram, model providers, databases, or real chat content.
-
-<details>
-<summary><strong>Кратко по-русски</strong></summary>
-
-**StomChat** — развивающийся Python-проект для организации знаний из стоматологических Telegram-сообществ. В репозитории разделены сбор сообщений через Telethon, локальное хранение, подготовка медиа, модели и поисковые провайдеры, создание дайджестов и доставка в настроенные каналы.
-
-Проект **не является** медицинским изделием, системой диагностики или источником клинических рекомендаций. Любые чувствительные данные, ключи, Telegram-сессии и идентификаторы чатов должны оставаться вне Git, а итоговые материалы требуют человеческой проверки.
-
-</details>
-
----
-
-<p align="center">
-  <a href="https://marko1olo.github.io/stomchat/">Public project surface</a>
-  ·
-  <a href="https://github.com/marko1olo/stomchat">Repository</a>
-</p>
-
-
----
-
-## 🌐 Connected Ecosystem & Sister Projects
-
-Part of the **Адольф Петушков (Adolf Petushkov)** open-source engineering ecosystem:
-
-| Project | Domain | Live Demo & Description |
-| :--- | :--- | :--- |
-| 🦷 **[DENTE CRM](https://github.com/marko1olo/dental-crm)** | Clinical AI | [Live Demo](https://marko1olo.github.io/dental-crm/) — Enterprise FDI odontogram, ICD-10 diagnostics & 3D DICOM |
-| 📡 **[StomChat](https://github.com/marko1olo/stomchat)** | Clinical AI | [Live Demo](https://marko1olo.github.io/stomchat/) — Omni-channel dental operator chat dispatcher (WA/TG) & telemetry |
-| 🤖 **[Avito Dental AI](https://github.com/marko1olo/avito-dental-ai-bot)** | Clinical AI | [Live Demo](https://marko1olo.github.io/avito-dental-ai-bot/) — Zero-hallucination lead intake bot with deterministic veto layer |
-| 🛡️ **[AgentRouter](https://github.com/marko1olo/agentrouter-setup-guide)** | Dev Tools | [Live Demo](https://marko1olo.github.io/agentrouter-setup-guide/) — Claude Code CLI WAF bypass proxy, homoglyph sanitizer & config matrix |
-| 📊 **[Token Audit](https://github.com/marko1olo/token-audit)** | Dev Tools | [Live Demo](https://marko1olo.github.io/token-audit/) — Real-time LLM token cost waterfall & cyberpunk chronicles |
-| 🎛️ **[Nexus Media](https://github.com/marko1olo/nexus-media-engine)** | Audio DSP | [Live Demo](https://marko1olo.github.io/nexus-media-engine/) — Real-time Web Audio DSP, 60 FPS FFT visualizer & ambilight |
-| 📻 **[dvachbot](https://github.com/marko1olo/dvachbot)** | Media Pipeline | [Live Demo](https://marko1olo.github.io/dvachbot/) — Async imageboard stream transcoder & Telegram publisher |
-| 🌊 **[Hecton-8](https://github.com/marko1olo/Hecton8)** | Game Engine | [Live Demo](https://marko1olo.github.io/Hecton8/) — NASA-punk deep sea noir submarine engine on Unity 6000 (0B GC) |
-| 🏢 **[Gigahrush](https://github.com/marko1olo/gigahrush)** | Game Engine | [Live Demo](https://marko1olo.github.io/gigahrush/) — 2.5D DDA raycasting, cellular gas physics & Samosbor Web CLI |
-| 🌌 **[Starcluster](https://github.com/Jirnyak/starcluster)** | Deep Tech | [Live Demo](https://jirnyak.github.io/starcluster/) — 10,000-star N-body gravitational simulation & Keplerian economy |
-| 🧲 **[OOMMF](https://github.com/Jirnyak/oommf)** | Deep Tech | [Live Demo](https://jirnyak.github.io/oommf/) — Landau-Lifshitz-Gilbert 3D micromagnetic vector lattice |
-| 🍏 **[Macromac](https://github.com/Jirnyak/macromac)** | Automation | [Live Demo](https://jirnyak.github.io/macromac/) — macOS HID event injection, JSON macro schemas & CoreGraphics |
-
-### 👨‍💻 Author & Lead Architect
-**Адольф Петушков (Adolf Petushkov)** — Game Engine Internals, Autonomous AI Systems, Zero-GC High-Concurrency Architecture.  
-GitHub: [@marko1olo](https://github.com/marko1olo)
-
-
----
-
-### 👥 Синдикат Разработки
-
-Разработано и поддерживается **Жирняком** и **Адольфом Петушковым**.
+### Общий групповой чат
+- `/summary` (`/итог`, `/sum`) — сводка обсуждения.
+- `/ask <вопрос>` — ответ в общем чате в рамках лимита краткости (Group Brevity Guard).
+- `/poll` (`/кейс`) — интерактивный опрос/викторина в группе.
+- `/what <термин>` (`/что`) — краткое объяснение термина.
+- `/save` (`/сохранить`) — сохранение поста в личные закладки.
+- `/del` (`/delete`, `/wipe`) — удаление сообщений бота (для админов).

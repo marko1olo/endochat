@@ -605,6 +605,51 @@ def fix_trailing_commas(text: str) -> str:
     return "".join(result)
 
 
+def _replace_json_literals_outside_strings(text: str) -> str:
+    """Заменяет true/false/null на True/False/None строго вне строковых литералов."""
+    out = []
+    in_string = False
+    quote_char = None
+    escape = False
+    i = 0
+    n = len(text)
+    mapping = {"true": "True", "false": "False", "null": "None"}
+    while i < n:
+        ch = text[i]
+        if in_string:
+            out.append(ch)
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == quote_char:
+                in_string = False
+                quote_char = None
+            i += 1
+            continue
+        if ch in ('"', "'"):
+            in_string = True
+            quote_char = ch
+            out.append(ch)
+            i += 1
+            continue
+        matched = False
+        for kw, py_kw in mapping.items():
+            klen = len(kw)
+            if text.startswith(kw, i):
+                prev_ok = (i == 0) or (not (text[i - 1].isalnum() or text[i - 1] == "_"))
+                next_ok = (i + klen >= n) or (not (text[i + klen].isalnum() or text[i + klen] == "_"))
+                if prev_ok and next_ok:
+                    out.append(py_kw)
+                    i += klen
+                    matched = True
+                    break
+        if not matched:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
 def _try_parse_candidate(candidate: str) -> Optional[Union[dict, list]]:
     """Пошаговый парсинг строки-кандидата с возрастающей глубиной восстановления."""
     candidate = candidate.strip()
@@ -641,10 +686,7 @@ def _try_parse_candidate(candidate: str) -> Optional[Union[dict, list]]:
 
     # 4. Безопасный ast.literal_eval для одинарных кавычек и Python-литералов
     for base in (candidate, no_comments):
-        py_cand = fix_trailing_commas(base)
-        py_cand = re.sub(r'\btrue\b', 'True', py_cand)
-        py_cand = re.sub(r'\bfalse\b', 'False', py_cand)
-        py_cand = re.sub(r'\bnull\b', 'None', py_cand)
+        py_cand = _replace_json_literals_outside_strings(fix_trailing_commas(base))
         try:
             val = ast.literal_eval(py_cand)
             if isinstance(val, (dict, list)):
@@ -954,6 +996,8 @@ async def load_existing_hashes():
 
 async def process_batch(messages, parent_lookup=None):
     """Синтез статей по пачке реплик. Возвращает (facts, status, stats)."""
+    if not messages:
+        return [], "ok", {"used": 0, "empty": 0, "clipped": 0, "clipped_chars": 0, "deferred": []}
     if parent_lookup is None:
         batch_ids = {m[0] for m in messages}
         missing_parents = [m[6] for m in messages if len(m) > 6 and m[6] and m[6] not in batch_ids]

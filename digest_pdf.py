@@ -18,7 +18,7 @@ import os
 import re
 import time
 from datetime import datetime
-from typing import Optional, Dict, Any
+from typing import Optional, Dict
 
 logger = logging.getLogger(__name__)
 
@@ -260,6 +260,13 @@ def _get_logo_base64() -> str:
     return ""
 
 
+def _sanitize_utf8_text(val: str) -> str:
+    """Убирает битые UTF-16 суррогаты, способные уронить сериализацию в Playwright."""
+    if not val:
+        return ""
+    return str(val).encode("utf-8", errors="replace").decode("utf-8")
+
+
 def _build_journal_html(
     html_body: str,
     title: str,
@@ -270,10 +277,15 @@ def _build_journal_html(
     """Оборачивает фрагменты разбора в полноценный HTML-документ журнальной верстки."""
     branding = _get_branding_info()
     now_date = date_str or datetime.now().strftime("%d.%m.%Y")
-    clean_title = html.escape(title or branding["journal_title"])
+    clean_title = html.escape(_sanitize_utf8_text(title or branding["journal_title"]))
     bot_username = _get_bot_username()
-    clean_subtitle = html.escape(subtitle or f"{branding['subtitle_default']} (@{bot_username})")
+    clean_subtitle = html.escape(_sanitize_utf8_text(subtitle or f"{branding['subtitle_default']} (@{bot_username})"))
     logo_b64 = _get_logo_base64()
+
+    html_body = _sanitize_utf8_text(html_body)
+    # Защита от инъекций/зависания скриптов и фреймов при рендере в headless Chromium
+    html_body = re.sub(r'(?is)<(script|iframe|object|embed)\b[^>]*>[\s\S]*?</\1>', '', html_body)
+    html_body = re.sub(r'(?is)<(script|iframe|object|embed)\b[^>]*>', '', html_body)
 
     # 1. Если во входящем HTML уже присутствует текстовый CTA ассистента (из Telegraph),
     # срезаем его, поскольку в конце журнала генерируется нативная полиграфическая карточка.
@@ -337,7 +349,8 @@ def _build_journal_html(
         if p.startswith(("<h", "<p", "<figure", "<blockquote", "<ul", "<ol", "<hr", "<img", "<div", "<table", "<thead", "<tbody", "<tr", "<th", "<td", "<section", "<article")):
             formatted_body.append(p)
         else:
-            formatted_body.append(f"<p>{p.replace('\n', '<br>')}</p>")
+            p_br = p.replace("\n", "<br>")
+            formatted_body.append(f"<p>{p_br}</p>")
     processed_body = "\n".join(formatted_body)
 
     # 2. Стилизуем блоки разделов (с эмодзи или номерами) в акцентные полосы
@@ -384,10 +397,14 @@ def _build_journal_html(
         flags=re.IGNORECASE,
     )
 
+    def _isolated_section_banner(m):
+        sec_title = re.sub(r"^##\s*", "", m.group(1)).strip()
+        return f'<div class="section-banner"><div class="section-title">{sec_title}</div></div>'
+
     # 2.2 Изолированные жирные заголовки разделов вида <b>1. 🔥 ...</b> или <b>## ⚡️ ...</b>
     processed_body = re.sub(
         r'<p>\s*(?:<b>|<strong>)\s*(?:##\s*)?((?:[0-9\.]+\s*)?[\U00010000-\U0010ffff\u2000-\u32ff\ufe00-\ufe0f#]+[^<]+)(?:</b>|</strong>)\s*</p>',
-        lambda m: f'<div class="section-banner"><div class="section-title">{re.sub(r"^##\s*", "", m.group(1)).strip()}</div></div>',
+        _isolated_section_banner,
         processed_body,
     )
 
@@ -1263,7 +1280,10 @@ async def generate_digest_pdf(
                         # Фоллбэк: если внешние CDN-картинки или шрифты зависли, рендерим по domcontentloaded
                         logger.warning("page.set_content(load) timed out or failed (%s), falling back to domcontentloaded", load_err)
                         try:
-                            await page.close()
+                            try:
+                                await page.close()
+                            except Exception:
+                                pass
                             page = await browser.new_page()
                             await page.set_content(full_html, wait_until="domcontentloaded", timeout=10000)
                             await asyncio.sleep(0.5)
@@ -1296,10 +1316,20 @@ async def generate_digest_pdf(
                 return output_path
             else:
                 logger.error("PDF generation produced empty or missing file: %s", output_path)
+                if os.path.exists(output_path):
+                    try:
+                        os.remove(output_path)
+                    except OSError:
+                        pass
                 return None
 
         except Exception as e:
             logger.exception("Failed to generate PDF digest: %s", e)
+            if os.path.exists(output_path) and os.path.getsize(output_path) <= 1000:
+                try:
+                    os.remove(output_path)
+                except OSError:
+                    pass
             return None
 
 
@@ -1311,6 +1341,9 @@ def render_pdf_first_page_preview(pdf_path: str, preview_png_path: str) -> bool:
     doc = None
     try:
         import fitz  # PyMuPDF
+        out_dir = os.path.dirname(os.path.abspath(preview_png_path))
+        if out_dir:
+            os.makedirs(out_dir, exist_ok=True)
         doc = fitz.open(pdf_path)
         if len(doc) == 0:
             return False

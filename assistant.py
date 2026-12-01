@@ -41,6 +41,7 @@ import taxonomy
 import tg_safety
 import user_memory
 import vision
+import group_pm_linker
 # Слой качества веб-поиска: разбор выдачи, отсев рекламы клиник, заземлённый
 # ответ со ссылками. Импорт безвреден — ни сети, ни конфига, ни логирования
 # (это сторожит test_web_lookup.py разбором дерева импортов).
@@ -63,6 +64,21 @@ BOT_ID = None
 # имени, а не по числовому id, и без этого поля единственным способом узнать
 # имя оставался литерал, зашитый в main.py.
 BOT_USERNAME = None
+
+
+def _get_community_title() -> str:
+    u = str(getattr(config, "BOT_USERNAME", "") or "").lower().lstrip("@")
+    d = str(getattr(config, "BOT_DISPLAY_NAME", "") or "").lower()
+    db = os.path.basename(str(getattr(config, "DB_PATH", "") or "")).lower()
+    if (
+        "endochat" in SCRIPT_DIR.lower()
+        or "endochat" in os.getcwd().lower()
+        or u.startswith("endo")
+        or "endochat" in d
+        or db.startswith("endo")
+    ):
+        return "EndoChat"
+    return "StomChat"
 
 try:
     from zoneinfo import ZoneInfo
@@ -1291,6 +1307,8 @@ INTENT_BOOKMARKS = "INTENT_BOOKMARKS"
 INTENT_STYLE = "INTENT_STYLE"
 INTENT_MENU = "INTENT_MENU"
 INTENT_HELP = "INTENT_HELP"
+INTENT_SUPPORT = getattr(intent_router, "INTENT_SUPPORT", "INTENT_SUPPORT")
+INTENT_SETTINGS = getattr(intent_router, "INTENT_SETTINGS", "INTENT_SETTINGS")
 
 
 def detect_user_intent(text: str) -> UserIntent:
@@ -1370,6 +1388,21 @@ def calculate_anesthesia_instant(text: str) -> str | None:
         return ped_guard.direct_response
 
     import anesthesia_calc
+    explicit_drug = bool(re.search(
+        r'\b(?:артикаин|ультракаин|убистезин|септонест|брилокаин|мепивакаин|скандонест|мепивастезин|мепидонт|изокаин|лидокаин|ксилокаин|ксилонор|бупивакаин|маркаин|анекаин|articaine|mepivacaine|lidocaine|bupivacaine|1:200|1/200)\w*',
+        text.lower()
+    ))
+    parsed = anesthesia_calc.parse_clinical_query_params(text)
+    w = parsed.get("weight")
+    if (
+        not explicit_drug
+        and w is not None
+        and 3.0 <= w <= 300.0
+        and not parsed.get("is_pregnant")
+        and not parsed.get("is_hypertensive_crisis")
+    ):
+        return anesthesia_calc.calculate_anesthesia_quick_card(w, is_cardiac=bool(parsed.get("is_cardiac")))
+
     res = anesthesia_calc.calculate_anesthesia_dose(text)
     if res.is_valid:
         return res.html_report
@@ -1675,34 +1708,38 @@ def build_nba_markup(topic_query="", has_media=False, tooth_num=None, msg_id=Non
         ],
         [
             Button.inline("📋 Карта 043/у", data="nav:record"),
-            Button.inline("🛡 Соматика (Rx)", data="nav:rx"),
+            Button.inline("💊 Дозы / Анестезия", data="nav:calc"),
         ],
         [
+            Button.inline("🛡 Соматика (Rx)", data="nav:rx"),
             Button.inline("🚨 SOS-Спасение", data="nav:sos"),
+        ],
+        [
             Button.inline("⚖️ Батл (VS)", data="nav:vs"),
-        ]
+            Button.inline("🛠 Chairside Hub", data="chairside:hub"),
+        ],
     ])
     return buttons
 
 
 MAIN_MENU_TEXT = (
-    "👋 <b>StomChat AI — клинический ассистент для врача-стоматолога</b>\n"
+    f"👋 <b>Приветствую! {_get_community_title()} AI — клинический ассистент врача у кресла</b>\n"
     "━━━━━━━━━━━━━━━━━━━━━\n"
-    "Задайте клинический вопрос своими словами или выберите раздел:\n\n"
-    "💊 <b>Препараты и дозы</b> — расчет карпул анестезии, двойные потолки дозировок\n"
-    "🔬 <b>Разобрать снимок</b> — анализ прицельных снимков, ОПТГ, КЛКТ и фото\n"
-    "📋 <b>Карта 043/у</b> — автогенератор юридически выверенной записи приема в МИС\n"
-    "🛡 <b>Соматика (Rx-Check)</b> — чекер лекарств, рисков MRONJ, ПОАК и соматических патологий\n"
+    "Пишите клинический случай своими словами, шлите рентген/КТ, фото или голосовое — либо открывайте нужный раздел в 1–2 тапа:\n\n"
+    "🛠 <b>Chairside & FDI / AAE / Торки</b> — каналы 11–48, фиксация, торки, феррул, эндомотор\n"
+    "💊 <b>Препараты и дозы</b> — расчёт карпул (1.7 vs 1.8 мл), дети, кардио-лимиты, антибиотики\n"
+    "🔬 <b>Разобрать снимок</b> — прицельные (фильтры 2×2 HD), ОПТГ, КЛКТ, фото окклюзии\n"
+    "📋 <b>Карта 043/у</b> — готовый дневник для IDENT / Инфодент в <code>1 тап</code> + памятка пациенту\n"
+    "🛡 <b>Соматика (Rx-Check)</b> — чекер лекарств, рисков MRONJ, ПОАК и соматики\n"
     "🏛 <b>Консилиум</b> — мультидисциплинарный разбор 4 экспертов и Roadmap лечения\n"
-    "🚨 <b>SOS-Спасение</b> — экстренный EBM-протокол при осложнениях (файлолом, перфорация, силер)\n"
-    "🗣 <b>Пациентский переводчик</b> — расшифровка перлов пациентов, как объяснить + юмор\n"
-    "⚖️ <b>Батл материалов (VS)</b> — сравнение циркона vs E.max, адгезивов, силеров (МПа и физика)\n"
-    "📚 <b>Клинические протоколы</b> — доказательные стандарты и клинические рекомендации\n"
-    "🔍 <b>Найти статью / протокол</b> — зарубежные исследования, PubMed, Cochrane\n"
-    "🎲 <b>Квиз и симулятор</b> — проверка знаний и интерактивные клинические кейсы\n"
-    "⭐ <b>Мои закладки</b> — посты и материалы, сохранённые из группы\n\n"
-    "<i>💡 Принимаю аудиосообщения, фото и рентген-снимки прямо в диалог. "
-    f"Помню последние {PM_HISTORY_LIMIT} сообщений диалога.</i>"
+    "🚨 <b>SOS-Спасение</b> — алгоритмы при поломке файла, перфорации, силере, NaOCl, анафилаксии\n"
+    "🗣 <b>Пациентский переводчик</b> — декодер жалоб и мифов пациентов + скрипт ответа\n"
+    "⚖️ <b>Батл материалов (VS)</b> — честное сравнение циркона vs E.max, адгезивов, силеров (МПа)\n"
+    "📚 <b>Протоколы & 🔍 PubMed</b> — база знаний сообщества и поиск свежих исследований\n"
+    "🎲 <b>Квиз и симулятор</b> — проверка интуиции и тренажёр реальных кейсов\n"
+    "⭐ <b>Закладки</b> — сохранённые посты из чата и статьи базы знаний\n\n"
+    "<i>💡 Голосовые и видео-кружки расшифровываю на лету. "
+    f"Помню последние {PM_HISTORY_LIMIT} сообщений нашего диалога.</i>"
 )
 
 
@@ -1773,6 +1810,7 @@ async def init_assistant(bot_client):
                 types.BotCommand(command='case', description='Запустить интерактивный клинический симулятор'),
                 types.BotCommand(command='abort', description='Сбросить активный клинический симулятор'),
                 types.BotCommand(command='style', description='Настроить стиль общения ассистента'),
+                types.BotCommand(command='settings', description='Настройки стиля, специализации и профиля'),
                 types.BotCommand(command='support', description='Связаться с разработчиком и техподдержкой'),
             ]),
             # Групповые команды. Обработчик у них в main.run_group_features, и до
@@ -4136,11 +4174,14 @@ def clean_html_formatting(text, allow_long: bool = False):
         text = text.replace(k, v)
     text = text.replace('__A_CLOSE__', '</a>')
 
-    # Очистка и санитизация <code> тегов: тег <code> зарезервирован строго под записи 043/у и рецепты Rp.
+    # Очистка и санитизация <code> тегов: тег <code> зарезервирован строго под записи 043/у, рецепты Rp. и блоки <pre><code>
     def _clean_code_tags(m):
-        inner = m.group(1)
+        pre_prefix = m.group(1) or ""
+        inner = m.group(2)
         # Telegram API категорически запрещает вложенные <b>/<i> внутри <code>
         clean_inner = re.sub(r'</?[bi]>', '', inner)
+        if pre_prefix:
+            return f"{pre_prefix}<code>{clean_inner}</code>"
         inner_lower = clean_inner.lower()
         is_legit_code = (
             len(clean_inner) < 40
@@ -4151,7 +4192,7 @@ def clean_html_formatting(text, allow_long: bool = False):
             return f"<code>{clean_inner}</code>"
         return clean_inner
 
-    text = re.sub(r'<code>([\s\S]*?)</code>', _clean_code_tags, text)
+    text = re.sub(r'(<pre(?:\s[^>]*)?>\s*)?<code>([\s\S]*?)</code>', _clean_code_tags, text)
 
     # Разворачивание чрезмерно длинного жирного заголовка в начале (>45 символов)
     text = _unwrap_oversized_opening_bold(text)
@@ -4249,19 +4290,24 @@ _OPT_OUT_EXACT_WORDS = {
     "стоп", "stop", "хватит", "отстань", "отстаньте", "замолчи",
     "хватит писать", "перестань писать", "перестань", "не беспокой",
     "не беспокойте", "без напоминаний", "стоп спам",
+    "не присылать напоминания", "не присылай напоминания", "не присылайте напоминания",
+    "отключить пинги", "отключи пинги", "отключите пинги", "выключить пинги",
+    "отключить напоминания", "отключи напоминания", "отключите напоминания",
+    "хватит напоминаний", "без пингов", "отписка",
 }
 
 _OPT_OUT_PATTERNS = re.compile(
     r"(?i)\b("
     r"не\s+пиши(?:те)?(?:\s+мне)?|"
     r"не\s+надо\s+(?:мне\s+)?писать|"
-    r"не\s+присылай(?:те)?(?:\s+мне)?(?:\s+ничего)?|"
+    r"не\s+(?:присылай(?:те)?|присылать|слать|отправлять)(?:\s+мне)?(?:\s+ничего|\s+напоминани\w*|\s+сообщени\w*|\s+пинг\w*)?|"
     r"перестань(?:те)?\s+писать|"
     r"хватит\s+писать|"
     r"хватит\s+спамить|"
     r"хватит\s+напоминать|"
+    r"хватит\s+напоминаний|"
     r"хватит\s+сообщений|"
-    r"(?:отключи|выключи|отключите|выключите|убери|уберите)\s+(?:проактив\w*|пинг\w*|напоминани\w*|сообщени\w*|рассылк\w*)|"
+    r"(?:отключи(?:ть)?|выключи(?:ть)?|отключите|выключите|убери(?:ть)?|уберите)\s+(?:проактив\w*|пинг\w*|напоминани\w*|сообщени\w*|рассылк\w*)|"
     r"стоп\s+спам|"
     r"не\s+спамь(?:те)?"
     r")\b"
@@ -4732,8 +4778,6 @@ async def generate_dialogue_fallback_async(
     Строго через LLM в роли опытного врача-клинициста и доброжелательного наставника у кресла.
     Никаких захардкоженных бюрократических шаблонов, роботизированных требований или канцелярита.
     """
-    reason_lower = (quality_reason or "").lower()
-
     try:
         if isinstance(context_msgs, (list, tuple)):
             last_context = "\n".join(str(m) for m in (context_msgs[-6:] if context_msgs else []))
@@ -5220,6 +5264,34 @@ async def fetch_dynamic_chat_context(
 
 
 _ACTIVE_DIALOGUE_THREADS = set()
+_DIALOGUE_RELEASE_EVENTS: Dict[Tuple[int, int], asyncio.Event] = {}
+
+def _get_dialogue_release_event(key: Tuple[int, int]) -> asyncio.Event:
+    if key not in _DIALOGUE_RELEASE_EVENTS:
+        _DIALOGUE_RELEASE_EVENTS[key] = asyncio.Event()
+    return _DIALOGUE_RELEASE_EVENTS[key]
+
+def _signal_dialogue_release(key: Tuple[int, int]) -> None:
+    ev = _DIALOGUE_RELEASE_EVENTS.pop(key, None)
+    if ev:
+        ev.set()
+
+async def _wait_dialogue_threads_free(keys: Sequence[Optional[Tuple[int, int]]], timeout: float = 20.0) -> bool:
+    """Реактивное ожидание освобождения треда/отправителя с мгновенным пробуждением (0 мс задержки)."""
+    start_t = time.time()
+    for k in keys:
+        if not k:
+            continue
+        while k in _ACTIVE_DIALOGUE_THREADS:
+            rem = timeout - (time.time() - start_t)
+            if rem <= 0:
+                return False
+            ev = _get_dialogue_release_event(k)
+            try:
+                await asyncio.wait_for(ev.wait(), timeout=min(rem, 3.0))
+            except asyncio.TimeoutError:
+                pass
+    return True
 
 _BOT_OWN_MARKERS = (
     "Бот-ассистент:",
@@ -5285,6 +5357,263 @@ def _format_pm_group_background(group_items: list, now_dt=None, max_chars: int =
         "НИКОГДА не переноси зубы или диагнозы отсюда в текущий кейс ЛС, если сам врач не сослался на них.\">\n"
         f"{body}\n"
         "</doctor_group_background>"
+    )
+
+
+_PM_GROUP_REF_RE = re.compile(
+    r"(?i)(?:"
+    r"\bв\s+(?:общем\s+)?чат[еу]?\b|"
+    r"\bв\s+(?:общей\s+)?групп[еу]?\b|"
+    r"\bиз\s+(?:общего\s+)?чат[ае]?\b|"
+    r"\bиз\s+(?:общей\s+)?групп[ые]?\b|"
+    r"\bпо\s+(?:общему\s+)?чат[уе]?\b|"
+    r"\bпро\s+(?:общий\s+)?чат\b|"
+    r"\bчто\s+(?:там\s+)?(?:в\s+чате|в\s+группе|решили|обсуждают|спорят|думают\s+коллеги)\b|"
+    r"\bколлег[иа]\s+(?:писал[иа]?|обсуждал[иа]?|обсуждают|спорил[иа]?|спорят|решил[иа]?|выкладывал[иа]?|делил[иа]?сь)\b|"
+    r"\b(?:о\s+ч[её]м|про\s+что)\s+(?:спор|дискуссия|обсуждение)\b|"
+    r"\b(?:тот|этот)\s+(?:кейс|случай|спор)\b|"
+    r"\b(?:где\s+писали|кто\s+писал|кто\s+говорил|ссылк\w*\s+на\s+(?:чат|сообщени\w*|обсужден\w*|кейс|пост)|t\.me/c/)\b|"
+    r"\b(?:спорят|спорили|годнот\w*|перейти\s+к\s+обсуждению)\b"
+    r")"
+)
+
+_BOT_PING_CONTEXT_RE = re.compile(
+    r"(?i)(?:"
+    r"перейти\s+к\s+обсуждению\s+в\s+группе|"
+    r"открыть\s+обсуждение\s+в\s+группе|"
+    r"в\s+чате\s+(?:ид[её]т|сейчас\s+идет|обсуждают|спорят|горяч\w*)|"
+    r"смотрю,?\s+вы\s+обсуждаете|"
+    r"вы\s+обсуждаете\s+в\s+чате|"
+    r"в\s+общем\s+чате\s+на\s+этой\s+неделе|"
+    r"t\.me/c/\d+/\d+"
+    r")"
+)
+
+_GROUP_PULSE_MEME_NOISE_RE = re.compile(
+    r"^(?:[ахпхэхео]+|лол+|кек+|жиза|плюс|\++|\d+|ок(?:ей)?|спс|спасибо|"
+    r"привет|добр\w+|ха+|ага|угу|норм|топ|огонь|класс|супер)[!.\s)]*$",
+    re.IGNORECASE,
+)
+
+
+def _is_real_telegram_client(bot_client) -> bool:
+    """Отличает реальный TelegramClient от FakeBot / Mock в тестах."""
+    if bot_client is None:
+        return False
+    try:
+        from unittest.mock import NonCallableMock
+        if isinstance(bot_client, NonCallableMock):
+            return False
+        get_ent = getattr(bot_client, "get_input_entity", None)
+        if get_ent is None or not callable(get_ent) or isinstance(get_ent, NonCallableMock):
+            return False
+    except Exception:
+        get_ent = getattr(bot_client, "get_input_entity", None)
+        if get_ent is None or not callable(get_ent):
+            return False
+    if "unittest.mock" in type(bot_client).__module__ or "unittest.mock" in type(get_ent).__module__:
+        return False
+    return True
+
+
+def _is_pm_group_chat_reference(text: str, context_msgs: list = None) -> bool:
+    """
+    Определяет, ссылается ли врач в ЛС на обсуждение/спор в общем чате
+    или отвечает на недавний групповой пинг от бота.
+    """
+    txt = (text or "").strip()
+    if txt and _PM_GROUP_REF_RE.search(txt):
+        return True
+    if context_msgs:
+        active_tail = []
+        in_old_window = False
+        for m in list(context_msgs):
+            s = str(m)
+            if s.startswith("[ИСТОРИЯ ДИАЛОГА"):
+                in_old_window = True
+                active_tail.clear()
+                continue
+            if s.startswith("[НЕДАВНИЙ КОНТЕКСТ"):
+                in_old_window = False
+                continue
+            if not in_old_window:
+                active_tail.append(s)
+        tail_joined = "\n".join(active_tail[-4:])
+        if _BOT_PING_CONTEXT_RE.search(tail_joined) and txt:
+            if len(txt.split()) <= 25 or any(
+                w in txt.lower()
+                for w in ("да", "ага", "соглас", "понял", "расскаж", "что", "почему", "как", "кто", "ссылк", "итог", "мнен")
+            ):
+                return True
+    return False
+
+
+async def build_live_group_pulse_context(chat_id, text, context_msgs, *, now_dt=None) -> str:
+    """
+    Собирает свежий срез осмысленных обсуждений в общем чате для контекста ЛС.
+    При сбое БД или отсутствии сообщений безопасно возвращает пустую строку.
+    """
+    try:
+        rows = await database.get_last_n_messages(limit=35)
+    except Exception as exc:
+        logger.debug("build_live_group_pulse_context DB error for chat_id=%s: %s", chat_id, exc)
+        return ""
+
+    if not rows or not isinstance(rows, (list, tuple)):
+        return ""
+
+    if now_dt is None:
+        now_dt = datetime.utcnow()
+
+    is_group_ref = _is_pm_group_chat_reference(text, context_msgs)
+    max_chars = 3200 if is_group_ref else 1800
+    per_msg_limit = 320 if is_group_ref else 220
+
+    try:
+        known_bots = set(get_known_bot_ids())
+    except Exception:
+        known_bots = set()
+    if BOT_ID:
+        known_bots.add(BOT_ID)
+
+    adv_fn = getattr(user_memory, "is_adversarial_injection_message", None)
+    tox_fn = getattr(user_memory, "is_injection_or_toxic_sentence", None)
+
+    entries = []
+    for row in rows:
+        msg_id = None
+        sender_name = ""
+        sender_username = ""
+        raw_text = ""
+        media_desc = ""
+        raw_date = ""
+        reply_to_id = None
+        sender_id = None
+
+        if isinstance(row, dict):
+            msg_id = row.get("msg_id")
+            sender_name = str(row.get("sender_name") or "").strip()
+            sender_username = str(row.get("sender_username") or "").strip()
+            raw_text = str(row.get("text") or "").strip()
+            media_desc = str(row.get("media_description") or "").strip()
+            raw_date = row.get("date") or ""
+            reply_to_id = row.get("reply_to_msg_id")
+            sender_id = row.get("sender_id")
+        elif isinstance(row, (list, tuple)) and len(row) >= 4:
+            msg_id = row[0]
+            sender_name = str(row[1] or "").strip()
+            if len(row) >= 6:
+                sender_username = str(row[2] or "").strip()
+                raw_text = str(row[3] or "").strip()
+                media_desc = str(row[4] or "").strip()
+                raw_date = row[5] or ""
+                reply_to_id = row[6] if len(row) > 6 else None
+                sender_id = row[8] if len(row) > 8 else None
+            else:
+                sender_username = str(row[2] or "").strip()
+                raw_text = str(row[3] or "").strip()
+        else:
+            continue
+
+        try:
+            msg_id_int = int(msg_id or 0)
+        except (TypeError, ValueError):
+            continue
+        if msg_id_int <= 0 or msg_id_int >= 90000000:
+            continue
+
+        if sender_id is not None:
+            try:
+                if int(sender_id) in known_bots:
+                    continue
+            except (TypeError, ValueError):
+                pass
+
+        s_low = sender_name.lower()
+        u_low = sender_username.lower()
+        if (
+            s_low in ("assistant", "bot", "stomchat", "endochat", "бот-ассистент", "бот stomchat", "бот endochat", "бот учимся вместе")
+            or s_low.startswith("бот ")
+            or s_low.endswith(" бот")
+            or u_low.endswith("bot")
+        ):
+            continue
+
+        if raw_text.startswith("/"):
+            continue
+
+        compact_text = " ".join(raw_text.split())
+        compact_media = " ".join(media_desc.split())
+        if compact_text and compact_media:
+            body = f"{compact_text} [Снимок/медиа: {compact_media[:100]}]"
+        elif compact_media:
+            body = f"[Снимок/медиа: {compact_media[:160]}]"
+        else:
+            body = compact_text
+
+        if not body:
+            continue
+        if len(body) < 12 and not compact_media:
+            continue
+        if is_emoji_or_interjection(body) or _GROUP_PULSE_MEME_NOISE_RE.match(body):
+            continue
+        if callable(adv_fn) and adv_fn(body):
+            continue
+        if callable(tox_fn) and tox_fn(body):
+            continue
+
+        if len(body) > per_msg_limit:
+            body = _clip_at_sentence(body, per_msg_limit)
+
+        safe_sender = sanitize_user_input_xml(sender_name or "Коллега")[:40]
+        safe_body = sanitize_user_input_xml(body)
+        time_tag = _format_relative_time(_parse_db_date(raw_date), now_dt) if raw_date else ""
+
+        reply_tag = ""
+        if reply_to_id is not None:
+            try:
+                r_int = int(reply_to_id)
+                if 0 < r_int < 90000000:
+                    reply_tag = f" (ответ на MSG_{r_int})"
+            except (TypeError, ValueError):
+                pass
+
+        prefix = f"[MSG_{msg_id_int}] ({time_tag}) " if time_tag else f"[MSG_{msg_id_int}] "
+        entries.append(f"- {prefix}{safe_sender}{reply_tag}: {safe_body}")
+
+    if not entries:
+        return ""
+
+    kept_rev = []
+    used = 0
+    for entry in reversed(entries):
+        cost = len(entry) + (1 if kept_rev else 0)
+        if used + cost > max_chars and kept_rev:
+            break
+        kept_rev.append(entry)
+        used += cost
+
+    kept = list(reversed(kept_rev))
+    if not kept:
+        return ""
+
+    raw_chat_id = str(getattr(config, "SOURCE_CHAT_ID", "") or "")
+    clean_chat_id = raw_chat_id[4:] if raw_chat_id.startswith("-100") else raw_chat_id.lstrip("-")
+    link_hint = f"https://t.me/c/{clean_chat_id}/<msg_id>" if clean_chat_id else "#<msg_id>"
+
+    body_block = "\n".join(kept)
+    return (
+        f"<recent_group_discussions scope=\"live_group_chat_pulse\" chat_link_format=\"{link_hint}\">\n"
+        "[СТРОГОЕ ПРАВИЛО ИСПОЛЬЗОВАНИЯ ЖИВОГО СРЕЗА ОБЩЕГО ЧАТА (ПОЗИТИВ И НЕГАТИВ)]:\n"
+        "- ЧТО ЭТО: ниже — свежие сообщения из ОБЩЕГО группового чата, а НЕ личный диалог в ЛС.\n"
+        "- КОГДА НЕ ПРИПЛЕТАТЬ (ИЗОЛЯЦИЯ ТЕМ) — НЕГАТИВНЫЙ СЦЕНАРИЙ: если эти обсуждения не относятся к текущему разговору, клиническому вопросу или снимку врача в ЛС — "
+        "ПОЛНОСТЬЮ ИГНОРИРУЙ этот блок и НЕ упоминай чат вообще! Например, на вопрос в ЛС про ирригацию 3.6 запрещено вплетать спор коллег про 21 зуб.\n"
+        "- КОГДА ИСПОЛЬЗОВАТЬ (ПОЗИТИВНЫЙ СЦЕНАРИЙ — РЕДКИЙ ЮЗКЕЙС): упоминай группу ТОЛЬКО если врач ведёт мета-общение о чате/коллегах, отвечает на пинг о споре/годноте, "
+        "просит ссылку («в чате», «коллеги спорили», «что решили») ИЛИ его тема в ЛС действительно напрямую недавно поднималась в группе — тогда уместно кратко и естественно добавить, например: "
+        "«А в чате сегодня коллеги как раз это обсуждали — пришли к тому, что...», "
+        f"и при необходимости дать прямую ссылку вида {link_hint} (подставляя числовой ID из [MSG_XXXXX]).\n"
+        f"{body_block}\n"
+        "</recent_group_discussions>"
     )
 
 
@@ -5892,16 +6221,13 @@ async def check_and_trigger_assistant(bot_client, event, msg_id, text, reply_to_
                     # не выбрасываем входящее сообщение, а ждём завершения текущей генерации (до 25 сек).
                     lock_thread_key = (event.chat_id, resolved_thread_id)
                     lock_sender_key = (event.chat_id, sender_id) if sender_id else None
-                    if lock_thread_key in _ACTIVE_DIALOGUE_THREADS or (lock_sender_key and lock_sender_key in _ACTIVE_DIALOGUE_THREADS):
+                    wait_keys = [k for k in (lock_thread_key, lock_sender_key) if k and k in _ACTIVE_DIALOGUE_THREADS]
+                    if wait_keys:
                         logger.info(
                             f"In-flight dialogue active for thread {resolved_thread_id} / sender {sender_id}. "
                             f"Waiting for in-flight completion for msg_id={msg_id}..."
                         )
-                        for _ in range(50):  # до 25 секунд с шагом 0.5с
-                            await asyncio.sleep(0.5)
-                            if lock_thread_key not in _ACTIVE_DIALOGUE_THREADS and (not lock_sender_key or lock_sender_key not in _ACTIVE_DIALOGUE_THREADS):
-                                break
-                        else:
+                        if not await _wait_dialogue_threads_free(wait_keys, timeout=20.0):
                             logger.warning(f"In-flight dialogue lock wait timeout for thread {resolved_thread_id}, msg_id={msg_id}. Skipping.")
                             return False
 
@@ -6099,16 +6425,13 @@ async def check_and_trigger_assistant(bot_client, event, msg_id, text, reply_to_
                 # не выбрасываем входящее сообщение, а ждём завершения текущей генерации (до 25 сек).
                 lock_thread_key = (event.chat_id, resolved_thread_id)
                 lock_sender_key = (event.chat_id, sender_id) if sender_id else None
-                if lock_thread_key in _ACTIVE_DIALOGUE_THREADS or (lock_sender_key and lock_sender_key in _ACTIVE_DIALOGUE_THREADS):
+                wait_keys = [k for k in (lock_thread_key, lock_sender_key) if k and k in _ACTIVE_DIALOGUE_THREADS]
+                if wait_keys:
                     logger.info(
                         f"In-flight dialogue active for thread {resolved_thread_id} / sender {sender_id}. "
                         f"Waiting for in-flight completion for msg_id={msg_id}..."
                     )
-                    for _ in range(100):  # до 50 секунд с шагом 0.5с
-                        await asyncio.sleep(0.5)
-                        if lock_thread_key not in _ACTIVE_DIALOGUE_THREADS and (not lock_sender_key or lock_sender_key not in _ACTIVE_DIALOGUE_THREADS):
-                            break
-                    else:
+                    if not await _wait_dialogue_threads_free(wait_keys, timeout=20.0):
                         logger.warning(f"In-flight dialogue lock wait timeout for thread {resolved_thread_id}, msg_id={msg_id}. Skipping.")
                         return False
 
@@ -6804,7 +7127,7 @@ async def check_and_trigger_assistant(bot_client, event, msg_id, text, reply_to_
                 ebm_ctx["kind"] = "dialogue_ebm_fallback"
                 fb_candidate, fb_reason = await generate_dialogue_fallback_async(
                     context_msgs=context_msgs,
-                    draft_reply=last_candidate if 'last_candidate' in locals() else "",
+                    draft_reply=last_candidate_text,
                     reference=wiki_corpus if 'wiki_corpus' in locals() else "",
                     quality_reason=last_quality_reason,
                     current_text=text,
@@ -6899,6 +7222,7 @@ async def check_and_trigger_assistant(bot_client, event, msg_id, text, reply_to_
                     sent_msg = await bot_client.send_message(**_send_kwargs)
                     _sent_ok = True
                 except Exception as send_err2:
+                    logger.debug("HTML retry without reply_to failed (%s), falling back to plain text.", send_err2)
                     try:
                         import html_safe
                         plain_msg = html_safe.html_to_plain(reply_message)
@@ -6962,6 +7286,7 @@ async def check_and_trigger_assistant(bot_client, event, msg_id, text, reply_to_
     finally:
         for k in active_dialogue_keys:
             _ACTIVE_DIALOGUE_THREADS.discard(k)
+            _signal_dialogue_release(k)
 async def check_and_trigger_assistant_media(bot_client, message, msg_id, text, media_description, image_urls=None, album_msg_ids=None):
     if image_urls is None and media_description:
         image_urls = getattr(media_description, "image_urls", None)
@@ -6991,10 +7316,9 @@ async def check_and_trigger_assistant_media(bot_client, message, msg_id, text, m
                 else:
                     recent_texts.append(getattr(m, "text", "") or "")
         is_group_media = bool(getattr(message, 'chat_id', None) and getattr(message, 'chat_id') < 0)
-        length_guideline = calculate_context_length_guidelines(recent_texts, is_clinical_case=False, query_text=text or "", is_group=is_group_media)
+        calculate_context_length_guidelines(recent_texts, is_clinical_case=False, query_text=text or "", is_group=is_group_media)
     except Exception as calc_err:
         logger.error(f"Error calculating length guideline for media: {calc_err}")
-        length_guideline = "Отвечай кратко, до 3-4 предложений."
 
 
     # Личность бота берётся из BOT_ID/BOT_USERNAME, а не из get_me() на каждый
@@ -7329,8 +7653,6 @@ async def check_and_trigger_assistant_media(bot_client, message, msg_id, text, m
 """
 
     if is_dental:
-        is_group_media = bool(getattr(message, 'chat_id', None) and getattr(message, 'chat_id') < 0)
-        length_guideline = calculate_context_length_guidelines(recent_texts, is_clinical_case=True, query_text=caption_text, is_group=is_group_media)
         rag_prompt_section = format_rag_prompt_block(wiki_corpus, archive_corpus)
 
         if caption_text and caption_text.strip():
@@ -7681,6 +8003,7 @@ async def check_and_trigger_assistant_media(bot_client, message, msg_id, text, m
                     parse_mode='html'
                 )
             except Exception as send_err2:
+                logger.debug("Media HTML retry without reply_to failed (%s), falling back to plain text.", send_err2)
                 try:
                     import html_safe
                     plain_msg = html_safe.html_to_plain(reply_message)
@@ -11714,8 +12037,8 @@ async def _async_pm_supplement_job(bot_client, chat_id, user_question, initial_a
     Если найдена ценная дельта — отправляет второе сообщение спустя естественную паузу.
     """
     try:
-        # Естественная задержка для вдумчивого обдумывания кейса и консультации со старшей моделью (8.0с)
-        await asyncio.sleep(8.0)
+        # Естественная пауза перед отправкой клинического дополнения (2.5с)
+        await asyncio.sleep(2.5)
 
         # Защита от смены контекста: если пользователь уже прислал новое сообщение
         if _ACTIVE_PM_REQUESTS.get(chat_id) != req_id:
@@ -12393,10 +12716,10 @@ def detect_pm_emergency(text: str) -> Optional[str]:
         return "file_fracture"
 
     break_pair = re.search(
-        r'\b(?:сломал\w*|отломал\w*|отломил\w*|обломал\w*|поломк\w*|хрустнул\w*)\s+(?:файл\w*|инструмент\w*|лентуло|ример\w*|к-файл\w*)\b',
+        r'\b(?:сломал\w*|отломал\w*|отломил\w*|обломал\w*|поломк\w*|хрустнул\w*)\s+(?:файл\w*|инструмент\w*|лентуло|ример\w*|к-файл\w*|k-файл\w*|протейпер\w*|soco|соко|эндофайл\w*|каналонаполнител\w*|спредер\w*|плаггер\w*)\b',
         norm
     ) or re.search(
-        r'\b(?:файл\w*|инструмент\w*|лентуло|ример\w*|к-файл\w*)\s+(?:сломал\w*|отломал\w*|отломил\w*|обломал\w*|застрял\w*|хрустнул\w*)\b',
+        r'\b(?:файл\w*|инструмент\w*|лентуло|ример\w*|к-файл\w*|k-файл\w*|протейпер\w*|soco|соко|эндофайл\w*|каналонаполнител\w*)\s+(?:сломал\w*|отломал\w*|отломил\w*|обломал\w*|застрял\w*|хрустнул\w*)\b',
         norm
     )
     if break_pair:
@@ -12561,8 +12884,6 @@ def format_emergency_response(sos_category: str, is_group: bool = False) -> Tupl
         return text, group_buttons
 
     return text, buttons
-
-    return "", []
 
 
 _VALID_PM_CODE_MARKERS_RE = re.compile(
@@ -12811,6 +13132,40 @@ TEXT_MENU_COMMAND_MAP = {
 }
 
 
+async def _send_support_card(bot_client, chat_id, booking: bool = False):
+    """Отправляет карточку техподдержки с единственным контактом разработчика (@matveyihinib)."""
+    community_title = _get_community_title()
+    from telethon import Button
+    if booking:
+        reply_text = (
+            f"👋 <b>Связь с разработчиком и куратором {community_title}</b>\n\n"
+            "По любым техническим вопросам, идеям новых фич или обратной связи:\n\n"
+            "👨‍💻 <b>Разработчик:</b> @matveyihinib\n\n"
+            "💬 <b>Как написать:</b> откройте чат с разработчиком в Telegram, опишите задачу или приложите скрин.\n\n"
+            "<i>Если прямо сейчас нужно разобрать снимок или подобрать протокол у кресла — "
+            "просто кидайте рентген или описание зуба сюда в диалог.</i>"
+        )
+        buttons = [
+            [Button.url("💬 Написать разработчику (@matveyihinib)", "https://t.me/matveyihinib")],
+            [Button.inline("📚 Клинические протоколы", data="proto:list"), Button.inline("💬 Клинический вопрос", data="nav:chat")],
+            [Button.inline("🏠 Главное меню", data="nav:main")]
+        ]
+    else:
+        reply_text = (
+            f"🛠 <b>Техническая поддержка {community_title}</b>\n\n"
+            "Если что-то пошло не так, бот подвис, либо хочется предложить полезную фичу для приёма:\n\n"
+            "👨‍💻 <b>Разработчик:</b> @matveyihinib\n\n"
+            "💬 <b>Формат обращения:</b> напишите напрямую в Telegram, кратко опишите ситуацию или прикрепите скриншот.\n\n"
+            "<i>По клиническим вопросам (снимки, эндодонтия, ортопедия, расчёты доз) ассистент работает 24/7 — просто отправьте вопрос или фото.</i>"
+        )
+        buttons = [
+            [Button.url("💬 Написать разработчику (@matveyihinib)", "https://t.me/matveyihinib")],
+            [Button.inline("📚 Клинические протоколы", data="proto:list"), Button.inline("💬 Задать клинический вопрос", data="nav:chat")],
+            [Button.inline("🏠 Главное меню", data="nav:main")]
+        ]
+    await bot_client.send_message(entity=chat_id, message=reply_text, buttons=buttons, parse_mode='html')
+
+
 async def handle_private_message(bot_client, event):
     """Глубокий обработчик входящих личных сообщений (ЛС) бота с RAG, зрением и памятью."""
     try:
@@ -12824,6 +13179,15 @@ async def handle_private_message(bot_client, event):
         mapped_cmd = resolve_menu_text_command(text)
         if mapped_cmd:
             text = mapped_cmd
+
+        # Нормализация slash-команд вида /start@botname arg -> /start arg
+        if text.startswith("/"):
+            _first_tok, _sep, _rest_tok = text.partition(" ")
+            if "@" in _first_tok:
+                _cmd_base, _at_uname = _first_tok.split("@", 1)
+                _own_uname = (BOT_USERNAME or getattr(config, "BOT_USERNAME", "") or "").lstrip("@").lower()
+                if not _own_uname or _at_uname.lower() == _own_uname or _at_uname.lower().endswith("bot"):
+                    text = f"{_cmd_base} {_rest_tok}".strip() if _rest_tok else _cmd_base
 
         # Rate limit & pacing: PM requests throttled safely (FIFO queue pacing, never drop messages)
         is_command = text.lower().startswith("/")
@@ -12861,7 +13225,11 @@ async def handle_private_message(bot_client, event):
             user_ping["ping_sent"] = False
             user_ping["unanswered_pings"] = 0
             user_ping["unanswered_group_pings"] = 0
+            user_ping["ping_failures"] = 0
+            user_ping["bot_id"] = getattr(config, "BOT_ID", None)
             save_state(state)
+            if isinstance(chat_id, int) and chat_id > 0:
+                group_pm_linker.clear_unreachable_user(chat_id)
         except Exception as ping_err:
             logger.error(f"Failed to record ping activity for {chat_id}: {ping_err}")
 
@@ -13152,7 +13520,7 @@ async def handle_private_message(bot_client, event):
             # Очевидные клинические вопросы и консультации направляются сразу в экспертный консилиум.
             service_triggers = (
                 "найди", "поищи", "гугл", "google", "pubmed", "пабмед", "стать",
-                "посчитай", "рассчитай", "калькулятор", "дозировк", "карпул",
+                "посчита", "рассчита", "калькулятор", "дозировк", "карпул",
                 "квиз", "тест", "викторин", "симулятор", "кейс",
                 "меню", "закладк", "стиль"
             )
@@ -13204,6 +13572,10 @@ async def handle_private_message(bot_client, event):
                     text = "/help"
                 elif detected.name == INTENT_STYLE:
                     text = "/style"
+                elif detected.name == INTENT_SETTINGS:
+                    text = "/settings"
+                elif detected.name == INTENT_SUPPORT:
+                    text = "/support"
                 elif detected.name == INTENT_QUIZ:
                     text = "/quiz"
                 elif detected.name == INTENT_CASE:
@@ -13385,6 +13757,10 @@ async def handle_private_message(bot_client, event):
                 text = "/profile"
             elif _start_arg == "protocols" or _start_arg.startswith("protocols "):
                 text = "/protocols"
+            elif _start_arg == "calc" or _start_arg.startswith("calc "):
+                text = "/calc"
+            elif _start_arg == "sos" or _start_arg.startswith("sos "):
+                text = "/sos"
             elif _start_arg.startswith("quiz_"):
                 poll_id_str = _start_raw[5:].strip()
                 try:
@@ -13438,10 +13814,14 @@ async def handle_private_message(bot_client, event):
             import chairside_tools
             parts = text.strip().split()
             tooth_arg = None
-            if len(parts) > 1 and parts[1].replace("fdi_", "").isdigit():
-                tooth_arg = int(parts[1].replace("fdi_", ""))
-            elif "_" in parts[0] and parts[0].split("_")[1].isdigit():
-                tooth_arg = int(parts[0].split("_")[1])
+            if len(parts) > 1:
+                _clean_tooth = parts[1].replace("fdi_", "").replace(".", "").strip()
+                if _clean_tooth.isdigit():
+                    tooth_arg = int(_clean_tooth)
+            elif "_" in parts[0]:
+                _clean_tooth = parts[0].split("_", 1)[1].replace(".", "").strip()
+                if _clean_tooth.isdigit():
+                    tooth_arg = int(_clean_tooth)
 
             if tooth_arg and 11 <= tooth_arg <= 48:
                 anat = chairside_tools.get_tooth_anatomy(tooth_arg)
@@ -13495,7 +13875,7 @@ async def handle_private_message(bot_client, event):
             await chairside_tools.handle_torque_command(bot_client, event, arg)
             return
 
-        if text.lower().startswith(("/anes", "/анестезия")):
+        if text.lower().startswith(("/anes", "/анестезия", "/артикаин", "/лидокаин", "/мепивакаин")):
             import chairside_tools
             parts = text.strip().split(maxsplit=1)
             arg = parts[1].strip() if len(parts) > 1 else ""
@@ -13517,13 +13897,14 @@ async def handle_private_message(bot_client, event):
             return
 
         if text.lower().startswith(("/start consult", "/start_consult")):
+            community_title = _get_community_title()
             consult_welcome = (
-                "👨‍⚕️ <b>Клинический консилиум StomChat</b>\n\n"
-                "Приветствую, коллега! Готов разобрать клинический снимок, прицельную рентгенограмму или протокол.\n\n"
-                "📌 <b>Как провести разбор:</b>\n"
-                "1. Отправьте фото или рентген (можно без сжатия как файл)\n"
-                "2. Укажите зуб (например, 3.6), жалобы или клинический вопрос\n"
-                "3. Разберем анатомические ориентиры, индекс PAI, дифдиагноз и EBM-протокол."
+                f"👨‍⚕️ <b>Клинический консилиум {community_title}</b>\n\n"
+                "Приветствую! Готов разобрать снимок, прицелку или сложный случай у кресла.\n\n"
+                "📌 <b>Как получить разбор:</b>\n"
+                "1. Отправьте фото, ОПТГ/КТ или прицельный снимок (лучше файлом без сжатия)\n"
+                "2. Напишите зуб (например, 3.6), жалобы или конкретный вопрос\n"
+                "3. Разберём анатомию, периапикальный статус, риски и пошаговый рабочий протокол."
             )
             await bot_client.send_message(
                 entity=chat_id,
@@ -13542,11 +13923,12 @@ async def handle_private_message(bot_client, event):
             return
 
         if text.lower() == "/start" or text.lower().startswith("/start "):
+            community_title = _get_community_title()
             keyboard = build_reply_keyboard()
             try:
                 await bot_client.send_message(
                     entity=chat_id,
-                    message="👋 <b>Добро пожаловать в StomChat!</b>\n<i>Нижняя панель быстрого доступа закреплена внизу экрана.</i>",
+                    message=f"👋 <b>Добро пожаловать в {community_title}!</b>\n<i>Быстрые кнопки закреплены внизу экрана.</i>",
                     buttons=keyboard,
                     parse_mode='html'
                 )
@@ -13554,15 +13936,33 @@ async def handle_private_message(bot_client, event):
                 logger.debug(f"Failed to send reply keyboard: {kb_err}")
 
             # Проверяем, заполнена ли специализация у врача для персонализации
+            # (старые врачи в БД часто имеют заполненное поле specialty без префикса 'Специализация:' в clinical_summary)
             mem = await database.get_user_memory(chat_id)
-            has_spec = bool(mem and ("Специализация:" in (mem.get("clinical_summary") or "")))
+            saved_spec = ((mem.get("specialty") or "") if mem else "").strip()
+            has_spec = bool(saved_spec) or bool(mem and ("Специализация:" in (mem.get("clinical_summary") or "")))
+
+            onboard_overview = (
+                f"👋 <b>На связи {community_title} — клинический ассистент у кресла!</b>\n"
+                "Без воды, менторства и шаблонных отписок — сразу к делу.\n\n"
+                "<b>Что под рукой в 1–2 касания:</b>\n\n"
+                "💬 <b>Клинический вопрос:</b>\n"
+                "Тактика, перелечивание, фиксация, адгезивы, гнатология — спрашивайте своими словами.\n\n"
+                "📷 <b>Рентген, КТ и фото:</b>\n"
+                "Шлите прицелку, ОПТГ, срез КЛКТ или фото — оценю каналы (MB2/Radix), периапикальный статус, фильтры 2×2 HD и зоны риска.\n\n"
+                "🎙 <b>Голосовые и видео-кружки:</b>\n"
+                "Надиктуйте прямо в перерыве между пациентами — расшифрую и соберу дневник в <b>Карта 043/у</b> (под копирование в МИС).\n\n"
+                "💊 <b>Калькулятор дозировок и SOS-протоколы:</b>\n"
+                "Карпулы 1.7 vs 1.8 мл с учётом веса и кардиорисков, антибиотики/НПВП, торки, FDI 11–48, поломка файла, NaOCl, анафилаксия.\n\n"
+                "🔍 <b>Поиск статей и протоколов:</b>\n"
+                "Быстрый поиск по базе сообщества и свежим публикациям PubMed со ссылками.\n\n"
+            )
+
             if not has_spec:
                 from telethon import Button
-                onboard_text = (
-                    "👋 <b>Добро пожаловать в StomChat, коллега!</b>\n\n"
-                    "Я — интеллектуальный клинический ассистент стоматологического сообщества.\n\n"
-                    "Чтобы консультации, дозировки препаратов и разборы снимков были максимально точными, "
-                    "<b>выберите вашу основную специализацию в 1 клик:</b>"
+                onboard_spec_prompt = (
+                    onboard_overview +
+                    "🎯 Чтобы консультации были адаптированы под вашу практику, "
+                    "<b>выберите вашу специализацию в 1 клик:</b>"
                 )
                 onboard_buttons = [
                     [Button.inline("🦷 Терапевт / Эндодонтист", data="onboard:spec:therapy"),
@@ -13575,16 +13975,24 @@ async def handle_private_message(bot_client, event):
                 ]
                 await bot_client.send_message(
                     entity=chat_id,
-                    message=onboard_text,
+                    message=onboard_spec_prompt,
                     buttons=onboard_buttons,
                     parse_mode='html'
                 )
                 return
 
+            from telethon import Button
+            spec_badge = f"🩺 <i>Ваш клинический профиль: <b>{html.escape(saved_spec)}</b>.</i>\n\n" if saved_spec else ""
+            quick_start_buttons = [
+                [Button.inline("💬 Клинический вопрос", data="nav:chat"), Button.inline("🔬 Разобрать снимок", data="nav:xray")],
+                [Button.inline("💊 Калькулятор доз", data="nav:calc"), Button.inline("📚 Клинические протоколы", data="proto:list")],
+                [Button.inline("🛠 Chairside инструменты", data="chairside:hub"), Button.inline("⚙️ Настройки и профиль", data="nav:settings")],
+                [Button.inline("🏠 Главное меню", data="nav:main")]
+            ]
             await bot_client.send_message(
                 entity=chat_id,
-                message=MAIN_MENU_TEXT,
-                buttons=build_main_menu_markup(),
+                message=onboard_overview + spec_badge + "👇 <i>Выберите раздел или просто отправьте свой клинический вопрос / снимок в чат:</i>",
+                buttons=quick_start_buttons,
                 parse_mode='html'
             )
             return
@@ -13615,6 +14023,40 @@ async def handle_private_message(bot_client, event):
             await bot_client.send_message(entity=chat_id, message=style_welcome, buttons=style_buttons, parse_mode='html')
             return
 
+        if text.lower() in ("/settings", "/настройки"):
+            profile = await database.get_user_profile(chat_id)
+            current_style = profile.get("selected_style", "colleague_friendly")
+            style_names = {
+                "colleague_friendly": "Коллега-эксперт 🤝",
+                "clinical_dry": "Сухие факты 📝",
+                "humor_cynic": "Ироничный циник 💀"
+            }
+            curr_style_name = style_names.get(current_style, "Коллега-эксперт 🤝")
+
+            mem = await database.get_user_memory(chat_id)
+            specialty_name = (mem.get("specialty") if mem else "") or "Не указана"
+
+            settings_text = (
+                "⚙️ <b>Настройки клинического ассистента</b>\n\n"
+                f"👤 <b>Специализация:</b> <b>{html.escape(specialty_name)}</b>\n"
+                f"🎭 <b>Стиль общения:</b> <b>{curr_style_name}</b>\n\n"
+                "Вы можете настроить бота под свой клинический приём:"
+            )
+            from telethon import Button
+            settings_buttons = [
+                [Button.inline("🎭 Сменить стиль общения", data="style:menu"),
+                 Button.inline("🦷 Сменить специализацию", data="settings:spec_menu")],
+                [Button.inline("👤 Мой клинический профиль", data="nav:profile"),
+                 Button.inline("🛠 Поддержка и контакты", data="nav:support")],
+                [Button.inline("🏠 Главное меню", data="nav:main")]
+            ]
+            await bot_client.send_message(entity=chat_id, message=settings_text, buttons=settings_buttons, parse_mode='html')
+            return
+
+        if text.lower() in ("/support", "/feedback", "/contacts"):
+            await _send_support_card(bot_client, chat_id, booking=False)
+            return
+
         if text.lower() == "/help":
             help_text = (
                 "💡 <b>Доступные команды в ЛС:</b>\n\n"
@@ -13635,7 +14077,7 @@ async def handle_private_message(bot_client, event):
                 "• /xray — рентген-фильтры 2х2 HD (визиограф: CLAHE, негатив, шарп). Синонимы — /рентген, /визиограф, /x_ray.\n"
                 "• /chairside — открыть меню экспресс-помощника у кресла (анестезия, торки файлов, обломки, антибиотики).\n"
                 "• /torque &lt;система&gt; — торк, обороты и протокол эндо-файлов (ProTaper, WaveOne, SOCO, VDW...). Синоним — /торк.\n"
-                "• /anes &lt;вес/сода&gt; — экспресс-расчет карпул анестезии или протокол буферизации содой. Синоним — /анестезия.\n"
+                "• /anes &lt;вес/сода&gt; — экспресс-расчет карпул анестезии или протокол буферизации содой. Синонимы — /анестезия, /артикаин, /лидокаин, /мепивакаин.\n"
                 "• /pharma &lt;вес&gt; — расчет доз антибиотиков и анальгетиков прямо у кресла. Синонимы — /антибиотики, /нпвп.\n"
                 "• /preserve — экспресс-консилиум «Спасать или удалять?» (оценка феррула). Синонимы — /феррул, /сохранение.\n"
                 "• /fdi — открыть интерактивную зубную формулу FDI (11–48) с анатомией каналов и зонами риска.\n"
@@ -13643,13 +14085,14 @@ async def handle_private_message(bot_client, event):
                 "• /quiz — запустить клиническую викторину.\n"
                 "• /stats — показать самые обсуждаемые темы в чате сообщества.\n"
                 "• /bookmarks — просмотреть сохраненные вами клинические закладки. Синонимы — /bookmark, /saved, /закладки.\n"
-                "• /search &lt;запрос&gt; — быстрый прямой поиск по базе знаний стоматологии.\n"
+                "• /search &lt;запрос&gt; — быстрый прямой поиск по базе знаний стоматологии. Синонимы — /поиск, /find.\n"
                 "• /web &lt;запрос&gt; — поиск в открытых источниках со ссылками, которые "
                 "можно открыть и проверить (то, чего нет в базе чата: она заканчивается "
                 "февралём 2026). Синоним — /найди.\n"
                 "• /case — запустить интерактивный клинический симулятор.\n"
                 "• /abort — сбросить текущий клинический симулятор. Синонимы — /exit, /stop, /cancel.\n"
-                "• /support — связаться с разработчиком и технической поддержкой. Синоним — /feedback.\n\n"
+                "• /settings — открыть настройки стиля, специализации и профиля. Синоним — /настройки.\n"
+                "• /support — связаться с разработчиком (@matveyihinib). Синонимы — /feedback, /contacts.\n\n"
                 # Раздел появился потому, что групповые команды не были описаны
                 # НИГДЕ: ни в меню, ни здесь, ни в промпте. Их шесть, они
                 # работают, и врач о них не знал.
@@ -13671,7 +14114,7 @@ async def handle_private_message(bot_client, event):
             )
             from telethon import Button
             help_buttons = [
-                [Button.inline("🏠 Открыть Главное меню", data="nav:main")]
+                [Button.inline("🛠 Поддержка и разработчики", data="nav:support"), Button.inline("🏠 Открыть Главное меню", data="nav:main")]
             ]
             await bot_client.send_message(entity=chat_id, message=help_text, buttons=help_buttons, parse_mode='html')
             return
@@ -13805,8 +14248,9 @@ async def handle_private_message(bot_client, event):
             buttons = [
                 [Button.inline("🦷 Артикаин 4%", data="calc:articaine"), Button.inline("💉 Мепивакаин 3%", data="calc:mepivacaine")],
                 [Button.inline("🩸 Лидокаин 2%", data="calc:lidocaine"), Button.inline("🧪 NaOCl & EDTA", data="calc:naocl")],
+                [Button.inline("👶 Ребёнок 20 кг", data="calc:ped20"), Button.inline("❤️ Кардио-лимит (0.04 мг)", data="calc:cardio")],
                 [Button.inline("📐 Конусность D0-D16", data="calc:taper"), Button.inline("⚙️ Торк & RPM", data="calc:torque")],
-                [Button.inline("⬅️ В главное меню", data="nav:main")]
+                [Button.inline("⚡ Не берёт мандибулярка", data="anes_sos:menu"), Button.inline("⬅️ В главное меню", data="nav:main")]
             ]
             await bot_client.send_message(entity=chat_id, message=calc_text, buttons=buttons, parse_mode='html')
             return
@@ -13968,9 +14412,9 @@ async def handle_private_message(bot_client, event):
                 # str(положительный_id).replace("-100","") ничего не меняет —
                 # получалось https://t.me/c/<user_id>/-483920117, ведущее в никуда.
                 is_group_message = str(chat_id_val).startswith("-100") and msg_id > 0
-                if is_group_message:
-                    clean_chat_id = str(chat_id_val)[4:]
-                    text_out += f"🔗 <a href='https://t.me/c/{clean_chat_id}/{msg_id}'>Перейти к сообщению</a>\n\n"
+                group_link = group_pm_linker.format_group_message_link(chat_id_val, msg_id) if is_group_message else None
+                if group_link:
+                    text_out += f"🔗 <a href='{group_link}'>Перейти к сообщению</a>\n\n"
                 else:
                     text_out += "📖 <i>Статья энциклопедии</i>\n\n"
 
@@ -13988,10 +14432,20 @@ async def handle_private_message(bot_client, event):
             await bot_client.send_message(entity=chat_id, message=text_out, parse_mode='html', link_preview=False)
             return
 
-        if text.lower().startswith("/search"):
-            query_param = text[7:].strip()
+        if text.lower().startswith(("/search", "/поиск", "/find")):
+            parts = text.strip().split(maxsplit=1)
+            query_param = parts[1].strip() if len(parts) > 1 else ""
             if not query_param:
-                await bot_client.send_message(entity=chat_id, message="🔍 <b>Пожалуйста, укажите поисковый запрос.</b>\nПример: <code>/search BOPT</code> или <code>/search гипохлорит</code>", parse_mode='html')
+                from telethon import Button
+                empty_search_btns = [
+                    [Button.inline("🔍 Внешний поиск Web/PubMed", data="nav:web"), Button.inline("🏠 Главное меню", data="nav:main")]
+                ]
+                await bot_client.send_message(
+                    entity=chat_id,
+                    message="🔍 <b>Пожалуйста, укажите поисковый запрос.</b>\nПример: <code>/search BOPT</code> или <code>/поиск гипохлорит</code>",
+                    buttons=empty_search_btns,
+                    parse_mode='html'
+                )
                 return
             keywords = extract_keywords(query_param)
             protocol_results = []
@@ -14258,8 +14712,9 @@ async def handle_private_message(bot_client, event):
             parts = text.split(None, 1)
             conc_arg = parts[1].strip() if len(parts) > 1 else ""
             if not conc_arg:
+                community_title = _get_community_title()
                 conc_info = (
-                    "🏛 <b>Виртуальный мультидисциплинарный консилиум StomChat</b>\n\n"
+                    f"🏛 <b>Виртуальный мультидисциплинарный консилиум {community_title}</b>\n\n"
                     "Комплексный разбор сложных клинических ситуаций коллегией из 4 ключевых стоматологических специальностей "
                     "для выработки согласованного, пошагового плана лечения (Treatment Roadmap).\n\n"
                     "💡 <b>Как использовать:</b>\n"
@@ -14305,26 +14760,24 @@ async def handle_private_message(bot_client, event):
             if not sos_arg:
                 sos_info = (
                     "🚨 <b>Протоколы действий при клинических осложнениях (Chairside Rescue)</b>\n\n"
-                    "Спокойно, коллега. Осложнения случаются у каждого оперирующего стоматолога. "
-                    "Главное — хладнокровие, четкий доказательный алгоритм прямо у кресла и юридически грамотный разговор с пациентом.\n\n"
-                    "💡 <b>Как использовать:</b>\n"
-                    "Отправьте команду со своей клинической ситуацией:\n"
+                    "Держим голову холодной — осложнения бывают у каждого, кто работает руками. "
+                    "Ниже чёткие пошаговые алгоритмы у кресла, скрипт разговора с пациентом и заготовка в карту 043/у.\n\n"
+                    "💡 <b>Или опишите ситуацию сразу командой:</b>\n"
                     "• <code>/sos отломился кончик файла 25.04 в апикальной трети 3.6</code>\n"
                     "• <code>/sos перфорация дна полости зуба 1.6 в области фуркации</code>\n"
                     "• <code>/sos силер выведен за апекс в нижнечелюстной канал</code>\n"
                     "• <code>/sos непрекращающееся кровотечение из лунки 4.7 после сложного удаления</code>\n\n"
-                    "👇 <i>Или откройте экспресс-протокол первой помощи:</i>"
+                    "👇 <i>Выберите готовый протокол первой помощи:</i>"
                 )
                 from telethon import Button
                 buttons = [
-                    [Button.inline("✨ Новый клинический случай через ИИ", data="sos:ai")],
-                    [Button.inline("🎲 Случайная ситуация у кресла", data="sos:random")],
+                    [Button.inline("✨ Разобрать ситуацию через ИИ", data="sos:ai"), Button.inline("🚑 Анафилаксия / LAST / Неотложка", data="sos:resuscitation_menu")],
                     [Button.inline("💔 Файлолом", data="sos:file"), Button.inline("🕳 Перфорация", data="sos:perf")],
                     [Button.inline("⚠️ Выведение силера", data="sos:sealer"), Button.inline("🩸 Кровотечение", data="sos:bleed")],
                     [Button.inline("🫁 Аспирация предмета", data="sos:aspiration"), Button.inline("⚡️ Не берет анестезия", data="sos:anesthesia_failure")],
                     [Button.inline("💨 Эмфизема тканей", data="sos:emphysema"), Button.inline("🦴 Перфорация пазухи", data="sos:sinus_perf")],
                     [Button.inline("🔩 Срыв торка имплантата", data="sos:torque_loss"), Button.inline("💥 Вывих ВНЧС в кресле", data="sos:dislocation")],
-                    [Button.inline("⬅️ В главное меню", data="nav:main")]
+                    [Button.inline("🎲 Случайная ситуация", data="sos:random"), Button.inline("⬅️ В главное меню", data="nav:main")]
                 ]
                 await bot_client.send_message(entity=chat_id, message=sos_info, buttons=buttons, parse_mode='html')
                 return
@@ -14932,45 +15385,18 @@ async def handle_private_message(bot_client, event):
             "связаться с поддержкой", "связаться с техподдержкой", "написать в поддержку",
             "позови админа", "позвать админа", "связь с админом", "написать админу",
             "сообщить об ошибке", "сообщить о баге", "баг-репорт", "бот сломался", "бот завис",
-            "/support", "/feedback"
+            "контакты", "контакт", "контакты разработчика", "контакты разработчиков",
+            "связаться с разработчиком", "связь с разработчиком", "написать разработчику",
+            "написать разработчикам", "разработчик", "разработчики",
+            "/support", "/feedback", "/contacts", "/contact", "/developer", "/поддержка", "/связь"
         )
 
         is_booking_request = any(k in text_lower for k in booking_keywords)
         is_support_request = any(k in text_lower for k in support_keywords)
 
-        if (is_booking_request or is_support_request) and not (event.photo or event.video):
-            community_title = "EndoChat" if ("endo" in os.getcwd().lower() or "endo" in str(getattr(config, "BOT_USERNAME", "")).lower()) else "StomChat"
-            from telethon import Button
-            if is_support_request:
-                support_reply = (
-                    f"🛠 <b>Техническая поддержка / Разработчик {community_title}</b>\n\n"
-                    "Доктор, если вы столкнулись с технической неполадкой, сбоем в работе бота или хотите передать обратную связь:\n\n"
-                    "👨‍💻 <b>Разработчик:</b> Николай Романов (@sagishida)\n"
-                    "💬 <b>Формат обращения:</b> опишите суть проблемы, перешлите проблемное сообщение или прикрепите скриншот.\n\n"
-                    "<i>По клиническим вопросам (разбор снимков, протоколы лечения, эндодонтия, реставрация) бот функционирует 24/7 в автоматическом режиме — просто задайте вопрос или отправьте снимок.</i>"
-                )
-                support_buttons = [
-                    [Button.inline("📚 Клинические протоколы", data="proto:list"), Button.inline("💬 Задать клинический вопрос", data="nav:chat")],
-                    [Button.inline("🏠 Главное меню", data="nav:main")]
-                ]
-                await bot_client.send_message(entity=chat_id, message=support_reply, buttons=support_buttons, parse_mode='html')
-                return
-            else:
-                booking_reply = (
-                    f"👋 <b>Запись на консультацию и техническая поддержка {community_title}</b>\n\n"
-                    "Доктор, по техническим вопросам, сбоям в работе бота или для передачи обратной связи "
-                    "и записи в клинику вы можете напрямую связаться с нашим куратором:\n\n"
-                    "👨‍💻 <b>Разработчик / Поддержка:</b> Николай Романов (@sagishida)\n"
-                    "💬 <b>Формат:</b> напишите разработчику, опишите суть проблемы или прикрепите скриншот.\n\n"
-                    "<i>Если вам требуется разобрать снимок или получить EBM-протокол онлайн прямо сейчас — "
-                    "просто пришлите рентген или опишите клиническую картину зуба сюда в чат.</i>"
-                )
-                booking_buttons = [
-                    [Button.inline("📚 Клинические протоколы", data="proto:list"), Button.inline("💬 Клинический вопрос", data="nav:chat")],
-                    [Button.inline("🏠 Главное меню", data="nav:main")]
-                ]
-                await bot_client.send_message(entity=chat_id, message=booking_reply, buttons=booking_buttons, parse_mode='html')
-                return
+        if (is_booking_request or is_support_request) and not has_media:
+            await _send_support_card(bot_client, chat_id, booking=not is_support_request)
+            return
 
         # Получаем стиль и долговременную клиническую память пользователя из БД (до 64 КБ)
         user_profile = await database.get_user_profile(chat_id)
@@ -15010,6 +15436,12 @@ async def handle_private_message(bot_client, event):
         except TypeError:
             user_group_messages = await database.get_user_recent_group_messages(chat_id, limit=15)
         group_msgs_str = _format_pm_group_background(user_group_messages, now_dt=now_dt)
+
+        is_group_chat_ref = _is_pm_group_chat_reference(text, context_msgs)
+        live_group_pulse_str = await build_live_group_pulse_context(
+            chat_id, text, context_msgs, now_dt=now_dt
+        )
+        live_group_pulse_section = f"\n\n{live_group_pulse_str}" if live_group_pulse_str else ""
 
         # 4. RAG-поиск по стоматологической базе знаний с изолированием диалоговых тем
         # Red-Team:
@@ -15119,7 +15551,7 @@ async def handle_private_message(bot_client, event):
 {portrait}
 
 Недавние сообщения собеседника в общем чате (фоновый контекст):
-{group_msgs_str}
+{group_msgs_str}{live_group_pulse_section}
 
 История вашего диалога (хронология ЛС):
 <pm_dialogue_history>
@@ -15163,7 +15595,7 @@ async def handle_private_message(bot_client, event):
      * 3-й блок: четкий протокол действий у кресла (конкретные инструменты, растворы, адгезивы, цементы, тайминги).
    - КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНЫ абстрактные академические аббревиатуры: ESE, AAE, ITI, Cochrane, EFP, EBM. Доказательная суть передается через биомеханику, цифры (миллиметры, проценты выживаемости, секунды экспозиции) и анатомию.
    - КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО механически делить живой разбор на нумерованные списки. Списки допустимы ТОЛЬКО для пошаговой хронологии манипуляций (1. Травление... 2. Смывание...).
-   - Ссылки на опыт чата: если в блоке обсуждений есть опыт коллег, сошлись на него. Если уместно или коллега спрашивает ссылку — давай прямую ссылку в формате: https://t.me/c/{clean_chat_id}/<msg_id> или упоминай сообщение #<msg_id>.
+   - Ссылки на опыт чата: если в блоке <recent_group_discussions> есть обсуждение, которое НАПРЯМУЮ относится к текущему кейсу/вопросу (или врач сам спрашивает про чат), допустимо кратко сослаться на него («А в чате сегодня коллеги как раз это разбирали...») и при необходимости дать ссылку https://t.me/c/{clean_chat_id}/<msg_id> или #<msg_id>. Если обсуждения в чате не относятся к снимку — НЕ упоминай группу вообще!
    - КАТЕГОРИЧЕСКИЙ ЗАПРЕТ ЗЕРКАЛИРОВАНИЯ И ПЕРЕСКАЗА (ZERO MIRRORING & DEEP SYNTHESIS): ни единого слова пересказа реплики врача или подписи к снимку. Сразу глубокий клинический синтез от первопричин.
    - КАТЕГОРИЧЕСКИЙ ЗАПРЕТ НЕЙРОСЕТЕВЫХ КЛИШЕ: строго запрещены «в данном клиническом случае», «следует отметить», «важно подчеркнуть», «необходимо помнить», «давайте разберем», «стоит обратить внимание».
    - КАТЕГОРИЧЕСКИЙ ЗАПРЕТ «Я БЫ»: строго безличный императив доказательной медицины (Показано, Рекомендуется, Протокол).
@@ -15231,14 +15663,14 @@ async def handle_private_message(bot_client, event):
                         "Категорически запрещено выдавать обрезанные ответы-тизеры, вынуждающие врача дополнительно вытягивать шаги протокола."
                     )
 
-                system_role = f"""Ты — опытный врач-стоматолог, модератор клинического консилиума сообщества "StomChat". Общаешься с дипломированным врачом-стоматологом в личных сообщениях.
+                system_role = f"""Ты — опытный врач-стоматолог, модератор клинического консилиума сообщества "EndoChat". Общаешься с дипломированным врачом-стоматологом в личных сообщениях.
 {style_prompt_text}
 
 Клинический портрет собеседника:
 {portrait}
 
 Недавние сообщения собеседника в общем чате:
-{group_msgs_str}
+{group_msgs_str}{live_group_pulse_section}
 """
                 instructions = f"""КРИТИЧЕСКИЕ ИНСТРУКЦИИ ДЛЯ КОНСИЛИУМА:
 {_runtime_cognitive_core()}
@@ -15254,7 +15686,7 @@ async def handle_private_message(bot_client, event):
    - КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНЫ шаблонные заголовки и нейросетевые рубрики GPT-6.2 Sol: «1. Клинико-рентгенологический и анатомический статус», «1. Клинико-рентгенологический статус», «Рентгенологический статус:», «2. Диагностические развилки», «3. Пошаговая тактика», «4. Завершение». В живом диалоге врача-наставника у кресла пиши естественным коллегиальным языком без академической духоты и нумерованных рубрик!
    - Давай НОВЫЙ ВДУМЧИВЫЙ СИНТЕЗ: четкий, научно обоснованный (EBM) ответ от первопричин (патогенез, биомеханика, пошаговый протокол действий, точные цифры дозировок/концентраций, скрытые риски и нюансы).
    - УНИВЕРСАЛЬНЫЙ СТАНДАРТ: На первичный клинический запрос давай исчерпывающий структурированный EBM-ответ от первопричин (диагноз/дифдиагноз, биологические границы, пошаговый протокол манипуляций с конкретными параметрами, борами, размерами, концентрациями, торком, точные дозировки фармакотерапии, профилактика осложнений). На короткую реплику в ходе кейса («достал», «обошел», «сломал», «были под коронками», «спилил», «не садится трансфер», «а если композит?») — отвечай лаконично (2–4 предложения), точно в контексте, не забывая анамнез и не начиная лекцию с нуля.
-3. ССЫЛКИ НА СООБЩЕНИЯ ИЗ ЧАТА: В блоке обсуждений указаны сообщения чата вида [Сообщение #ID от Имя]: текст. Если коллега спрашивает ссылку, где это обсуждалось, или кто делился опытом — давай прямую ссылку: https://t.me/c/{clean_chat_id}/<msg_id> или ссылайся на пост #<msg_id>.
+3. ССЫЛКИ НА СООБЩЕНИЯ И ОПЫТ ЧАТА (СТРОГО ПО РЕЛЕВАНТНОСТИ): В блоке <recent_group_discussions> и недавних сообщениях приведены реплики из общего чата. Если диалог в ЛС НЕ связан с этими темами (95% случаев) — полностью игнорируй общий чат и не упоминай его. ТОЛЬКО при мета-общении о группе или когда тема вопроса в ЛС реально недавно разбиралась в чате, допустимо естественно упомянуть («А в чате сегодня коллеги как раз это обсуждали — пришли к тому, что...») и при запросе дать прямую ссылку: https://t.me/c/{clean_chat_id}/<msg_id> или #<msg_id>.
 4. ДЛИНА ОТВЕТА: {length_guideline}
 5. ЭРГОНОМИКА МИС И РАЗМЕТКА (1-ТАП КОПИРОВАНИЕ):
    - Выделение ключевых препаратов, анатомических ориентиров, боров и параметров (мм, %, сек, Нсм) — обычным текстом с выделением через <b>...</b>.
@@ -15285,14 +15717,14 @@ async def handle_private_message(bot_client, event):
                 except Exception:
                     length_guideline = "Отвечай емко, кратко и дружелюбно, до 2-4 предложений."
 
-                system_role = f"""Ты — врач-стоматолог из чата "StomChat", ведёшь диалог с коллегой в личных сообщениях.
+                system_role = f"""Ты — врач-стоматолог из чата "EndoChat", ведёшь диалог с коллегой в личных сообщениях.
 {style_prompt_text}
 
 Клинический портрет собеседника:
 {portrait}
 
 Недавние сообщения собеседника в общем чате:
-{group_msgs_str}
+{group_msgs_str}{live_group_pulse_section}
 """
                 instructions = f"""КРИТИЧЕСКИЕ ИНСТРУКЦИИ:
 {_runtime_cognitive_core()}
@@ -15310,21 +15742,27 @@ async def handle_private_message(bot_client, event):
    - Если тебя спрашивают про незнакомый термин, аббревиатуру или концепцию, НЕ пытайся угадать её значение или агрессивно называть бредом/инфоцыганством. Честно признай, что не встречал такое обозначение, и проактивно спроси у коллег, что под этим подразумевается.
    - ВНИМАНИЕ К КИРИЛЛИЧЕСКОЙ ТРАНСЛИТЕРАЦИИ: Врачи часто пишут зарубежные бренды инструментов и материалов кириллицей («оклюбраш», «протейпер», «паракёр», «реципрок», «кавитрон», «оптибонд», «бисилер»). ОБЯЗАТЕЛЬНО сопоставь кириллическое звучание с оригинальными марками (Occlubrush/Kerr, ProTaper, ParaCore, Reciproc, Cavitron, OptiBond, Bio-C Sealer) ПЕРЕД тем, как заявлять о незнакомстве с термином!
 7. МЕТА-ПРАВИЛО: Категорически запрещено обсуждать разработку бота, триггеры, команды, админов или притворяться живым участником чата, жалующимся на бота. Если просят помолчать — зафиксируй сухой репликой («Понял, молчу.») без извинений и умолкни.
-8. Если тебя спрашивают о твоих возможностях, подробно и доброжелательно расскажи о следующем функционале:
-   • <b>Общение в ЛС</b>:
-     - Клинические вопросы — поиск ответов в базе данных сообщений врачей чата.
-     - Анализ снимков — разбор рентгенограмм и фото через модель компьютерного зрения.
-     - Голосовые сообщения — расшифровка и разбор аудиозаписей.
-     - Память контекста — сохранение клинической истории диалога.
-   • <b>Интерактивные функции (кнопки внизу или команды)</b>:
-     - <b>Энциклопедия</b> (/wiki) — статьи по клинической стоматологии.
-     - <b>Клинический кейс</b> (/case) — дифференциальная диагностика и тактика.
-     - <b>Викторина</b> (/quiz) — проверка знаний по протоколам.
-     - <b>Калькулятор</b> (/calc) — расчет доз анестетиков в карпулах.
-     - <b>Закладки</b> (/bookmarks) — сохраненные сообщения.
-     - <b>Статистика</b> (/stats) — аналитика по чату.
-   • <b>Работа в общем чате StomChat</b>:
-     - Реагирую на стоматологические вопросы, если в диалоге есть ключевые слова.
+8. ОСВЕДОМЛЕННОСТЬ О СЕРВИСНЫХ ВОЗМОЖНОСТЯХ, КОМАНДАХ И МЯГКИЙ РОУТИНГ ПРИ ОПЕЧАТКАХ:
+   Ты в совершенстве знаешь весь функционал и команды бота:
+   • <b>Клинические модули и команды у кресла</b>:
+     - <b>Калькулятор анестезии и доз</b> (/calc, /anes, /pharma): мгновенный точный расчет карпул (артикаин, мепивакаин, лидокаин) по весу с учетом соматики, антибиотики, НПВП.
+     - <b>Разбор снимков</b>: врач может прикрепить фото, прицельный рентген, ОПТГ или КТ — проводится компьютерный анализ анатомии, PAI и зон риска.
+     - <b>Голосовые и видео-кружки</b>: расшифровка аудиозаписей и видеозаметок с сохранением контекста приёма.
+     - <b>Поиск статей и протоколов</b> (/web <запрос>, /search <запрос>): поиск в PubMed/Cochrane с проверяемыми ссылками и по базе знаний сообщества.
+     - <b>Интерактивная зубная формула FDI</b> (/fdi): анатомия каналов 11–48 и зоны риска перфораций.
+     - <b>Эндодонтическая сложность</b> (/aae): калькулятор сложности эндодонтического лечения AAE.
+     - <b>Дневник приёма в карту 043/у</b> (/record): генерация дневника приёма для вставки в МИС.
+     - <b>SOS-протоколы</b> (/sos): алгоритмы действий при выведении силера, поломке файла, перфорации, гипохлоритовой аварии.
+     - <b>Клинический кейс и викторина</b> (/case, /quiz): интерактивный симулятор диагностики и тесты.
+     - <b>Настройки и специализация</b> (/settings, /style, /profile): выбор стиля общения, специализации, просмотр клинического досье.
+     - <b>Поддержка и связь</b> (/support, /contacts): связь с разработчиком (@matveyihinib).
+   • <b>МЯГКИЙ РОУТИНГ ПРИ ОПЕЧАТКАХ И ТЕКСТОВЫХ ЗАПРОСАХ КОМАНД</b>:
+     Если врач допустил опечатку в команде или написал русскими словами («/анестезия», «/артикаин», «посчитай дозу», «найди статью про bopt», «связаться с разработчиком»):
+     - Никогда не ругайся, не говори «команда не распознана» и не тупи.
+     - Дай точный клинический ответ по существу вопроса.
+     - В конце ответа ненавязчиво подскажи врачу соответствующую быструю команду или кнопку в меню (например: «<i>Для быстрого расчета дозировок местных анестетиков в 1 клик вы также можете использовать команду /calc [вес] или раздел «💊 Препараты и дозы» в меню.</i>»).
+   • <b>Работа в общем чате</b>:
+     - Реагирую на стоматологические вопросы, если в диалоге есть клинические маркеры.
      - Отвечаю на обращения к "боту" в сдержанном профессиональном тоне.
      - Каждую ночь генерирую подробный дайджест со всеми важными обсуждениями.
 9. ЗАПРЕТ ОТОЗВАННЫХ ПРЕПАРАТОВ (СОЛКОСЕРИЛ, АКТОВЕГИН):
@@ -15513,6 +15951,10 @@ async def handle_private_message(bot_client, event):
             last_pm_candidate = ""
             pm_start_time = time.time()
             PM_MAX_TOTAL_BUDGET = 650.0
+            validator_context_msgs = list(current_context_msgs[-3:] if (has_media and not recent_session_history and len(current_context_msgs) > 3) else current_context_msgs)
+            if is_group_chat_ref and live_group_pulse_str:
+                validator_context_msgs.append(live_group_pulse_str)
+            validator_context_msgs.append(f"Врач (сейчас): {text or '[прикреплены медиа/снимки]'}")
             for attempt in range(max_retries + 1):
                 elapsed_pm = time.time() - pm_start_time
                 rem_pm_budget = max(10.0, PM_MAX_TOTAL_BUDGET - elapsed_pm)
@@ -15627,7 +16069,10 @@ async def handle_private_message(bot_client, event):
                     validator_history = current_context_msgs[-3:]
                 else:
                     validator_history = current_context_msgs
-                validator_context_msgs = list(validator_history) + [current_query_str]
+                validator_context_msgs = list(validator_history)
+                if is_group_chat_ref and live_group_pulse_str:
+                    validator_context_msgs.append(live_group_pulse_str)
+                validator_context_msgs.append(current_query_str)
                 pm_ok, pm_reason = await check_response_quality(
                     validator_context_msgs, candidate_text, invited=True, reference=wiki_corpus
                 )
@@ -16487,6 +16932,7 @@ async def _execute_group_direct_ask(bot_client, event, question, chat_id, msg_id
         now_dt = datetime.utcnow()
         collected_msgs = []
         collected_ids = set()
+        all_check_ids = [msg_id] if msg_id else []
         target_sender_id = None
 
         if reply_to_msg_id:
@@ -16661,7 +17107,6 @@ async def _execute_group_direct_ask(bot_client, event, question, chat_id, msg_id
                 await asyncio.sleep(0.5)
 
         if collected_msgs:
-            c_map = {c[0]: c for c in collected_msgs}
             consilium_docs = {}
 
             for c in collected_msgs:
@@ -16844,20 +17289,6 @@ async def _execute_group_direct_ask(bot_client, event, question, chat_id, msg_id
    - Твой ответ адресован Доктору {requester_name}, но служит экспертным ориентиром для всего консилиума чата.
 """
 
-        multimodal_notice = ""
-        multimodal_instruction = ""
-        if multimodal_image_urls:
-            multimodal_notice = f"""
-[МУЛЬТИМОДАЛЬНОЕ ЗРЕНИЕ: К твоему запросу прикреплены оригинальные снимки/слайсы ({len(multimodal_image_urls)} шт.) в высоком разрешении. Внимательно сопоставь видимую на снимках картину: анатомию корней и каналов, периапикальные ткани, качество обтурации/реставрации/прилегания, состояние костной ткани, наличие ступеней, перфораций или отломков инструментов. Твой разбор должен базироваться на том, что ты РЕАЛЬНО видишь на этих прикрепленных снимках!]
-"""
-            multimodal_instruction = """
-   - К запросу прикреплены реальные снимки в высоком разрешении. КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО писать «снимки не загрузились», «видны только метки» или «сообщение пустое». Проведи полноценный визуальный разбор прикрепленных снимков!
-"""
-        elif target_media_desc:
-            multimodal_instruction = """
-   - К запросу приложено клинико-рентгенологическое описание снимка. КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО писать «снимки не загрузились», «сообщение пустое» или требовать анкеты. Дай полноценное экспертное заключение на основе имеющихся клинических данных!
-"""
-
         async def _execute_single_generation(current_query, cur_image_urls=None, cur_media_desc=None):
             active_img_urls = cur_image_urls if cur_image_urls is not None else multimodal_image_urls
             active_media_desc = cur_media_desc if cur_media_desc is not None else target_media_desc
@@ -16893,6 +17324,7 @@ async def _execute_group_direct_ask(bot_client, event, question, chat_id, msg_id
 Ответь профессионально, экспертно и строго по существу.
 {target_focus_instruction}
 {cur_mm_notice}
+{cur_mm_instruction}
 [ВОПРОС КОЛЛЕГИ В ЧАТЕ]:
 "{sanitize_user_input_xml(current_query)}"
 
@@ -16995,7 +17427,7 @@ async def _execute_group_direct_ask(bot_client, event, question, chat_id, msg_id
                 ebm_ctx = dict(status_ctx) if isinstance(status_ctx, dict) else {}
                 ebm_ctx["kind"] = "group_ask_ebm_fallback"
                 fb_candidate, fb_reason = await generate_dialogue_fallback_async(
-                    context_msgs=history_lines if 'history_lines' in locals() and history_lines else [f"Врач: {current_query}"],
+                    context_msgs=reply_chain_lines if reply_chain_lines else [f"Врач: {current_query}"],
                     draft_reply=last_ask_candidate,
                     reference="",
                     quality_reason=last_ask_reason,
@@ -17208,6 +17640,7 @@ async def _execute_group_direct_ask(bot_client, event, question, chat_id, msg_id
 
             try:
                 state = load_state()
+                is_group = bool(chat_id and chat_id < 0)
                 req_sender_id = getattr(event, "sender_id", None) or getattr(getattr(event, "message", None), "sender_id", None)
                 chosen_author = target_sender_id if target_sender_id else req_sender_id
                 if chosen_author and not is_group:
@@ -18136,30 +18569,43 @@ async def handle_onboarding_callback(bot_client, event, data_str):
     }
     chosen_spec = spec_map.get(spec_code, "Врач-стоматолог")
     chat_id = event.chat_id or getattr(event, "sender_id", 0)
-    summary_text = f"Специализация: {chosen_spec}."
+    existing_mem = None
+    try:
+        existing_mem = await database.get_user_memory(chat_id)
+    except Exception:
+        existing_mem = None
+    existing_summary = ((existing_mem.get("clinical_summary") or "") if isinstance(existing_mem, dict) else "").strip()
+    existing_pm_count = (existing_mem.get("pm_message_count") or 0) if isinstance(existing_mem, dict) else 0
+    if existing_summary and not existing_summary.startswith("Специализация:"):
+        summary_text = f"Специализация: {chosen_spec}.\n{existing_summary}"
+    elif existing_summary and "\n" in existing_summary:
+        _, rest_summary = existing_summary.split("\n", 1)
+        summary_text = f"Специализация: {chosen_spec}.\n{rest_summary}"
+    else:
+        summary_text = f"Специализация: {chosen_spec}."
     try:
         await database.save_user_memory(
             user_id=chat_id,
             specialty=chosen_spec,
             clinical_summary=summary_text,
-            pm_message_count=1,
+            pm_message_count=existing_pm_count or 1,
         )
         await database.set_user_portrait(chat_id, chosen_spec, 0)
     except Exception as save_err:
         logger.error("Failed to save onboard memory: %s", save_err)
 
     conf_text = (
-        f"✅ <b>Специализация зафиксирована</b>\n\n"
-        f"Ваша специализация зафиксирована: <b>{chosen_spec}</b>.\n"
+        f"✅ <b>Специализация зафиксирована: {html.escape(chosen_spec)}</b>\n\n"
         f"Теперь все клинические консультации, дозировки препаратов и разборы снимков "
         f"будут адаптированы под вашу врачебную практику.\n\n"
-        f"Задайте любой клинический вопрос или выберите раздел:"
+        f"Задайте любой клинический вопрос или выберите нужный раздел:"
     )
     await edit_callback_message(
         bot_client, event, conf_text, "edit:onboard",
         buttons=[
-            [Button.inline("🏠 Главное меню", data="nav:main"), Button.inline("📚 Протоколы", data="nav:proto")],
-            [Button.inline("🔬 Разобрать снимок", data="nav:xray"), Button.inline("🧮 Калькулятор", data="nav:calc")]
+            [Button.inline("🔬 Разобрать снимок", data="nav:xray"), Button.inline("💊 Калькулятор анестезии", data="nav:calc")],
+            [Button.inline("📚 Клинические протоколы", data="proto:list"), Button.inline("⚙️ Настройки", data="nav:settings")],
+            [Button.inline("🏠 Главное меню", data="nav:main")]
         ],
         parse_mode='html'
     )
@@ -18878,9 +19324,9 @@ async def render_bookmarks_page(bot_client, event, page=1):
         if media_desc:
             bm_text += f"🖼️ <i>Описание снимка:</i> {_bookmark_snippet(media_desc, limit=80)}\n"
         is_group_message = str(chat_id_val).startswith("-100") and msg_id > 0
-        if is_group_message:
-            clean_chat_id = str(chat_id_val)[4:]
-            bm_text += f"🔗 <a href='https://t.me/c/{clean_chat_id}/{msg_id}'>Перейти к сообщению</a>\n\n"
+        group_link = group_pm_linker.format_group_message_link(chat_id_val, msg_id) if is_group_message else None
+        if group_link:
+            bm_text += f"🔗 <a href='{group_link}'>Перейти к сообщению</a>\n\n"
         else:
             bm_text += "📖 <i>Статья энциклопедии</i>\n\n"
         item_buttons.append(Button.inline(f"👁 Закладка #{i}", data=f"bm:view:{bm_id}:{page}"))
@@ -18938,6 +19384,28 @@ async def handle_quiz_callback(bot_client, event):
         await handle_onboarding_callback(bot_client, event, data_str)
         return
 
+    if data_str == "settings:spec_menu":
+        from telethon import Button
+        spec_text = (
+            "🦷 <b>Выбор клинической специализации</b>\n\n"
+            "Выберите вашу основную специализацию. Это адаптирует протоколы, "
+            "дозировки препаратов, разборы снимков и приоритетные материалы под вашу практику:"
+        )
+        spec_buttons = [
+            [Button.inline("🦷 Терапевт / Эндодонтист", data="onboard:spec:therapy"),
+             Button.inline("👑 Ортопед", data="onboard:spec:ortho_prostho")],
+            [Button.inline("🔪 Хирург / Имплантолог", data="onboard:spec:surgery"),
+             Button.inline("📐 Ортодонт", data="onboard:spec:orthodontics")],
+            [Button.inline("👶 Детский стоматолог", data="onboard:spec:pediatric"),
+             Button.inline("🩺 Смешанный приём", data="onboard:spec:general")],
+            [Button.inline("⬅️ Назад в настройки", data="nav:settings")]
+        ]
+        await edit_callback_message(bot_client, event, spec_text,
+                                    "edit_message:settings_spec", buttons=spec_buttons,
+                                    parse_mode='html')
+        await event.answer()
+        return
+
     # 0.5. NEXT BEST ACTION (NBA) nba:*
     if data_str.startswith("nba:"):
         await handle_nba_callback(bot_client, event, data_str)
@@ -18981,9 +19449,10 @@ async def handle_quiz_callback(bot_client, event):
             return
 
         elif nav_target in ("wiki", "encyclopedia"):
+            community_title = _get_community_title()
             wiki_text = (
                 "📖 <b>Интерактивная Стоматологическая Энциклопедия</b>\n\n"
-                "Добро пожаловать в базу клинических знаний и протоколов StomChat. Здесь собраны проверенные стандарты доказательной стоматологии (12 000+ статей и фактов).\n\n"
+                f"Добро пожаловать в базу клинических знаний и протоколов {community_title}. Здесь собраны проверенные стандарты доказательной стоматологии (12 000+ статей и фактов).\n\n"
                 "👇 <i>Выберите интересующее действие:</i>"
             )
             buttons = [
@@ -18992,9 +19461,7 @@ async def handle_quiz_callback(bot_client, event):
                 [Button.inline("📚 Клинические протоколы", data="nav:proto")],
                 [Button.inline("⬅️ Назад в меню", data="nav:main")]
             ]
-            await edit_callback_message(bot_client, event, wiki_text,
-                                       "edit_message:wiki_menu", buttons=buttons,
-                                       parse_mode='html')
+            await _deliver_nav(wiki_text, "edit_message:wiki_menu", buttons, parse_mode='html')
             await event.answer()
             return
 
@@ -19010,21 +19477,20 @@ async def handle_quiz_callback(bot_client, event):
                 "• <code>погугли протокол вертипрепа</code>"
             )
             buttons = [[Button.inline("⬅️ Назад в меню", data="nav:main")]]
-            await edit_callback_message(bot_client, event, web_info,
-                                       "edit_message:nav_web", buttons=buttons,
-                                       parse_mode='html')
+            await _deliver_nav(web_info, "edit_message:nav_web", buttons, parse_mode='html')
             await event.answer()
             return
 
         elif nav_target in ("calc", "anesthesia"):
+            community_title = _get_community_title()
             calc_msg = (
-                "🧮 <b>Справочник-калькулятор анестезии и эндодонтии StomChat</b>\n\n"
+                f"🧮 <b>Справочник-калькулятор анестезии и эндодонтии {community_title}</b>\n\n"
                 "Пришлите препарат, концентрацию и вес — например "
-                "<i>«артикаин 4%, ребёнок 20 кг»</i> — и я посчитаю с арифметикой на виду.\n\n"
+                "<i>«артикаин 4%, ребёнок 20 кг»</i> или <i>«сколько карпул ребенку 22 кг»</i> — посчитаю с арифметикой на виду.\n\n"
                 "<b>Предел всегда двойной: мг/кг И абсолютный максимум. Действует меньшее из двух.</b>\n\n"
                 "• <b>Артикаин 4%</b> (1:100 000 / 1:200 000)\n"
                 "  взрослые 7 мг/кг, дети 5 мг/кг, <b>но не более 500 мг</b>\n"
-                "  карпула 1.7 мл = 68 мг → потолок ≈ 7 карпул\n"
+                "  карпула 1.7 мл = 68 мг (1.8 мл = 72 мг) → потолок ≈ 7 карпул\n"
                 "  <i>потолок 500 мг наступает уже при весе ≈ 71 кг</i>\n\n"
                 "• <b>Мепивакаин 3%</b> (без вазоконстриктора)\n"
                 "  4.4 мг/кг, <b>но не более 400 мг</b>\n"
@@ -19044,8 +19510,9 @@ async def handle_quiz_callback(bot_client, event):
             buttons = [
                 [Button.inline("🦷 Артикаин 4%", data="calc:articaine"), Button.inline("💉 Мепивакаин 3%", data="calc:mepivacaine")],
                 [Button.inline("🩸 Лидокаин 2%", data="calc:lidocaine"), Button.inline("🧪 NaOCl & EDTA", data="calc:naocl")],
+                [Button.inline("👶 Ребёнок 20 кг", data="calc:ped20"), Button.inline("❤️ Кардио-лимит (0.04 мг)", data="calc:cardio")],
                 [Button.inline("📐 Конусность D0-D16", data="calc:taper"), Button.inline("⚙️ Торк & RPM", data="calc:torque")],
-                [Button.inline("⬅️ Назад в меню", data="nav:main")]
+                [Button.inline("⚡ Не берёт мандибулярка", data="anes_sos:menu"), Button.inline("⬅️ Назад в меню", data="nav:main")]
             ]
             await _deliver_nav(calc_msg, "edit_message:nav_calc", buttons, parse_mode='html')
             await event.answer()
@@ -19060,17 +19527,18 @@ async def handle_quiz_callback(bot_client, event):
             return
 
 
-        elif nav_target in ("support",):
-            community_title = "EndoChat" if ("endo" in os.getcwd().lower() or "endo" in str(getattr(config, "BOT_USERNAME", "")).lower()) else "StomChat"
+        elif nav_target in ("support", "contacts", "developer"):
+            community_title = _get_community_title()
             support_card = (
-                f"🛠 <b>Техническая поддержка / Разработчик {community_title}</b>\n\n"
-                "Если вы столкнулись с ошибкой, сбоем в работе бота или хотите передать обратную связь:\n\n"
-                "👨\u200d💻 <b>Разработчик:</b> Николай Романов (@sagishida)\n"
-                "💬 <b>Формат обращения:</b> опишите суть проблемы, перешлите проблемное сообщение или прикрепите скриншот.\n\n"
-                "<i>По клиническим вопросам бот работает 24/7 — просто задайте вопрос или отправьте снимок.</i>"
+                f"🛠 <b>Техническая поддержка {community_title}</b>\n\n"
+                "Если что-то пошло не так, бот подвис, либо хочется предложить полезную фичу для приёма:\n\n"
+                "👨‍💻 <b>Разработчик:</b> @matveyihinib\n\n"
+                "💬 <b>Формат обращения:</b> напишите напрямую в Telegram, кратко опишите ситуацию или прикрепите скриншот.\n\n"
+                "<i>По клиническим вопросам (снимки, эндодонтия, ортопедия, расчёты доз) ассистент работает 24/7 — просто отправьте вопрос или фото.</i>"
             )
             support_buttons = [
-                [Button.inline("💬 Клинический вопрос", data="nav:chat"), Button.inline("📚 Протоколы", data="nav:proto")],
+                [Button.url("💬 Написать разработчику (@matveyihinib)", "https://t.me/matveyihinib")],
+                [Button.inline("💬 Клинический вопрос", data="nav:chat"), Button.inline("📚 Протоколы", data="proto:list")],
                 [Button.inline("🏠 Главное меню", data="nav:main")]
             ]
             await edit_callback_message(bot_client, event, support_card,
@@ -19138,8 +19606,9 @@ async def handle_quiz_callback(bot_client, event):
             return
 
         elif nav_target in ("quiz", "test"):
+            community_title = _get_community_title()
             quiz_prompt_info = (
-                "🎲 <b>Клинический квиз StomChat</b>\n\n"
+                f"🎲 <b>Клинический квиз {community_title}</b>\n\n"
                 "Интерактивный формат проверки клинических знаний по терапевтической, ортопедической, хирургической стоматологии и эндодонтии.\n\n"
                 "Вы можете сгенерировать задачу прямо сейчас с мгновенной проверкой ответа и разбором!\n\n"
                 "👇 <i>Нажмите кнопку ниже, чтобы начать викторину:</i>"
@@ -19192,10 +19661,12 @@ async def handle_quiz_callback(bot_client, event):
             return
 
         elif nav_target == "help":
+            community_title = _get_community_title()
             help_text = (
-                "💡 <b>Памятка по возможностям StomChat:</b>\n\n"
-                "• <b>Естественный язык:</b> Просто задавайте клинические вопросы, просите рассчитать анестезию («посчитай артикаин 4% на 70 кг»), запустить викторину («хочу квиз») или найти статьи («что пишет pubmed про вертипреп»).\n"
-                "• <b>Снимки и фото:</b> Прикрепите рентген или фото — я проведу визуальный и клинический анализ.\n"
+                f"💡 <b>Памятка по возможностям {community_title}:</b>\n\n"
+                "• <b>Естественный язык:</b> Просто задавайте клинические вопросы, просите рассчитать анестезию («посчитай артикаин 4% на 70 кг», «сколько карпул ребенку 22 кг»), запустить викторину («хочу квиз») или найти статьи («что пишет pubmed про вертипреп»).\n"
+                "• <b>Снимки и фото:</b> Прикрепите рентген или фото — проведу визуальный и клинический анализ.\n"
+                "• <b>Голосовые и видео-кружки:</b> Надиктуйте случай с приёма — расшифрую и помогу собрать запись в 043/у.\n"
                 "• <b>Интерактивные разделы:</b> Используйте меню ниже для быстрого перехода."
             )
             buttons = [[Button.inline("⬅️ Назад в меню", data="nav:main")]]
@@ -19248,15 +19719,21 @@ async def handle_quiz_callback(bot_client, event):
                 "humor_cynic": "Ироничный циник 💀"
             }
             curr_style_name = style_names.get(current_style, "Коллега-эксперт 🤝")
+
+            mem = await database.get_user_memory(event.sender_id)
+            specialty_name = (mem.get("specialty") if mem else "") or "Не указана"
+
             settings_text = (
-                "⚙️ <b>Настройки</b>\n\n"
-                f"Текущий стиль: <b>{curr_style_name}</b>\n\n"
-                "Выберите стиль общения ассистента:"
+                "⚙️ <b>Настройки клинического ассистента</b>\n\n"
+                f"👤 <b>Специализация:</b> <b>{html.escape(specialty_name)}</b>\n"
+                f"🎭 <b>Стиль общения:</b> <b>{curr_style_name}</b>\n\n"
+                "Вы можете настроить бота под свой клинический приём:"
             )
             settings_buttons = [
-                [Button.inline("Коллега-эксперт 🤝", data="style:colleague_friendly")],
-                [Button.inline("Сухие факты 📝 (без предисловий)", data="style:clinical_dry")],
-                [Button.inline("Ироничный циник 💀", data="style:humor_cynic")],
+                [Button.inline("🎭 Сменить стиль общения", data="style:menu"),
+                 Button.inline("🦷 Сменить специализацию", data="settings:spec_menu")],
+                [Button.inline("👤 Мой клинический профиль", data="nav:profile"),
+                 Button.inline("🛠 Поддержка и контакты", data="nav:support")],
                 [Button.inline("⬅️ Назад в меню", data="nav:main")]
             ]
             await edit_callback_message(bot_client, event, settings_text,
@@ -19322,8 +19799,9 @@ async def handle_quiz_callback(bot_client, event):
             return
 
         elif nav_target in ("concilium", "консилиум", "план"):
+            community_title = _get_community_title()
             conc_info = (
-                "🏛 <b>Виртуальный мультидисциплинарный консилиум StomChat</b>\n\n"
+                f"🏛 <b>Виртуальный мультидисциплинарный консилиум {community_title}</b>\n\n"
                 "Комплексный разбор сложных клинических ситуаций коллегией из 4 ключевых стоматологических специальностей "
                 "для выработки согласованного, пошагового плана лечения (Treatment Roadmap).\n\n"
                 "💡 <b>Как использовать:</b>\n"
@@ -19340,32 +19818,30 @@ async def handle_quiz_callback(bot_client, event):
                 [Button.inline("📐 Вторичная адентия & Попов-Годон", data="concilium:ortho_implant")],
                 [Button.inline("⬅️ Назад в меню", data="nav:main")]
             ]
-            await edit_callback_message(bot_client, event, conc_info, "edit_message:nav_concilium", buttons=buttons, parse_mode='html')
+            await _deliver_nav(conc_info, "edit_message:nav_concilium", buttons, parse_mode='html')
             await event.answer()
             return
 
         elif nav_target in ("sos", "осложнение", "факап", "спасите"):
             sos_info = (
                 "🚨 <b>Протоколы действий при клинических осложнениях (Chairside Rescue)</b>\n\n"
-                "Спокойно, коллега. Осложнения случаются у каждого оперирующего стоматолога. "
-                "Главное — хладнокровие, четкий доказательный алгоритм прямо у кресла и юридически грамотный разговор с пациентом.\n\n"
-                "💡 <b>Как использовать:</b>\n"
-                "Отправьте команду со своей клинической ситуацией:\n"
+                "Держим голову холодной — осложнения бывают у каждого, кто работает руками. "
+                "Ниже чёткие пошаговые алгоритмы у кресла, скрипт разговора с пациентом и заготовка в карту 043/у.\n\n"
+                "💡 <b>Или опишите ситуацию сразу командой:</b>\n"
                 "• <code>/sos отломился кончик файла 25.04 в апикальной трети 3.6</code>\n"
                 "• <code>/sos перфорация дна полости зуба 1.6 в области фуркации</code>\n"
                 "• <code>/sos силер выведен за апекс в нижнечелюстной канал</code>\n"
                 "• <code>/sos непрекращающееся кровотечение из лунки 4.7 после сложного удаления</code>\n\n"
-                "👇 <i>Или откройте экспресс-протокол первой помощи:</i>"
+                "👇 <i>Выберите готовый протокол первой помощи:</i>"
             )
             buttons = [
-                [Button.inline("✨ Новый клинический случай через ИИ", data="sos:ai")],
-                [Button.inline("🎲 Случайная ситуация у кресла", data="sos:random")],
+                [Button.inline("✨ Разобрать ситуацию через ИИ", data="sos:ai"), Button.inline("🚑 Анафилаксия / LAST / Неотложка", data="sos:resuscitation_menu")],
                 [Button.inline("💔 Файлолом", data="sos:file"), Button.inline("🕳 Перфорация", data="sos:perf")],
                 [Button.inline("⚠️ Выведение силера", data="sos:sealer"), Button.inline("🩸 Кровотечение", data="sos:bleed")],
                 [Button.inline("🫁 Аспирация предмета", data="sos:aspiration"), Button.inline("⚡️ Не берет анестезия", data="sos:anesthesia_failure")],
                 [Button.inline("💨 Эмфизема тканей", data="sos:emphysema"), Button.inline("🦴 Перфорация пазухи", data="sos:sinus_perf")],
                 [Button.inline("🔩 Срыв торка имплантата", data="sos:torque_loss"), Button.inline("💥 Вывих ВНЧС в кресле", data="sos:dislocation")],
-                [Button.inline("⬅️ Назад в меню", data="nav:main")]
+                [Button.inline("🎲 Случайная ситуация", data="sos:random"), Button.inline("⬅️ Назад в меню", data="nav:main")]
             ]
             await _deliver_nav(sos_info, "edit_message:nav_sos", buttons, parse_mode='html')
             await event.answer()
@@ -19613,8 +20089,9 @@ async def handle_quiz_callback(bot_client, event):
             view_text += f"🖼️ <b>Описание снимка:</b>\n{_bookmark_snippet(media_desc, limit=300)}\n\n"
 
         if is_group_msg:
-            clean_chat_id = str(chat_id_val)[4:]
-            view_text += f"🔗 <a href='https://t.me/c/{clean_chat_id}/{msg_id}'>Перейти к оригинальному сообщению</a>\n\n"
+            group_link = group_pm_linker.format_group_message_link(chat_id_val, msg_id)
+            if group_link:
+                view_text += f"🔗 <a href='{group_link}'>Перейти к оригинальному сообщению</a>\n\n"
 
         view_buttons = [
             [Button.inline("🗑 Удалить закладку", data=f"bm:del:{bm_id}:{page}")],
@@ -19714,8 +20191,9 @@ async def handle_quiz_callback(bot_client, event):
             buttons = [
                 [Button.inline("🦷 Артикаин 4%", data="calc:articaine"), Button.inline("💉 Мепивакаин 3%", data="calc:mepivacaine")],
                 [Button.inline("🩸 Лидокаин 2%", data="calc:lidocaine"), Button.inline("🧪 NaOCl & EDTA", data="calc:naocl")],
+                [Button.inline("👶 Ребёнок 20 кг", data="calc:ped20"), Button.inline("❤️ Кардио-лимит (0.04 мг)", data="calc:cardio")],
                 [Button.inline("📐 Конусность D0-D16", data="calc:taper"), Button.inline("⚙️ Торк & RPM", data="calc:torque")],
-                [Button.inline("⬅️ Назад в меню", data="nav:main")]
+                [Button.inline("⚡ Не берёт мандибулярка", data="anes_sos:menu"), Button.inline("⬅️ Назад в меню", data="nav:main")]
             ]
             await edit_callback_message(bot_client, event, calc_msg,
                                        "edit_message:nav_calc", buttons=buttons,
@@ -19726,21 +20204,22 @@ async def handle_quiz_callback(bot_client, event):
         elif calc_sub == "articaine":
             art_text = (
                 "🦷 <b>Артикаин 4% (с адреналином 1:100 000 / 1:200 000)</b>\n\n"
-                "• <b>Концентрация:</b> 40 мг/мл (карпула 1.7 мл = 68 мг)\n"
+                "• <b>Концентрация:</b> 40 мг/мл (карпула <b>1.7 мл = 68 мг</b> | <b>1.8 мл = 72 мг</b>)\n"
                 "• <b>Максимальные дозировки:</b>\n"
                 "  — Взрослые: <b>7.0 мг/кг</b>\n"
-                "  — Дети (от 4 лет): <b>5.0 мг/кг</b>\n"
+                "  — Дети (от 4 лет / ≥15 кг): <b>5.0 мг/кг</b>\n"
                 "  — <b>Абсолютный потолок: не более 500 мг</b> (≈ 7 карпул)\n"
                 "  — <i>Потолок 500 мг наступает уже при весе ≈ 71 кг</i>\n\n"
                 "📊 <b>Ориентир по весу пациента (карпулы 1.7 мл):</b>\n"
-                "• 20 кг (ребенок) → макс. 100 мг ≈ <b>1.4 карпулы</b>\n"
+                "• 20 кг (ребёнок, 5 мг/кг) → макс. 100 мг ≈ <b>1.4 карпулы (до 1 целой)</b>\n"
                 "• 40 кг → макс. 280 мг ≈ <b>4.1 карпулы</b>\n"
                 "• 60 кг → макс. 420 мг ≈ <b>6.1 карпул</b>\n"
                 "• 71+ кг → абсолютный максимум 500 мг ≈ <b>7.3 карпулы</b>\n\n"
-                "⚠️ <i>Детям до 4 лет противопоказан. При заболеваниях печени дозировку уменьшают.</i>"
+                "⚠️ <i>Детям до 4 лет (<15 кг) противопоказан. При кардиопатологии лимит адреналина 0.04 мг → до 2 карп. (1:100 000) или до 4 карп. (1:200 000).</i>"
             )
             buttons = [
                 [Button.inline("💉 Мепивакаин 3%", data="calc:mepivacaine"), Button.inline("🩸 Лидокаин 2%", data="calc:lidocaine")],
+                [Button.inline("👶 Ребёнок 20 кг", data="calc:ped20"), Button.inline("❤️ Кардио-лимит", data="calc:cardio")],
                 [Button.inline("🧮 К калькулятору", data="calc:main"), Button.inline("⬅️ Назад в меню", data="nav:main")]
             ]
             await edit_callback_message(bot_client, event, art_text,
@@ -19758,7 +20237,7 @@ async def handle_quiz_callback(bot_client, event):
                 "  — <b>Абсолютный потолок: не более 400 мг</b> (≈ 7 карпул)\n"
                 "  — <i>Потолок наступает при весе ≈ 91 кг</i>\n\n"
                 "📊 <b>Ориентир по весу пациента (карпулы 1.8 мл):</b>\n"
-                "• 20 кг → макс. 88 мг ≈ <b>1.6 карпулы</b>\n"
+                "• 20 кг → макс. 88 мг ≈ <b>1.6 карпулы (до 1 целой)</b>\n"
                 "• 40 кг → макс. 176 мг ≈ <b>3.2 карпулы</b>\n"
                 "• 60 кг → макс. 264 мг ≈ <b>4.8 карпул</b>\n"
                 "• 91+ кг → абсолютный максимум 400 мг ≈ <b>7.4 карпулы</b>\n\n"
@@ -19766,6 +20245,7 @@ async def handle_quiz_callback(bot_client, event):
             )
             buttons = [
                 [Button.inline("🦷 Артикаин 4%", data="calc:articaine"), Button.inline("🩸 Лидокаин 2%", data="calc:lidocaine")],
+                [Button.inline("👶 Ребёнок 20 кг", data="calc:ped20"), Button.inline("❤️ Кардио-лимит", data="calc:cardio")],
                 [Button.inline("🧮 К калькулятору", data="calc:main"), Button.inline("⬅️ Назад в меню", data="nav:main")]
             ]
             await edit_callback_message(bot_client, event, mep_text,
@@ -19784,17 +20264,46 @@ async def handle_quiz_callback(bot_client, event):
                 "  — Без адреналина: <b>4.4 мг/кг</b> (максимум 300 мг ≈ 8 карпул)\n"
                 "  — <i>Потолок 500 мг наступает при весе ≈ 71 кг</i>\n\n"
                 "📊 <b>Ориентир по весу пациента (1.8 мл с адреналином):</b>\n"
-                "• 20 кг → макс. 140 мг ≈ <b>3.8 карпулы</b>\n"
-                "• 50 кг → макс. 350 мг ≈ <b>9.7 карпул</b>\n"
+                "• 20 кг (ребёнок, 4.4 мг/кг) → макс. 88 мг ≈ <b>2.4 карпулы (до 2 целых)</b>\n"
+                "• 40 кг (взр., 7.0 мг/кг) → макс. 280 мг ≈ <b>7.7 карпулы</b>\n"
+                "• 50 кг (взр., 7.0 мг/кг) → макс. 350 мг ≈ <b>9.7 карпул</b>\n"
                 "• 71+ кг → абсолютный максимум 500 мг ≈ <b>13.8 карпул</b>\n\n"
                 "⚠️ <i>Выраженное сосудорасширяющее действие. Без адреналина быстро всасывается в кровоток.</i>"
             )
             buttons = [
                 [Button.inline("🦷 Артикаин 4%", data="calc:articaine"), Button.inline("💉 Мепивакаин 3%", data="calc:mepivacaine")],
+                [Button.inline("👶 Ребёнок 20 кг", data="calc:ped20"), Button.inline("❤️ Кардио-лимит", data="calc:cardio")],
                 [Button.inline("🧮 К калькулятору", data="calc:main"), Button.inline("⬅️ Назад в меню", data="nav:main")]
             ]
             await edit_callback_message(bot_client, event, lido_text,
                                        "edit_message:calc_lidocaine", buttons=buttons,
+                                       parse_mode='html')
+            await event.answer()
+            return
+
+        elif calc_sub == "ped20":
+            import anesthesia_calc
+            ped_text = anesthesia_calc.calculate_anesthesia_quick_card(20.0, is_cardiac=False)
+            ped_text += "\n\n👶 <i>Под любой вес ребёнка напишите прямо в чат, например: «артикаин ребенку 18 кг» или «скандонест 22 кг».</i>"
+            buttons = [
+                [Button.inline("🦷 Артикаин 4%", data="calc:articaine"), Button.inline("💉 Мепивакаин 3%", data="calc:mepivacaine")],
+                [Button.inline("🧮 К калькулятору", data="calc:main"), Button.inline("⬅️ Назад в меню", data="nav:main")]
+            ]
+            await edit_callback_message(bot_client, event, ped_text,
+                                       "edit_message:calc_ped20", buttons=buttons,
+                                       parse_mode='html')
+            await event.answer()
+            return
+
+        elif calc_sub == "cardio":
+            import anesthesia_calc
+            cardio_text = anesthesia_calc.calculate_anesthesia_quick_card(70.0, is_cardiac=True)
+            buttons = [
+                [Button.inline("💉 Мепивакаин 3%", data="calc:mepivacaine"), Button.inline("💊 Риски (Rx-Check)", data="nav:rx")],
+                [Button.inline("🧮 К калькулятору", data="calc:main"), Button.inline("⬅️ Назад в меню", data="nav:main")]
+            ]
+            await edit_callback_message(bot_client, event, cardio_text,
+                                       "edit_message:calc_cardio", buttons=buttons,
                                        parse_mode='html')
             await event.answer()
             return
@@ -19838,6 +20347,9 @@ async def handle_quiz_callback(bot_client, event):
     # 3.9. ПРИВАТНОЕ РЕШЕНИЕ КЛИНИЧЕСКОГО КВИЗА В ЛС quiz_pm:<poll_id>:<opt_idx>
     if data_str.startswith("quiz_pm:"):
         parts = data_str.split(":")
+        if len(parts) < 3 or not parts[1].lstrip("-").isdigit() or not parts[2].isdigit():
+            await event.answer("⚠️ Некорректный запрос квиза.", alert=False)
+            return
         if len(parts) >= 3:
             poll_id = int(parts[1])
             selected_opt = int(parts[2])
@@ -19887,8 +20399,9 @@ async def handle_quiz_callback(bot_client, event):
         quiz_sub = data_str.split(":", 1)[1]
 
         if quiz_sub in ("menu", "main"):
+            community_title = _get_community_title()
             quiz_prompt_info = (
-                "🎲 <b>Клинический квиз StomChat</b>\n\n"
+                f"🎲 <b>Клинический квиз {community_title}</b>\n\n"
                 "Интерактивный формат проверки клинических знаний по терапевтической, ортопедической, хирургической стоматологии и эндодонтии.\n\n"
                 "👇 <i>Нажмите кнопку ниже, чтобы начать викторину:</i>"
             )
@@ -20295,9 +20808,10 @@ async def handle_quiz_callback(bot_client, event):
 
     # WIKI MAIN MENU BACK
     if data_str == "wiki_cat:back":
+        community_title = _get_community_title()
         wiki_text = (
             "📖 <b>Интерактивная Стоматологическая Энциклопедия</b>\n\n"
-            "Добро пожаловать в базу клинических знаний и протоколов StomChat. Здесь собраны проверенные стандарты доказательной стоматологии.\n\n"
+            f"Добро пожаловать в базу клинических знаний и протоколов {community_title}. Здесь собраны проверенные стандарты доказательной стоматологии.\n\n"
             "👇 <i>Выберите интересующее действие:</i>"
         )
         from telethon import Button
@@ -20883,6 +21397,7 @@ async def check_and_trigger_referee(bot_client, event, text) -> bool:
                 parse_mode='html'
             )
         except Exception as send_err2:
+            logger.debug("Referee HTML retry without reply_to failed (%s), falling back to plain text.", send_err2)
             try:
                 import html_safe
                 plain_msg = html_safe.html_to_plain(reply_text)
@@ -21008,7 +21523,7 @@ async def handle_group_calc(bot_client, event, calc_arg: str = ""):
     username = get_bot_username()
     from telethon import Button
     calc_text = (
-        "🧮 <b>Клинические калькуляторы StomChat</b>\n\n"
+        f"🧮 <b>Клинические калькуляторы {_get_community_title()}</b>\n\n"
         "• <b>Анестезия:</b> <code>/calc артикаин 4% 70 кг</code> или <code>/calc мепивакаин 15 кг</code>\n"
         "• <b>Ирригация NaOCl/EDTA:</b> <code>/calc naocl</code> (объёмы, PUI/EDDY, подогрев, PCA)\n"
         "• <b>Конусность файлов:</b> <code>/calc 25.04</code> или <code>/calc taper</code> (D0–D16, Danger Zone)\n"
@@ -21396,11 +21911,11 @@ async def check_and_send_pm_pings(bot_client):
             return
 
         # Строгая защита: тихие часы 22:00-09:00 MSK и рабочее клиническое окно 11:00-17:00 MSK
-        if is_ping_quiet_hours():
+        if is_ping_quiet_hours(now):
             logger.debug("PM pings skipped: quiet hours (Europe/Moscow 22:00-09:00).")
             return
 
-        if not is_pm_ping_work_hours():
+        if not is_pm_ping_work_hours(now):
             logger.debug("PM pings skipped: outside clinical work hours (11:00-17:00 MSK).")
             return
 
@@ -21410,6 +21925,7 @@ async def check_and_send_pm_pings(bot_client):
             return
 
         now = get_msk_now()
+        current_bot_id = getattr(config, "BOT_ID", None) or BOT_ID
         sent_this_cycle = 0
 
         for chat_id_str, info in list(pings.items()):
@@ -21423,6 +21939,16 @@ async def check_and_send_pm_pings(bot_client):
                     if chat_id <= 0:
                         continue
                 except (ValueError, TypeError):
+                    continue
+
+                if not isinstance(info, dict):
+                    continue
+
+                entry_bot_id = info.get("bot_id")
+                if current_bot_id and entry_bot_id is not None and str(entry_bot_id) != str(current_bot_id):
+                    continue
+
+                if group_pm_linker.is_user_temporarily_unreachable(chat_id):
                     continue
 
                 # Отписавшихся не трогаем никогда.
@@ -21478,19 +22004,24 @@ async def check_and_send_pm_pings(bot_client):
 
                 # 3. Детерминированный фильтр вежливого закрытия ДО вызова LLM
                 last_msg = history[-1].get("text", "") or ""
-                last_doctor_msg = next((m.get("text", "") for m in reversed(history) if m.get("sender_name") != "Assistant"), "")
-                if is_polite_dialog_closure(last_msg) or is_polite_dialog_closure(last_doctor_msg):
-                    logger.debug("PM ping skipped for chat_id=%s: dialog ended with polite closure (%r)", chat_id, last_msg[:40])
+                doctor_msgs = [
+                    m for m in history
+                    if str(m.get("sender_name") or "").strip().lower() not in ("assistant", "bot", "stomchat", "endochat")
+                    and not (m.get("text") or "").strip().startswith("/")
+                ]
+                last_doctor_msg = doctor_msgs[-1].get("text", "") if doctor_msgs else ""
+                if not doctor_msgs or is_polite_dialog_closure(last_msg) or is_polite_dialog_closure(last_doctor_msg):
+                    logger.debug("PM ping skipped for chat_id=%s: empty/command-only or polite closure (%r)", chat_id, last_msg[:40])
                     commit_pm_ping(chat_id_str, ping_sent=True, ping_failures=0, unanswered_pings=1)
                     continue
 
-                # 4. Проверка наличия клинического контекста (зубные термины / медиа)
+                # 4. Проверка наличия клинического контекста (строго по репликам самого врача, без Assistant)
                 has_clinical_context = any(
                     has_dental_term(m.get("text", "")) or m.get("has_media")
-                    for m in history
+                    for m in doctor_msgs
                 )
                 if not has_clinical_context:
-                    logger.debug("PM ping skipped for chat_id=%s: no clinical dental topics in history", chat_id)
+                    logger.debug("PM ping skipped for chat_id=%s: no clinical dental topics in doctor messages", chat_id)
                     commit_pm_ping(chat_id_str, ping_sent=True, ping_failures=0, unanswered_pings=1)
                     continue
 
@@ -21502,7 +22033,8 @@ async def check_and_send_pm_pings(bot_client):
 
                 # ЭТАП 1: Триаж клинического контекста ("обдумывание спустя время")
                 # Объективная клиническая оценка необходимости коллегиального контроля динамики
-                triage_prompt = f"""Ты — клинический триаж-модератор врачебного консилиума "StomChat".
+                community_title = _get_community_title()
+                triage_prompt = f"""Ты — клинический триаж-модератор врачебного консилиума "{community_title}".
 Проанализируй недавний профессиональный диалог с врачом-стоматологом ({time_hint}).
 {portrait_hint}
 Последние сообщения диалога:
@@ -21571,7 +22103,7 @@ async def check_and_send_pm_pings(bot_client):
                     f"PM ping triage approved review for chat_id={chat_id} (consult={consult_expert}). "
                     f"Consulting expert flagship model on focus: '{clinical_focus}'..."
                 )
-                expert_prompt = f"""Ты — опытный врач-стоматолог, модератор клинического консилиума "StomChat".
+                expert_prompt = f"""Ты — опытный врач-стоматолог, модератор клинического консилиума "{community_title}".
 Ты общаешься с дипломированным коллегой в личных сообщениях. Врач обращался к тебе {time_hint}.
 {portrait_hint}
 Клинический фокус случая: {clinical_focus}
@@ -21640,13 +22172,15 @@ async def check_and_send_pm_pings(bot_client):
                     try:
                         await bot_client.send_message(entity=chat_id, message=reply_text, parse_mode='html')
                         await database.save_pm_message(chat_id, "Assistant", reply_text)
-                        commit_pm_ping(
-                            chat_id_str,
-                            ping_sent=True,
-                            ping_failures=0,
-                            unanswered_pings=unanswered_pings + 1,
-                            last_ping_time=get_msk_now().isoformat(),
-                        )
+                        commit_kwargs = {
+                            "ping_sent": True,
+                            "ping_failures": 0,
+                            "unanswered_pings": unanswered_pings + 1,
+                            "last_ping_time": get_msk_now().isoformat(),
+                        }
+                        if current_bot_id:
+                            commit_kwargs["bot_id"] = current_bot_id
+                        commit_pm_ping(chat_id_str, **commit_kwargs)
                         sent_this_cycle += 1
                     except ValueError as ve:
                         if "Could not find the input entity" in str(ve):
@@ -21678,11 +22212,14 @@ async def check_and_send_pm_pings(bot_client):
                             continue
 
                         _permanent = any(term in _err_str for term in (
-                            "invalid peer", "peeridsinvalid", "user is blocked",
+                            "invalid peer", "peeridinvalid", "peeridsinvalid", "user is blocked",
                             "userblocked", "user_is_blocked", "bots can't", "bots cannot",
+                            "bots cannot start conversations",
                             "an invalid peer was used", "chat_write_forbidden", "channel_private",
                             "userprivacyrestricted", "privacy",
                         ))
+                        if _permanent:
+                            group_pm_linker.mark_user_unreachable(chat_id, reason=_err_str)
                         failures = MAX_PING_FAILURES if _permanent else info.get("ping_failures", 0) + 1
                         commit_pm_ping(chat_id_str, ping_failures=failures)
                         logger.warning(
@@ -21766,8 +22303,20 @@ async def check_and_send_group_activity_pings(bot_client):
         # --- 3. Фильтруем кандидатов ---
         state = load_state()
         pings = state.get("pm_pings", {})
+        current_bot_id = getattr(config, "BOT_ID", None) or BOT_ID
+        is_real_tg = _is_real_telegram_client(bot_client)
+        try:
+            known_bots = set(get_known_bot_ids())
+        except Exception:
+            known_bots = set()
+        if BOT_ID:
+            known_bots.add(BOT_ID)
+        unreach_fn = getattr(group_pm_linker, "is_user_temporarily_unreachable", None)
+
         candidates = []
         for uid_str, info in pings.items():
+            if not isinstance(info, dict):
+                continue
             if info.get("pings_opted_out"):
                 continue
             if info.get("ping_failures", 0) >= MAX_PING_FAILURES:
@@ -21777,6 +22326,13 @@ async def check_and_send_group_activity_pings(bot_client):
                 if uid_int <= 0:
                     continue
             except (ValueError, TypeError):
+                continue
+            if uid_int in known_bots:
+                continue
+            entry_bot_id = info.get("bot_id")
+            if current_bot_id and entry_bot_id is not None and str(entry_bot_id) != str(current_bot_id):
+                continue
+            if callable(unreach_fn) and unreach_fn(uid_int):
                 continue
             # АНТИСПАМ: если врач уже пропустил ЛС-пинг (unanswered_pings >= 1) или пинг уже отправлен — никогда не навязываться групповыми тизерами!
             if info.get("unanswered_pings", 0) >= 1 or info.get("ping_sent", False):
@@ -21802,21 +22358,30 @@ async def check_and_send_group_activity_pings(bot_client):
             logger.debug("Group ping: no eligible candidates.")
             return
 
-        text = f"🔥 {teaser}"
-        if topic:
-            text += f"\n\nТема: {topic}"
+        sample_msg_id = text_msgs[-1][0] if text_msgs else None
+        text, ping_buttons = group_pm_linker.format_hot_activity_ping(
+            teaser=teaser,
+            topic=topic,
+            chat_id=config.SOURCE_CHAT_ID,
+            sample_msg_id=sample_msg_id,
+            chat_username=getattr(config, "SOURCE_CHAT_USERNAME", None),
+        )
 
-        for chat_id in targets:
+        for idx, chat_id in enumerate(targets):
             chat_id_str = str(chat_id)
             try:
-                await bot_client.send_message(chat_id, text)
+                await bot_client.send_message(chat_id, text, buttons=ping_buttons, parse_mode='html')
                 _cur_unanswered = pings.get(chat_id_str, {}).get("unanswered_group_pings", 0)
-                commit_pm_ping(
-                    chat_id_str,
-                    last_group_ping=now.isoformat(),
-                    unanswered_group_pings=_cur_unanswered + 1,
-                )
+                commit_kwargs = {
+                    "last_group_ping": now.isoformat(),
+                    "unanswered_group_pings": _cur_unanswered + 1,
+                }
+                if current_bot_id:
+                    commit_kwargs["bot_id"] = current_bot_id
+                commit_pm_ping(chat_id_str, **commit_kwargs)
                 logger.info("Group activity ping sent to chat_id=%s", chat_id)
+                if is_real_tg and idx < len(targets) - 1:
+                    await asyncio.sleep(GROUP_PING_DELAY_SECONDS)
             except Exception as send_err:
                 if tg_safety.classify(send_err) == tg_safety.KIND_FLOOD:
                     wait_seconds = tg_safety.flood_wait_seconds(send_err)
@@ -21844,11 +22409,16 @@ async def check_and_send_group_activity_pings(bot_client):
                 # Постоянные ошибки: юзер никогда не открывал бота или заблокировал —
                 # сразу выставляем MAX_PING_FAILURES, чтобы исключить навсегда (1 попытка).
                 _permanent = any(x in _err_str for x in (
-                    "invalid peer", "peeridsinvalid", "user is blocked",
+                    "invalid peer", "peeridinvalid", "peeridsinvalid", "user is blocked",
                     "userblocked", "user_is_blocked", "bots can't", "bots cannot",
+                    "bots cannot start conversations",
                     "an invalid peer was used", "chat_write_forbidden", "channel_private",
                     "userprivacyrestricted", "privacy",
                 ))
+                if _permanent:
+                    mark_fn = getattr(group_pm_linker, "mark_user_unreachable", None)
+                    if callable(mark_fn):
+                        mark_fn(chat_id, reason=_err_str)
                 failures = MAX_PING_FAILURES if _permanent else _info.get("ping_failures", 0) + 1
                 commit_pm_ping(chat_id_str, ping_failures=failures)
                 logger.warning(

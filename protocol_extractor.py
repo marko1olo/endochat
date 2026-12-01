@@ -138,29 +138,32 @@ def _clean_json_str(text: str) -> Optional[dict]:
     """
     if not text:
         return None
-    raw = str(text).strip()
+    raw = str(text).replace("\ufeff", "").replace("\u200b", "").replace("\u200c", "").replace("\u200d", "").strip()
     if len(raw) > 50000:
         raw = raw[:50000]
 
     # 1. Пробуем прямой парсинг или снятие крайних markdown-тегов
     cleaned = re.sub(r"^```(?:json)?\s*", "", raw)
     cleaned = re.sub(r"\s*```$", "", cleaned).strip()
-    try:
-        data = json.loads(cleaned)
-        if isinstance(data, dict):
-            return data
-    except Exception as e:
-        logger.debug("Direct JSON parse failed: %s", e)
+    for attempt in (cleaned, re.sub(r',\s*([}\]])', r'\1', cleaned)):
+        try:
+            data = json.loads(attempt)
+            if isinstance(data, dict):
+                return data
+        except Exception as e:
+            logger.debug("Direct JSON parse failed: %s", e)
 
     # 2. Поиск блоков в ```json ... ``` без ReDoS
     fence_matches = re.finditer(r"```(?:json)?\s*(\{[\s\S]*?\})\s*```", raw)
     for m in fence_matches:
-        try:
-            data = json.loads(m.group(1))
-            if isinstance(data, dict):
-                return data
-        except Exception as e:
-            logger.debug("Fenced JSON parse failed: %s", e)
+        block = m.group(1)
+        for attempt in (block, re.sub(r',\s*([}\]])', r'\1', block)):
+            try:
+                data = json.loads(attempt)
+                if isinstance(data, dict):
+                    return data
+            except Exception as e:
+                logger.debug("Fenced JSON parse failed: %s", e)
 
     # 3. Сканер сбалансированных объектов без ReDoS (уважает строки и экранирование)
     # Отдаём приоритет внешним (top-level) объектам + восстановление trailing commas
@@ -374,23 +377,30 @@ async def extract_and_save_protocol_async(
 
 
 
-    steps_json = json.dumps(proto.get("steps", []), ensure_ascii=False)
+    def _coerce_field(val, default="", sep=", "):
+        if val is None:
+            return default
+        if isinstance(val, (list, tuple)):
+            return sep.join(str(x).strip() for x in val if x is not None and str(x).strip()) or default
+        return str(val).strip() or default
+
+    steps_json = json.dumps(proto.get("steps") or [], ensure_ascii=False)
 
     proto_id = await database.save_clinical_protocol(
 
-        title=proto.get("title", "Клинический протокол").strip(),
+        title=_coerce_field(proto.get("title"), "Клинический протокол"),
 
-        category=proto.get("category", "Общая стоматология").strip(),
+        category=_coerce_field(proto.get("category"), "Общая стоматология"),
 
-        indication=proto.get("indication", "").strip(),
+        indication=_coerce_field(proto.get("indication"), ""),
 
-        contraindications=proto.get("contraindications", "").strip(),
+        contraindications=_coerce_field(proto.get("contraindications"), ""),
 
         steps_json=steps_json,
 
-        materials=proto.get("materials", "").strip(),
+        materials=_coerce_field(proto.get("materials"), ""),
 
-        key_nuances=proto.get("key_nuances", "").strip(),
+        key_nuances=_coerce_field(proto.get("key_nuances"), ""),
 
         author_doctor=author_doctor,
 
@@ -858,23 +868,29 @@ def format_protocol_view(proto: dict) -> Tuple[str, list]:
 
 
 
-    title = proto.get("title", "Клинический протокол")
+    title = proto.get("title") or "Клинический протокол"
 
-    category = proto.get("category", "Общая стоматология")
+    category = proto.get("category") or "Общая стоматология"
 
-    author = proto.get("author_doctor", "")
+    author = proto.get("author_doctor") or ""
 
-    indication = proto.get("indication", "")
+    indication = proto.get("indication") or ""
+    if isinstance(indication, (list, tuple)):
+        indication = "\n".join(f"• {x}" for x in indication if x is not None)
 
-    contra = proto.get("contraindications", "")
+    contra = proto.get("contraindications") or ""
+    if isinstance(contra, (list, tuple)):
+        contra = "\n".join(f"• {x}" for x in contra if x is not None)
 
-    materials = proto.get("materials", "")
+    materials = proto.get("materials") or ""
 
     if isinstance(materials, (list, tuple)):
 
         materials = ", ".join(str(m) for m in materials)
 
-    nuances = proto.get("key_nuances", "")
+    nuances = proto.get("key_nuances") or ""
+    if isinstance(nuances, (list, tuple)):
+        nuances = "\n".join(f"• {x}" for x in nuances if x is not None)
 
 
 
@@ -1076,13 +1092,13 @@ def format_protocol_catalog(
 
     for idx, p in enumerate(display_protos, 1):
 
-        p_id = p["id"]
+        p_id = p.get("id", 0)
 
-        p_title = p["title"]
+        p_title = str(p.get("title") or "Клинический протокол")
 
-        p_cat = p.get("category", "")
+        p_cat = str(p.get("category") or "")
 
-        author = p.get("author_doctor", "")
+        author = p.get("author_doctor") or ""
 
         clean_author = html.escape(str(author).split('/')[0].strip()[:18]) if author else ""
 

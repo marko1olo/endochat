@@ -1,28 +1,27 @@
-# StomChat Omnichannel Clinical Hub — LLM Search Index
+# EndoChat (@endohelp_bot) — LLM Search Index
 # https://llmstxt.org/
 
-> High-throughput omnichannel communication console for medical centers and dental chains. Synchronizes Telegram (Telethon MTProto), WhatsApp Business Cloud API, and SIP IP telephony into a unified 3-column operator desktop.
+> Telegram AI-ассистент и клинический консилиум формата «врач — врачу» для врачей-эндодонтистов (эндодонтия под микроскопом). Построен на Python, Telethon MTProto, SQLite WAL, 4-зонном анализе КЛКТ/РГ и каскаде LLM (Gemini / Groq / OpenAI-compatible). Не является медицинским изделием и не заменяет очную клиническую ответственность врача.
 
-## Project Identification
-- Name: StomChat (stomchat)
-- Lead Architect: Adolf Petushkov (marko1olo)
-- Live Production Demo: https://marko1olo.github.io/stomchat/
-- GitHub Repository: https://github.com/marko1olo/stomchat
+## Идентификация проекта
+- Название: EndoChat
+- Telegram-бот: @endohelp_bot (https://t.me/endohelp_bot)
+- Поддержка и разработчик: @matveyihinib (https://t.me/matveyihinib)
+- GitHub Pages: https://marko1olo.github.io/endochat/
+- GitHub Repository: https://github.com/marko1olo/endochat
 
-## Technical Architecture
-- Core Engine: Python 3.11, FastAPI (ASGI), Asyncio Task Workers
-- Telegram Protocol: Telethon MTProto Client with session pooling and auto-reconnect
-- WhatsApp Gateway: WhatsApp Business API Webhooks with HMAC-SHA256 signature verification
-- Telemetry & SLA: 60 FPS HTML5 Canvas real-time response latency and operator throughput graphs
-- Frontend: Vanilla JavaScript ES6+, CSS Grid, Zero-framework lightweight SSR/SPA
+## Реальный стек и архитектура
+- Runtime: Python 3.10+, asyncio, Telethon MTProto (`main.py`, `assistant.py`, `runtime_guard.py`, `tg_safety.py`)
+- Хранилище: SQLite WAL / aiosqlite (`stomat_bot.db`, `stomat_wiki.db`, `stomat_archive.db`), таксономия (`taxonomy.py`, `dental_vocab.py`), память оптики, файловых систем и силеров врача (`user_memory.py`)
+- ИИ-каскад: Google GenAI (`google-genai`), Groq (`groq`), OpenAI-compatible (`openai`) в `gemini_client.py` и `blocking_tools.py`
+- Зрение и медиа: 4-зонный анализ прицельных РГ, срезов КЛКТ, ОПТГ и фото эндодоступа (`vision.py`, `visionproc.py`, OpenCV + Pillow), `/xray` 2x2 HD-коллаж (CLAHE, негатив, шарп)
+- Аудио и видео-кружки: pre-flight `ffmpeg volumedetect` -> Gemini Multimodal STT -> резерв Groq `whisper-large-v3-turbo` + фильтр галлюцинаций
+- Поиск: локальный поиск эндо-протоколов и фактов (`/search`) и веб/PubMed поиск со ссылками и отсевом рекламы клиник (`/web`, `web_lookup.py`, `ddgs`, `tavily-python`)
+- Публикации: ежедневные/недельные эндо-вестники в Telegram, Telegraph (`html-telegraph-poster`) и PDF формата A4 (`digest_pdf.py`)
 
-## Key Capabilities
-1. **Unified 3-Column Operator Console**:
-   - Column 1: Active dialog queues, channel filters (Telegram, WhatsApp, CRM), unread counters.
-   - Column 2: Live interactive message stream with voice note player, image lightbox, and template snippets.
-   - Column 3: Patient clinical profile, appointment history, assigned doctor, and instant booking modal.
-2. **SLA Monitoring & Auto-Escalation**:
-   - Real-time SLA breach countdown timer (target: < 60 seconds first response).
-   - Automated escalation to supervisor queue if unassigned dialog exceeds threshold.
-3. **Universal Command Palette (`Ctrl + K`) & UI Sound Synth**:
-   - Fast operator search across thousands of patient dialogs with Web Audio micro-feedback.
+## Основные команды бота
+- Эндодонтические chairside-инструменты: `/aae` (сложность AAE Class 1–3), `/fdi` (анатомия каналов 11–48, MB2, C-shape, Danger Zone), `/torque` (торк/RPM ProTaper, WaveOne, SOCO, VDW, Reciproc), `/irrigation` (NaOCl/EDTA/PCA), `/sos` (отломок файла, перфорация, гипохлоритовая авария, анафилаксия, LAST), `/preserve` (феррул), `/calc` и `/anes` (анестезия при «горячем» пульпите, буферизация 8.4% содой, Gow-Gates), `/xray`
+- Консилиум и МИС: `/record` (Форма 043/у), `/consultation` (обоснование микроскопа/КЛКТ для ДМС), `/concilium`, `/rx`, `/translate`, `/vs`
+- База знаний и обучение: `/search`, `/web`, `/protocols`, `/wiki`, `/case`, `/quiz`, `/bookmarks`, `/stats`
+- Профиль и связь: `/start`, `/menu`, `/settings`, `/style`, `/profile`, `/support` (`@matveyihinib`)
+- Групповой чат: `/summary`, `/ask`, `/poll` (`/кейс`), `/what`, `/save`, `/del` (админ)

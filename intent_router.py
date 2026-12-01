@@ -37,6 +37,8 @@ INTENT_BOOKMARKS = "INTENT_BOOKMARKS"
 INTENT_STYLE = "INTENT_STYLE"
 INTENT_MENU = "INTENT_MENU"
 INTENT_HELP = "INTENT_HELP"
+INTENT_SUPPORT = "INTENT_SUPPORT"
+INTENT_SETTINGS = "INTENT_SETTINGS"
 INTENT_CLINICAL_DISPUTE = "INTENT_CLINICAL_DISPUTE"
 INTENT_PASSIVE_ENGAGEMENT = "INTENT_PASSIVE_ENGAGEMENT"
 INTENT_CLINICAL_CHAT = "CLINICAL_CHAT"
@@ -219,6 +221,31 @@ def detect_user_intent(text: str) -> UserIntent:
        or re.match(r'^(настройка|настройки|выбор)\s+(стиля|тона)$', norm_no_punct):
         return UserIntent(INTENT_STYLE)
 
+    # 2.1 INTENT_SETTINGS
+    if norm_no_punct in (
+        'настройки', 'настройка', 'настройки бота', 'параметры', 'параметры бота',
+        '/settings', '/настройки', 'сменить специализацию', 'смени специализацию',
+        'поменять специализацию', 'выбрать специализацию', 'изменить специализацию',
+        'моя специализация'
+    ) or re.match(r'^(?:открой|покажи|перейди\s+в)?\s*настройки(?:\s+бота)?$', norm_no_punct) \
+      or re.match(r'^(?:смени|сменить|поменяй|поменять|измени|изменить)\s+специализаци[юи]$', norm_no_punct):
+        return UserIntent(INTENT_SETTINGS)
+
+    # 2.2 INTENT_SUPPORT
+    if norm_no_punct in (
+        'поддержка', 'техподдержка', 'служба поддержки', 'тех поддержка',
+        'связаться с поддержкой', 'связаться с техподдержкой', 'написать в поддержку',
+        'позови админа', 'позвать админа', 'связь с админом', 'написать админу',
+        'сообщить об ошибке', 'сообщить о баге', 'баг-репорт', 'бот сломался', 'бот завис',
+        'контакты', 'контакт', 'контакты разработчика', 'контакты разработчиков',
+        'связаться с разработчиком', 'связь с разработчиком', 'написать разработчику',
+        'написать разработчикам', 'разработчик', 'разработчики',
+        '/support', '/feedback', '/contacts', '/contact', '/developer', '/поддержка', '/связь'
+    ) or re.match(r'^(?:связаться|связь)\s+с\s+(?:разработчик\w*|поддержк\w*|админ\w*)$', norm_no_punct) \
+      or re.match(r'^(?:написать|сообщить)\s+(?:разработчик\w*|в\s+поддержку|админу)$', norm_no_punct) \
+      or re.match(r'^(?:контакты|контакт)(?:\s+(?:разработчик\w*|поддержк\w*|создател\w*))?$', norm_no_punct):
+        return UserIntent(INTENT_SUPPORT)
+
     # 3. INTENT_BOOKMARKS
     bm_match = re.match(r'^(?:покажи\s+|открой\s+|список\s+|где\s+)?(?:мои\s+)?(?:клинические\s+)?(закладки|сохраненки|сохранёнки|сохраненные|сохранённые)(?:\s+(.*))?$', norm_no_punct)
     if bm_match:
@@ -273,7 +300,9 @@ def detect_user_intent(text: str) -> UserIntent:
     if norm_no_punct in (
         'калькулятор', 'калькулятор анестезии', 'шпаргалка по анестезии', 'расчет анестезии',
         'расчёт анестезии', 'дозы анестетиков', 'максимальная доза анестезии', 'расчет карпул',
-        'расчёт карпул', '/calc'
+        'расчёт карпул', '/calc', '/anes', '/анестезия', '/артикаин', 'анестезия', 'артикаин',
+        'калькулятор доз', 'калькулятор дозировок', 'расчет доз', 'расчет дозы',
+        'посчитай дозу', 'рассчитай дозу', 'посчитай дозировку', 'рассчитай дозировку'
     ):
         return UserIntent(INTENT_CALCULATOR, clean)
 
@@ -281,9 +310,14 @@ def detect_user_intent(text: str) -> UserIntent:
     if not _NON_ANESTHETIC_PHARMA.search(norm) and not _SOMATIC_EMERGENCY_RE.search(norm):
         if re.match(r'^(посчитай|рассчитай|расчет|расчёт|калькулятор)\s+(мне\s+)?(анестези[юия]|дозировк[уи]|доз[уа]|карпул[ы]?)\b', norm_no_punct) \
            or re.match(r'^(посчитай|рассчитай)\s+доз[уа]\b', norm_no_punct) \
+           or re.match(r'^(?:как\s+)?(?:посчитать|рассчитать)(?:\s+(?:мне|нам))?(?:\s+(?:анестези[юи]|доз[уы]|дозировку|карпул[ы]?))?\s+(?:реб[её]нк[уа]|детям|взрослому|пациенту|на)(?:\s+весом)?\s+\d+(?:[.,]\d+)?\s*(?:кг|лет|год[а]?)\b', norm_no_punct) \
+           or re.match(r'^(?:сколько|какая)\s+(?:можно\s+)?(?:карпул[ы]?|дозировк[аи]|доз[аы]|максимальная\s+доза)\s+(?:анестези[ия]\s+)?(?:реб[её]нк[уа]|детям|взрослому|на)\s+\d+(?:[.,]\d+)?\s*(?:кг|лет|год[а]?)\b', norm_no_punct) \
+           or re.match(r'^анестези[яюи]\s+(?:реб[её]нк[уа]|детям|взрослому|на)\s+\d+(?:[.,]\d+)?\s*(?:кг|лет|год[а]?)\b', norm_no_punct) \
+           or re.match(r'^(?:/anes|/анестезия|/артикаин|/лидокаин|/мепивакаин)\b', norm_no_punct) \
            or re.match(rf'^(сколько|какая)\s+(карпул|дозировка|доза|максимальная\s+доза)\s+(?:препарата\s+)?{_ANESTHETIC_DRUGS}[а-я]*\b', norm_no_punct) \
            or re.match(rf'^(дозировк[аиеу]?|доза|дозы|расчет|расчёт)\s+(препарата\s+)?{_ANESTHETIC_DRUGS}[а-я]*\b', norm_no_punct) \
-           or re.match(rf'^(посчитай|рассчитай)\s+(дозировку\s+)?{_ANESTHETIC_DRUGS}[а-я]*\b', norm_no_punct) \
+           or re.match(rf'^(посчитай|рассчитай)\s+(?:мне\s+)?(дозировку\s+)?{_ANESTHETIC_DRUGS}[а-я]*\b', norm_no_punct) \
+           or re.match(rf'^{_ANESTHETIC_DRUGS}[а-я]*(?:\s+\d+\s*(?:кг|мл|%))?$', norm_no_punct) \
            or re.match(r'^(дозировка|расчет|расчёт)\s+анестезии\b', norm_no_punct):
             return UserIntent(INTENT_CALCULATOR, clean)
 
@@ -300,12 +334,20 @@ def detect_user_intent(text: str) -> UserIntent:
         q = clean[prefix_len:].strip()
         return UserIntent(INTENT_WEB_SEARCH, q)
 
-    m_art = re.match(r'^(?:найди|поищи)\s+статьи(?:\s+(?:про|о|об|по|для)\b)?\s*(.*)$', norm, re.IGNORECASE)
+    m_art = re.match(r'^(?:найди|поищи)\s+(?:статьи|статью|публикации|публикацию|исследования|исследование|информацию|инфу)(?:\s+(?:про|о|об|по|для)\b)?\s*(.*)$', norm, re.IGNORECASE)
     if m_art:
         prefix_len = len(norm) - len(m_art.group(1))
         raw_q = clean[prefix_len:].strip()
         raw_q = re.sub(r'^(?:про|о|об|по|для)\s+', '', raw_q, flags=re.IGNORECASE).strip()
         return UserIntent(INTENT_WEB_SEARCH, raw_q)
+
+    # Прямые команды поиска /search, /поиск, поиск <запрос>, поищи <запрос>
+    m_search_cmd = re.match(r'^(?:/search|/поиск|/find|поиск|поищи)\s*(.*)$', norm, re.IGNORECASE)
+    if m_search_cmd:
+        prefix_len = len(norm) - len(m_search_cmd.group(1))
+        q = clean[prefix_len:].strip()
+        if not re.match(r'^(?:ошибк|патологи|причин)', q, re.IGNORECASE):
+            return UserIntent(INTENT_WEB_SEARCH, q)
 
     m_pub_full = re.match(r'^(?:статьи\s+на\s+pubmed|публикации\s+на\s+pubmed)(?:\s+(?:про|о|об|по|для)\b)?\s*(.*)$', norm, re.IGNORECASE)
     if m_pub_full:
@@ -366,6 +408,21 @@ def calculate_anesthesia_instant(text: str) -> Optional[str]:
 
     try:
         import anesthesia_calc
+        explicit_drug = bool(re.search(
+            r'\b(?:артикаин|ультракаин|убистезин|септонест|брилокаин|мепивакаин|скандонест|мепивастезин|мепидонт|изокаин|лидокаин|ксилокаин|ксилонор|бупивакаин|маркаин|анекаин|articaine|mepivacaine|lidocaine|bupivacaine|1:200|1/200)\w*',
+            text.lower()
+        ))
+        parsed = anesthesia_calc.parse_clinical_query_params(text)
+        w = parsed.get("weight")
+        if (
+            not explicit_drug
+            and w is not None
+            and 3.0 <= w <= 300.0
+            and not parsed.get("is_pregnant")
+            and not parsed.get("is_hypertensive_crisis")
+        ):
+            return anesthesia_calc.calculate_anesthesia_quick_card(w, is_cardiac=bool(parsed.get("is_cardiac")))
+
         res = anesthesia_calc.calculate_anesthesia_dose(text)
         if res.is_valid:
             return res.html_report

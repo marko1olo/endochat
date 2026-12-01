@@ -30,10 +30,45 @@ def html_to_plain(value):
 # LLM-вызовом — до конца суток это десятки платных генераций, и ни одной
 
 _VOID_TAGS = frozenset({"br", "img", "hr"})
-_TAG_RE = re.compile(r"<(/?)([a-zA-Z][a-zA-Z0-9]*)")
+_TAG_RE = re.compile(r"<(/?)([a-zA-Z][a-zA-Z0-9-]*)")
 
 
-_FULL_TAG_RE = re.compile(r"<(/?)([a-zA-Z][a-zA-Z0-9]*)[^>]*>")
+_FULL_TAG_RE = re.compile(r"<(/?)([a-zA-Z][a-zA-Z0-9-]*)(?:\s[^<>]*|/+)?>")
+
+TELEGRAM_ALLOWED_TAGS = frozenset({
+    "b", "strong", "i", "em", "u", "ins", "s", "strike", "del",
+    "a", "code", "pre", "blockquote", "tg-spoiler", "span",
+})
+
+_VALID_ENTITY_RE = re.compile(r"&(?!(?:amp|lt|gt|quot|apos|nbsp|#\d+|#x[0-9a-fA-F]+);)")
+_HREF_ATTR_RE = re.compile(r"""href\s*=\s*(?:"([^"]*)"|'([^']*)')""", re.IGNORECASE)
+_CLASS_ATTR_RE = re.compile(r"""class\s*=\s*(?:"([^"]*)"|'([^']*)')""", re.IGNORECASE)
+
+
+def _sanitized_open_tag(name: str, raw_tag: str) -> str | None:
+    """Нормализует открывающий тег из TELEGRAM_ALLOWED_TAGS; возвращает None, если тег невалиден."""
+    if name == "a":
+        m = _HREF_ATTR_RE.search(raw_tag)
+        href = (m.group(1) if m.group(1) is not None else m.group(2)).strip() if m else ""
+        if not re.match(r"^(?:https?://|tg://|mailto:)", href, re.IGNORECASE):
+            return None
+        safe_href = html.escape(html.unescape(href), quote=True)
+        return f'<a href="{safe_href}">'
+    if name == "code":
+        m = _CLASS_ATTR_RE.search(raw_tag)
+        cls = (m.group(1) if m.group(1) is not None else m.group(2)).strip() if m else ""
+        if cls and re.match(r"^[a-zA-Z0-9_.:-]+$", cls):
+            return f'<code class="{cls}">'
+        return "<code>"
+    if name == "span":
+        m = _CLASS_ATTR_RE.search(raw_tag)
+        cls = (m.group(1) if m.group(1) is not None else m.group(2)).strip() if m else ""
+        if "tg-spoiler" in cls.split():
+            return '<span class="tg-spoiler">'
+        return None
+    if name == "blockquote" and re.search(r"\bexpandable\b", raw_tag, re.IGNORECASE):
+        return "<blockquote expandable>"
+    return f"<{name}>"
 
 
 def balance_html(fragment):
@@ -47,9 +82,12 @@ def balance_html(fragment):
     стека, иначе молча его игнорировал; открывающий оставался на стеке, и в
     конец дописывался лишний закрывающий. Непарные закрывающие теги вообще не
     убирались, а Telegram отклоняет сообщение и из-за них тоже — «Unmatched
-    end tag». Здесь при несовпадении снимаем всё до парного элемента, как это
-    делает разбор HTML, а закрывающий без пары выбрасываем: смысла он не несёт.
+    end tag». При перекрёстных тегах (<b><i>x</b></i>) закрываем внутренние
+    незакрытые теги до парного элемента в строгом порядке LIFO, а закрывающий
+    без пары выбрасываем.
     """
+    if not fragment:
+        return "", []
     stack = []
     pieces = []
     position = 0
@@ -57,9 +95,18 @@ def balance_html(fragment):
         closing, name = match.group(1), match.group(2).lower()
         if name in _VOID_TAGS:
             continue
+        if not closing and match.group(0).rstrip().endswith("/>"):
+            continue
         if closing:
             if name in stack:
-                del stack[stack.index(name):]
+                idx = stack.index(name)
+                if idx < len(stack) - 1:
+                    # Строгий LIFO: закрываем внутренние теги до закрытия внешнего
+                    pieces.append(fragment[position:match.start()])
+                    pieces.append("".join(f"</{tag}>" for tag in reversed(stack[idx + 1:])))
+                    pieces.append(match.group(0))
+                    position = match.end()
+                del stack[idx:]
             else:
                 # Непарный закрывающий: копируем текст до него и пропускаем сам тег.
                 pieces.append(fragment[position:match.start()])
@@ -72,6 +119,134 @@ def balance_html(fragment):
 
 def unclosed_tags(fragment):
     return balance_html(fragment)[1]
+
+
+def _open_tag_stack_with_raw(fragment: str) -> list[tuple[str, str]]:
+    """Возвращает стек незакрытых тегов в виде [(tag_name, open_tag_str), ...]."""
+    stack: list[tuple[str, str]] = []
+    for match in _FULL_TAG_RE.finditer(fragment or ""):
+        closing, name = match.group(1), match.group(2).lower()
+        if name in _VOID_TAGS:
+            continue
+        if not closing and match.group(0).rstrip().endswith("/>"):
+            continue
+        if closing:
+            for idx in range(len(stack) - 1, -1, -1):
+                if stack[idx][0] == name:
+                    del stack[idx:]
+                    break
+        else:
+            stack.append((name, match.group(0)))
+    return stack
+
+
+def sanitize_telegram_html(text: str) -> str:
+    """
+    Приводит произвольный HTML/Markdown-фрагмент к строго валидному Telegram HTML:
+    - Удаляет <script>/<style> и неподдерживаемые теги (сохраняя текст);
+    - Преобразует <p>/<br>/<hr>/<ul>/<ol>/<li>/<h1-6> и остатки **bold**;
+    - Экранирует голые '&', '<', '>' вне тегов, заменяет '&nbsp;' на пробел;
+    - Удаляет <a> без валидного href и <b>/<i> внутри <code>;
+    - Гарантирует строгую LIFO-балансировку всех тегов.
+    """
+    if not text:
+        return ""
+    s = str(text).replace("\r\n", "\n").replace("\r", "\n")
+    s = s.encode("utf-8", errors="replace").decode("utf-8")
+    s = re.sub(r"(?is)<(script|style)\b[^>]*>[\s\S]*?</\1>", "", s)
+
+    # Защищаем <pre>, <code> и <a> от преобразования Markdown и блочных тегов
+    protected: list[str] = []
+
+    def _stash_block(m):
+        idx = len(protected)
+        protected.append(m.group(0))
+        return f"\x00TGSTASH{idx}\x00"
+
+    s = re.sub(r"(?is)<(pre|code|a)\b[^>]*>[\s\S]*?</\1>", _stash_block, s)
+
+    # Блочные HTML-теги -> Telegram-совместимые переводы строк / жирный / буллеты
+    s = re.sub(r"(?is)<p\b[^>]*>\s*</p>", "\n", s)
+    s = re.sub(r"(?is)</p>\s*<p\b[^>]*>", "\n\n", s)
+    s = re.sub(r"(?is)<p\b[^>]*>", "", s)
+    s = re.sub(r"(?is)</p>", "\n\n", s)
+    s = re.sub(r"(?is)<br\s*/?>", "\n", s)
+    s = re.sub(r"(?is)<hr\s*/?>", "\n━━━━━━━━━━\n", s)
+    s = re.sub(r"(?is)</?(?:ul|ol)\b[^>]*>", "\n", s)
+    s = re.sub(r"(?is)[ \t]*<li\b[^>]*>\s*(?:[•\-*]\s*)?", "\n• ", s)
+    s = re.sub(r"(?is)\s*</li>", "", s)
+    s = re.sub(
+        r"(?is)<h[1-6]\b[^>]*>([\s\S]*?)</h[1-6]>",
+        lambda m: f"\n<b>{m.group(1).strip()}</b>\n",
+        s,
+    )
+
+    if "**" in s or re.search(r"(?m)^\s*\*\s+", s):
+        s = re.sub(r"(?m)^\s*\*\s+", "• ", s)
+        s = re.sub(r"\*\*\*([^\n*]+?)\*\*\*", r"<b><i>\1</i></b>", s)
+        s = re.sub(r"\*\*([^\n*]+?)\*\*", r"<b>\1</b>", s)
+        s = re.sub(r"\*\*", "", s)
+
+    for idx, orig in enumerate(protected):
+        s = s.replace(f"\x00TGSTASH{idx}\x00", orig)
+
+    # Фильтруем теги и экранируем сырые &, <, > в текстовых сегментах
+    out_parts: list[str] = []
+    pos = 0
+    code_depth = 0
+    for match in _FULL_TAG_RE.finditer(s):
+        text_seg = s[pos:match.start()]
+        if text_seg:
+            text_seg = text_seg.replace("&nbsp;", " ")
+            text_seg = _VALID_ENTITY_RE.sub("&amp;", text_seg)
+            text_seg = text_seg.replace("<", "&lt;").replace(">", "&gt;")
+            out_parts.append(text_seg)
+
+        closing = bool(match.group(1))
+        name = match.group(2).lower()
+        raw_tag = match.group(0)
+
+        # Внутри <pre>/<code> любые угловые конструкции, кроме самих тегов pre/code, — это код, а не HTML-теги
+        if code_depth > 0 and name not in ("pre", "code"):
+            out_parts.append(html.escape(raw_tag))
+            pos = match.end()
+            continue
+
+        if name in TELEGRAM_ALLOWED_TAGS:
+            if closing:
+                if name in ("pre", "code") and code_depth > 0:
+                    code_depth -= 1
+                out_parts.append(f"</{name}>")
+            else:
+                norm_tag = _sanitized_open_tag(name, raw_tag)
+                if norm_tag is not None:
+                    if name in ("pre", "code"):
+                        code_depth += 1
+                    out_parts.append(norm_tag)
+        # Неподдерживаемый тег (<div>, <font>, <span> без tg-spoiler и др.) отбрасывается с сохранением текста
+        pos = match.end()
+
+    tail_seg = s[pos:]
+    if tail_seg:
+        tail_seg = tail_seg.replace("&nbsp;", " ")
+        tail_seg = _VALID_ENTITY_RE.sub("&amp;", tail_seg)
+        tail_seg = tail_seg.replace("<", "&lt;").replace(">", "&gt;")
+        out_parts.append(tail_seg)
+
+    cleaned = "".join(out_parts)
+
+    # Внутри <code> не допускаем вложенных <b>/<i>/<u>/<s> (Telegram запрещает форматирование внутри <code>)
+    cleaned = re.sub(
+        r"(?is)(<code(?:\s[^>]*)?>)([\s\S]*?)(</code>)",
+        lambda m: m.group(1) + re.sub(r"(?i)</?(?:b|strong|i|em|u|ins|s|strike|del)\b[^>]*>", "", m.group(2)) + m.group(3),
+        cleaned,
+    )
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+
+    body, unclosed = balance_html(cleaned)
+    if unclosed:
+        body += "".join(f"</{tag}>" for tag in reversed(unclosed))
+    return body
 
 
 # Граница предложения: знак конца плюс ЛЮБОЙ пробельный символ. Искать только
@@ -167,7 +342,9 @@ def safe_cut_index(text, limit):
 
     bracket = text.rfind("<", 0, cut)
     if bracket != -1 and text.find(">", bracket, cut) == -1:
-        cut = bracket
+        tail_after_bracket = text[bracket:cut]
+        if re.match(r"^<(?:[/?a-zA-Z]|$)", tail_after_bracket):
+            cut = bracket
 
     ampersand = text.rfind("&", 0, cut)
     if ampersand != -1 and cut - ampersand <= 10 and text.find(";", ampersand, cut) == -1:
@@ -272,6 +449,25 @@ def _preferred_cut(text, start, hard_end):
     return safe_cut_index(text, hard_end)
 
 
+def _build_carry_prefix(tag_stack: list[tuple[str, str]], max_prefix_len: int) -> str:
+    parts = []
+    total_len = 0
+    for name, raw_open in tag_stack:
+        if name == "a":
+            if "href" not in raw_open.lower() or len(raw_open) > 256:
+                continue
+            tag_str = raw_open
+        elif name in ("code", "span", "blockquote") and len(raw_open) <= 128:
+            tag_str = raw_open
+        else:
+            tag_str = f"<{name}>"
+        if total_len + len(tag_str) > max_prefix_len:
+            break
+        parts.append(tag_str)
+        total_len += len(tag_str)
+    return "".join(parts)
+
+
 def split_html(text, limit=4000):
     """
     Режет размеченный текст на части, каждая из которых валидна САМА ПО СЕБЕ.
@@ -291,34 +487,62 @@ def split_html(text, limit=4000):
 
     if len(text) <= limit:
         body, unclosed = balance_html(text)
-        return [body + "".join(f"</{tag}>" for tag in reversed(unclosed))]
+        balanced = body + "".join(f"</{tag}>" for tag in reversed(unclosed))
+        if len(balanced) <= limit:
+            if html_to_plain(balanced) or "<img" in balanced.lower():
+                return [balanced]
+            return []
 
     chunks = []
-    carry = []
+    carry_tags: list[tuple[str, str]] = []
     position = 0
     while position < len(text):
-        # Не переоткрываем <a> без href на следующем чанке — Telegram отклоняет <a> без атрибута href;
-        # закрывающий </a> в следующем чанке будет безопасно снят balance_html как непарный.
-        prefix = "".join(f"<{tag}>" for tag in carry if tag != "a")
-        budget = limit - len(prefix) - _CLOSER_RESERVE
+        prefix = _build_carry_prefix(carry_tags, max(0, limit // 2))
+        closer_est = sum(len(name) + 3 for name, _ in carry_tags) + _CLOSER_RESERVE
+        budget = limit - len(prefix) - min(closer_est, max(32, limit // 4))
         if budget <= 0:
             budget = max(1, limit - len(prefix))
 
         end = _preferred_cut(text, position, position + budget)
         if end <= position:
-            # Резать безопасно негде — отдаём остаток плоским текстом, чтобы не
-            # зациклиться и не потерять содержание.
-            chunks.append(html_to_plain(text[position:])[:limit])
-            break
+            # Резать безопасно негде (гигантский тег/токен) — отдаём фрагмент плоским текстом, не теряя остаток.
+            raw_step = text[position:position + max(1, limit)]
+            plain_step = html_to_plain(raw_step)
+            for i in range(0, len(plain_step), limit):
+                sub = plain_step[i:i + limit].strip()
+                if sub:
+                    chunks.append(sub)
+            position = min(len(text), position + max(1, limit))
+            carry_tags = []
+            continue
 
         body, unclosed = balance_html(prefix + text[position:end])
         closers = "".join(f"</{tag}>" for tag in reversed(unclosed))
         piece = body + closers
+        while len(piece) > limit and end > position + 1:
+            shrink = max(1, (len(piece) - limit) + 16)
+            next_end = safe_cut_index(text, end - shrink)
+            if next_end <= position or next_end >= end:
+                break
+            end = next_end
+            body, unclosed = balance_html(prefix + text[position:end])
+            closers = "".join(f"</{tag}>" for tag in reversed(unclosed))
+            piece = body + closers
+
         if len(piece) > limit:
-            piece = html_to_plain(piece)[:limit]
-            unclosed = []
-        chunks.append(piece.strip())
-        carry = unclosed
+            plain_piece = html_to_plain(piece)
+            for i in range(0, len(plain_piece), limit):
+                sub = plain_piece[i:i + limit].strip()
+                if sub:
+                    chunks.append(sub)
+            carry_tags = []
+            position = end
+            continue
+
+        stripped_piece = piece.strip()
+        if stripped_piece and (html_to_plain(stripped_piece) or "<img" in stripped_piece.lower()):
+            chunks.append(stripped_piece)
+        carry_tags = _open_tag_stack_with_raw(body)
         position = end
 
     return [chunk for chunk in chunks if chunk]
@@ -533,7 +757,7 @@ def clean_markdown_to_html(text):
     if not text:
         return ""
 
-    # 0. Извлекаем и парсим Markdown таблицы в атомарные токены
+    # 0. Извлекаем и парсим Markdown таблицы и блоки кода в атомарные токены
     tables = {}
     if "|" in text:
         text_with_tables = parse_markdown_tables(text)
@@ -544,6 +768,64 @@ def clean_markdown_to_html(text):
             return f"\n\n{t_tok}\n\n"
         text = re.sub(r'(?:<div class="table-container">\s*)?<table[\s\S]*?</table>(?:\s*</div>)?', _store_table, text_with_tables, flags=re.IGNORECASE)
 
+    code_blocks = {}
+
+    def _store_fenced_code(m):
+        c_id = len(code_blocks)
+        c_tok = f"[CLINICAL_CODE_{c_id}]"
+        inner = html.escape((m.group(1) or "").strip("\r\n"))
+        code_blocks[c_tok] = f"<pre><code>{inner}</code></pre>"
+        return f"\n\n{c_tok}\n\n"
+
+    text = re.sub(r'```(?:[a-zA-Z0-9_+-]+)?\s*\n([\s\S]*?)```', _store_fenced_code, text)
+
+    def _store_pre_html(m):
+        c_id = len(code_blocks)
+        c_tok = f"[CLINICAL_CODE_{c_id}]"
+        code_blocks[c_tok] = m.group(0)
+        return f"\n\n{c_tok}\n\n"
+
+    text = re.sub(r'(?is)<pre\b[^>]*>[\s\S]*?</pre>', _store_pre_html, text)
+
+    inline_codes = {}
+
+    def _store_inline_code(m):
+        ic_id = len(inline_codes)
+        ic_tok = f"__CLINICAL_ICODE_{ic_id}__"
+        inline_codes[ic_tok] = f"<code>{html.escape(m.group(1))}</code>"
+        return ic_tok
+
+    text = re.sub(r'`([^`\n]+)`', _store_inline_code, text)
+
+    # Markdown ссылки [текст](https://...) -> <a href="...">текст</a>
+    def _convert_md_link(m):
+        label = html.escape(m.group(1).strip())
+        url = html.escape(m.group(2).strip(), quote=True)
+        return f'<a href="{url}">{label}</a>'
+
+    text = re.sub(r'\[([^\]\n]+)\]\((https?://[^\s)]+)\)', _convert_md_link, text)
+
+    # Экранируем голые '&' и угловые скобки вне HTML-тегов (например, pH < 5.5, A & B)
+    def _escape_non_tag_chars(fragment: str) -> str:
+        parts = []
+        pos = 0
+        for m in _FULL_TAG_RE.finditer(fragment):
+            seg = fragment[pos:m.start()]
+            if seg:
+                seg = _VALID_ENTITY_RE.sub("&amp;", seg)
+                seg = seg.replace("<", "&lt;").replace(">", "&gt;")
+                parts.append(seg)
+            parts.append(m.group(0))
+            pos = m.end()
+        tail = fragment[pos:]
+        if tail:
+            tail = _VALID_ENTITY_RE.sub("&amp;", tail)
+            tail = tail.replace("<", "&lt;").replace(">", "&gt;")
+            parts.append(tail)
+        return "".join(parts)
+
+    text = _escape_non_tag_chars(text)
+
     # 1. Сначала превращаем Markdown-жирный в HTML-жирный и зачищаем маркеры списков
     text = re.sub(r'(?m)^\s*\*\s+', '• ', text)
     text = re.sub(r'\*\*\*([^\n*]+?)\*\*\*', r'<b><i>\1</i></b>', text)
@@ -553,8 +835,7 @@ def clean_markdown_to_html(text):
     # 2. Обработка заголовков ###, списков и маркеров изображений / таблиц
     marker_re = re.compile(r'^[ \t]*[\-•*+—▶️🛑✅🌟]+\s*')
     heading_re = re.compile(r'^[ \t]*#{1,6}\s+(.*)')
-    image_re = re.compile(r'^[ \t]*\[IMG_\d+\][ \t]*$')
-    table_re = re.compile(r'^[ \t]*\[CLINICAL_TABLE_\d+\][ \t]*$')
+    image_re = re.compile(r'^[ \t]*\[(?:IMG|CLINICAL_TABLE|CLINICAL_CODE)_\d+\][ \t]*$')
 
     lines = []
     list_flags = []
@@ -563,7 +844,7 @@ def clean_markdown_to_html(text):
 
     for raw_line in text.split('\n'):
         line_clean = raw_line.strip()
-        is_img = bool(image_re.match(line_clean)) or bool(table_re.match(line_clean))
+        is_img = bool(image_re.match(line_clean))
 
         m_head = heading_re.match(raw_line)
         if m_head:
@@ -687,12 +968,21 @@ def clean_markdown_to_html(text):
         else:
             append(clean_line, is_list_item, current_is_heading, is_img)
 
-    # 4. Финальная чистка
+    # 4. Финальная чистка и балансировка тегов
     text = "\n".join(final_lines)
     text = re.sub(r'[ \t]{2,}', ' ', text)
     text = re.sub(r'\n{3,}', '\n\n', text)
 
-    # 5. Восстановление сохраненных таблиц
+    body, unclosed = balance_html(text)
+    text = body + "".join(f"</{tag}>" for tag in reversed(unclosed))
+
+    # 5. Восстановление сохраненных инлайн-кодов, блоков кода и таблиц
+    if inline_codes:
+        for ic_tok, ic_html in inline_codes.items():
+            text = text.replace(ic_tok, ic_html)
+    if code_blocks:
+        for c_tok, c_html in code_blocks.items():
+            text = text.replace(c_tok, c_html)
     if tables:
         for t_tok, t_html in tables.items():
             text = text.replace(t_tok, t_html)

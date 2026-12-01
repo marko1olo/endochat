@@ -4,6 +4,7 @@ import io
 import json
 import logging
 import os
+import queue
 import re
 import threading
 import time
@@ -44,9 +45,21 @@ def _is_test_runner() -> bool:
         import sys
         if "pytest" in sys.modules or os.getenv("PYTEST_CURRENT_TEST"):
             return True
+        main_mod = sys.modules.get("__main__")
+        if getattr(main_mod, "__package__", None) == "unittest":
+            return True
         for arg in sys.argv:
-            base = os.path.basename(arg or "").lower()
-            if (base.startswith("test_") and base.endswith(".py")) or "run_all_tests" in base or "run_all_suites" in base or "pytest" in base:
+            norm = (arg or "").lower().replace("\\", "/")
+            base = os.path.basename(norm)
+            if (
+                (base.startswith("test_") and base.endswith(".py"))
+                or base.startswith("tests.test_")
+                or "tests/test_" in norm
+                or "run_all_tests" in base
+                or "run_all_suites" in base
+                or "pytest" in base
+                or base == "unittest"
+            ):
                 return True
     except Exception:
         pass
@@ -363,6 +376,43 @@ class RedactingFormatter(logging.Formatter):
         return msg
 
 
+class _NonBlockingConsoleHandler(logging.Handler):
+    """Пишет в stderr через bounded Queue (drop-on-full), исключая deadlock QuickEdit/pipe на Windows."""
+
+    def __init__(self, stream, maxsize: int = 256):
+        super().__init__()
+        self._stream = stream
+        self._queue: queue.Queue[str] = queue.Queue(maxsize=maxsize)
+        self._stop = threading.Event()
+        self._worker = threading.Thread(target=self._drain, name="stomchat-console-log", daemon=True)
+        self._worker.start()
+
+    def emit(self, record):
+        try:
+            msg = self.format(record)
+            self._queue.put_nowait(msg + "\n")
+        except queue.Full:
+            pass
+        except Exception:
+            self.handleError(record)
+
+    def _drain(self):
+        while not self._stop.is_set() or not self._queue.empty():
+            try:
+                line = self._queue.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            try:
+                self._stream.write(line)
+                self._stream.flush()
+            except Exception:
+                pass
+
+    def close(self):
+        self._stop.set()
+        super().close()
+
+
 def configure_logging():
     _force_utf8_stdio()
     import sys
@@ -386,7 +436,7 @@ def configure_logging():
     root.setLevel(logging.INFO)
 
     if os.getenv("STOMCHAT_CONSOLE_LOG") == "1":
-        console_handler = logging.StreamHandler(sys.stderr)
+        console_handler = _NonBlockingConsoleHandler(sys.stderr)
         console_handler.setFormatter(formatter)
         root.addHandler(console_handler)
 
@@ -407,6 +457,28 @@ def utc_now_text():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def _atomic_write_json(path: str, payload: dict, *, suppress_errors: bool = False) -> None:
+    """Атомарно записывает JSON на диск с гарантированной очисткой .tmp файла при сбое."""
+    tmp_path = f"{path}.{os.getpid()}_{threading.get_ident()}.tmp"
+    for attempt in range(5):
+        try:
+            with open(tmp_path, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh, ensure_ascii=False, indent=2)
+            os.replace(tmp_path, path)
+            return
+        except OSError:
+            try:
+                if os.path.exists(tmp_path):
+                    os.unlink(tmp_path)
+            except OSError:
+                pass
+            if attempt == 4:
+                if suppress_errors:
+                    return
+                raise
+            time.sleep(0.02)
+
+
 def write_heartbeat(reason):
     global _last_heartbeat_monotonic
     _last_heartbeat_monotonic = time.monotonic()
@@ -417,34 +489,14 @@ def write_heartbeat(reason):
         "reason": reason,
         "stale_after_seconds": WATCHDOG_STALE_SECONDS,
     }
-    tmp_path = f"{HEARTBEAT_PATH}.{os.getpid()}_{threading.get_ident()}.tmp"
-    for attempt in range(5):
-        try:
-            with open(tmp_path, "w", encoding="utf-8") as heartbeat_file:
-                json.dump(payload, heartbeat_file, ensure_ascii=False, indent=2)
-            os.replace(tmp_path, HEARTBEAT_PATH)
-            break
-        except OSError:
-            if attempt == 4:
-                raise
-            time.sleep(0.02)
+    _atomic_write_json(HEARTBEAT_PATH, payload)
 
 
 def write_summary_status(status):
     payload = dict(status)
     payload["utc"] = utc_now_text()
     payload["pid"] = os.getpid()
-    tmp_path = f"{SUMMARY_STATUS_PATH}.{os.getpid()}_{threading.get_ident()}.tmp"
-    for attempt in range(5):
-        try:
-            with open(tmp_path, "w", encoding="utf-8") as status_file:
-                json.dump(payload, status_file, ensure_ascii=False, indent=2)
-            os.replace(tmp_path, SUMMARY_STATUS_PATH)
-            break
-        except OSError:
-            if attempt == 4:
-                raise
-            time.sleep(0.02)
+    _atomic_write_json(SUMMARY_STATUS_PATH, payload)
 
 
 def read_startup_state() -> dict:
@@ -461,17 +513,7 @@ def write_startup_state(state: dict):
     payload = dict(state)
     payload["utc"] = utc_now_text()
     payload["pid"] = os.getpid()
-    tmp_path = f"{STARTUP_STATE_PATH}.{os.getpid()}_{threading.get_ident()}.tmp"
-    for attempt in range(5):
-        try:
-            with open(tmp_path, "w", encoding="utf-8") as f:
-                json.dump(payload, f, ensure_ascii=False, indent=2)
-            os.replace(tmp_path, STARTUP_STATE_PATH)
-            break
-        except OSError:
-            if attempt == 4:
-                break
-            time.sleep(0.02)
+    _atomic_write_json(STARTUP_STATE_PATH, payload, suppress_errors=True)
 
 
 def get_connect_backoff_delay(consecutive_failures: int) -> int:
@@ -722,6 +764,28 @@ def _log_watchdog_exit(age, dump_error=None):
 
 def _watchdog_loop():
     while not _watchdog_stop.wait(HEARTBEAT_INTERVAL_SECONDS):
+        # Проверка heartbeat ВСЕГДА идёт ДО любых проверок памяти и логирования:
+        # если главный поток застрял на локе logging/console, сторож обязан успеть
+        # взвести _arm_hard_exit(78) и не повиснуть на throttled_log().
+        age = time.monotonic() - _last_heartbeat_monotonic
+        if age > WATCHDOG_STALE_SECONDS:
+            _arm_hard_exit(78, WATCHDOG_LOG_GRACE_SECONDS)
+            dump_error = None
+            try:
+                with open(WATCHDOG_DUMP_PATH, "a", encoding="utf-8") as dump_file:
+                    dump_file.write("\n=== STOMCHAT WATCHDOG EXIT ===\n")
+                    dump_file.write(
+                        f"utc={utc_now_text()} pid={os.getpid()} reason=event_loop_heartbeat_stale_{age:.1f}s\n"
+                    )
+                    faulthandler.dump_traceback(file=dump_file, all_threads=True)
+                    dump_active_tasks(dump_file)
+                    dump_file.write("=== END WATCHDOG EXIT ===\n")
+                    dump_file.flush()
+            except Exception as exc:
+                dump_error = f"{type(exc).__name__}: {exc}"
+            _log_watchdog_exit(age, dump_error)
+            os._exit(78)
+
         try:
             check_and_enforce_memory_limits()
         except Exception as mem_exc:
@@ -739,13 +803,13 @@ def _watchdog_loop():
                 name = meta.get("name", "")
                 if any(d in name for d in _DAEMON_TASK_NAMES):
                     continue
-                age = now_mono - meta.get("created_at", now_mono)
-                if age > TASK_STALE_WARN_SECONDS:
+                task_age = now_mono - meta.get("created_at", now_mono)
+                if task_age > TASK_STALE_WARN_SECONDS:
                     throttled_log(
                         logging.WARNING,
                         f"stale_task_{name}",
                         "Обнаружена зависшая фоновая задача: name=%s возраст=%.0f с (порог %.0f с)",
-                        name, age, TASK_STALE_WARN_SECONDS,
+                        name, task_age, TASK_STALE_WARN_SECONDS,
                     )
         except Exception as task_scan_exc:
             throttled_log(
@@ -754,28 +818,6 @@ def _watchdog_loop():
                 "watchdog task scan error: %s",
                 task_scan_exc,
             )
-
-        age = time.monotonic() - _last_heartbeat_monotonic
-        if age > WATCHDOG_STALE_SECONDS:
-            _arm_hard_exit(78, WATCHDOG_LOG_GRACE_SECONDS)
-            dump_error = None
-            try:
-                with open(WATCHDOG_DUMP_PATH, "a", encoding="utf-8") as dump_file:
-                    dump_file.write("\n=== STOMCHAT WATCHDOG EXIT ===\n")
-                    dump_file.write(
-                        f"utc={utc_now_text()} pid={os.getpid()} reason=event_loop_heartbeat_stale_{age:.1f}s\n"
-                    )
-                    faulthandler.dump_traceback(file=dump_file, all_threads=True)
-                    dump_active_tasks(dump_file)
-                    dump_file.write("=== END WATCHDOG EXIT ===\n")
-                    dump_file.flush()
-            except Exception as exc:
-                # Раньше здесь стоял pass, и при занятом файле дампа об убийстве
-                # не оставалось следа НИГДЕ. Теперь причина отказа записи уезжает
-                # в ту же строку журнала.
-                dump_error = f"{type(exc).__name__}: {exc}"
-            _log_watchdog_exit(age, dump_error)
-            os._exit(78)
 
 
 def start_watchdog():

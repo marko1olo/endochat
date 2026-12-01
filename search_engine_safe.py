@@ -3,7 +3,7 @@ import re
 from urllib.parse import urlsplit
 
 from blocking_tools import web_search_async
-from web_lookup import _is_ssrf_host, sanitize_excerpt as _sanitize_text
+from web_lookup import _is_ssrf_host, _is_valid_http_url, sanitize_excerpt as _sanitize_text
 
 
 logger = logging.getLogger(__name__)
@@ -11,8 +11,10 @@ logger = logging.getLogger(__name__)
 
 async def perform_search(query: str, max_results: int = 2) -> str:
     # Очистка запроса с сохранением дозировок, дробей, процентов и дефисов
-    clean_query = re.sub(r"[^\w\s./%+-]", " ", query).strip()
+    clean_query = re.sub(r"[^\w\s./%+-]", " ", str(query or "")).strip()
     clean_query = re.sub(r"\s+", " ", clean_query)
+    if not clean_query:
+        return "Информации не найдено."
 
     try:
         results, error = await web_search_async(clean_query, max_results, timeout=45)
@@ -36,8 +38,12 @@ async def perform_search(query: str, max_results: int = 2) -> str:
         formatted = []
         for r in results:
             if isinstance(r, dict):
-                txt = _sanitize_text((r.get("text") or "").strip())
-                url = (r.get("url") or "").strip()
+                raw_txt = r.get("text") or r.get("content") or r.get("body") or ""
+                txt = _sanitize_text(str(raw_txt).strip()) if isinstance(raw_txt, str) else ""
+                raw_url = r.get("url") or r.get("href") or ""
+                url = raw_url.strip() if isinstance(raw_url, str) else ""
+                if url and not _is_valid_http_url(url):
+                    continue
                 host = (urlsplit(url).hostname or "").lower() if url else ""
                 if url and _is_ssrf_host(host):
                     logger.warning("search_engine_safe SSRF dropped host=%s", host)

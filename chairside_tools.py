@@ -350,20 +350,20 @@ def get_cementation_protocol(key: str) -> Optional[CementationProtocol]:
 
 def format_cementation_card(p: CementationProtocol) -> str:
     return (
-        f"💎 <b>Протокол фиксации: {html.escape(p.material_name)}</b>\\n"
-        f"━━━━━━━━━━━━━━━━━━━━━\\n"
-        f"🧪 <b>Подготовка реставрации:</b>\\n"
-        f"• <b>Травление / пескоструй:</b> {html.escape(p.etching_agent)}\\n"
-        f"• <b>Экспозиция:</b> <code>{html.escape(p.etching_time)}</code>\\n"
-        f"• <b>Очистка:</b> {html.escape(p.cleaning_protocol)}\\n"
-        f"• <b>Силанизация / Прайминг:</b> {html.escape(p.priming_protocol)}\\n\\n"
-        f"🦷 <b>Подготовка зуба (эмаль / дентин):</b>\\n"
-        f"• {html.escape(p.tooth_prep)}\\n\\n"
-        f"🧴 <b>Рекомендуемый цемент:</b>\\n"
-        f"• <b>{html.escape(p.recommended_cement)}</b>\\n\\n"
-        f"{p.strict_prohibitions}\\n\\n"
-        f"📋 <b>ДЛЯ КОПИРОВАНИЯ В МИС (в 1 тап):</b>\\n"
-        f"<code>{html.escape(p.mis_snippet)}</code>\\n\\n"
+        f"💎 <b>Протокол фиксации: {html.escape(p.material_name)}</b>\n"
+        f"━━━━━━━━━━━━━━━━━━━━━\n"
+        f"🧪 <b>Подготовка реставрации:</b>\n"
+        f"• <b>Травление / пескоструй:</b> {html.escape(p.etching_agent)}\n"
+        f"• <b>Экспозиция:</b> <code>{html.escape(p.etching_time)}</code>\n"
+        f"• <b>Очистка:</b> {html.escape(p.cleaning_protocol)}\n"
+        f"• <b>Силанизация / Прайминг:</b> {html.escape(p.priming_protocol)}\n\n"
+        f"🦷 <b>Подготовка зуба (эмаль / дентин):</b>\n"
+        f"• {html.escape(p.tooth_prep)}\n\n"
+        f"🧴 <b>Рекомендуемый цемент:</b>\n"
+        f"• <b>{html.escape(p.recommended_cement)}</b>\n\n"
+        f"{p.strict_prohibitions}\n\n"
+        f"📋 <b>ДЛЯ КОПИРОВАНИЯ В МИС (в 1 тап):</b>\n"
+        f"<code>{html.escape(p.mis_snippet)}</code>\n\n"
         f"💡 <b>Chairside Совет:</b> {html.escape(p.chairside_tip)}"
     )
 
@@ -405,8 +405,8 @@ PREP_PROTOCOLS: Dict[str, PrepProtocol] = {
         prep_key="vertiprep",
         prep_name="Vertiprep / B.O.P.T. (Вертикальное препарирование без уступа / Feather Edge)",
         geometry_and_depth="Тангенциальное (перовидное) препарирование без уступа с контролируемым кюретажем зубодесневой борозды бором (по Ignazio Loi). Сглаживание цементно-эмалевой границы (CEJ) в единый конический профиль.",
-        indications="1. Дефицит феррула после снятия старых коронок с глубокими поддесневыми дефектами.\\n2. Тонкие стенки корней после эндодонтического лечения (максимальное сохранение дентина).\\n3. Пародонтологические зубы с обнажением корней, десневыми рецессиями и бороздами фуркаций.\\n4. Монолитный диоксид циркония (Monolithic ZrO2) или литой металл.",
-        contraindications="⛔ <b>КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО для бескаркасной полевошпатной керамики и тонкого E.max!</b> Тонкий край стеклокерамики неизбежно скалывается под нагрузкой. Противопоказано при остром воспалении маргинальной десны.",
+        indications="1. Дефицит феррула после снятия старых коронок с глубокими поддесневыми дефектами.\n2. Тонкие стенки корней после эндодонтического лечения (максимальное сохранение дентина).\n3. Пародонтологические зубы с обнажением корней, десневыми рецессиями и бороздами фуркаций.\n4. Монолитный диоксид циркония (Monolithic ZrO2) или литой металл.",
+        contraindications="⛔ КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО для бескаркасной полевошпатной керамики и тонкого E.max! Тонкий край стеклокерамики неизбежно скалывается под нагрузкой. Противопоказано при остром воспалении маргинальной десны.",
         ferrule_requirement="Формирует вертикальный феррул (1.5–2.0 мм) непосредственно на поверхности корня в пределах зубодесневой борозды за счет ликвидации анатомического уступа.",
         biologic_width_rules="Контролируемый микрокюретаж эпителия борозды бором запускает утолщение десневого края и адаптацию новой биологической ширины вокруг временной коронки PMMA с овоидным профилем прорезывания.",
         recommended_burs="Длинные тонкие пламевидные боры (ISO 862-012 / 863-012 / 862-010: зеленое/синее кольцо под углом 10°–15° к длинной оси зуба, красное для финиша).",
@@ -417,13 +417,13 @@ PREP_PROTOCOLS: Dict[str, PrepProtocol] = {
     "comparison": PrepProtocol(
         prep_key="comparison",
         prep_name="Сравнительный консилиум: Chamfer vs Vertiprep",
-        geometry_and_depth="Chamfer: четкий желобок 1.0 мм с границей.\\nVertiprep: плавный тангенциальный сход на нет без ступени.",
+        geometry_and_depth="Chamfer: четкий желобок 1.0 мм с границей.\nVertiprep: плавный тангенциальный сход на нет без ступени.",
         indications="Выбор методики определяется объемом сохранного дентина и материалом реставрации.",
         contraindications="Соблюдайте абсолютные материаловедческие показания (см. ниже).",
         ferrule_requirement="Обе методики требуют минимум 1.5-2.0 мм высоты дентина (феррул-эффект) для предотвращения раскола корня!",
         biologic_width_rules="Биоширина (2.04 мм) не должна нарушаться инвазией бора глубже дна борозды к кости.",
-        recommended_burs="Chamfer: бор 856 (торпеда).\\nVertiprep: бор 862/863 (пламя).",
-        impression_and_temp="Chamfer: двухнитевая ретракция -> постоянный оттиск.\\nVertiprep: обязательный этап ношения временной B.O.P.T.-коронки 4-8 недель.",
+        recommended_burs="Chamfer: бор 856 (торпеда).\nVertiprep: бор 862/863 (пламя).",
+        impression_and_temp="Chamfer: двухнитевая ретракция -> постоянный оттиск.\nVertiprep: обязательный этап ношения временной B.O.P.T.-коронки 4-8 недель.",
         mis_snippet="Клинический выбор препарирования: При интактном пародонте и фиксации E.max — Chamfer 1.0 мм (бор 856). При дефиците феррула, поддесневом дефекте и фиксации монолитного ZrO2 — Vertiprep B.O.P.T. (бор 862). В обоих протоколах феррул >= 1.5 мм обязателен.",
         clinical_pearl="Золотое правило: Стеклокерамика (E.max, виниры) = ВСЕГДА УСТУП (Chamfer / Shoulder). Оксид циркония на разрушенный корень = Vertiprep."
     )
@@ -441,17 +441,17 @@ def get_prep_protocol(key: str) -> Optional[PrepProtocol]:
 
 def format_prep_card(p: PrepProtocol) -> str:
     return (
-        f"📐 <b>Протокол препарирования: {html.escape(p.prep_name)}</b>\\n"
-        f"━━━━━━━━━━━━━━━━━━━━━\\n"
-        f"📏 <b>Геометрия и глубина:</b> {html.escape(p.geometry_and_depth)}\\n\\n"
-        f"🎯 <b>Показания:</b>\\n{html.escape(p.indications)}\\n\\n"
-        f"⚠️ <b>Противопоказания:</b>\\n{html.escape(p.contraindications)}\\n\\n"
-        f"🛡 <b>Феррул (Ferrule Effect):</b>\\n{html.escape(p.ferrule_requirement)}\\n\\n"
-        f"🌿 <b>Биологическая ширина (Biologic Width):</b>\\n{html.escape(p.biologic_width_rules)}\\n\\n"
-        f"🛠 <b>Рекомендуемые боры:</b> {html.escape(p.recommended_burs)}\\n"
-        f"⏱ <b>Оттиск и временные коронки:</b> {html.escape(p.impression_and_temp)}\\n\\n"
-        f"📋 <b>ДЛЯ КОПИРОВАНИЯ В МИС (в 1 тап):</b>\\n"
-        f"<code>{html.escape(p.mis_snippet)}</code>\\n\\n"
+        f"📐 <b>Протокол препарирования: {html.escape(p.prep_name)}</b>\n"
+        f"━━━━━━━━━━━━━━━━━━━━━\n"
+        f"📏 <b>Геометрия и глубина:</b> {html.escape(p.geometry_and_depth)}\n\n"
+        f"🎯 <b>Показания:</b>\n{html.escape(p.indications)}\n\n"
+        f"⚠️ <b>Противопоказания:</b>\n{html.escape(p.contraindications)}\n\n"
+        f"🛡 <b>Феррул (Ferrule Effect):</b>\n{html.escape(p.ferrule_requirement)}\n\n"
+        f"🌿 <b>Биологическая ширина (Biologic Width):</b>\n{html.escape(p.biologic_width_rules)}\n\n"
+        f"🛠 <b>Рекомендуемые боры:</b> {html.escape(p.recommended_burs)}\n"
+        f"⏱ <b>Оттиск и временные коронки:</b> {html.escape(p.impression_and_temp)}\n\n"
+        f"📋 <b>ДЛЯ КОПИРОВАНИЯ В МИС (в 1 тап):</b>\n"
+        f"<code>{html.escape(p.mis_snippet)}</code>\n\n"
         f"💡 <b>Chairside Совет:</b> {html.escape(p.clinical_pearl)}"
     )
 
@@ -599,17 +599,17 @@ def get_implant_torque(key: str) -> Optional[ImplantTorqueSpec]:
 
 def format_implant_torque_card(spec: ImplantTorqueSpec) -> str:
     return (
-        f"🔩 <b>Торк и протокол: {html.escape(spec.system_title)}</b>\\n"
-        f"━━━━━━━━━━━━━━━━━━━━━\\n"
-        f"🏗 <b>Установка имплантата:</b>\\n• {html.escape(spec.implant_insertion_torque)}\\n\\n"
-        f"🌱 <b>Формирователь десны:</b>\\n• <code>{html.escape(spec.healing_abutment_torque)}</code>\\n\\n"
-        f"⏱ <b>Временный абатмент:</b>\\n• <code>{html.escape(spec.temporary_abutment_torque)}</code>\\n\\n"
-        f"👑 <b>Постоянный абатмент (в имплантат):</b>\\n• <b><code>{html.escape(spec.permanent_abutment_torque)}</code></b>\\n\\n"
-        f"🔗 <b>Мультиюнит к имплантату:</b>\\n• <code>{html.escape(spec.multiunit_torque)}</code>\\n\\n"
-        f"🎯 <b>Протетический винт к мультиюниту:</b>\\n• <b><code>{html.escape(spec.prosthetic_screw_torque)}</code></b>\\n\\n"
-        f"🔧 <b>Профиль отвертки:</b> {html.escape(spec.screwdriver_profile)}\\n\\n"
-        f"⚠️ <b>ВНИМАНИЕ:</b> <i>{html.escape(spec.warning_and_pearl)}</i>\\n\\n"
-        f"📋 <b>ДЛЯ КОПИРОВАНИЯ В МИС (в 1 тап):</b>\\n"
+        f"🔩 <b>Торк и протокол: {html.escape(spec.system_title)}</b>\n"
+        f"━━━━━━━━━━━━━━━━━━━━━\n"
+        f"🏗 <b>Установка имплантата:</b>\n• {html.escape(spec.implant_insertion_torque)}\n\n"
+        f"🌱 <b>Формирователь десны:</b>\n• <code>{html.escape(spec.healing_abutment_torque)}</code>\n\n"
+        f"⏱ <b>Временный абатмент:</b>\n• <code>{html.escape(spec.temporary_abutment_torque)}</code>\n\n"
+        f"👑 <b>Постоянный абатмент (в имплантат):</b>\n• <b><code>{html.escape(spec.permanent_abutment_torque)}</code></b>\n\n"
+        f"🔗 <b>Мультиюнит к имплантату:</b>\n• <code>{html.escape(spec.multiunit_torque)}</code>\n\n"
+        f"🎯 <b>Протетический винт к мультиюниту:</b>\n• <b><code>{html.escape(spec.prosthetic_screw_torque)}</code></b>\n\n"
+        f"🔧 <b>Профиль отвертки:</b> {html.escape(spec.screwdriver_profile)}\n\n"
+        f"⚠️ <b>ВНИМАНИЕ:</b> <i>{html.escape(spec.warning_and_pearl)}</i>\n\n"
+        f"📋 <b>ДЛЯ КОПИРОВАНИЯ В МИС (в 1 тап):</b>\n"
         f"<code>{html.escape(spec.mis_snippet)}</code>"
     )
 
@@ -1204,7 +1204,6 @@ def calculate_antibiotic(weight_kg: float, is_child: bool = False, allergy_penic
     if allergy_penicillin:
         if is_child or w < 40:
             daily_dose = w * 10
-            d_str = f"Азитромицин суспензия (200мг/5мл): по {round(daily_dose * 5 / 200, 1)} мл 1 раз в сутки"
             regimen = "1 раз в сутки за 1 час до еды или через 2 часа после"
             dur = "3 дня (или 5 дней)"
             p_msg = (
@@ -1695,9 +1694,10 @@ def build_chairside_hub_markup():
         ],
         [
             Button.inline("🛠 Починка композита", data="chairside:composite_repair"),
-            Button.inline("📊 Калькулятор сложности AAE", data="aae:start")
+            Button.inline("🛡 Спасать или удалять? (Феррул)", data="preserve:ferrule")
         ],
         [
+            Button.inline("📊 Калькулятор сложности AAE", data="aae:start"),
             Button.inline("⬅️ В главное меню", data="nav:main")
         ]
     ]
@@ -1937,6 +1937,9 @@ def build_preservation_calc_markup(state: Dict[str, Any]):
     bone_40 = "🔘 Кость 30-50%" if 30 <= bone < 60 else "⚪️ Кость 30-50%"
     bone_20 = "🔘 Кость <30%" if bone < 30 else "⚪️ Кость <30%"
 
+    perio_no = "🔘 Эндо-перио: Нет" if not perio else "⚪️ Нет"
+    perio_yes = "🟠 Эндо-перио: ДА" if perio else "⚪️ Есть очаг"
+
     def make_cb(f_val, fr_val, b_val, p_val):
         fr_int = 1 if fr_val else 0
         p_int = 1 if p_val else 0
@@ -1959,6 +1962,11 @@ def build_preservation_calc_markup(state: Dict[str, Any]):
             Button.inline(bone_80, data=make_cb(ferrule, fracture, 80, perio)),
             Button.inline(bone_40, data=make_cb(ferrule, fracture, 40, perio)),
             Button.inline(bone_20, data=make_cb(ferrule, fracture, 20, perio)),
+        ],
+        [
+            Button.inline("🩺 Пародонт:", data="noop"),
+            Button.inline(perio_no, data=make_cb(ferrule, fracture, bone, False)),
+            Button.inline(perio_yes, data=make_cb(ferrule, fracture, bone, True)),
         ],
         [
             Button.inline("🎯 РАССЧИТАТЬ ПРОГНОЗ", data=f"pres_eval:{ferrule}:{1 if fracture else 0}:{bone}:{1 if perio else 0}"),
@@ -2126,7 +2134,7 @@ def is_chairside_callback(data_str: str) -> bool:
     """
     if not data_str:
         return False
-    if data_str == "noop":
+    if data_str in ("noop", "ping:opt_out", "ping:disable"):
         return True
     if data_str.startswith((
         "chairside:", "fdi:", "files:", "file_sys:", "pres_st:",
@@ -2153,9 +2161,50 @@ def is_chairside_callback(data_str: str) -> bool:
     return False
 
 
-async def _safe_edit_chairside(event, text: str, buttons=None, parse_mode="html") -> bool:
-    """Безопасное редактирование сообщения у кресла с защитой от MessageNotModifiedError."""
+def _chairside_community_title() -> str:
     try:
+        import assistant as _a
+        fn = getattr(_a, "_get_community_title", None)
+        if callable(fn):
+            return fn()
+    except Exception:
+        pass
+    import os
+    return "EndoChat" if "endo" in os.getcwd().lower() else "StomChat"
+
+
+async def _is_pm_consultation_message(event) -> bool:
+    """True, если кнопка нажата под ответом консультации (чтобы не затирать клинический разбор)."""
+    try:
+        if not hasattr(event, "get_message") or not callable(event.get_message):
+            return False
+        msg = await event.get_message()
+        markup = getattr(msg, "reply_markup", None) if msg else None
+        rows = getattr(markup, "rows", None) or []
+        has_pm_nba = False
+        has_chairside = False
+        for row in rows:
+            for btn in getattr(row, "buttons", None) or []:
+                raw = getattr(btn, "data", b"")
+                d = raw.decode("utf-8", errors="ignore") if isinstance(raw, bytes) else str(raw or "")
+                if d.startswith(("nba:", "xray_filt:")):
+                    has_pm_nba = True
+                elif d.startswith(("chairside:", "fdi:menu", "fdi:quad:", "aae:s1:", "aae:s2:", "aae:s3:")):
+                    has_chairside = True
+        return has_pm_nba and not has_chairside
+    except Exception:
+        return False
+
+
+async def _safe_edit_chairside(event, text: str, buttons=None, parse_mode="html") -> bool:
+    """Безопасное редактирование сообщения у кресла с защитой от MessageNotModifiedError и сохранением ответов ЛС."""
+    try:
+        if await _is_pm_consultation_message(event) and hasattr(event, "respond") and callable(event.respond):
+            import inspect
+            res = event.respond(text, buttons=buttons, parse_mode=parse_mode)
+            if inspect.isawaitable(res):
+                await res
+            return True
         await event.edit(text, buttons=buttons, parse_mode=parse_mode)
         return True
     except Exception as e:
@@ -2180,6 +2229,28 @@ async def dispatch_chairside_callback(bot_client, event, data_str: str) -> bool:
     try:
         if data_str == "noop":
             await event.answer("ℹ️ Выберите клинический параметр в строке", alert=False)
+            return True
+        if data_str in ("ping:opt_out", "ping:disable"):
+            chat_id = getattr(event, "sender_id", None) or getattr(event, "chat_id", None)
+            if chat_id:
+                try:
+                    import assistant
+                    assistant.set_ping_opt_out(chat_id, "button_click:opt_out")
+                except Exception as opt_err:
+                    logger.debug("Failed to set opt out in chairside callback: %s", opt_err)
+                try:
+                    await event.answer("🔕 Проактивные напоминания отключены", alert=True)
+                except Exception:
+                    pass
+                try:
+                    await event.edit(
+                        "🔕 <b>Проактивные сообщения и напоминания отключены.</b>\n\n"
+                        "Вы всегда можете обратиться ко мне с любым клиническим вопросом — я на связи.",
+                        parse_mode="html",
+                        buttons=None
+                    )
+                except Exception:
+                    pass
             return True
         await event.answer()
     except Exception as e:
@@ -2448,16 +2519,16 @@ async def dispatch_chairside_callback(bot_client, event, data_str: str) -> bool:
         return True
 
     if data_str in ("chairside:hub", "chairside:menu"):
+        community_title = _chairside_community_title()
         text = (
-            "🛠 <b>Клинические Chairside-инструменты StomChat</b>\n"
+            f"🛠 <b>Клинические Chairside-инструменты {community_title}</b>\n"
             "━━━━━━━━━━━━━━━━━━━━━\n"
-            "Мгновенный детерминированный lookup (<5 мс) доказательных протоколов у кресла:\n"
-            "• Интерактивная формула FDI (11–48) с зонами опасности перфораций\n"
-            "• Режимы эндомоторов: торк, RPM и углы реципрока\n"
-            "• Экспресс-буферизация 8.4% содой и блокады Гоу-Гейтса\n"
-            "• Протокол действий при поломке инструментов (Bypass vs извлечение)\n"
-            "• 1-Tap расчет фармакотерапии и памятки для пациента\n"
-            "• Калькулятор эндодонтической сложности AAE"
+            "Мгновенный справочник (<5 мс) рабочих протоколов прямо у кресла:\n"
+            "• Зубная формула FDI (11–48): каналы, MB2, Radix и зоны риска\n"
+            "• Настройки эндомотора: торк, RPM и углы реципрока\n"
+            "• Экстренная анестезия: сода 8.4%, Гоу-Гейтс, Акинози, расчёт карпул\n"
+            "• Поломка файла, NaOCl-авария, анафилаксия, LAST (Интралипид)\n"
+            "• Антибиотики, НПВП, дексаметазон и оценка феррула («спасать/удалять»)"
         )
         buttons = build_chairside_hub_markup()
         await _safe_edit_chairside(event, text, buttons=buttons)
@@ -2636,8 +2707,9 @@ async def dispatch_chairside_callback(bot_client, event, data_str: str) -> bool:
                 "⚖️ <b>Параметры жизнеспособности зуба обновлены:</b>\n"
                 f"• Феррул: <code>{ferrule} мм</code>\n"
                 f"• Трещина корня: <code>{'ДА 🛑' if fracture else 'НЕТ ✅'}</code>\n"
-                f"• Костная поддержка: <code>{bone}%</code>\n\n"
-                "<i>Нажмите «Рассчитать прогноз» для формирования итогового отчета:</i>"
+                f"• Костная поддержка: <code>{bone}%</code>\n"
+                f"• Эндо-перио поражение: <code>{'ДА ⚠️' if perio else 'НЕТ ✅'}</code>\n\n"
+                "<i>Нажмите «🎯 РАССЧИТАТЬ ПРОГНОЗ» для итогового вердикта:</i>"
             )
             buttons = build_preservation_calc_markup(state)
             await _safe_edit_chairside(event, text, buttons=buttons)
@@ -3956,7 +4028,14 @@ async def handle_if_chairside_command(bot_client, event, cmd: str) -> bool:
         return True
     elif cmd_name == "/sos":
         clean_lower = arg.strip().lower()
-        fast_sos_keywords = ("file", "обломок", "сепарац", "поломк", "hypo", "гипохлорит", "авари", "anes", "анестези", "пульпит", "боль")
+        fast_sos_keywords = (
+            "file", "обломок", "сепарац", "поломк", "hypo", "гипохлорит", "авари",
+            "anes", "анестези", "пульпит", "боль",
+            "анафилак", "шок", "anaphylaxis", "last", "ласт", "интралипид", "токсич",
+            "коллапс", "обморок", "синкопе", "syncope", "игл", "needle",
+            "эмфизем", "emphysema", "пазух", "соусть", "oac", "гаймор", "синус",
+            "гипогликеми", "сахар", "криз", "гипертон", "адреналин", "беременн",
+        )
         if clean_lower and any(k in clean_lower for k in fast_sos_keywords):
             await handle_sos_command(bot_client, event, arg)
             return True

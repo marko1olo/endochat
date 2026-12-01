@@ -723,28 +723,32 @@ def calculate_anesthesia_quick_card(weight_kg: float, is_cardiac: bool = False) 
     res_mepi = calculate_anesthesia_dose(weight_kg, "mepivacaine_3", is_cardiac=is_cardiac)
     res_lido = calculate_anesthesia_dose(weight_kg, "lidocaine_2_epi", is_cardiac=is_cardiac)
 
+    cat_label = "Ребёнок" if res_art.is_pediatric else "Взрослый"
+    cardio_label = ", ❤️ кардио-лимит" if is_cardiac else ""
+    art_18_carp = math.floor(res_art.effective_max_mg / 72.0)
+
     lines = [
-        f"💉 <b>Сводный расчет предельных доз анестезии (Вес: {weight_kg:.1f} кг)</b>",
+        f"💉 <b>Сводный расчет предельных доз анестезии ({cat_label}, вес: {weight_kg:g} кг{cardio_label})</b>",
         "━━━━━━━━━━━━━━━━━━━━━",
         "• <b>4% Артикаин (Ультракаин / Септонест / Убистезин 1:100 000):</b>",
-        f"  — Потолок дозы: <b>{int(res_art.effective_max_mg)} мг</b> ({res_art.mg_per_kg_applied:g} мг/кг, макс 500 мг)",
-        f"  — Максимум карпул 1.7 мл: <b>{res_art.final_safe_carpules} карп.</b>" + (" (лимит адреналина!)" if res_art.hit_epinephrine_ceiling else ""),
+        f"  — Потолок дозы: <b>{res_art.effective_max_mg:g} мг</b> ({res_art.mg_per_kg_applied:g} мг/кг, макс 500 мг)",
+        f"  — Карпула <b>1.7 мл</b> (68 мг): <b>{res_art.final_safe_carpules} карп.</b>" + (" (лимит адреналина!)" if res_art.hit_epinephrine_ceiling else f" | если <b>1.8 мл</b> (72 мг): <b>{min(art_18_carp, res_art.safe_carpules_by_epi) if res_art.safe_carpules_by_epi is not None else art_18_carp} карп.</b>"),
         "",
         "• <b>3% Мепивакаин БЕЗ адреналина (Скандонест 3%):</b>",
-        f"  — Потолок дозы: <b>{int(res_mepi.effective_max_mg)} мг</b> (4.4 мг/кг, макс 400 мг)",
-        f"  — Максимум карпул 1.8 мл: <b>{res_mepi.final_safe_carpules} карп.</b> (54 мг/карп)",
-        "  — <i>Идеален для кардиопатологии, пожилых и аллергии на сульфиты</i>",
+        f"  — Потолок дозы: <b>{res_mepi.effective_max_mg:g} мг</b> (4.4 мг/кг, макс 400 мг)",
+        f"  — Максимум карпул <b>1.8 мл</b> (54 мг/карп): <b>{res_mepi.final_safe_carpules} карп.</b>",
+        "  — <i>Выбор №1 при кардиопатологии, пожилом возрасте и аллергии на сульфиты</i>",
         "",
         "• <b>2% Лидокаин с адреналином 1:100 000:</b>",
-        f"  — Потолок дозы: <b>{int(res_lido.effective_max_mg)} мг</b> ({res_lido.mg_per_kg_applied:g} мг/кг, макс 500 мг)",
-        f"  — Максимум карпул 1.8 мл: <b>{res_lido.final_safe_carpules} карп.</b>" + (" (лимит адреналина!)" if res_lido.hit_epinephrine_ceiling else ""),
+        f"  — Потолок дозы: <b>{res_lido.effective_max_mg:g} мг</b> ({res_lido.mg_per_kg_applied:g} мг/кг, макс 500 мг)",
+        f"  — Максимум карпул <b>1.8 мл</b> (36 мг/карп): <b>{res_lido.final_safe_carpules} карп.</b>" + (" (лимит адреналина!)" if res_lido.hit_epinephrine_ceiling else ""),
         "",
         "⚠️ <b>Лимит адреналина при кардиопатологии (ИБС, аритмия, гипертензия II-III ст):</b>",
         "• Кардио-лимит эпинефрина: строго <b>0.04 мг</b> (40 мкг)!",
         "  — Адреналин 1:100 000 (0.017-0.018 мг/карп) → <b>СТРОГО ДО 2 КАРПУЛ</b>",
         "  — Адреналин 1:200 000 (0.0085-0.009 мг/карп) → <b>СТРОГО ДО 4 КАРПУЛ</b>",
         "",
-        "💡 <i>Если анестезия не берет при горячем пульпите — выполните буферизацию 8.4% NaHCO3 (/anes сода) или блокаду Гоу-Гейтса (/anes гоу-гейтс).</i>"
+        "💡 <i>Если не берёт при «горячем» пульпите — буферизация 8.4% NaHCO3 (/anes сода) или блокада Гоу-Гейтса (/anes гоу-гейтс).</i>"
     ]
     return "\n".join(lines)
 

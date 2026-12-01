@@ -3,7 +3,7 @@ import logging
 import asyncio
 import re
 from urllib.parse import urlsplit
-from web_lookup import _is_ssrf_host, sanitize_excerpt as _sanitize_text
+from web_lookup import _is_ssrf_host, _is_valid_http_url, sanitize_excerpt as _sanitize_text
 
 logger = logging.getLogger(__name__)
 
@@ -34,9 +34,15 @@ def _run_ddg_sync(query, max_results=3):
             except (TypeError, KeyError, Exception):
                 ddg_gen = ddgs.text(query, region='ru-ru', max_results=max_results, backend="auto")
             for r in ddg_gen:
-                if r and 'body' in r and 'href' in r:
-                    body = _sanitize_text(r['body'])
-                    href = r['href'].strip()
+                if not isinstance(r, dict):
+                    continue
+                raw_body = r.get('body')
+                raw_href = r.get('href')
+                if raw_body and raw_href:
+                    body = _sanitize_text(str(raw_body))
+                    href = str(raw_href).strip()
+                    if not _is_valid_http_url(href):
+                        continue
                     host = (urlsplit(href).hostname or "").lower()
                     if _is_ssrf_host(host):
                         logger.warning("DDGS SSRF blocked host=%s", host)
@@ -57,8 +63,11 @@ async def perform_search(query: str, max_results: int = 2) -> str:
     2. DuckDuckGo (бесплатно, через поток с таймаутом).
     """
     # Очистка запроса с сохранением дозировок, дробей, процентов и дефисов
-    clean_query = re.sub(r"[^\w\s./%+-]", " ", query).strip()
+    clean_query = re.sub(r"[^\w\s./%+-]", " ", str(query or "")).strip()
     clean_query = re.sub(r"\s+", " ", clean_query)
+    if not clean_query:
+        return "Информации не найдено."
+    short_query = " ".join(clean_query.split()[:4])
 
     try:
         # 1. TAVILY (Приоритет)
@@ -71,9 +80,14 @@ async def perform_search(query: str, max_results: int = 2) -> str:
                     timeout=25.0,
                 )
                 results = []
-                for r in response.get('results', []):
-                    c = _sanitize_text(r.get('content', ''))
-                    u = r.get('url', '').strip()
+                raw_list = response.get('results', []) if isinstance(response, dict) else []
+                for r in raw_list:
+                    if not isinstance(r, dict):
+                        continue
+                    c = _sanitize_text(str(r.get('content') or ''))
+                    u = str(r.get('url') or '').strip()
+                    if not _is_valid_http_url(u):
+                        continue
                     h = (urlsplit(u).hostname or "").lower()
                     if _is_ssrf_host(h):
                         continue
@@ -97,7 +111,6 @@ async def perform_search(query: str, max_results: int = 2) -> str:
 
         if not results:
             # Вторая попытка: пробуем искать только первые 4 слова запроса (часто помогает)
-            short_query = " ".join(clean_query.split()[:4])
             if short_query != clean_query:
                 try:
                     results = await asyncio.wait_for(

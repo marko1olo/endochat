@@ -63,6 +63,11 @@ def strip_comments(source):
     return "\n".join(l for l in source.split("\n") if not l.lstrip().startswith("#"))
 
 
+def _read_text(path: str) -> str:
+    with io.open(path, encoding="utf-8") as fh:
+        return fh.read()
+
+
 print("\n[1] Тесты, пишущие состояние, уводят STATE_PATH во временный каталог")
 check("тесты вообще найдены", len(TESTS) >= 20, f"got {len(TESTS)}")
 
@@ -70,7 +75,7 @@ offenders = []
 for name in TESTS:
     if name == os.path.basename(__file__):
         continue
-    source = io.open(os.path.join(_TESTS_DIR, name), encoding="utf-8").read()
+    source = _read_text(os.path.join(_TESTS_DIR, name))
     code = strip_comments(source)
     if "import assistant" not in code:
         continue
@@ -90,7 +95,7 @@ db_offenders = []
 for name in TESTS:
     if name == os.path.basename(__file__):
         continue
-    code = strip_comments(io.open(os.path.join(_TESTS_DIR, name), encoding="utf-8").read())
+    code = strip_comments(_read_text(os.path.join(_TESTS_DIR, name)))
     if "import database" not in code:
         continue
     # Достаточно чтения справочных функций — записи не делают только те,
@@ -100,15 +105,21 @@ for name in TESTS:
         db_offenders.append(name)
     if writes:
         check(f"{name} изолирует базу", "config.DB_PATH" in code,
-              "пишет в боевую stomat_bot.db")
+              "пишет в боевую stomat_bot.db / endo_bot.db")
 check("нарушителей по базе нет", not db_offenders, f"got {db_offenders}")
 
 print("\n[3] Боевое состояние не содержит следов тестов")
 state_path = os.path.join(_REPO_ROOT, "assistant_state.json")
 if os.path.exists(state_path):
-    state = json.load(io.open(state_path, encoding="utf-8"))
+    with io.open(state_path, encoding="utf-8") as _sf:
+        state = json.load(_sf)
     pings = state.get("pm_pings", {})
-    KNOWN_TEST_PHANTOMS = {"777", "4242", "999888", "999777", "999888777", "999666", "12345"}
+    KNOWN_TEST_PHANTOMS = {
+        "777", "4242", "12345",
+        "111222", "333444", "445566", "445577", "555666", "777888", "998877",
+        "555020", "555021", "555022", "555666777",
+        "999666", "999777", "999888", "999888777",
+    }
     phantom = [k for k in pings if k in KNOWN_TEST_PHANTOMS or (k.isdigit() and k.startswith("999") and len(k) >= 6)]
     check("фантомных пользователей нет", not phantom,
           f"в боевом состоянии остались тестовые записи: {phantom}")
@@ -121,8 +132,8 @@ print("\n[4] Ни один тест не хардкодит путь к боев
 for name in TESTS:
     if name == os.path.basename(__file__):
         continue
-    code = strip_comments(io.open(os.path.join(_TESTS_DIR, name), encoding="utf-8").read())
-    bad_write = re.search(r'open\(\s*["\'](assistant_state\.json|stomat_\w+\.db)["\']\s*,\s*["\'][wa]', code)
+    code = strip_comments(_read_text(os.path.join(_TESTS_DIR, name)))
+    bad_write = re.search(r'open\(\s*["\'](assistant_state\.json|(?:stomat|endo)_\w+\.db)["\']\s*,\s*["\'][wa]', code)
     check(f"{name} не открывает боевой файл на запись", bad_write is None,
           f"найдено: {bad_write.group(0) if bad_write else ''}")
     # sqlite-соединение к боевой базе БЕЗ mode=ro — это ручка НА ЗАПИСЬ, и
@@ -151,7 +162,7 @@ for name in TESTS:
             if not (isinstance(first, ast.Constant) and isinstance(first.value, str)):
                 continue
             target = first.value
-            if re.search(r"stomat_\w+\.db", target) and not target.startswith("file:"):
+            if re.search(r"(?:stomat|endo)_\w+\.db", target) and not target.startswith("file:"):
                 rw_targets.append(target)
     except SyntaxError:
         rw_targets.append("файл не разобран — проверка не выполнена")
@@ -174,7 +185,7 @@ status_offenders = []
 for name in TESTS:
     if name == os.path.basename(__file__):
         continue
-    code = strip_comments(io.open(os.path.join(_TESTS_DIR, name), encoding="utf-8").read())
+    code = strip_comments(_read_text(os.path.join(_TESTS_DIR, name)))
     hits = [p for p in STATUS_WRITERS if re.search(p, code)]
     if not hits:
         continue
@@ -193,7 +204,7 @@ for module in ("blocking_tools.py", "gemini_client.py", "assistant.py", "summari
     mod_path = os.path.join(_REPO_ROOT, module)
     if not os.path.exists(mod_path):
         continue
-    body = strip_comments(io.open(mod_path, encoding="utf-8").read())
+    body = strip_comments(_read_text(mod_path))
     raw = re.search(r'write_summary_status\(\s*\{\s*["\']active["\']\s*:\s*False', body)
     check(f"{module} не гасит флаг напрямую", raw is None,
           "безусловный сброс в обход release_generation_status")

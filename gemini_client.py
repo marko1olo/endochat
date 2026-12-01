@@ -778,6 +778,7 @@ CHAT_KINDS = frozenset({
     # Поймано test_fix_cascade сразу после подключения команды.
     "pm_web_lookup",
     "daemon_memory",
+    "pm_personalized_outreach",
     "dialogue_fallback",
     "media_fallback",
     "dialogue_ebm_fallback",
@@ -2533,6 +2534,7 @@ def transcribe_audio_bytes_or_file(file_path, timeout=None):
             break
         api_key = keys[attempt]
         key_id = f"groq_whisper...{api_key[-5:]}" if api_key else "groq_none"
+        client = None
         try:
             logger.info(f"Attempting transcription key={key_id} file={actual_file_path}")
             client = get_provider_client("groq", api_key, timeout=per_attempt)
@@ -2583,6 +2585,12 @@ def transcribe_audio_bytes_or_file(file_path, timeout=None):
                 left = (usable - (time.monotonic() - started)) if usable else rate_delay
                 time.sleep(max(0.0, min(2.5, left)))
             continue
+        finally:
+            if client is not None:
+                try:
+                    client.close()
+                except Exception:
+                    pass
 
     if actual_file_path != file_path and os.path.exists(actual_file_path):
         try:
@@ -2872,6 +2880,7 @@ def generate_google_grounding(prompt_or_query, timeout=160.0):
             if time.monotonic() >= deadline:
                 break
             key_id = f"gemini...{api_key[-5:]}" if api_key else "none"
+            client = None
             try:
                 client = genai.Client(api_key=api_key)
                 cfg = types.GenerateContentConfig(
@@ -2940,6 +2949,12 @@ def generate_google_grounding(prompt_or_query, timeout=160.0):
                     rem = deadline - time.monotonic()
                     if rem > 3.0:
                         time.sleep(min(2.5, rem - 1.0))
+            finally:
+                if client is not None and hasattr(client, "close"):
+                    try:
+                        client.close()
+                    except Exception:
+                        pass
 
     return None, last_err or "all_grounding_attempts_failed"
 

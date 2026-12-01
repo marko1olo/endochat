@@ -122,8 +122,17 @@ async def close_db_async(checkpoint: bool = True) -> bool:
 
 
 def _atexit_wal_checkpoint():
-    """Автоматический сброс WAL при завершении процесса."""
+    """Автоматический сброс WAL при завершении процесса (только для БД, реально открытых этим процессом)."""
     try:
+        from pathlib import Path as _Path
+        db_path_str = str(getattr(config, "DB_PATH", "") or "")
+        if not db_path_str:
+            return
+        db_path_obj = _Path(db_path_str)
+        if not db_path_obj.is_absolute():
+            db_path_obj = _Path(__file__).resolve().parent / db_path_obj
+        if str(db_path_obj) not in _WAL_READY and str(db_path_obj.resolve()) not in _WAL_READY:
+            return
         checkpoint_wal(mode="TRUNCATE", max_retries=3, retry_delay=0.1)
     except Exception:
         pass
@@ -1005,6 +1014,99 @@ async def get_text_by_id(msg_id):
                 "SELECT sender_name, text FROM messages WHERE msg_id = ?",
                 (msg_id,),
             ).fetchone()
+
+    return await _run_db(operation)
+
+
+async def get_message_author_info(msg_id: int) -> Optional[Dict[str, Any]]:
+    """Возвращает информацию об авторе сообщения (sender_id, sender_name, sender_username, text, date)."""
+    if not msg_id:
+        return None
+    try:
+        m_id = int(msg_id)
+        if m_id <= 0:
+            return None
+    except (ValueError, TypeError):
+        return None
+
+    def operation():
+        with _connection() as db:
+            row = db.execute(
+                "SELECT sender_id, sender_name, sender_username, text, date FROM messages WHERE msg_id = ?",
+                (m_id,),
+            ).fetchone()
+            if row:
+                return {
+                    "sender_id": row[0],
+                    "sender_name": row[1],
+                    "sender_username": row[2],
+                    "text": row[3],
+                    "date": row[4],
+                }
+            return None
+
+    return await _run_db(operation)
+
+
+async def find_user_id_by_username(username: str) -> Optional[int]:
+    """Ищет sender_id пользователя по его Telegram username в таблице messages или users_memory."""
+    if not username:
+        return None
+    clean = str(username).lstrip("@").strip().lower()
+    if not clean:
+        return None
+
+    def operation():
+        with _connection() as db:
+            row = db.execute(
+                "SELECT sender_id FROM messages WHERE LOWER(sender_username) = ? AND sender_id IS NOT NULL ORDER BY id DESC LIMIT 1",
+                (clean,),
+            ).fetchone()
+            if row and row[0]:
+                return row[0]
+            try:
+                m_row = db.execute(
+                    "SELECT user_id FROM users_memory WHERE LOWER(username) = ? LIMIT 1",
+                    (clean,),
+                ).fetchone()
+                if m_row and m_row[0]:
+                    return m_row[0]
+            except Exception:
+                pass
+            return None
+
+    return await _run_db(operation)
+
+
+async def is_known_pm_user(user_id: int) -> bool:
+    """Проверяет, взаимодействовал ли пользователь с ботом в ЛС ранее."""
+    if not user_id:
+        return False
+    try:
+        u_id = int(user_id)
+        if u_id <= 0:
+            return False
+    except (ValueError, TypeError):
+        return False
+
+    def operation():
+        with _connection() as db:
+            row = db.execute(
+                "SELECT 1 FROM pm_messages WHERE user_id = ? LIMIT 1",
+                (u_id,),
+            ).fetchone()
+            if row:
+                return True
+            try:
+                b_row = db.execute(
+                    "SELECT 1 FROM clinical_bookmarks WHERE saved_by_user_id = ? LIMIT 1",
+                    (u_id,),
+                ).fetchone()
+                if b_row:
+                    return True
+            except Exception:
+                pass
+            return False
 
     return await _run_db(operation)
 
@@ -2944,6 +3046,9 @@ async def search_clinical_notes(query: str, user_id: Optional[int] = None, limit
 
     return results[:limit]
 
+_OUTBOX_NOTIFY_HOOK = None
+
+
 async def enqueue_outbox_message(chat_id: int, text: str, parse_mode: str = "html") -> int:
     """Ставит исходящее сообщение в очередь bot_outbox для гарантированной отправки активным ботом."""
     def operation():
@@ -2956,7 +3061,13 @@ async def enqueue_outbox_message(chat_id: int, text: str, parse_mode: str = "htm
                 (chat_id, text, parse_mode)
             )
             return cur.lastrowid
-    return await _run_db(operation)
+    res = await _run_db(operation)
+    if _OUTBOX_NOTIFY_HOOK:
+        try:
+            _OUTBOX_NOTIFY_HOOK()
+        except Exception:
+            pass
+    return res
 
 
 async def get_pending_outbox_messages(limit: int = 5):

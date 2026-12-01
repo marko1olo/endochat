@@ -13,8 +13,10 @@ for _stream in (sys.stdout, sys.stderr):
         pass
 
 import logging
-from telethon import TelegramClient, events, types
+import telethon
+from telethon import Button, TelegramClient, events, types
 from telethon import utils as telethon_utils
+from telethon.sessions import MemorySession
 import config
 import tg_safety
 import runtime_guard
@@ -28,6 +30,7 @@ import os
 import re
 import time
 import asyncio
+import inspect
 import json
 from collections import deque
 import database
@@ -572,6 +575,16 @@ async def summary_watchdog_task():
         except Exception:
             logger.exception("summary watchdog failed")
 
+
+def _clear_active_summary_status(reason: str = "summary_batch_done") -> None:
+    """Сбрасывает активный флаг summary_status после завершения/падения рассылки или теста."""
+    try:
+        status = runtime_guard.read_summary_status()
+        if status.get("active"):
+            runtime_guard.clear_summary_status(reason)
+    except Exception:
+        pass
+
 # Час, с которого начинается дневное окно. Он НЕ независим от
 # config.REPORT_HOUR: пока это были две несвязанные константы, стык окон
 # держался на совпадении чисел. При REPORT_HOUR=22 (текущий бой) окна
@@ -759,6 +772,83 @@ def _clear_summary_failure(kind: str, current_dt: datetime):
     summary_retry_after.pop(kind, None)
 
 
+UNREACHABLE_REPORT_TARGET_TTL_SECONDS = 12 * 3600  # 12 часов: без спама каждые 10 мин, но восстановится при добавлении бота
+_UNREACHABLE_REPORT_TARGETS = {}  # chat_id -> {"reason": str, "ts": float}
+
+_PERMANENT_TARGET_ERROR_NAMES = frozenset({
+    "ChannelPrivateError",
+    "ChatWriteForbiddenError",
+    "ChatAdminRequiredError",
+    "UserBannedInChannelError",
+    "ChannelInvalidError",
+    "PeerIdInvalidError",
+    "ChatIdInvalidError",
+})
+
+
+def is_permanent_report_target_error(exc: BaseException) -> bool:
+    """True для терминальной ошибки доступа/отсутствия бота в чате назначения."""
+    if exc is None:
+        return False
+    mro_names = {cls.__name__ for cls in type(exc).__mro__}
+    if mro_names & _PERMANENT_TARGET_ERROR_NAMES:
+        return True
+    err_low = str(exc).lower()
+    return any(marker in err_low for marker in (
+        "could not find the input entity",
+        "cannot find any entity corresponding to",
+        "channel is private",
+        "chat_write_forbidden",
+        "chat write forbidden",
+        "user banned in channel",
+    ))
+
+
+def _is_report_target_temporarily_unreachable(chat_id, now_ts: float = None) -> bool:
+    entry = _UNREACHABLE_REPORT_TARGETS.get(chat_id)
+    if not entry:
+        return False
+    cur = time.time() if now_ts is None else now_ts
+    if cur - entry.get("ts", 0.0) >= UNREACHABLE_REPORT_TARGET_TTL_SECONDS:
+        _UNREACHABLE_REPORT_TARGETS.pop(chat_id, None)
+        return False
+    return True
+
+
+def _mark_report_target_unreachable(chat_id, exc: BaseException, context_label: str = "scheduler") -> None:
+    already = _is_report_target_temporarily_unreachable(chat_id)
+    err_summary = f"{type(exc).__name__}: {exc}"
+    _UNREACHABLE_REPORT_TARGETS[chat_id] = {
+        "reason": err_summary[:200],
+        "ts": time.time(),
+    }
+    if not already:
+        logger.warning(
+            "⚠️ Цель %s (chat_id=%s) постоянно недоступна (%s) — бот не добавлен в чат или нет прав на запись. "
+            "Цель исключена из автопопыток на 12 ч, чтобы не блокировать отчёты в основной чат и не спамить логи.",
+            context_label,
+            chat_id,
+            err_summary[:180],
+        )
+
+
+async def _probe_report_target_reachable(bot_client, chat_id, context_label: str = "scheduler") -> bool:
+    """Проверяет доступность чата цели до генерации/отправки, чтобы не тратить квоты и не спамить логи."""
+    if _is_report_target_temporarily_unreachable(chat_id):
+        return False
+    get_ent = getattr(bot_client, "get_input_entity", None)
+    if callable(get_ent):
+        try:
+            res = get_ent(chat_id)
+            if inspect.isawaitable(res):
+                await asyncio.wait_for(res, timeout=10.0)
+        except Exception as exc:
+            if is_permanent_report_target_error(exc):
+                _mark_report_target_unreachable(chat_id, exc, context_label=context_label)
+                return False
+    return True
+
+
 async def scheduler_task(bot_client):
     """Рассылка по всем целям из конфига."""
     targets = resolve_report_targets()
@@ -769,6 +859,8 @@ async def scheduler_task(bot_client):
     # одного: см. комментарий на присваивании generated_cache ниже.
     daily_cache_date = None
     daily_cache_text = None
+    weekly_cache_date = None
+    weekly_cache_text = None
     daily_poll_cached_date = None
     daily_poll_cached_payload = None
 
@@ -844,6 +936,7 @@ async def scheduler_task(bot_client):
                         ]
 
                         # Проходим по всем целям
+                        permanent_failed_targets = set()
                         for target in targets:
                             tgt_chat = target.get('chat_id')
                             tgt_topic = target.get('topic_id')
@@ -852,6 +945,10 @@ async def scheduler_task(bot_client):
                             tgt_key = target_delivery_key(tgt_chat, tgt_topic)
                             if tgt_key in sent_targets:
                                 logger.info("Daily target already delivered; skip duplicate target=%s", tgt_key)
+                                continue
+
+                            if not await _probe_report_target_reachable(bot_client, tgt_chat, context_label="daily"):
+                                permanent_failed_targets.add(tgt_key)
                                 continue
 
                             try:
@@ -888,18 +985,34 @@ async def scheduler_task(bot_client):
                                         generated_cache = result_text
                                         daily_cache_text = result_text
 
-                            except Exception:
-                                logger.exception(f"Daily send failed chat={tgt_chat}")
+                            except Exception as daily_send_err:
+                                if is_permanent_report_target_error(daily_send_err):
+                                    _mark_report_target_unreachable(tgt_chat, daily_send_err, context_label="daily")
+                                    permanent_failed_targets.add(tgt_key)
+                                else:
+                                    logger.exception(f"Daily send failed chat={tgt_chat}")
 
-                        if target_keys and all(target_key in sent_targets for target_key in target_keys):
-                            # Помечаем сообщения прочитанными 1 раз после всех рассылок
+                        delivered_keys = [k for k in target_keys if k in sent_targets]
+                        transient_missing = [
+                            k for k in target_keys
+                            if k not in sent_targets and k not in permanent_failed_targets
+                        ]
+                        if target_keys and delivered_keys and not transient_missing:
+                            # Помечаем сообщения прочитанными 1 раз после доставки во все доступные цели
                             msg_ids = [m[0] for m in messages]
                             await asyncio.wait_for(database.mark_messages_as_summarized(msg_ids), timeout=30)
 
                             last_sent_date = now.date()
                             save_scheduler_state(last_sent_date, last_weekly_date)
                             _clear_summary_failure("daily", now)
-                            logger.info("✅ Ежедневная рассылка завершена.")
+                            if permanent_failed_targets:
+                                logger.info(
+                                    "✅ Ежедневная рассылка завершена (доставлено: %d, недоступные доп. цели пропущены: %s).",
+                                    len(delivered_keys),
+                                    sorted(permanent_failed_targets),
+                                )
+                            else:
+                                logger.info("✅ Ежедневная рассылка завершена.")
                         else:
                             missing_targets = [target_key for target_key in target_keys if target_key not in sent_targets]
                             logger.error("Daily was not delivered to all targets; missing=%s messages remain unsummarized.", missing_targets)
@@ -907,6 +1020,8 @@ async def scheduler_task(bot_client):
                 except Exception as daily_err:
                     logger.exception("Daily summary cycle failed with exception: %s", daily_err)
                     _handle_summary_failure("daily", now)
+                finally:
+                    _clear_active_summary_status("daily_cycle_done")
 
             # 2. ЕЖЕНЕДЕЛЬНАЯ ГАЗЕТА (Weekly)
             weekly_key = ("weekly", now.date())
@@ -935,12 +1050,15 @@ async def scheduler_task(bot_client):
                     if weekly_messages:
                         logger.info(f"💎 Weekly контент готов ({len(weekly_messages)} шт). Рассылка...")
                         weekly_sent_targets = load_sent_targets("weekly", now.date())
-                        weekly_cache_text = None
+                        if weekly_cache_date != now.date():
+                            weekly_cache_date = now.date()
+                            weekly_cache_text = None
                         weekly_target_keys = [
                             target_delivery_key(target.get('chat_id'), target.get('topic_id'))
                             for target in targets
                             if target.get('chat_id')
                         ]
+                        weekly_permanent_failed = set()
 
                         for target in targets:
                             tgt_chat = target.get('chat_id')
@@ -950,6 +1068,10 @@ async def scheduler_task(bot_client):
                             tgt_key = target_delivery_key(tgt_chat, tgt_topic)
                             if tgt_key in weekly_sent_targets:
                                 logger.info("Weekly target already delivered; skip duplicate target=%s", tgt_key)
+                                continue
+
+                            if not await _probe_report_target_reachable(bot_client, tgt_chat, context_label="weekly"):
+                                weekly_permanent_failed.add(tgt_key)
                                 continue
 
                             try:
@@ -980,14 +1102,30 @@ async def scheduler_task(bot_client):
                                         mark_target_delivered("weekly", now.date(), tgt_key, last_sent_date, last_weekly_date)
                                     if not weekly_cache_text:
                                         weekly_cache_text = result_text
-                            except Exception:
-                                logger.exception(f"Weekly send failed chat={tgt_chat}")
+                            except Exception as weekly_send_err:
+                                if is_permanent_report_target_error(weekly_send_err):
+                                    _mark_report_target_unreachable(tgt_chat, weekly_send_err, context_label="weekly")
+                                    weekly_permanent_failed.add(tgt_key)
+                                else:
+                                    logger.exception(f"Weekly send failed chat={tgt_chat}")
 
-                        if weekly_target_keys and all(target_key in weekly_sent_targets for target_key in weekly_target_keys):
+                        weekly_delivered_keys = [k for k in weekly_target_keys if k in weekly_sent_targets]
+                        weekly_transient_missing = [
+                            k for k in weekly_target_keys
+                            if k not in weekly_sent_targets and k not in weekly_permanent_failed
+                        ]
+                        if weekly_target_keys and weekly_delivered_keys and not weekly_transient_missing:
                             last_weekly_date = now.date()
                             save_scheduler_state(last_sent_date, last_weekly_date)
                             _clear_summary_failure("weekly", now)
-                            logger.info("✅ Еженедельная рассылка (Weekly) завершена.")
+                            if weekly_permanent_failed:
+                                logger.info(
+                                    "✅ Еженедельная рассылка (Weekly) завершена (доставлено: %d, недоступные доп. цели пропущены: %s).",
+                                    len(weekly_delivered_keys),
+                                    sorted(weekly_permanent_failed),
+                                )
+                            else:
+                                logger.info("✅ Еженедельная рассылка (Weekly) завершена.")
                         else:
                             missing_targets = [target_key for target_key in weekly_target_keys if target_key not in weekly_sent_targets]
                             logger.error("Weekly was not delivered to all targets; missing=%s scheduler state not advanced.", missing_targets)
@@ -995,6 +1133,8 @@ async def scheduler_task(bot_client):
                 except Exception as weekly_err:
                     logger.exception("Weekly summary cycle failed with exception: %s", weekly_err)
                     _handle_summary_failure("weekly", now)
+                finally:
+                    _clear_active_summary_status("weekly_cycle_done")
 
             # 3. ЕЖЕДНЕВНЫЙ КЛИНИЧЕСКИЙ ОПРОС / КВИЗ (Daily Poll: 13:30 MSK)
             msk_tz = timezone(timedelta(hours=3))
@@ -1022,6 +1162,9 @@ async def scheduler_task(bot_client):
                     is_prod = tg_safety.is_prod_chat(tgt_chat)
                     if is_prod and not getattr(config, "POLL_PROD_ENABLED", False):
                         logger.debug("🛡️ PROD LOCKDOWN: опрос в прод-чат %s заблокирован (POLL_PROD_ENABLED=False). Тестирование только в тест-канале.", tgt_chat)
+                        continue
+
+                    if not await _probe_report_target_reachable(bot_client, tgt_chat, context_label="daily_poll"):
                         continue
 
                     try:
@@ -1055,7 +1198,10 @@ async def scheduler_task(bot_client):
                                             break
                                 if not case_intro and today_tpl.get('case_msg_id') and today_tpl.get('chat_id'):
                                     try:
-                                        orig_msg = await bot_client.get_messages(today_tpl['chat_id'], ids=today_tpl['case_msg_id'])
+                                        orig_msg = await asyncio.wait_for(
+                                            bot_client.get_messages(today_tpl['chat_id'], ids=today_tpl['case_msg_id']),
+                                            timeout=TELEGRAM_REQUEST_TIMEOUT_SECONDS,
+                                        )
                                         if orig_msg and orig_msg.text:
                                             case_intro = orig_msg.text
                                     except Exception as fetch_err:
@@ -1163,7 +1309,10 @@ async def scheduler_task(bot_client):
                             logger.info("✅ Ежедневный клинический опрос #%s успешно отправлен в %s", poll_id, tgt_chat)
 
                     except Exception as poll_exc:
-                        logger.exception("Ошибка при отправке ежедневного опроса в чат %s: %s", tgt_chat, poll_exc)
+                        if is_permanent_report_target_error(poll_exc):
+                            _mark_report_target_unreachable(tgt_chat, poll_exc, context_label="daily_poll")
+                        else:
+                            logger.exception("Ошибка при отправке ежедневного опроса в чат %s: %s", tgt_chat, poll_exc)
 
             # 4. ВЕЧЕРНИЙ КЛИНИЧЕСКИЙ РАЗБОР И ЗАКРЫТИЕ ОПРОСА (21:00 - 22:00 MSK)
             resolution_hour = getattr(config, "DAILY_POLL_RESOLUTION_HOUR", 21)
@@ -1180,6 +1329,9 @@ async def scheduler_task(bot_client):
                     # PROD LOCKDOWN
                     is_prod = tg_safety.is_prod_chat(tgt_chat)
                     if is_prod and not getattr(config, "POLL_PROD_ENABLED", False):
+                        continue
+
+                    if not await _probe_report_target_reachable(bot_client, tgt_chat, context_label="poll_resolution"):
                         continue
 
                     try:
@@ -1225,11 +1377,14 @@ async def scheduler_task(bot_client):
                             )
                             res_reply_to = poll_msg_id if poll_msg_id else tgt_topic
                             try:
-                                res_msg = await bot_client.send_message(
-                                    entity=tgt_chat,
-                                    message=res_text,
-                                    reply_to=res_reply_to,
-                                    parse_mode='html'
+                                res_msg = await asyncio.wait_for(
+                                    bot_client.send_message(
+                                        entity=tgt_chat,
+                                        message=res_text,
+                                        reply_to=res_reply_to,
+                                        parse_mode='html',
+                                    ),
+                                    timeout=TELEGRAM_REQUEST_TIMEOUT_SECONDS,
                                 )
                             except Exception as send_err:
                                 exc_name = type(send_err).__name__
@@ -1244,11 +1399,14 @@ async def scheduler_task(bot_client):
                                         "Reply к poll_msg_id=%s не удался (%s, возможно опрос удален). Отправка разбора в топик/чат %s...",
                                         res_reply_to, send_err, tgt_topic
                                     )
-                                    res_msg = await bot_client.send_message(
-                                        entity=tgt_chat,
-                                        message=res_text,
-                                        reply_to=tgt_topic,
-                                        parse_mode='html'
+                                    res_msg = await asyncio.wait_for(
+                                        bot_client.send_message(
+                                            entity=tgt_chat,
+                                            message=res_text,
+                                            reply_to=tgt_topic,
+                                            parse_mode='html',
+                                        ),
+                                        timeout=TELEGRAM_REQUEST_TIMEOUT_SECONDS,
                                     )
                                 else:
                                     raise
@@ -1258,7 +1416,10 @@ async def scheduler_task(bot_client):
                                 await poll_storage.close_poll(poll_id)
                                 logger.info("✅ Вечерний разбор опроса #%s опубликован в %s (msg_id=%s)", poll_id, tgt_chat, res_msg.id)
                     except Exception as res_exc:
-                        logger.exception("Ошибка при вечернем закрытии опросов в чате %s: %s", tgt_chat, res_exc)
+                        if is_permanent_report_target_error(res_exc):
+                            _mark_report_target_unreachable(tgt_chat, res_exc, context_label="poll_resolution")
+                        else:
+                            logger.exception("Ошибка при вечернем закрытии опросов в чате %s: %s", tgt_chat, res_exc)
 
             elif now_msk.hour >= resolution_cutoff_hour or now_msk.hour < 8:
                 # В нерабочие часы и ночью (22:00 - 08:00 МСК) чат спит: никаких разборов, закрываем любые висящие опросы строго молча
@@ -1291,6 +1452,14 @@ PING_PHASE_TIMEOUT_SECONDS = 1200
 
 
 OUTBOX_MAX_RETRIES = 5
+
+
+_OUTBOX_WAKEUP_EVENT = asyncio.Event()
+
+def signal_outbox_message():
+    _OUTBOX_WAKEUP_EVENT.set()
+
+database._OUTBOX_NOTIFY_HOOK = signal_outbox_message
 
 
 async def outbox_worker_task(bot_client):
@@ -1373,7 +1542,11 @@ async def outbox_worker_task(bot_client):
             break
         except Exception as e:
             runtime_guard.throttled_log(logging.WARNING, "outbox_worker_loop_err", "Outbox worker loop error: %s", e, logger=logger)
-        await asyncio.sleep(5.0)
+        try:
+            await asyncio.wait_for(_OUTBOX_WAKEUP_EVENT.wait(), timeout=5.0)
+            _OUTBOX_WAKEUP_EVENT.clear()
+        except asyncio.TimeoutError:
+            pass
 
 
 async def pm_ping_scheduler_task(bot_client):
@@ -1456,9 +1629,11 @@ async def pm_ping_scheduler_task(bot_client):
 #   порог, поэтому долг помечен, а не починен.
 TELETHON_FLOOD_SLEEP_THRESHOLD = max(0, _env_int("STOMCHAT_FLOOD_SLEEP_THRESHOLD", 20))
 
+_is_test_proc = runtime_guard._is_test_runner()
+
 # 1. Клиент Юзербота (Твой аккаунт) - только слушает
 client = TelegramClient(
-    config.SESSION_NAME,
+    MemorySession() if _is_test_proc else config.SESSION_NAME,
     config.API_ID,
     config.API_HASH,
     timeout=30,
@@ -1471,7 +1646,7 @@ client = TelegramClient(
 
 # 2. Клиент Бота - только пишет и крепит
 bot_client = TelegramClient(
-    'bot_session',
+    MemorySession() if _is_test_proc else 'bot_session',
     config.API_ID,
     config.API_HASH,
     timeout=30,
@@ -1681,12 +1856,19 @@ async def recover_pending_media_analysis():
     id_to_media_type = {msg_id: media_type for msg_id, _text, media_type in pending}
     ids = list(id_to_text.keys())
     try:
+        me_u = await asyncio.wait_for(client.get_me(), timeout=10)
+        if getattr(me_u, "bot", False) is True:
+            logger.debug("pending media recovery: user client is a bot, skipping GetMessagesRequest")
+            return
         messages = await asyncio.wait_for(
             client.get_messages(config.SOURCE_CHAT_ID, ids=ids),
             timeout=TELEGRAM_REQUEST_TIMEOUT_SECONDS,
         )
-    except Exception:
-        logger.exception("pending media recovery telegram fetch failed")
+    except Exception as rec_fetch_err:
+        if type(rec_fetch_err).__name__ in ("ChannelInvalidError", "BotMethodInvalidError"):
+            logger.warning("pending media recovery skipped (%s): %s", type(rec_fetch_err).__name__, rec_fetch_err)
+        else:
+            logger.exception("pending media recovery telegram fetch failed")
         return
 
     if not isinstance(messages, list):
@@ -2644,13 +2826,16 @@ _mirror_disabled = False
 
 async def _flush_mirror_album(grouped_id, target_chat_id):
     global _mirror_disabled
-    if _mirror_disabled:
-        return
-    await asyncio.sleep(1.5)
-    async with _mirror_album_lock:
-        msgs = _mirror_album_buffer.pop(grouped_id, [])
-        _mirror_album_tasks.pop(grouped_id, None)
-    if msgs:
+    msgs = []
+    try:
+        if _mirror_disabled:
+            return
+        await asyncio.sleep(1.5)
+    finally:
+        async with _mirror_album_lock:
+            msgs = _mirror_album_buffer.pop(grouped_id, [])
+            _mirror_album_tasks.pop(grouped_id, None)
+    if msgs and not _mirror_disabled:
         try:
             await bot_client.forward_messages(target_chat_id, msgs)
             logger.info("Mirror forwarded album grouped_id=%s (%d msgs) to %s", grouped_id, len(msgs), target_chat_id)
@@ -2678,7 +2863,10 @@ async def forward_to_mirror(event_msg, target_chat_id):
         async with _mirror_album_lock:
             if grouped_id not in _mirror_album_buffer:
                 _mirror_album_buffer[grouped_id] = []
-                task = asyncio.create_task(_flush_mirror_album(grouped_id, target_chat_id))
+                task = runtime_guard.create_task(
+                    _flush_mirror_album(grouped_id, target_chat_id),
+                    f"mirror_album_{grouped_id}",
+                )
                 _mirror_album_tasks[grouped_id] = task
             _mirror_album_buffer[grouped_id].append(event_msg)
     else:
@@ -2977,13 +3165,20 @@ async def handle_new_message(event):
                             date=parent_msg.date
                         )
 
-                        confirm_text = "📌 <b>Клинический пост сохранен в ваши закладки!</b>\nВы можете просмотреть и найти его в ЛС бота по команде /bookmarks."
+                        import group_pm_linker
+                        post_link = group_pm_linker.format_group_message_link(event.chat_id, parent_msg.id)
+                        confirm_text = "📌 <b>Клинический пост сохранен в ваши закладки!</b>\n"
+                        if post_link:
+                            confirm_text += f"🔗 <a href='{post_link}'>Перейти к сохранённому посту в группе</a>\n\n"
+                        confirm_text += "Вы можете просмотреть и найти его в ЛС бота по команде /bookmarks."
+                        bm_btn = [[Button.url("🔗 Открыть пост в группе", post_link)]] if (Button and post_link) else None
                         # Отправляем подтверждение лично доктору в ЛС, чтобы не спамить в общий чат на 800+ врачей
                         pm_delivered = False
                         try:
                             await bot_client.send_message(
                                 entity=sender_id,
                                 message=confirm_text,
+                                buttons=bm_btn,
                                 parse_mode='html'
                             )
                             pm_delivered = True
@@ -2996,6 +3191,7 @@ async def handle_new_message(event):
                                 entity=event.chat_id,
                                 message=confirm_text,
                                 reply_to=msg_id,
+                                buttons=bm_btn,
                                 parse_mode='html'
                             )
                 except Exception as bookmark_exc:
@@ -3287,6 +3483,16 @@ async def handle_new_message(event):
                 sender_name=sender_name
             )
 
+            # Real-time Group-to-PM Linking & Pings (цитирование и упоминание врача в группе — единый вызов без дублей)
+            try:
+                import group_pm_linker
+                runtime_guard.create_task(
+                    group_pm_linker.process_group_message_for_pm_pings(bot_client, event),
+                    name=f"group_pm_ping_{msg_id}"
+                )
+            except Exception as _gp_err:
+                logger.debug("Failed to spawn process_group_message_for_pm_pings msg_id=%s: %s", msg_id, _gp_err)
+
             runtime_guard.create_task(run_assistant_safe(), name=f"assistant_{msg_id}")
 
             # Фоновое автоматическое распознавание клинических протоколов врачей
@@ -3571,7 +3777,8 @@ async def handle_private_message(event):
                     elif len(current_queue) > 1:
                         quiet_target = 2.5
                     else:
-                        quiet_target = 2.0
+                        # Одиночный текстовый вопрос без ожидания снимка — минимальная задержка (0.8с вместо 2.0с)
+                        quiet_target = 0.8
 
                     last_arr = _PM_LAST_ARRIVAL.get(chat_id, start_wait)
                     elapsed_since_last = time.time() - last_arr
@@ -3716,6 +3923,27 @@ async def handle_callback_query(event):
         # Chairside Clinical Tools fast callback dispatcher
         if data_str == "noop":
             await event.answer("ℹ️ Информационный раздел", alert=False)
+            return
+        if data_str in ("ping:opt_out", "ping:disable"):
+            chat_id = getattr(event, "sender_id", None) or getattr(event, "chat_id", None)
+            if chat_id:
+                try:
+                    assistant.set_ping_opt_out(chat_id, "button_click:opt_out")
+                except Exception as opt_e:
+                    logger.error("Failed to set opt-out on callback: %s", opt_e)
+                try:
+                    await event.answer("🔕 Проактивные напоминания отключены", alert=True)
+                except Exception:
+                    pass
+                try:
+                    await event.edit(
+                        "🔕 <b>Проактивные сообщения и напоминания отключены.</b>\n\n"
+                        "Вы всегда можете обратиться ко мне с любым клиническим вопросом — я на связи.",
+                        parse_mode="html",
+                        buttons=None
+                    )
+                except Exception as edit_err:
+                    logger.debug("Failed to edit ping message on opt_out: %s", edit_err)
             return
         if await chairside_tools.dispatch_chairside_callback(bot_client, event, data_str):
             pass
@@ -3898,21 +4126,24 @@ async def manual_test_handler(event):
     msgs = await database.get_last_n_messages(300)
 
     # 1. Генерация (передаем найденный target_topic)
-    start = datetime.now()
-    msg1 = await summarizer.process_summary_batch(
-        msgs, bot_client, current_chat_id,
-        topic_id=target_topic, # <-- Теперь передаем топик!
-        msg_count=len(msgs)
-    )
-    t1 = (datetime.now() - start).total_seconds()
+    try:
+        start = datetime.now()
+        msg1 = await summarizer.process_summary_batch(
+            msgs, bot_client, current_chat_id,
+            topic_id=target_topic, # <-- Теперь передаем топик!
+            msg_count=len(msgs)
+        )
+        t1 = (datetime.now() - start).total_seconds()
 
-    if not msg1: return
+        if not msg1: return
 
-    # 2. Кэш
-    start = datetime.now()
-    # Меняем 'chat' на 'current_chat_id'
-    msg2 = await summarizer.process_summary_batch(msgs, bot_client, current_chat_id, msg_count=len(msgs), cached_message=msg1)
-    t2 = (datetime.now() - start).total_seconds()
+        # 2. Кэш
+        start = datetime.now()
+        # Меняем 'chat' на 'current_chat_id'
+        msg2 = await summarizer.process_summary_batch(msgs, bot_client, current_chat_id, msg_count=len(msgs), cached_message=msg1)
+        t2 = (datetime.now() - start).total_seconds()
+    finally:
+        _clear_active_summary_status("manual_summary_test_done")
 
     status = "✅ ОК" if msg1 == msg2 and t2 < 5.0 else "❌ Ошибка"
     await event.respond(f"{status}\nГенерация: {t1:.1f}с\nКэш: {t2:.3f}с\nСовпадение: {msg1 == msg2}")
@@ -3963,6 +4194,8 @@ async def manual_weekly_test(event):
     except Exception as e:
         logger.error(f"Manual Weekly Error: {e}")
         await event.edit(f"❌ Ошибка: {e}")
+    finally:
+        _clear_active_summary_status("manual_weekly_test_done")
 def extract_first_frame(video_path):
     path, error = __import__("media_tools")._extract_frame_sync(video_path)
     if error:
@@ -3981,6 +4214,14 @@ class TelethonEventAdapter:
 
 async def sync_history():
     """Докачивает сообщения, пропущенные во время офлайна."""
+    try:
+        me = await client.get_me()
+        if getattr(me, "bot", False):
+            logger.info("ℹ️ User client авторизован как бот — синхронизация истории через iter_messages пропущена (ограничение Telegram API для ботов).")
+            return
+    except Exception as me_err:
+        logger.debug(f"sync_history: get_me check failed: {me_err}")
+
     last_id = await asyncio.wait_for(database.get_last_msg_id(), timeout=30)
     if last_id == 0:
         logger.info("🆕 База пуста, синхронизация пропущена.")
@@ -4215,10 +4456,18 @@ async def health_watchdog_task():
                 failure_score = 0.0
                 continue
 
-            latest_messages = await asyncio.wait_for(
-                client.get_messages(config.SOURCE_CHAT_ID, limit=1),
-                timeout=TELEGRAM_REQUEST_TIMEOUT_SECONDS,
-            )
+            latest_messages = None
+            try:
+                me_u = await client.get_me()
+                if not getattr(me_u, "bot", False):
+                    latest_messages = await asyncio.wait_for(
+                        client.get_messages(config.SOURCE_CHAT_ID, limit=1),
+                        timeout=TELEGRAM_REQUEST_TIMEOUT_SECONDS,
+                    )
+            except telethon.errors.rpcerrorlist.BotMethodInvalidError:
+                pass
+            except Exception as hc_fetch_err:
+                logger.debug("health_check fetch failed: %s", hc_fetch_err)
             if latest_messages:
                 remote_id = latest_messages[0].id
                 local_id = await asyncio.wait_for(database.get_last_msg_id(), timeout=30)
@@ -4565,6 +4814,14 @@ async def start_bot():
 
     logger.info("🔗 Подключение к Telegram...")
     try:
+        if isinstance(client, TelegramClient) and not runtime_guard._is_test_runner():
+            await asyncio.wait_for(client.connect(), timeout=START_TIMEOUT_SECONDS)
+            if not await asyncio.wait_for(client.is_user_authorized(), timeout=START_TIMEOUT_SECONDS):
+                try:
+                    await asyncio.wait_for(client.disconnect(), timeout=5.0)
+                except Exception:
+                    pass
+                raise RuntimeError("User client session is not authorized (re-auth required; interactive stdin blocked)")
         await asyncio.wait_for(client.start(), timeout=START_TIMEOUT_SECONDS)
     except Exception as client_err:
         delay = runtime_guard.record_connection_failure(f"client.start: {type(client_err).__name__}: {client_err}")
@@ -4586,7 +4843,10 @@ async def start_bot():
         )
         await stop_media_analysis_workers()
         reaction_engine.stop_engine_worker()
-        await client.disconnect()
+        try:
+            await asyncio.wait_for(client.disconnect(), timeout=5.0)
+        except Exception:
+            pass
         raise
 
     # Оба клиента подключены успешно — сбрасываем серию сбоев
@@ -4595,7 +4855,10 @@ async def start_bot():
     logger.info("🤖 Инициализация авто-ассистента...")
     await assistant.init_assistant(bot_client)
     # СИНХРОНИЗАЦИЯ ПЕРЕД ЗАПУСКОМ СЛУШАТЕЛЯ
-    await asyncio.wait_for(sync_history(), timeout=SYNC_HISTORY_TIMEOUT_SECONDS)
+    try:
+        await asyncio.wait_for(sync_history(), timeout=SYNC_HISTORY_TIMEOUT_SECONDS)
+    except Exception as sync_exc:
+        logger.warning("sync_history пропущена или завершилась с ошибкой: %s", sync_exc)
     await recover_pending_media_analysis()
     await sync_recent_messages(bot_client)
 
@@ -4641,10 +4904,17 @@ async def start_bot():
             return_when=asyncio.FIRST_COMPLETED
         )
         for completed_task in done:
+            runner_name = completed_task.get_name() if hasattr(completed_task, "get_name") else "runner"
             try:
                 exc = completed_task.exception()
                 if exc:
-                    logger.error("Client runner exited with exception: %s", exc)
+                    delay = runtime_guard.record_connection_failure(f"{runner_name}: {type(exc).__name__}: {exc}")
+                    logger.error(
+                        "Client runner %s exited with exception: %s (next backoff=%ds)",
+                        runner_name, exc, delay,
+                    )
+                else:
+                    logger.warning("Client runner %s exited unexpectedly without exception", runner_name)
             except (asyncio.CancelledError, Exception) as run_err:
                 logger.debug("Runner task finished: %s", run_err)
         for t in pending:
