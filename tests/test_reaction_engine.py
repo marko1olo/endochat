@@ -266,5 +266,38 @@ class TestBatchReactionEngine(unittest.TestCase):
             ))
             self.assertFalse(res, f"Trivial noise '{noise}' was mistakenly accepted into buffer!")
 
+    def test_flush_chat_batch_releases_inflight_flag_on_cancel(self):
+        """Cancellation during flush_chat_batch must discard chat_id from _CHATS_BEING_FLUSHED even if lock is held."""
+        async def _scenario():
+            cid = -100777888
+            reaction_engine._CHAT_BUFFERS[cid] = [
+                reaction_engine.BufferedMessage(
+                    msg_id=1001, chat_id=cid, sender_id=42, sender_name="Dr",
+                    text="Отличная обтурация канала биокерамикой", has_media=True,
+                    timestamp=100.0, event=MagicMock(),
+                )
+            ]
+
+            def slow_eval(*args, **kwargs):
+                import time
+                time.sleep(2.0)
+                return []
+
+            with patch.object(reaction_engine, "is_passive_mode_enabled", return_value=True), \
+                 patch.object(reaction_engine, "evaluate_batch_sync", side_effect=slow_eval):
+                task = asyncio.create_task(reaction_engine.flush_chat_batch(cid))
+                while cid not in reaction_engine._CHATS_BEING_FLUSHED:
+                    await asyncio.sleep(0.01)
+                lock = reaction_engine._get_lock(cid)
+                async with lock:
+                    task.cancel()
+                    try:
+                        await task
+                    except asyncio.CancelledError:
+                        pass
+                self.assertNotIn(cid, reaction_engine._CHATS_BEING_FLUSHED)
+
+        asyncio.run(_scenario())
+
 if __name__ == "__main__":
     unittest.main()

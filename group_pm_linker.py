@@ -13,7 +13,10 @@ group_pm_linker.py: Связка сообщений общей группы с �
    безопасную отправку через tg_safety без блокировки основного event loop.
 """
 
+import asyncio
+from datetime import datetime, timedelta, timezone
 import html
+import json
 import logging
 import re
 import time
@@ -74,11 +77,16 @@ try:
 except ImportError:
     Button = None
 
+import blocking_tools
 import config
 import database
 import tg_safety
+import user_memory
 
 logger = logging.getLogger("group_pm_linker")
+
+_LLM_UNSET = object()
+generate_gemini_text_async: Any = _LLM_UNSET
 
 # ── Кэши дедупликации и троттлинга ──────────────────────────────────────────
 # Дедупликация: (target_user_id, group_msg_id) -> timestamp (храним 10 минут)
@@ -90,7 +98,7 @@ _USER_LAST_NOTIFIED: TTLCache = TTLCache(maxsize=5000, ttl=60)
 # Кэш резолвинга username -> user_id: username_lower -> (user_id, timestamp)
 _USERNAME_ID_CACHE: TTLCache = TTLCache(maxsize=3000, ttl=3600)
 
-# Negative TTL-кэш недоступных для ЛС пользователей (не открывали бота, заблокировали, удалены)
+# Negative TTL-кэш недоступных для ЛС пользователей (не открывали нового бота, заблокировали, удалены)
 UNREACHABLE_USER_TTL_SECONDS = 18 * 3600  # 18 часов
 _UNREACHABLE_USER_CACHE: TTLCache = TTLCache(maxsize=10000, ttl=UNREACHABLE_USER_TTL_SECONDS)
 
@@ -102,6 +110,29 @@ MAX_SNIPPET_LENGTH = 180
 
 # Дефолтный кулдаун между уведомлениями одному врачу (секунды)
 NOTIFY_COOLDOWN_SECONDS = 60.0
+
+# ── Настройки связки споров / «годноты» в ЛС ────────────────────────────────
+DISPUTE_LOOKBACK_HOURS: float = 2.5          # Свежие сообщения группы (~2 часа)
+DISPUTE_PING_COOLDOWN_HOURS: float = 24.0    # Отдельный кулдаун для комментария по спору (Механика А)
+HIGHLIGHT_PING_COOLDOWN_HOURS: float = 48.0  # Кулдаун для тизера «годноты» (Механика Б)
+HIGHLIGHT_ROOT_DEDUP_HOURS: float = 24.0     # Дедупликация по root_msg_id
+HIGHLIGHT_TOPIC_DEDUP_HOURS: float = 18.0    # Дедупликация похожей темы (12-24ч)
+HIGHLIGHT_HISTORY_TTL_DAYS: int = 7          # Хранение notified_group_highlights в assistant_state.json
+HIGHLIGHT_HISTORY_MAX_ENTRIES: int = 200     # Потолок записей для 1GB micro-VPS
+MAX_DISPUTE_PARTICIPANTS_PER_THREAD: int = 5
+MAX_HIGHLIGHT_RECIPIENTS_DEFAULT: int = 4    # 3-5 коллег по профилю
+
+ALLOWED_SPECIALTY_TAGS = (
+    "эндодонтия",
+    "ортопедия",
+    "имплантология",
+    "ортодонтия",
+    "детская стоматология",
+    "стоматология",
+)
+
+# In-memory дедупликация оцененных тредов: key ("root:<id>" / "topic:<norm>") -> ts (24h)
+_DISPUTE_THREAD_CACHE: TTLCache = TTLCache(maxsize=500, ttl=24 * 3600)
 
 
 # ── 1. Каноническая генерация кликабельных ссылок на сообщения ──────────────
@@ -180,18 +211,22 @@ def clean_snippet(text: Optional[str], limit: int = MAX_SNIPPET_LENGTH) -> str:
     return html.escape(t)
 
 
-def is_quiet_hours_active() -> bool:
+def is_quiet_hours_active(now: Optional[datetime] = None) -> bool:
     """Проверяет тихие часы в Европе/Москве (22:00-09:00), чтобы не беспокоить врачей ночью."""
     try:
         import assistant
         if hasattr(assistant, "is_ping_quiet_hours"):
-            return assistant.is_ping_quiet_hours()
+            if now is None:
+                return bool(assistant.is_ping_quiet_hours())
+            return bool(assistant.is_ping_quiet_hours(now))
     except Exception:
         pass
-    from datetime import datetime, timezone, timedelta
-    msk = timezone(timedelta(hours=3))
-    now = datetime.now(msk)
-    return now.hour >= 22 or now.hour < 9
+    if now is not None:
+        dt_msk = now.replace(tzinfo=None)
+    else:
+        msk = timezone(timedelta(hours=3))
+        dt_msk = datetime.now(msk).replace(tzinfo=None)
+    return dt_msk.hour >= 22 or dt_msk.hour < 9
 
 
 def extract_mentions(event, text: str) -> List[Tuple[Optional[int], Optional[str]]]:
@@ -246,7 +281,7 @@ async def resolve_user_id_by_username(username: str) -> Optional[int]:
 
     # Ищем в базе данных
     try:
-        uid = await database.find_user_id_by_username(clean_u)
+        uid = await asyncio.wait_for(database.find_user_id_by_username(clean_u), timeout=10.0)
         if uid and uid > 0:
             _USERNAME_ID_CACHE[clean_u] = uid
             return uid
@@ -339,6 +374,32 @@ def _is_real_telegram_client(bot_client: Any) -> bool:
     return True
 
 
+async def _precheck_tg_entity_reachable(bot_client: Any, uid: int) -> bool:
+    """Проверяет достижимость пользователя в Telegram до вызова LLM, кэшируя терминальные отказы."""
+    if not _is_real_telegram_client(bot_client):
+        return True
+    try:
+        await asyncio.wait_for(bot_client.get_input_entity(uid), timeout=8.0)
+        return True
+    except Exception as exc:
+        err_cls = type(exc).__name__
+        err_str = str(exc or "").lower()
+        if err_cls in _UNREACHABLE_ERROR_CLASSES or any(term in err_str for term in _UNREACHABLE_ERROR_MARKERS):
+            mark_user_unreachable(uid, reason=f"{err_cls}: {exc}")
+            try:
+                import assistant
+                assistant.commit_pm_ping(str(uid), ping_failures=getattr(assistant, "MAX_PING_FAILURES", 3))
+            except Exception:
+                pass
+            logger.info(
+                "group_pm_linker precheck: user %s unreachable (%s), cached and skipped before LLM",
+                uid, err_cls,
+            )
+            return False
+        logger.debug("group_pm_linker precheck non-terminal error for %s: %s", uid, exc)
+        return True
+
+
 def _get_current_bot_id() -> Optional[int]:
     """Возвращает ID текущего запущенного бота из config или assistant."""
     bid = getattr(config, "BOT_ID", None)
@@ -382,7 +443,8 @@ async def is_eligible_recipient(user_id: int, bot_client: Any = None) -> bool:
     - Не находится в negative TTL cache недоступных получателей
     - Пользователь не отписался от уведомлений бота (opt-out)
     - Количество ошибок доставки < MAX_FAILURES
-    - Не принадлежит явно другому bot_id
+    - Подтверждено открытие ЛС с текущим config.BOT_ID (без PeerIdInvalidError
+      на пользователях старого бота при работе реального TG-клиента)
     - Пользователь известен боту (взаимодействовал в ЛС)
     """
     try:
@@ -420,6 +482,8 @@ async def is_eligible_recipient(user_id: int, bot_client: Any = None) -> bool:
 
     current_bot_id = _get_current_bot_id()
     entry_bot_id = info.get("bot_id") if info else None
+
+    # Явный чужой bot_id отсекается всегда — и в проде, и в тестах с моками
     if current_bot_id and entry_bot_id is not None and str(entry_bot_id) != str(current_bot_id):
         return False
 
@@ -437,7 +501,7 @@ async def is_eligible_recipient(user_id: int, bot_client: Any = None) -> bool:
                 return True
             return False
     except Exception:
-        # При сбое проверки базы не блокируем доставку
+        # При сбое проверки базы не блокируем доставку (bot_id для реального клиента уже проверен выше)
         pass
 
     return True
@@ -551,7 +615,7 @@ async def process_group_message_for_pm_pings(bot_client, event) -> Optional[Dict
         # Сбор данных отправителя
         sender_name = "Коллега"
         try:
-            sender = await event.get_sender()
+            sender = await asyncio.wait_for(event.get_sender(), timeout=5.0)
             if sender:
                 first = getattr(sender, "first_name", "") or ""
                 last = getattr(sender, "last_name", "") or ""
@@ -584,7 +648,10 @@ async def process_group_message_for_pm_pings(bot_client, event) -> Optional[Dict
 
             if not parent_author and hasattr(event, "client") and event.client:
                 try:
-                    parent_msg = await event.client.get_messages(chat_id, ids=reply_to_msg_id)
+                    parent_msg = await asyncio.wait_for(
+                        event.client.get_messages(chat_id, ids=reply_to_msg_id),
+                        timeout=8.0,
+                    )
                     if parent_msg:
                         parent_author = {
                             "sender_id": getattr(parent_msg, "sender_id", None),
@@ -704,3 +771,970 @@ async def process_group_message_for_pm_pings(bot_client, event) -> Optional[Dict
     except Exception as exc:
         logger.exception("Unexpected error in process_group_message_for_pm_pings: %s", exc)
         return None
+
+
+# ── 5. Умная связка споров и «годноты» из группы в ЛС (Механики А и Б) ──────
+def _get_msk_now(now_override: Optional[datetime] = None) -> datetime:
+    """Возвращает текущее время Europe/Moscow (наивный datetime)."""
+    if now_override is not None:
+        return now_override.replace(tzinfo=None)
+    try:
+        import assistant
+        if hasattr(assistant, "get_msk_now"):
+            return assistant.get_msk_now().replace(tzinfo=None)
+    except Exception:
+        pass
+    return datetime.now(timezone(timedelta(hours=3))).replace(tzinfo=None)
+
+
+def _safe_parse_dt(val: Any) -> Optional[datetime]:
+    """Безопасно парсит дату/таймстамп из состояния или БД в наивный datetime."""
+    if not val:
+        return None
+    if isinstance(val, datetime):
+        return val.replace(tzinfo=None)
+    raw = str(val).strip()
+    if not raw:
+        return None
+    try:
+        return datetime.fromisoformat(raw.replace("Z", "+00:00")).replace(tzinfo=None)
+    except Exception:
+        pass
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"):
+        try:
+            return datetime.strptime(raw[:19], fmt)
+        except Exception:
+            continue
+    return None
+
+
+def _is_recent_group_message(date_raw: Any, now_msk: datetime, max_hours: float = DISPUTE_LOOKBACK_HOURS) -> bool:
+    """
+    Проверяет, что сообщение из группы свежее (в пределах max_hours).
+    Учитывает, что SQLite `messages.date` хранит UTC, а тестовые фикстуры
+    могут передавать как UTC, так и наивный MSK.
+    """
+    if not date_raw:
+        return True
+    if isinstance(date_raw, datetime) and date_raw.tzinfo is not None:
+        dt_utc = date_raw.astimezone(timezone.utc).replace(tzinfo=None)
+        now_utc = now_msk - timedelta(hours=3)
+        age_hours = (now_utc - dt_utc).total_seconds() / 3600.0
+        return -0.25 <= age_hours <= max_hours
+
+    dt_naive = _safe_parse_dt(date_raw)
+    if dt_naive is None:
+        return False
+
+    now_utc = now_msk - timedelta(hours=3)
+    if dt_naive <= now_utc + timedelta(minutes=10):
+        age_hours = (now_utc - dt_naive).total_seconds() / 3600.0
+    elif dt_naive <= now_msk + timedelta(minutes=10):
+        age_hours = (now_msk - dt_naive).total_seconds() / 3600.0
+    else:
+        return False
+    return -0.25 <= age_hours <= max_hours
+
+
+def _get_llm_fn():
+    """Возвращает async-функцию вызова LLM с поддержкой тестовых патчей."""
+    if generate_gemini_text_async is not _LLM_UNSET:
+        return generate_gemini_text_async
+    try:
+        import assistant
+        fn = getattr(assistant, "generate_gemini_text_async", None)
+        if fn is not None:
+            return fn
+    except Exception:
+        pass
+    return getattr(blocking_tools, "generate_gemini_text_async", None)
+
+
+def _normalize_topic(topic: str) -> str:
+    """Нормализует формулировку темы для устойчивой дедупликации."""
+    low = re.sub(r"[^\w\s]", " ", (topic or "").lower())
+    tokens = [t for t in low.split() if len(t) >= 3]
+    return " ".join(tokens[:10])
+
+
+def _topics_similar(topic_a: str, topic_b: str) -> bool:
+    """Проверяет смысловую схожесть двух тем за окно дедупликации."""
+    na = _normalize_topic(topic_a)
+    nb = _normalize_topic(topic_b)
+    if not na or not nb:
+        return False
+    if na == nb:
+        return True
+    sa = {t[:5] for t in na.split() if len(t) >= 4 or t in ("bopt", "mb2", "mta", "клкт")}
+    sb = {t[:5] for t in nb.split() if len(t) >= 4 or t in ("bopt", "mb2", "mta", "клкт")}
+    if not sa or not sb:
+        return False
+    inter = sa & sb
+    union = sa | sb
+    if not inter:
+        return False
+    jaccard = len(inter) / len(union)
+    return jaccard >= 0.55 and (len(inter) >= 2 or len(union) <= 2)
+
+
+def _prune_highlight_history(highlights: Dict[str, Any], now_msk: datetime) -> Dict[str, Any]:
+    """Удаляет записи старше HIGHLIGHT_HISTORY_TTL_DAYS и ограничивает размер словаря."""
+    if not isinstance(highlights, dict):
+        return {}
+    cutoff = now_msk - timedelta(days=HIGHLIGHT_HISTORY_TTL_DAYS)
+    kept: List[Tuple[datetime, str, Dict[str, Any]]] = []
+    for k, rec in highlights.items():
+        if not isinstance(rec, dict):
+            continue
+        ts = _safe_parse_dt(rec.get("ts"))
+        if ts is None or ts < cutoff:
+            continue
+        kept.append((ts, str(k), rec))
+    kept.sort(key=lambda item: item[0], reverse=True)
+    return {k: rec for _, k, rec in kept[:HIGHLIGHT_HISTORY_MAX_ENTRIES]}
+
+
+def _is_duplicate_thread(
+    root_msg_id: int,
+    topic: str,
+    now_msk: datetime,
+    highlights: Dict[str, Any],
+) -> bool:
+    """Проверяет дедупликацию по root_msg_id и теме в памяти и assistant_state.json."""
+    if f"root:{root_msg_id}" in _DISPUTE_THREAD_CACHE:
+        return True
+    for cache_key in list(_DISPUTE_THREAD_CACHE.keys()):
+        if isinstance(cache_key, str) and cache_key.startswith("topic:"):
+            cached_topic = cache_key[6:]
+            if _topics_similar(topic, cached_topic):
+                return True
+
+    if isinstance(highlights, dict):
+        for k, rec in highlights.items():
+            if not isinstance(rec, dict):
+                continue
+            ts = _safe_parse_dt(rec.get("ts"))
+            if ts is None:
+                continue
+            age_hours = (now_msk - ts).total_seconds() / 3600.0
+            rec_root = rec.get("root_msg_id") or k
+            try:
+                if int(rec_root) == int(root_msg_id) and age_hours < HIGHLIGHT_ROOT_DEDUP_HOURS:
+                    return True
+            except (ValueError, TypeError):
+                pass
+            if age_hours < HIGHLIGHT_TOPIC_DEDUP_HOURS and _topics_similar(topic, rec.get("topic", "")):
+                return True
+    return False
+
+
+def _record_thread_seen(
+    root_msg_id: int,
+    topic: str,
+    mode: str,
+    now_msk: datetime,
+    dispute_sent: int,
+    highlight_sent: int,
+    persist: bool,
+) -> None:
+    """Фиксирует обработанный тред в памяти и (при отправках) в assistant_state.json."""
+    now_ts = time.time()
+    _DISPUTE_THREAD_CACHE[f"root:{int(root_msg_id)}"] = now_ts
+    norm_t = _normalize_topic(topic)
+    if norm_t:
+        _DISPUTE_THREAD_CACHE[f"topic:{norm_t}"] = now_ts
+
+    if not persist:
+        return
+    try:
+        import assistant
+        state = assistant.load_state()
+        if not isinstance(state, dict):
+            return
+        highlights = _prune_highlight_history(state.get("notified_group_highlights", {}), now_msk)
+        highlights[str(int(root_msg_id))] = {
+            "root_msg_id": int(root_msg_id),
+            "topic": (topic or "")[:160],
+            "topic_norm": norm_t,
+            "mode": mode,
+            "ts": now_msk.isoformat(),
+            "dispute_sent": int(dispute_sent),
+            "highlight_sent": int(highlight_sent),
+        }
+        state["notified_group_highlights"] = highlights
+        assistant.save_state(state)
+    except Exception as exc:
+        logger.debug("Failed to persist notified_group_highlights: %s", exc)
+
+
+def _extract_recent_group_messages(
+    raw_rows: List[Any],
+    now_msk: datetime,
+    max_hours: float = DISPUTE_LOOKBACK_HOURS,
+) -> List[Dict[str, Any]]:
+    """Нормализует свежие человеческие сообщения группы из rows SQLite."""
+    parsed: List[Dict[str, Any]] = []
+    for row in raw_rows or []:
+        msg_id = None
+        sender_name = ""
+        sender_username = ""
+        text = ""
+        media_desc = ""
+        date_raw = None
+        reply_to = None
+        sender_id = None
+
+        if isinstance(row, dict):
+            msg_id = row.get("msg_id")
+            sender_name = str(row.get("sender_name") or "").strip()
+            sender_username = str(row.get("sender_username") or "").strip()
+            text = str(row.get("text") or "").strip()
+            media_desc = str(row.get("media_description") or "").strip()
+            date_raw = row.get("date")
+            reply_to = row.get("reply_to_msg_id")
+            sender_id = row.get("sender_id")
+        elif isinstance(row, (tuple, list)) and len(row) >= 6:
+            msg_id = row[0]
+            sender_name = str(row[1] or "").strip()
+            sender_username = str(row[2] or "").strip()
+            text = str(row[3] or "").strip()
+            media_desc = str(row[4] or "").strip()
+            date_raw = row[5]
+            reply_to = row[6] if len(row) > 6 else None
+            sender_id = row[8] if len(row) > 8 else None
+
+        try:
+            m_id = int(msg_id)
+        except (ValueError, TypeError):
+            continue
+        if m_id <= 0 or m_id >= 90000000:
+            continue
+
+        s_id_int: Optional[int] = None
+        if sender_id is not None:
+            try:
+                s_id_int = int(sender_id)
+            except (ValueError, TypeError):
+                s_id_int = None
+
+        if s_id_int is not None and _is_known_bot_uid(s_id_int):
+            continue
+        s_low = sender_name.lower()
+        u_low = sender_username.lower()
+        if s_low in ("assistant", "bot", "stomchat", "endochat") or u_low.endswith("_bot"):
+            continue
+        if text.startswith("/"):
+            continue
+
+        body = text
+        if media_desc:
+            body = f"{text} [Снимок/медиа: {media_desc[:140]}]".strip() if text else f"[Снимок/медиа: {media_desc[:150]}]"
+        if not body:
+            continue
+
+        if not _is_recent_group_message(date_raw, now_msk, max_hours=max_hours):
+            continue
+
+        r_to_int: Optional[int] = None
+        if reply_to is not None:
+            try:
+                r_val = int(reply_to)
+                if 0 < r_val < 90000000:
+                    r_to_int = r_val
+            except (ValueError, TypeError):
+                r_to_int = None
+
+        parsed.append({
+            "msg_id": m_id,
+            "sender_id": s_id_int,
+            "sender_name": sender_name or "Коллега",
+            "text": body[:320],
+            "reply_to_msg_id": r_to_int,
+        })
+    return parsed
+
+
+def _classify_specialty_tags(text: str) -> List[str]:
+    """Определяет теги специализаций с переиспользованием правил proactive_outreach."""
+    try:
+        import proactive_outreach
+        fn = getattr(proactive_outreach, "classify_specialty_tags", None)
+        if callable(fn):
+            return list(fn(text))
+    except Exception:
+        pass
+    return ["стоматология"]
+
+
+def _normalize_specialty_tags(raw_tags: Any, fallback_text: str = "") -> List[str]:
+    """Приводит теги специализаций от LLM к каноническому списку ALLOWED_SPECIALTY_TAGS."""
+    alias_map = {
+        "эндодонтия": "эндодонтия",
+        "эндо": "эндодонтия",
+        "терапия": "эндодонтия",
+        "ортопедия": "ортопедия",
+        "гнатология": "ортопедия",
+        "протезирование": "ортопедия",
+        "имплантология": "имплантология",
+        "хирургия": "имплантология",
+        "хирургия и имплантология": "имплантология",
+        "члх": "имплантология",
+        "ортодонтия": "ортодонтия",
+        "детская стоматология": "детская стоматология",
+        "детская": "детская стоматология",
+        "стоматология": "стоматология",
+        "общая стоматология": "стоматология",
+    }
+    normalized: List[str] = []
+    if isinstance(raw_tags, str):
+        raw_tags = [p.strip() for p in raw_tags.split(",") if p.strip()]
+    if isinstance(raw_tags, (list, tuple)):
+        for item in raw_tags:
+            low = str(item or "").strip().lower()
+            mapped = alias_map.get(low)
+            if not mapped:
+                for k, v in alias_map.items():
+                    if k in low:
+                        mapped = v
+                        break
+            if mapped and mapped in ALLOWED_SPECIALTY_TAGS and mapped not in normalized:
+                normalized.append(mapped)
+
+    if not normalized or normalized == ["стоматология"]:
+        inferred = _classify_specialty_tags(fallback_text)
+        for tag in inferred:
+            if tag in ALLOWED_SPECIALTY_TAGS and tag not in normalized and tag != "стоматология":
+                normalized.append(tag)
+
+    return normalized or ["стоматология"]
+
+
+def _build_dispute_and_highlight_buttons(group_link: Optional[str]) -> Optional[List[List[Any]]]:
+    """Формирует кнопки [Открыть обсуждение в группе] + [Не присылать такие разборы]."""
+    rows: List[List[Any]] = []
+    if Button is not None:
+        if group_link:
+            rows.append([Button.url("💬 Открыть обсуждение в группе", group_link)])
+        rows.append([Button.inline("🔕 Не присылать такие разборы", data="ping:opt_out")])
+        return rows
+    if group_link:
+        rows.append([{"text": "💬 Открыть обсуждение в группе", "url": group_link}])
+    rows.append([{"text": "🔕 Не присылать такие разборы", "data": "ping:opt_out"}])
+    return rows
+
+
+def _validate_linker_text(raw_text: str, *, min_len: int = 35, max_len: int = 1400) -> Optional[str]:
+    """Отсекает NO_PING, шаблонные клише, викторины и токсические методики."""
+    if not raw_text:
+        return None
+    cleaned = raw_text.strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```[a-zA-Z]*\s*", "", cleaned)
+        cleaned = re.sub(r"\s*```$", "", cleaned).strip()
+    upper = cleaned.upper()
+    if upper == "NO_PING" or upper.startswith("NO_PING") or "NO_PING" in upper.splitlines()[0]:
+        return None
+
+    # Убираем случайный markdown bold
+    cleaned = re.sub(r"\*\*([^\n*]+?)\*\*", r"<b>\1</b>", cleaned)
+    plain = re.sub(r"<[^>]+>", "", cleaned).strip()
+    if len(plain) < min_len or len(cleaned) > max_len:
+        return None
+
+    low = plain.lower()
+    try:
+        import proactive_outreach
+        banned_groups = (
+            getattr(proactive_outreach, "_BANNED_CLICHES", ()),
+            getattr(proactive_outreach, "_BANNED_QUIZ_PATTERNS", ()),
+            getattr(proactive_outreach, "_BANNED_TOXIC_TERMS", ()),
+        )
+        for group in banned_groups:
+            if any(marker in low for marker in group):
+                return None
+    except Exception:
+        pass
+    return cleaned
+
+
+async def _run_dispute_triage(
+    llm_fn: Any,
+    recent_msgs: List[Dict[str, Any]],
+    topic_hint: str = "",
+    teaser_hint: str = "",
+) -> Optional[Dict[str, Any]]:
+    """Быстрый триаж свежих сообщений: спор/дилемма (dispute), годнота (highlight) или none."""
+    sample = recent_msgs[-30:]
+    lines = [
+        f"[msg_id={m['msg_id']} | uid={m['sender_id'] if m['sender_id'] is not None else 'unknown'} | "
+        f"{m['sender_name']} | reply_to={m['reply_to_msg_id']}] {m['text']}"
+        for m in sample
+    ]
+    hints_block = ""
+    if topic_hint or teaser_hint:
+        hints_block = f"\nКонтекстная подсказка: topic={topic_hint!r}, teaser={teaser_hint!r}\n"
+
+    prompt = (
+        "Ты — клинический координатор эндодонтического сообщества EndoChat.\n"
+        "Оцени свежие сообщения врачей из общего чата ниже:\n"
+        + "\n".join(lines)
+        + hints_block
+        + "\n\nКритерии:\n"
+        "- mode=\"dispute\": 2+ врачей реально спорят, расходятся во мнениях или разбирают сложную клиническую дилемму "
+        "(выбор тактики, материала, протокола, осложнения).\n"
+        "- mode=\"highlight\": 2+ врачей ведут сильный, полезный клинический разбор, редкий кейс или обмен практическими нюансами («годнота»).\n"
+        "- mode=\"none\" (is_dispute_or_gold=false): флуд, бытовуха, мемы, приветствия, простые организационные вопросы.\n\n"
+        "Верни СТРОГО JSON:\n"
+        "{\n"
+        '  "is_dispute_or_gold": true/false,\n'
+        '  "mode": "dispute" | "highlight" | "none",\n'
+        '  "topic": "краткая суть дискуссии (до 12 слов)",\n'
+        '  "dispute_summary": "в чём развилка или главная фактура разбора (1-2 предложения)",\n'
+        '  "root_msg_id": 12345,\n'
+        '  "participant_ids": [101, 202],\n'
+        '  "specialty_tags": ["эндодонтия"]\n'
+        "}\n"
+        f"Допустимые specialty_tags: {', '.join(ALLOWED_SPECIALTY_TAGS)}."
+    )
+    status_ctx = {"kind": "pm_ping_triage", "thinking_level": "LOW"}
+    try:
+        resp, err = await asyncio.wait_for(llm_fn(prompt, status_ctx, timeout=30.0), timeout=40.0)
+    except Exception as exc:
+        logger.warning("Dispute triage LLM failed: %s", exc)
+        return None
+    if err or not resp or not getattr(resp, "text", None):
+        return None
+
+    data = user_memory._extract_json_object(resp.text)
+    if not data:
+        try:
+            data = json.loads(resp.text)
+        except Exception:
+            return None
+    if not isinstance(data, dict):
+        return None
+
+    mode = str(data.get("mode") or "none").strip().lower()
+    if not data.get("is_dispute_or_gold") or mode not in ("dispute", "highlight"):
+        return None
+
+    valid_msg_ids = {m["msg_id"] for m in sample}
+    valid_reply_ids = {m["reply_to_msg_id"] for m in sample if m["reply_to_msg_id"]}
+
+    root_msg_id = None
+    try:
+        cand_root = int(data.get("root_msg_id"))
+        if cand_root in valid_msg_ids or cand_root in valid_reply_ids:
+            root_msg_id = cand_root
+    except (ValueError, TypeError):
+        root_msg_id = None
+    if root_msg_id is None:
+        for m in sample:
+            if m["reply_to_msg_id"]:
+                root_msg_id = m["reply_to_msg_id"]
+                break
+        if root_msg_id is None:
+            root_msg_id = sample[0]["msg_id"]
+
+    all_human_ids: List[int] = []
+    id_to_name: Dict[int, str] = {}
+    for m in sample:
+        sid = m["sender_id"]
+        if sid and sid > 0 and not _is_known_bot_uid(sid):
+            if sid not in all_human_ids:
+                all_human_ids.append(sid)
+            id_to_name[sid] = m["sender_name"]
+
+    valid_sender_set = set(all_human_ids)
+    participant_ids: List[int] = []
+    raw_pids = data.get("participant_ids")
+    if isinstance(raw_pids, list):
+        for p in raw_pids:
+            try:
+                p_int = int(p)
+            except (ValueError, TypeError):
+                continue
+            if p_int in valid_sender_set and p_int not in participant_ids:
+                participant_ids.append(p_int)
+
+    if len(participant_ids) < 2:
+        thread_senders: List[int] = []
+        for m in sample:
+            if (m["msg_id"] == root_msg_id or m["reply_to_msg_id"] == root_msg_id) and m["sender_id"] in valid_sender_set:
+                if m["sender_id"] not in thread_senders:
+                    thread_senders.append(m["sender_id"])
+        participant_ids = thread_senders if len(thread_senders) >= 2 else all_human_ids
+
+    if len(participant_ids) < 2:
+        return None
+
+    topic = str(data.get("topic") or topic_hint or "").strip()
+    summary = str(data.get("dispute_summary") or "").strip()
+    if not topic:
+        return None
+
+    thread_text = " ".join(m["text"] for m in sample)
+    specialty_tags = _normalize_specialty_tags(
+        data.get("specialty_tags"),
+        fallback_text=f"{topic} {summary} {thread_text}",
+    )
+    participant_names = [id_to_name[uid] for uid in participant_ids if uid in id_to_name]
+
+    return {
+        "mode": mode,
+        "topic": topic,
+        "dispute_summary": summary or topic,
+        "root_msg_id": root_msg_id,
+        "participant_ids": participant_ids,
+        "participant_names": participant_names,
+        "all_thread_sender_ids": valid_sender_set,
+        "specialty_tags": specialty_tags,
+    }
+
+
+async def _generate_dispute_commentary(
+    llm_fn: Any,
+    triage: Dict[str, Any],
+    recent_msgs: List[Dict[str, Any]],
+    sample_uid: int,
+) -> Optional[str]:
+    """Механика А: генерирует коллегиальный комментарий по сути спора (kind='pm_ping')."""
+    thread_lines = "\n".join(
+        f"- {m['sender_name']}: {m['text']}"
+        for m in recent_msgs[-18:]
+    )
+    prompt = f"""Ты — опытный врач-стоматолог и клинический коллега в EndoChat.
+Напиши короткий, живой и предметный комментарий (3–6 предложений) в ЛС участникам спора/разбора из общего чата.
+
+Тема спора: {triage['topic']}
+Суть развилки: {triage['dispute_summary']}
+Реплики коллег в чате:
+{thread_lines}
+
+ФОРМАТ И ПРАВИЛА:
+1. Начни естественно, примерно в таком ключе: «Привет! Смотрю, вы с коллегами в чате сейчас обсуждаете ... Вот что я думаю по делу: ...»
+2. Дай конкретные аргументы по биомеханике, тактике, материалам или рискам — строго по сути их спора, без воды, общих фраз и менторского тона.
+3. Тон: уважительный, живой, от коллеги к коллеге на «ты». Без экзаменующих вопросов и клише.
+4. Запрещены токсические методики (мышьяк, резорцин-формалин, солкосерил).
+5. Только валидный HTML (<b> при необходимости), без Markdown-звёздочек.
+6. Если по сути спора добавить нечего или это не клиническая дискуссия — верни ровно: NO_PING."""
+
+    status_ctx = {"kind": "pm_ping", "chat_id": sample_uid, "thinking_level": "MEDIUM"}
+    try:
+        resp, err = await asyncio.wait_for(llm_fn(prompt, status_ctx, timeout=45.0), timeout=60.0)
+    except Exception as exc:
+        logger.warning("Dispute commentary LLM failed: %s", exc)
+        return None
+    if err or not resp or not getattr(resp, "text", None):
+        return None
+    return _validate_linker_text(resp.text, min_len=40, max_len=1400)
+
+
+async def _generate_highlight_teaser(
+    llm_fn: Any,
+    triage: Dict[str, Any],
+    recent_msgs: List[Dict[str, Any]],
+    sample_uid: int,
+) -> Optional[str]:
+    """Механика Б: генерирует живой тизер «годноты» с фактурой и участниками (kind='pm_ping')."""
+    who = ", ".join(triage.get("participant_names", [])[:4]) or "коллеги"
+    thread_lines = "\n".join(
+        f"- {m['sender_name']}: {m['text']}"
+        for m in recent_msgs[-14:]
+    )
+    prompt = f"""Ты — координатор эндодонтического консилиума EndoChat.
+Напиши короткий живой тизер в ЛС (2–4 предложения) для профильного коллеги о сильном обсуждении в общем чате.
+
+Тема: {triage['topic']}
+Специализация: {', '.join(triage['specialty_tags'])}
+Кто участвует: {who}
+Суть разбора: {triage['dispute_summary']}
+Фрагмент обсуждения:
+{thread_lines}
+
+ПРАВИЛА:
+1. Сразу дай реальную фактуру: что именно вкусного/полезного разбирают и кто из коллег участвует (без «куда пропал» и пустого кликбейта).
+2. Живой тон на «ты» от коллеги к коллеге, 2–4 предложения.
+3. Только валидный HTML (<b> при необходимости), без Markdown-звёздочек и без ссылок (кнопку и ссылку добавит система).
+4. Если обсуждение не стоит внимания — верни ровно: NO_PING."""
+
+    status_ctx = {"kind": "pm_ping", "chat_id": sample_uid, "thinking_level": "LOW"}
+    try:
+        resp, err = await asyncio.wait_for(llm_fn(prompt, status_ctx, timeout=35.0), timeout=50.0)
+    except Exception as exc:
+        logger.warning("Highlight teaser LLM failed: %s", exc)
+        return None
+    if err or not resp or not getattr(resp, "text", None):
+        return None
+    return _validate_linker_text(resp.text, min_len=30, max_len=900)
+
+
+async def _send_and_persist_pm(
+    bot_client: Any,
+    uid: int,
+    msg_text: str,
+    buttons: Any,
+    op: str,
+    state_field: str,
+    now_msk: datetime,
+    current_bot_id: Optional[int],
+) -> str:
+    """Отправляет ЛС через tg_safety, сохраняет в pm_messages и обновляет состояние."""
+    try:
+        send_outcome = await tg_safety.send_message(
+            bot_client,
+            uid,
+            msg_text,
+            buttons=buttons,
+            parse_mode="html",
+            timeout=15.0,
+            op=op,
+        )
+    except Exception as exc:
+        logger.warning("Failed to send %s to %s: %s", op, uid, exc)
+        return "failed"
+
+    if send_outcome.ok:
+        try:
+            await database.save_pm_message(uid, "Assistant", msg_text)
+        except Exception as db_err:
+            logger.warning("Failed to save_pm_message after %s for %s: %s", op, uid, db_err)
+        try:
+            import assistant
+            fields: Dict[str, Any] = {state_field: now_msk.isoformat()}
+            if current_bot_id:
+                fields["bot_id"] = current_bot_id
+            assistant.commit_pm_ping(str(uid), **fields)
+        except Exception as st_err:
+            logger.debug("Failed to commit_pm_ping (%s) for %s: %s", state_field, uid, st_err)
+        return "sent"
+
+    if getattr(send_outcome, "kind", None) == tg_safety.KIND_FLOOD:
+        return "flood"
+
+    if _is_unreachable_pm_error(send_outcome):
+        mark_user_unreachable(uid, reason=str(getattr(send_outcome, "error", "")))
+        try:
+            import assistant
+            assistant.commit_pm_ping(str(uid), ping_failures=getattr(assistant, "MAX_PING_FAILURES", 3))
+        except Exception:
+            pass
+    return "failed"
+
+
+async def _select_highlight_peers(
+    bot_client: Any,
+    pings: Dict[str, Any],
+    exclude_ids: Set[int],
+    discussion_tags: List[str],
+    now_msk: datetime,
+    max_recipients: int,
+) -> List[int]:
+    """Подбирает до max_recipients профильных коллег с открытой ЛС для Механики Б."""
+    if max_recipients <= 0:
+        return []
+
+    candidate_pool: Set[int] = set()
+    for uid_str in (pings or {}):
+        try:
+            uid_int = int(uid_str)
+            if uid_int > 0 and uid_int not in exclude_ids:
+                candidate_pool.add(uid_int)
+        except (ValueError, TypeError):
+            continue
+
+    try:
+        active_ids = await database.get_active_pm_users(days_limit=45)
+        for uid in active_ids or []:
+            try:
+                uid_int = int(uid)
+                if uid_int > 0 and uid_int not in exclude_ids:
+                    candidate_pool.add(uid_int)
+            except (ValueError, TypeError):
+                continue
+    except Exception:
+        pass
+
+    eligible_ids: List[int] = []
+    precheck_count = 0
+    precheck_deadline = time.monotonic() + 45.0
+    for uid in sorted(candidate_pool):
+        if precheck_count >= 30 or time.monotonic() >= precheck_deadline:
+            break
+        info = pings.get(str(uid), {})
+        if not isinstance(info, dict):
+            info = {}
+
+        if not await _check_recipient_eligible(uid, bot_client):
+            continue
+
+        last_gp = _safe_parse_dt(info.get("last_group_ping"))
+        if last_gp and (now_msk - last_gp).total_seconds() < HIGHLIGHT_PING_COOLDOWN_HOURS * 3600.0:
+            continue
+
+        last_dp = _safe_parse_dt(info.get("last_dispute_ping"))
+        if last_dp and (now_msk - last_dp).total_seconds() < DISPUTE_PING_COOLDOWN_HOURS * 3600.0:
+            continue
+
+        last_pm_ping = _safe_parse_dt(info.get("last_ping_time"))
+        if last_pm_ping and (now_msk - last_pm_ping).total_seconds() < 24.0 * 3600.0:
+            continue
+
+        last_act = _safe_parse_dt(info.get("last_activity"))
+        if last_act and (now_msk - last_act).total_seconds() > 60.0 * 86400.0:
+            continue
+
+        try:
+            ist = await database.get_user_interactive_state(uid)
+            if ist and ist.get("state_type") in ("case", "quiz", "rx", "calc"):
+                continue
+        except Exception:
+            pass
+
+        precheck_count += 1
+        if not await _precheck_tg_entity_reachable(bot_client, uid):
+            continue
+
+        eligible_ids.append(uid)
+
+    if not eligible_ids:
+        return []
+
+    memories: Dict[int, Dict[str, Any]] = {}
+    try:
+        memories = await database.get_users_memory_batch(eligible_ids) or {}
+    except Exception as exc:
+        logger.debug("get_users_memory_batch failed in highlight selector: %s", exc)
+
+    specific_disc_tags = {t for t in discussion_tags if t != "стоматология"}
+    scored: List[Tuple[int, float, int]] = []
+
+    for uid in eligible_ids:
+        mem = memories.get(uid) or {}
+        spec_corpus = " ".join(
+            str(mem.get(k) or "")
+            for k in ("specialty", "clinical_summary", "group_summary")
+        ).strip()
+        peer_tags = set(_classify_specialty_tags(spec_corpus)) if spec_corpus else {"стоматология"}
+        specific_peer_tags = {t for t in peer_tags if t != "стоматология"}
+
+        score = 0
+        if specific_disc_tags:
+            overlap = specific_disc_tags & specific_peer_tags
+            if overlap:
+                score += 10 * len(overlap)
+            elif not specific_peer_tags:
+                score += 2  # Общая стоматология / профиль без узкого фильтра
+            else:
+                score = 0   # Явно другая узкая специализация — не спамим
+        else:
+            score += 3 if mem else 2
+
+        if score <= 0:
+            continue
+
+        info = pings.get(str(uid), {})
+        last_act = _safe_parse_dt(info.get("last_activity") if isinstance(info, dict) else None)
+        act_ts = last_act.timestamp() if last_act else 0.0
+        if last_act and (now_msk - last_act).total_seconds() <= 14 * 86400:
+            score += 1
+
+        scored.append((score, act_ts, uid))
+
+    scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return [uid for _, _, uid in scored[:max_recipients]]
+
+
+async def evaluate_and_send_dispute_and_highlight_pings(
+    bot_client: Any,
+    *,
+    recent_msgs: Optional[List[Any]] = None,
+    topic: Optional[str] = None,
+    teaser: Optional[str] = None,
+    now: Optional[datetime] = None,
+    chat_id: Optional[Union[int, str]] = None,
+    max_highlight_recipients: int = MAX_HIGHLIGHT_RECIPIENTS_DEFAULT,
+    max_dispute_participants: int = MAX_DISPUTE_PARTICIPANTS_PER_THREAD,
+) -> Dict[str, Any]:
+    """
+    Оценивает свежие сообщения группы (~2 ч) и запускает две не-спамные механики в ЛС:
+    - Механика А (mode='dispute'): коллегиальный комментарий участникам спора (kind='pm_ping').
+    - Механика Б (mode in ('dispute', 'highlight')): профильный тизер 3-5 коллегам по специальности.
+    """
+    result: Dict[str, Any] = {
+        "status": "skipped",
+        "mode": "none",
+        "topic": "",
+        "root_msg_id": None,
+        "dispute_sent": 0,
+        "highlight_sent": 0,
+        "sent_total": 0,
+        "dispute_recipients": [],
+        "highlight_recipients": [],
+    }
+
+    try:
+        if not getattr(config, "ENABLE_PM_PROACTIVE_PINGS", True):
+            result["status"] = "skipped_disabled"
+            return result
+
+        if is_quiet_hours_active(now) if now is not None else is_quiet_hours_active():
+            result["status"] = "skipped_quiet_hours"
+            return result
+
+        now_msk = _get_msk_now(now)
+        raw_rows = recent_msgs if recent_msgs is not None else await database.get_last_n_messages(limit=35)
+        fresh_msgs = _extract_recent_group_messages(raw_rows, now_msk, max_hours=DISPUTE_LOOKBACK_HOURS)
+
+        distinct_senders = {m["sender_id"] for m in fresh_msgs if m["sender_id"] and m["sender_id"] > 0}
+        substantive_msgs = [m for m in fresh_msgs if len(m["text"]) >= 15]
+        if len(fresh_msgs) < 3 or len(distinct_senders) < 2 or len(substantive_msgs) < 2:
+            result["status"] = "skipped_no_messages"
+            return result
+
+        llm_fn = _get_llm_fn()
+        if not llm_fn:
+            result["status"] = "skipped_llm_error"
+            return result
+
+        triage = await _run_dispute_triage(
+            llm_fn,
+            fresh_msgs,
+            topic_hint=topic or "",
+            teaser_hint=teaser or "",
+        )
+        if not triage:
+            result["status"] = "skipped_not_hot"
+            return result
+
+        mode = triage["mode"]
+        resolved_topic = triage["topic"]
+        root_msg_id = triage["root_msg_id"]
+        result["mode"] = mode
+        result["topic"] = resolved_topic
+        result["root_msg_id"] = root_msg_id
+
+        state: Dict[str, Any] = {}
+        try:
+            import assistant
+            loaded = assistant.load_state()
+            if isinstance(loaded, dict):
+                state = loaded
+        except Exception:
+            state = {}
+
+        pings = state.get("pm_pings", {}) if isinstance(state.get("pm_pings"), dict) else {}
+        highlights = _prune_highlight_history(state.get("notified_group_highlights", {}), now_msk)
+
+        if _is_duplicate_thread(root_msg_id, resolved_topic, now_msk, highlights):
+            result["status"] = "skipped_duplicate"
+            return result
+
+        source_chat_id = chat_id if chat_id is not None else getattr(config, "SOURCE_CHAT_ID", None)
+        group_link = format_group_message_link(
+            chat_id=source_chat_id,
+            msg_id=root_msg_id,
+            chat_username=getattr(config, "SOURCE_CHAT_USERNAME", None),
+        )
+        buttons = _build_dispute_and_highlight_buttons(group_link)
+        current_bot_id = _get_current_bot_id()
+
+        # ── Механика А: комментарий участникам спора ────────────────────────
+        if mode == "dispute":
+            eligible_participants: List[int] = []
+            for uid in triage["participant_ids"][:max_dispute_participants]:
+                if not await _check_recipient_eligible(uid, bot_client):
+                    continue
+                p_info = pings.get(str(uid), {})
+                if isinstance(p_info, dict):
+                    last_dp = _safe_parse_dt(p_info.get("last_dispute_ping"))
+                    if last_dp and (now_msk - last_dp).total_seconds() < DISPUTE_PING_COOLDOWN_HOURS * 3600.0:
+                        continue
+                try:
+                    ist = await database.get_user_interactive_state(uid)
+                    if ist and ist.get("state_type") in ("case", "quiz", "rx", "calc"):
+                        continue
+                except Exception:
+                    pass
+                if not await _precheck_tg_entity_reachable(bot_client, uid):
+                    continue
+                eligible_participants.append(uid)
+
+            if eligible_participants:
+                comment_text = await _generate_dispute_commentary(
+                    llm_fn,
+                    triage,
+                    fresh_msgs,
+                    sample_uid=eligible_participants[0],
+                )
+                if comment_text:
+                    for uid in eligible_participants:
+                        outcome_st = await _send_and_persist_pm(
+                            bot_client=bot_client,
+                            uid=uid,
+                            msg_text=comment_text,
+                            buttons=buttons,
+                            op="group_pm_linker:dispute_comment",
+                            state_field="last_dispute_ping",
+                            now_msk=now_msk,
+                            current_bot_id=current_bot_id,
+                        )
+                        if outcome_st == "sent":
+                            result["dispute_sent"] += 1
+                            result["dispute_recipients"].append(uid)
+                        elif outcome_st == "flood":
+                            break
+
+        # ── Механика Б: тизер профильным коллегам при споре / «годноте» ─────
+        exclude_ids = set(triage["participant_ids"]) | set(triage["all_thread_sender_ids"])
+        highlight_peers = await _select_highlight_peers(
+            bot_client=bot_client,
+            pings=pings,
+            exclude_ids=exclude_ids,
+            discussion_tags=triage["specialty_tags"],
+            now_msk=now_msk,
+            max_recipients=max_highlight_recipients,
+        )
+        if highlight_peers:
+            teaser_text = await _generate_highlight_teaser(
+                llm_fn,
+                triage,
+                fresh_msgs,
+                sample_uid=highlight_peers[0],
+            )
+            if teaser_text:
+                for uid in highlight_peers:
+                    outcome_st = await _send_and_persist_pm(
+                        bot_client=bot_client,
+                        uid=uid,
+                        msg_text=teaser_text,
+                        buttons=buttons,
+                        op="group_pm_linker:highlight_teaser",
+                        state_field="last_group_ping",
+                        now_msk=now_msk,
+                        current_bot_id=current_bot_id,
+                    )
+                    if outcome_st == "sent":
+                        result["highlight_sent"] += 1
+                        result["highlight_recipients"].append(uid)
+                    elif outcome_st == "flood":
+                        break
+
+        total_sent = result["dispute_sent"] + result["highlight_sent"]
+        result["sent_total"] = total_sent
+        _record_thread_seen(
+            root_msg_id=root_msg_id,
+            topic=resolved_topic,
+            mode=mode,
+            now_msk=now_msk,
+            dispute_sent=result["dispute_sent"],
+            highlight_sent=result["highlight_sent"],
+            persist=(total_sent > 0),
+        )
+        result["status"] = "sent" if total_sent > 0 else "no_eligible_recipients"
+        return result
+
+    except Exception as exc:
+        logger.exception("Unexpected error in evaluate_and_send_dispute_and_highlight_pings: %s", exc)
+        result["status"] = "error"
+        return result

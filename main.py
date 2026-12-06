@@ -256,7 +256,7 @@ def _remember_transcribed(msg_id):
 
 async def get_my_id():
     global MY_ID
-    me = await client.get_me()
+    me = await asyncio.wait_for(client.get_me(), timeout=TELEGRAM_REQUEST_TIMEOUT_SECONDS)
     MY_ID = me.id
     # Меняем на числовой ID только если в конфиге реально написано 'me'
     if str(config.REPORT_CHAT_ID).lower() == 'me':
@@ -404,6 +404,53 @@ def parse_status_utc(value):
     except ValueError:
         return None
 
+def _collect_runtime_telemetry_sync():
+    """
+    Собирает метрики памяти/потоков/хендлов процесса вне asyncio event loop.
+
+    КРИТИЧНО ДЛЯ WINDOWS:
+    psutil.Process.open_files() на Windows вызывает NtQueryObject /
+    NtQueryInformationFile по всем хендлам процесса и намертво зависает в ядре
+    (или вешает поток на 18+ с) на синхронных именованных пайпах.
+    По умолчанию на win32 вместо open_files() берём безопасный O(1) num_handles().
+    """
+    if psutil is None:
+        return None
+    process = psutil.Process(os.getpid())
+    info = process.memory_info()
+    private_bytes = getattr(info, "private", None)
+    if private_bytes is None:
+        try:
+            full_info = process.memory_full_info()
+            private_bytes = (
+                getattr(full_info, "private", None)
+                or getattr(full_info, "uss", None)
+                or getattr(info, "rss", 0)
+            )
+        except Exception:
+            private_bytes = getattr(info, "rss", 0)
+    if sys.platform == "win32" and os.getenv("STOMCHAT_TELEMETRY_OPEN_FILES") != "1":
+        open_files = -1
+    else:
+        try:
+            open_files = len(process.open_files())
+        except Exception:
+            open_files = -1
+    try:
+        num_handles = process.num_handles() if hasattr(process, "num_handles") else -1
+    except Exception:
+        num_handles = -1
+    return {
+        "pid": os.getpid(),
+        "rss_mb": getattr(info, "rss", 0) / 1024 / 1024,
+        "private_mb": (private_bytes or 0) / 1024 / 1024,
+        "vms_mb": getattr(info, "vms", 0) / 1024 / 1024,
+        "threads": process.num_threads(),
+        "open_files": open_files,
+        "handles": num_handles,
+    }
+
+
 async def runtime_telemetry_task():
     while True:
         try:
@@ -411,37 +458,39 @@ async def runtime_telemetry_task():
             if psutil is None:
                 logger.info("runtime_memory psutil_unavailable")
             else:
-                process = psutil.Process(os.getpid())
-                info = process.memory_info()
-                try:
-                    full_info = process.memory_full_info()
-                except Exception:
-                    full_info = info
-                private_bytes = (
-                    getattr(full_info, "private", None)
-                    or getattr(full_info, "uss", None)
-                    or getattr(info, "rss", 0)
+                metrics = await asyncio.wait_for(
+                    asyncio.to_thread(_collect_runtime_telemetry_sync),
+                    timeout=5.0,
                 )
-                try:
-                    open_files = len(process.open_files())
-                except Exception:
-                    open_files = -1
-                logger.info(
-                    "runtime_memory pid=%s rss_mb=%.2f private_mb=%.2f vms_mb=%.2f threads=%s open_files=%s",
-                    os.getpid(),
-                    getattr(info, "rss", 0) / 1024 / 1024,
-                    private_bytes / 1024 / 1024,
-                    getattr(info, "vms", 0) / 1024 / 1024,
-                    process.num_threads(),
-                    open_files,
-                )
+                if metrics is None:
+                    logger.info("runtime_memory psutil_unavailable")
+                else:
+                    logger.info(
+                        "runtime_memory pid=%s rss_mb=%.2f private_mb=%.2f vms_mb=%.2f threads=%s open_files=%s handles=%s",
+                        metrics["pid"],
+                        metrics["rss_mb"],
+                        metrics["private_mb"],
+                        metrics["vms_mb"],
+                        metrics["threads"],
+                        metrics["open_files"],
+                        metrics["handles"],
+                    )
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:
             logger.warning("runtime_memory_error %s", exc)
         try:
-            await database.cleanup_stale_interactive_states()
+            await asyncio.wait_for(database.cleanup_stale_interactive_states(), timeout=30.0)
+        except asyncio.CancelledError:
+            raise
         except Exception as st_err:
             logger.warning("cleanup_stale_interactive_states error: %s", st_err)
-        cleanup_temp_media()
+        try:
+            await asyncio.wait_for(asyncio.to_thread(cleanup_temp_media), timeout=30.0)
+        except asyncio.CancelledError:
+            raise
+        except Exception as tmp_err:
+            logger.warning("cleanup_temp_media error: %s", tmp_err)
         await asyncio.sleep(900)
 
 
@@ -1169,11 +1218,11 @@ async def scheduler_task(bot_client):
 
                     try:
                         import poll_storage
-                        if await poll_storage.has_poll_today(tgt_chat):
+                        if await asyncio.wait_for(poll_storage.has_poll_today(tgt_chat), timeout=30):
                             continue
 
                         # Activity Guard: проверяем активность чата за последние 5 минут
-                        recent_activity = await database.check_recent_chat_activity(minutes=5)
+                        recent_activity = await asyncio.wait_for(database.check_recent_chat_activity(minutes=5), timeout=30)
                         if recent_activity > 5:
                             logger.info(
                                 "⏳ Activity Guard: в чате %s идет активная дискуссия (%d сообщений за 5 мин). Опрос отложен на 10 минут.",
@@ -1184,7 +1233,7 @@ async def scheduler_task(bot_client):
                         import poll_engine
                         # Кэширование сгенерированного опроса на день (один опрос на все чаты-цели)
                         if daily_poll_cached_payload is None:
-                            today_tpl = await poll_storage.get_today_poll_template()
+                            today_tpl = await asyncio.wait_for(poll_storage.get_today_poll_template(), timeout=30)
                             if today_tpl:
                                 logger.info(
                                     "📋 Использование уже созданного сегодняшнего опроса #%s (%s)",
@@ -1236,12 +1285,12 @@ async def scheduler_task(bot_client):
                                 daily_poll_cached_payload = (payload, media)
                             else:
                                 logger.info("🎲 Формирование ежедневного клинического опроса...")
-                                recent_rows = await database.get_last_n_messages(limit=25)
+                                recent_rows = await asyncio.wait_for(database.get_last_n_messages(limit=25), timeout=30)
                                 chat_context = []
                                 if recent_rows:
                                     chat_context = [f"{r[1]}: {r[3]}" for r in recent_rows if r[3]]
 
-                                recent_polls = await poll_storage.get_recent_poll_topics(limit=45)
+                                recent_polls = await asyncio.wait_for(poll_storage.get_recent_poll_topics(limit=45), timeout=30)
                                 payload, media = await poll_engine.generate_poll(
                                     chat_context=chat_context,
                                     force_type=None,
@@ -1262,11 +1311,14 @@ async def scheduler_task(bot_client):
 
                         case_msg_id = None
                         if payload.case_intro:
-                            intro_msg = await bot_client.send_message(
-                                entity=tgt_chat,
-                                message=payload.case_intro,
-                                reply_to=tgt_topic,
-                                parse_mode='html'
+                            intro_msg = await asyncio.wait_for(
+                                bot_client.send_message(
+                                    entity=tgt_chat,
+                                    message=payload.case_intro,
+                                    reply_to=tgt_topic,
+                                    parse_mode='html'
+                                ),
+                                timeout=TELEGRAM_REQUEST_TIMEOUT_SECONDS,
                             )
                             if intro_msg and hasattr(intro_msg, 'id'):
                                 case_msg_id = intro_msg.id
@@ -1276,35 +1328,44 @@ async def scheduler_task(bot_client):
 
                         poll_reply_to = case_msg_id if case_msg_id else tgt_topic
                         try:
-                            poll_msg = await bot_client.send_message(
-                                entity=tgt_chat,
-                                file=media,
-                                reply_to=poll_reply_to
+                            poll_msg = await asyncio.wait_for(
+                                bot_client.send_message(
+                                    entity=tgt_chat,
+                                    file=media,
+                                    reply_to=poll_reply_to
+                                ),
+                                timeout=TELEGRAM_REQUEST_TIMEOUT_SECONDS,
                             )
                         except Exception as poll_send_err:
                             if case_msg_id:
                                 try:
-                                    await bot_client.delete_messages(tgt_chat, [case_msg_id])
+                                    await asyncio.wait_for(
+                                        bot_client.delete_messages(tgt_chat, [case_msg_id]),
+                                        timeout=TELEGRAM_REQUEST_TIMEOUT_SECONDS,
+                                    )
                                 except Exception:
                                     pass
                             raise poll_send_err
 
                         if poll_msg and hasattr(poll_msg, 'media') and hasattr(poll_msg.media, 'poll'):
                             poll_id = poll_msg.media.poll.id
-                            await poll_storage.save_poll(
-                                id=poll_id,
-                                chat_id=tgt_chat,
-                                case_msg_id=case_msg_id,
-                                poll_msg_id=poll_msg.id,
-                                poll_type=payload.poll_type.value,
-                                topic=payload.topic,
-                                question=payload.question,
-                                options_json=json.dumps(payload.options, ensure_ascii=False),
-                                correct_option_id=payload.correct_option_id,
-                                explanation_brief=payload.explanation_brief,
-                                explanation_deep=payload.explanation_deep,
-                                case_intro=payload.case_intro,
-                                discussion_seed_question=payload.discussion_seed_question
+                            await asyncio.wait_for(
+                                poll_storage.save_poll(
+                                    id=poll_id,
+                                    chat_id=tgt_chat,
+                                    case_msg_id=case_msg_id,
+                                    poll_msg_id=poll_msg.id,
+                                    poll_type=payload.poll_type.value,
+                                    topic=payload.topic,
+                                    question=payload.question,
+                                    options_json=json.dumps(payload.options, ensure_ascii=False),
+                                    correct_option_id=payload.correct_option_id,
+                                    explanation_brief=payload.explanation_brief,
+                                    explanation_deep=payload.explanation_deep,
+                                    case_intro=payload.case_intro,
+                                    discussion_seed_question=payload.discussion_seed_question
+                                ),
+                                timeout=30,
                             )
                             logger.info("✅ Ежедневный клинический опрос #%s успешно отправлен в %s", poll_id, tgt_chat)
 
@@ -1338,10 +1399,10 @@ async def scheduler_task(bot_client):
                         import poll_storage
                         import poll_engine
                         # Закрываем молча любые устаревшие опросы из прошлых суток без спама в чат
-                        await poll_storage.close_stale_polls_silently(tgt_chat)
+                        await asyncio.wait_for(poll_storage.close_stale_polls_silently(tgt_chat), timeout=30)
 
                         # Получаем активный опрос СТРОГО за сегодняшние календарные сутки (максимум 1)
-                        active_polls = await poll_storage.get_active_polls_today(tgt_chat)
+                        active_polls = await asyncio.wait_for(poll_storage.get_active_polls_today(tgt_chat), timeout=30)
                         for poll_data in active_polls[:1]:
                             poll_id = poll_data["id"]
                             poll_msg_id = poll_data.get("poll_msg_id")
@@ -1357,7 +1418,7 @@ async def scheduler_task(bot_client):
                                         break
 
                             try:
-                                vote_stats = await poll_storage.get_poll_summary_stats(poll_id)
+                                vote_stats = await asyncio.wait_for(poll_storage.get_poll_summary_stats(poll_id), timeout=30)
                             except Exception as stats_err:
                                 logger.warning("Не удалось собрать статистику опроса #%s: %s", poll_id, stats_err)
                                 vote_stats = {}
@@ -1412,8 +1473,8 @@ async def scheduler_task(bot_client):
                                     raise
 
                             if res_msg and hasattr(res_msg, 'id'):
-                                await poll_storage.save_poll_resolution(poll_id, res_msg.id)
-                                await poll_storage.close_poll(poll_id)
+                                await asyncio.wait_for(poll_storage.save_poll_resolution(poll_id, res_msg.id), timeout=30)
+                                await asyncio.wait_for(poll_storage.close_poll(poll_id), timeout=30)
                                 logger.info("✅ Вечерний разбор опроса #%s опубликован в %s (msg_id=%s)", poll_id, tgt_chat, res_msg.id)
                     except Exception as res_exc:
                         if is_permanent_report_target_error(res_exc):
@@ -1428,7 +1489,7 @@ async def scheduler_task(bot_client):
                     if tgt_chat:
                         try:
                             import poll_storage
-                            await poll_storage.close_all_active_polls_silently(tgt_chat)
+                            await asyncio.wait_for(poll_storage.close_all_active_polls_silently(tgt_chat), timeout=30)
                         except Exception:
                             pass
 
@@ -1449,6 +1510,7 @@ async def scheduler_task(bot_client):
 # Двойной запас даёт 1200 с. Даже если оба прохода выберут потолок целиком,
 # 2400 с меньше часового сна, то есть почасовая частота пингов сохраняется.
 PING_PHASE_TIMEOUT_SECONDS = 1200
+GROUP_PING_CHECK_INTERVAL_SECONDS = 900  # 15 минут — быстрая проверка живых споров и «годноты» в чате
 
 
 OUTBOX_MAX_RETRIES = 5
@@ -1467,7 +1529,7 @@ async def outbox_worker_task(bot_client):
     logger.info("📤 Фоновый воркер bot_outbox активен.")
     while True:
         try:
-            pending = await database.get_pending_outbox_messages(limit=3)
+            pending = await asyncio.wait_for(database.get_pending_outbox_messages(limit=3), timeout=30)
             for item in pending:
                 oid = item["id"]
                 chat_id = item["chat_id"]
@@ -1503,8 +1565,11 @@ async def outbox_worker_task(bot_client):
                                         "Outbox worker delivery failed permanently for msg %d to chat_id=%s after %d retries: %s",
                                         oid, chat_id, next_retry, err_str
                                     )
-                                    await database.mark_outbox_failed(
-                                        oid, f"max_retries_exceeded ({next_retry}/{OUTBOX_MAX_RETRIES}): {err_str}"
+                                    await asyncio.wait_for(
+                                        database.mark_outbox_failed(
+                                            oid, f"max_retries_exceeded ({next_retry}/{OUTBOX_MAX_RETRIES}): {err_str}"
+                                        ),
+                                        timeout=30,
                                     )
                                 else:
                                     if outcome.kind == tg_safety.KIND_FLOOD and outcome.flood_seconds:
@@ -1515,7 +1580,10 @@ async def outbox_worker_task(bot_client):
                                         "Outbox worker transient backoff for msg %d to chat_id=%s (retry %d/%d, backoff %ds): %s",
                                         oid, chat_id, next_retry, OUTBOX_MAX_RETRIES, backoff, err_str
                                     )
-                                    await database.mark_outbox_retry(oid, next_retry, backoff, err_str)
+                                    await asyncio.wait_for(
+                                        database.mark_outbox_retry(oid, next_retry, backoff, err_str),
+                                        timeout=30,
+                                    )
                             else:
                                 if any(term in err_str.lower() for term in ("userisblocked", "userdeactivated", "bot was blocked", "user is deactivated")):
                                     try:
@@ -1524,19 +1592,19 @@ async def outbox_worker_task(bot_client):
                                     except Exception as opt_err:
                                         logger.warning("Failed to auto opt out chat_id=%s: %s", chat_id, opt_err)
                                 logger.warning("Outbox worker delivery failed for msg %d to chat_id=%s: %s", oid, chat_id, err_str)
-                                await database.mark_outbox_failed(oid, err_str)
+                                await asyncio.wait_for(database.mark_outbox_failed(oid, err_str), timeout=30)
                             break
                         if c_idx < len(chunks) - 1:
                             await asyncio.sleep(0.5)
 
                     if delivery_ok:
-                        await database.mark_outbox_sent(oid)
-                        await database.save_pm_message(chat_id, "Assistant", text)
+                        await asyncio.wait_for(database.mark_outbox_sent(oid), timeout=30)
+                        await asyncio.wait_for(database.save_pm_message(chat_id, "Assistant", text), timeout=30)
                         logger.info("Outbox worker successfully delivered msg %d (%d chunks) to chat_id=%s", oid, len(chunks), chat_id)
                 except Exception as send_err:
                     err_str = str(send_err)
                     logger.warning("Outbox worker delivery failed for msg %d to chat_id=%s: %s", oid, chat_id, err_str)
-                    await database.mark_outbox_failed(oid, err_str)
+                    await asyncio.wait_for(database.mark_outbox_failed(oid, err_str), timeout=30)
                 await asyncio.sleep(1.0)
         except asyncio.CancelledError:
             break
@@ -1551,7 +1619,7 @@ async def outbox_worker_task(bot_client):
 
 async def pm_ping_scheduler_task(bot_client):
     """Задача периодической проверки неактивности пользователей в ЛС и отправки им пинга."""
-    logger.info("📅 Планировщик пингов в ЛС активен.")
+    logger.info("📅 Планировщик пингов в ЛС и групповых дискуссий активен (цикл 900s).")
     while True:
         try:
             if assistant.is_ping_quiet_hours():
@@ -1585,7 +1653,7 @@ async def pm_ping_scheduler_task(bot_client):
         except Exception as loop_err:
             logger.error(f"Global error in pm_ping_scheduler_task loop: {loop_err}")
 
-        await asyncio.sleep(3600)  # Проверка каждый час
+        await asyncio.sleep(GROUP_PING_CHECK_INTERVAL_SECONDS)
 
 # Порог, после которого telethon перестаёт спать на FloodWait и поднимает
 # исключение. По умолчанию он равен 60 с и НЕ задавался, а при request_retries=10
@@ -1629,6 +1697,20 @@ async def pm_ping_scheduler_task(bot_client):
 #   порог, поэтому долг помечен, а не починен.
 TELETHON_FLOOD_SLEEP_THRESHOLD = max(0, _env_int("STOMCHAT_FLOOD_SLEEP_THRESHOLD", 20))
 
+def _resolve_telethon_proxy():
+    raw = (os.getenv("TG_PROXY") or "").strip()
+    if not raw:
+        return None
+    from urllib.parse import urlparse
+    import socks
+    p = urlparse(raw)
+    ptype = socks.HTTP if (p.scheme or "").lower().startswith("http") else socks.SOCKS5
+    if p.hostname and p.port:
+        return (ptype, p.hostname, int(p.port))
+    return None
+
+_TG_PROXY = _resolve_telethon_proxy()
+
 _is_test_proc = runtime_guard._is_test_runner()
 
 # 1. Клиент Юзербота (Твой аккаунт) - только слушает
@@ -1642,6 +1724,7 @@ client = TelegramClient(
     retry_delay=5,
     auto_reconnect=True,
     flood_sleep_threshold=TELETHON_FLOOD_SLEEP_THRESHOLD,
+    proxy=_TG_PROXY,
 )
 
 # 2. Клиент Бота - только пишет и крепит
@@ -1655,6 +1738,7 @@ bot_client = TelegramClient(
     retry_delay=5,
     auto_reconnect=True,
     flood_sleep_threshold=TELETHON_FLOOD_SLEEP_THRESHOLD,
+    proxy=_TG_PROXY,
 )
 
 # Wrapper to track bot's own outgoing message IDs for safety wipe commands
@@ -1726,7 +1810,7 @@ async def patched_send_message(*args, **kwargs):
             # с ним, если Telethon добавит новый тип peer.
             chat_id = telethon_utils.get_peer_id(sent_msg.peer_id)
             if chat_id:
-                await database.save_bot_sent_message(sent_msg.id, chat_id)
+                await asyncio.wait_for(database.save_bot_sent_message(sent_msg.id, chat_id), timeout=30)
                 # В общую таблицу messages сохраняем ТОЛЬКО сообщения из группы SOURCE_CHAT_ID,
                 # чтобы исключить коллизии msg_id между личкой и группой в SQLite!
                 if chat_id == config.SOURCE_CHAT_ID:
@@ -1736,14 +1820,17 @@ async def patched_send_message(*args, **kwargs):
                             reply_to_id = args[3]
                         bot_text = getattr(sent_msg, 'message', '') or (text if isinstance(text, str) else '')
                         if bot_text:
-                            await database.save_message(
-                                msg_id=sent_msg.id,
-                                sender_id=getattr(assistant, "BOT_ID", None) or getattr(config, "BOT_ID", None) or getattr(config, "STOMCHAT_BOT_ID", None) or FALLBACK_BOT_ID or getattr(sent_msg, 'sender_id', None),
-                                sender_name=getattr(config, "BOT_DISPLAY_NAME", None) or getattr(config, "STOMCHAT_BOT_USERNAME", FALLBACK_BOT_USERNAME) or "StomChat",
-                                sender_username=(getattr(assistant, "BOT_USERNAME", None) or getattr(config, "BOT_USERNAME", None) or getattr(config, "STOMCHAT_BOT_USERNAME", None) or FALLBACK_BOT_USERNAME).lstrip("@"),
-                                text=bot_text,
-                                date=getattr(sent_msg, 'date', None) or datetime.utcnow(),
-                                reply_to_msg_id=reply_to_id,
+                            await asyncio.wait_for(
+                                database.save_message(
+                                    msg_id=sent_msg.id,
+                                    sender_id=getattr(assistant, "BOT_ID", None) or getattr(config, "BOT_ID", None) or getattr(config, "STOMCHAT_BOT_ID", None) or FALLBACK_BOT_ID or getattr(sent_msg, 'sender_id', None),
+                                    sender_name=getattr(config, "BOT_DISPLAY_NAME", None) or getattr(config, "STOMCHAT_BOT_USERNAME", FALLBACK_BOT_USERNAME) or "StomChat",
+                                    sender_username=(getattr(assistant, "BOT_USERNAME", None) or getattr(config, "BOT_USERNAME", None) or getattr(config, "STOMCHAT_BOT_USERNAME", None) or FALLBACK_BOT_USERNAME).lstrip("@"),
+                                    text=bot_text,
+                                    date=getattr(sent_msg, 'date', None) or datetime.utcnow(),
+                                    reply_to_msg_id=reply_to_id,
+                                ),
+                                timeout=30,
                             )
                     except Exception as save_msg_err:
                         logger.debug(f"Could not save outgoing bot message to messages table: {save_msg_err}")
@@ -1856,9 +1943,12 @@ async def recover_pending_media_analysis():
     id_to_media_type = {msg_id: media_type for msg_id, _text, media_type in pending}
     ids = list(id_to_text.keys())
     try:
-        me_u = await asyncio.wait_for(client.get_me(), timeout=10)
+        try:
+            me_u = await asyncio.wait_for(client.get_me(), timeout=10)
+        except Exception:
+            me_u = None
         if getattr(me_u, "bot", False) is True:
-            logger.debug("pending media recovery: user client is a bot, skipping GetMessagesRequest")
+            logger.info("pending media recovery: user client is a bot, skipping GetMessagesRequest")
             return
         messages = await asyncio.wait_for(
             client.get_messages(config.SOURCE_CHAT_ID, ids=ids),
@@ -2179,11 +2269,17 @@ async def transcribe_group_voice(message):
             and type(getattr(message, "video_note", None)).__name__ != "MagicMock"
         )
 
-        gemini_text, gemini_err = await _gc.transcribe_audio_gemini_multimodal(
-            temp_path,
-            duration_secs=_duration,
-            is_video_note=_is_video_note,
-        )
+        try:
+            gemini_text, gemini_err = await asyncio.wait_for(
+                _gc.transcribe_audio_gemini_multimodal(
+                    temp_path,
+                    duration_secs=_duration,
+                    is_video_note=_is_video_note,
+                ),
+                timeout=max(90.0, VOICE_TRANSCRIBE_TIMEOUT_SECONDS + 30.0),
+            )
+        except asyncio.TimeoutError:
+            gemini_text, gemini_err = None, "gemini multimodal stt timeout"
         if gemini_err is None:
             # Gemini succeeded (gemini_text may be "" for silence)
             transcribed = gemini_text
@@ -2837,7 +2933,7 @@ async def _flush_mirror_album(grouped_id, target_chat_id):
             _mirror_album_tasks.pop(grouped_id, None)
     if msgs and not _mirror_disabled:
         try:
-            await bot_client.forward_messages(target_chat_id, msgs)
+            await asyncio.wait_for(bot_client.forward_messages(target_chat_id, msgs), timeout=TELEGRAM_REQUEST_TIMEOUT_SECONDS)
             logger.info("Mirror forwarded album grouped_id=%s (%d msgs) to %s", grouped_id, len(msgs), target_chat_id)
         except Exception as exc:
             err_msg = str(exc)
@@ -2871,7 +2967,7 @@ async def forward_to_mirror(event_msg, target_chat_id):
             _mirror_album_buffer[grouped_id].append(event_msg)
     else:
         try:
-            await bot_client.forward_messages(target_chat_id, event_msg)
+            await asyncio.wait_for(bot_client.forward_messages(target_chat_id, event_msg), timeout=TELEGRAM_REQUEST_TIMEOUT_SECONDS)
             logger.info("Mirror forwarded msg_id=%s to %s", event_msg.id, target_chat_id)
         except Exception as exc:
             err_msg = str(exc)
@@ -2892,17 +2988,20 @@ async def _send_lifeline_to_chat(chat_id: int, reply_to_msg_id: int, text: str):
         return
 
     try:
-        sent_msg = await bot_client.send_message(
-            entity=chat_id,
-            message=text,
-            reply_to=reply_to_msg_id,
-            parse_mode='html'
+        sent_msg = await asyncio.wait_for(
+            bot_client.send_message(
+                entity=chat_id,
+                message=text,
+                reply_to=reply_to_msg_id,
+                parse_mode='html'
+            ),
+            timeout=TELEGRAM_REQUEST_TIMEOUT_SECONDS,
         )
         if sent_msg and hasattr(sent_msg, 'id'):
             logger.info("Lifeline response sent to chat %s, msg_id=%s, bot_msg_id=%s", chat_id, reply_to_msg_id, sent_msg.id)
             assistant.REPLIED_MSG_IDS[reply_to_msg_id] = True
             try:
-                await database.save_bot_sent_message(sent_msg.id, chat_id)
+                await asyncio.wait_for(database.save_bot_sent_message(sent_msg.id, chat_id), timeout=30)
             except Exception as save_err:
                 logger.debug("Failed to save bot sent message for lifeline: %s", save_err)
             try:
@@ -2911,7 +3010,7 @@ async def _send_lifeline_to_chat(chat_id: int, reply_to_msg_id: int, text: str):
             except Exception:
                 pass
             try:
-                rows = await database.query_db_async("SELECT sender_id FROM messages WHERE msg_id = ?", (reply_to_msg_id,))
+                rows = await asyncio.wait_for(database.query_db_async("SELECT sender_id FROM messages WHERE msg_id = ?", (reply_to_msg_id,)), timeout=30)
                 if rows and rows[0] and rows[0][0]:
                     assistant.record_author_group_reply(rows[0][0])
             except Exception:
@@ -3138,12 +3237,15 @@ async def handle_new_message(event):
             cmd_clean = text.strip().lower()
             if cmd_clean in ("/save", "/сохранить") and reply_to_msg_id:
                 try:
-                    parent_msg = await event.client.get_messages(event.chat_id, ids=reply_to_msg_id)
+                    parent_msg = await asyncio.wait_for(
+                        event.client.get_messages(event.chat_id, ids=reply_to_msg_id),
+                        timeout=TELEGRAM_REQUEST_TIMEOUT_SECONDS,
+                    )
                     if parent_msg:
-                        db_desc = await database.get_media_description(reply_to_msg_id)
+                        db_desc = await asyncio.wait_for(database.get_media_description(reply_to_msg_id), timeout=30)
                         p_text = parent_msg.message or ""
                         p_has_media = parent_msg.photo is not None or parent_msg.video is not None
-                        p_sender = await parent_msg.get_sender()
+                        p_sender = await asyncio.wait_for(parent_msg.get_sender(), timeout=15)
 
                         if p_sender is None:
                             p_sender_name = "Unknown"
@@ -3154,15 +3256,18 @@ async def handle_new_message(event):
                         else:
                             p_sender_name = "Админ"
 
-                        await database.save_clinical_bookmark(
-                            saved_by_user_id=sender_id,
-                            msg_id=reply_to_msg_id,
-                            chat_id=event.chat_id,
-                            sender_name=p_sender_name,
-                            text=p_text,
-                            has_media=p_has_media,
-                            media_description=db_desc or "",
-                            date=parent_msg.date
+                        await asyncio.wait_for(
+                            database.save_clinical_bookmark(
+                                saved_by_user_id=sender_id,
+                                msg_id=reply_to_msg_id,
+                                chat_id=event.chat_id,
+                                sender_name=p_sender_name,
+                                text=p_text,
+                                has_media=p_has_media,
+                                media_description=db_desc or "",
+                                date=parent_msg.date
+                            ),
+                            timeout=30,
                         )
 
                         import group_pm_linker
@@ -3175,11 +3280,14 @@ async def handle_new_message(event):
                         # Отправляем подтверждение лично доктору в ЛС, чтобы не спамить в общий чат на 800+ врачей
                         pm_delivered = False
                         try:
-                            await bot_client.send_message(
-                                entity=sender_id,
-                                message=confirm_text,
-                                buttons=bm_btn,
-                                parse_mode='html'
+                            await asyncio.wait_for(
+                                bot_client.send_message(
+                                    entity=sender_id,
+                                    message=confirm_text,
+                                    buttons=bm_btn,
+                                    parse_mode='html'
+                                ),
+                                timeout=TELEGRAM_REQUEST_TIMEOUT_SECONDS,
                             )
                             pm_delivered = True
                         except Exception as pm_err:
@@ -3187,12 +3295,15 @@ async def handle_new_message(event):
 
                         # Если в ЛС доставить не удалось — отправляем короткий ответ в чат
                         if not pm_delivered:
-                            await bot_client.send_message(
-                                entity=event.chat_id,
-                                message=confirm_text,
-                                reply_to=msg_id,
-                                buttons=bm_btn,
-                                parse_mode='html'
+                            await asyncio.wait_for(
+                                bot_client.send_message(
+                                    entity=event.chat_id,
+                                    message=confirm_text,
+                                    reply_to=msg_id,
+                                    buttons=bm_btn,
+                                    parse_mode='html'
+                                ),
+                                timeout=TELEGRAM_REQUEST_TIMEOUT_SECONDS,
                             )
                 except Exception as bookmark_exc:
                     logger.error(f"Failed to save clinical bookmark: {bookmark_exc}")
@@ -3288,22 +3399,31 @@ async def handle_new_message(event):
                         if event.sender_id in get_admin_user_ids():
                             is_super_admin = True
                         else:
-                            permissions = await event.client.get_permissions(event.chat_id, event.sender_id)
+                            permissions = await asyncio.wait_for(
+                                event.client.get_permissions(event.chat_id, event.sender_id),
+                                timeout=15,
+                            )
                             if permissions.is_admin:
                                 is_super_admin = True
 
                         if is_super_admin:
                             # Split deletion to avoid complete failure if bot cannot delete user's command message
                             try:
-                                await bot_client.delete_messages(event.chat_id, [reply_to_msg_id])
+                                await asyncio.wait_for(
+                                    bot_client.delete_messages(event.chat_id, [reply_to_msg_id]),
+                                    timeout=TELEGRAM_REQUEST_TIMEOUT_SECONDS,
+                                )
                             except Exception as e1:
                                 logger.warning(f"Failed to delete replied message {reply_to_msg_id}: {e1}")
                             try:
-                                await bot_client.delete_messages(event.chat_id, [msg_id])
+                                await asyncio.wait_for(
+                                    bot_client.delete_messages(event.chat_id, [msg_id]),
+                                    timeout=TELEGRAM_REQUEST_TIMEOUT_SECONDS,
+                                )
                             except Exception as e2:
                                 logger.warning(f"Failed to delete command message {msg_id}: {e2}")
 
-                            await database.remove_bot_sent_message(reply_to_msg_id)
+                            await asyncio.wait_for(database.remove_bot_sent_message(reply_to_msg_id), timeout=30)
                             return True
                     except Exception as delete_exc:
                         logger.error(f"Failed to execute inline admin delete: {delete_exc}")
@@ -3371,7 +3491,10 @@ async def handle_new_message(event):
                         is_admin_user = True
                     else:
                         try:
-                            perms = await event.client.get_permissions(event.chat_id, event.sender_id)
+                            perms = await asyncio.wait_for(
+                                event.client.get_permissions(event.chat_id, event.sender_id),
+                                timeout=15,
+                            )
                             if perms and perms.is_admin:
                                 is_admin_user = True
                         except Exception:
@@ -3379,10 +3502,13 @@ async def handle_new_message(event):
 
                     if not is_admin_user:
                         uname = (getattr(assistant, "BOT_USERNAME", None) or getattr(config, "BOT_USERNAME", None) or FALLBACK_BOT_USERNAME).lstrip("@")
-                        await bot_client.send_message(
-                            entity=event.chat_id,
-                            message=f"💡 Интерактивные клинические задачи и симулятор доступны в ЛС бота: @{uname} (команда /quiz).",
-                            reply_to=msg_id
+                        await asyncio.wait_for(
+                            bot_client.send_message(
+                                entity=event.chat_id,
+                                message=f"💡 Интерактивные клинические задачи и симулятор доступны в ЛС бота: @{uname} (команда /quiz).",
+                                reply_to=msg_id
+                            ),
+                            timeout=TELEGRAM_REQUEST_TIMEOUT_SECONDS,
                         )
                         return True
 
@@ -3876,7 +4002,7 @@ async def handle_callback_query(event):
         if cb_id in _HANDLED_CALLBACK_SET:
             logger.debug(f"Deduplicator: skipping repeated callback id={cb_id}")
             try:
-                await event.answer()
+                await asyncio.wait_for(event.answer(), timeout=5.0)
             except Exception as exc:
                 # Не сняли спиннер на повторном нажатии: у врача кнопка крутится
                 # до таймаута клиента, и он жмёт ещё раз — новый повтор.
@@ -3898,7 +4024,7 @@ async def handle_callback_query(event):
         if _already_answered and not has_text:
             return None
         try:
-            res = await _orig_answer(*args, **kwargs)
+            res = await asyncio.wait_for(_orig_answer(*args, **kwargs), timeout=5.0)
             _already_answered = True
             return res
         except Exception as ans_err:
@@ -3956,14 +4082,14 @@ async def handle_callback_query(event):
             logger.exception(f"Unexpected error in CallbackQuery handler: {e}")
             if not _already_answered:
                 try:
-                    await _orig_answer("⚠️ Раздел временно недоступен. Попробуйте еще раз.", alert=True)
+                    await asyncio.wait_for(_orig_answer("⚠️ Раздел временно недоступен. Попробуйте еще раз.", alert=True), timeout=5.0)
                     _already_answered = True
                 except Exception:
                     pass
     finally:
         if not _already_answered:
             try:
-                await _orig_answer()
+                await asyncio.wait_for(_orig_answer(), timeout=5.0)
             except Exception as exc:
                 logger.debug("Final callback answer fallback failed: %s", exc)
 
@@ -3981,7 +4107,7 @@ async def handle_poll_vote(event):
 
         user_name = "Врач"
         try:
-            entity = await bot_client.get_entity(event.peer)
+            entity = await asyncio.wait_for(bot_client.get_entity(event.peer), timeout=10.0)
             first_name = getattr(entity, "first_name", "") or ""
             last_name = getattr(entity, "last_name", "") or ""
             full_name = f"{first_name} {last_name}".strip()
@@ -3993,11 +4119,14 @@ async def handle_poll_vote(event):
             pass
 
         import poll_storage
-        saved = await poll_storage.record_vote(
-            poll_id=poll_id,
-            user_id=user_id,
-            user_name=user_name,
-            selected_option=selected_option,
+        saved = await asyncio.wait_for(
+            poll_storage.record_vote(
+                poll_id=poll_id,
+                user_id=user_id,
+                user_name=user_name,
+                selected_option=selected_option,
+            ),
+            timeout=30.0,
         )
         if saved:
             logger.info(
@@ -4031,10 +4160,13 @@ async def handle_poll_update(event):
                     except Exception:
                         pass
             if total_voters > 0 or results_by_option:
-                await poll_storage.update_poll_aggregate_results(
-                    poll_id=poll_id,
-                    total_voters=total_voters,
-                    results_by_option=results_by_option
+                await asyncio.wait_for(
+                    poll_storage.update_poll_aggregate_results(
+                        poll_id=poll_id,
+                        total_voters=total_voters,
+                        results_by_option=results_by_option
+                    ),
+                    timeout=30.0,
                 )
                 logger.info(
                     "📊 Обновлены результаты опроса #%s: всего %d, распределение: %s",
@@ -4043,15 +4175,15 @@ async def handle_poll_update(event):
 
         # 2. Обрабатываем закрытие опроса
         if getattr(event.poll, "closed", False):
-            await poll_storage.close_poll(poll_id)
+            await asyncio.wait_for(poll_storage.close_poll(poll_id), timeout=30.0)
             logger.info("🔒 Опрос %s закрыт в Telegram", poll_id)
             try:
-                poll_data = await poll_storage.get_poll(poll_id)
+                poll_data = await asyncio.wait_for(poll_storage.get_poll(poll_id), timeout=30.0)
                 if poll_data and not poll_data.get("resolution_msg_id") and poll_data.get("explanation_deep"):
                     import poll_engine
                     deep_exp = poll_data.get("explanation_deep")
                     seed_q = poll_data.get("discussion_seed_question")
-                    vote_stats = await poll_storage.get_poll_summary_stats(poll_id)
+                    vote_stats = await asyncio.wait_for(poll_storage.get_poll_summary_stats(poll_id), timeout=30.0)
                     opts = poll_data.get("options") or []
                     corr_idx = poll_data.get("correct_option_id")
                     corr_opt = opts[corr_idx] if corr_idx is not None and 0 <= corr_idx < len(opts) else None
@@ -4065,14 +4197,17 @@ async def handle_poll_update(event):
                         poll_type=poll_data.get("poll_type")
                     )
                     reply_to = poll_data.get("poll_msg_id") or poll_data.get("case_msg_id")
-                    res_msg = await bot_client.send_message(
-                        entity=poll_data["chat_id"],
-                        message=debrief_text,
-                        reply_to=reply_to,
-                        parse_mode='html'
+                    res_msg = await asyncio.wait_for(
+                        bot_client.send_message(
+                            entity=poll_data["chat_id"],
+                            message=debrief_text,
+                            reply_to=reply_to,
+                            parse_mode='html'
+                        ),
+                        timeout=TELEGRAM_REQUEST_TIMEOUT_SECONDS,
                     )
                     if res_msg and hasattr(res_msg, 'id'):
-                        await poll_storage.save_poll_resolution(poll_id, res_msg.id)
+                        await asyncio.wait_for(poll_storage.save_poll_resolution(poll_id, res_msg.id), timeout=30.0)
             except Exception as debrief_err:
                 logger.warning("Не удалось отправить дебрифинг при ручном закрытии опроса #%s: %s", poll_id, debrief_err)
     except Exception as e:
@@ -4215,7 +4350,7 @@ class TelethonEventAdapter:
 async def sync_history():
     """Докачивает сообщения, пропущенные во время офлайна."""
     try:
-        me = await client.get_me()
+        me = await asyncio.wait_for(client.get_me(), timeout=15.0)
         if getattr(me, "bot", False):
             logger.info("ℹ️ User client авторизован как бот — синхронизация истории через iter_messages пропущена (ограничение Telegram API для ботов).")
             return
@@ -4458,7 +4593,7 @@ async def health_watchdog_task():
 
             latest_messages = None
             try:
-                me_u = await client.get_me()
+                me_u = await asyncio.wait_for(client.get_me(), timeout=TELEGRAM_REQUEST_TIMEOUT_SECONDS)
                 if not getattr(me_u, "bot", False):
                     latest_messages = await asyncio.wait_for(
                         client.get_messages(config.SOURCE_CHAT_ID, limit=1),
@@ -4565,7 +4700,7 @@ async def sync_recent_messages(bot_client=None, max_lookback_hours: int = 24, ma
             pre_hb = pre_hb.replace(tzinfo=timezone.utc)
 
         # 2) Последнее сообщение бота в базе
-        last_bot_date_str = await database.get_last_bot_activity_timestamp(known_bots)
+        last_bot_date_str = await asyncio.wait_for(database.get_last_bot_activity_timestamp(known_bots), timeout=30.0)
         last_bot_dt = None
         if last_bot_date_str:
             try:
@@ -4594,7 +4729,7 @@ async def sync_recent_messages(bot_client=None, max_lookback_hours: int = 24, ma
         hours_offline = (now_utc - offline_start).total_seconds() / 3600.0
         logger.info("📬 sync_recent_messages: поиск пропущенных обращений с %s (окно офлайна %.1f ч)", cutoff_str, hours_offline)
 
-        rows = await database.get_candidate_messages_for_catchup(cutoff_str, known_bots, limit=100)
+        rows = await asyncio.wait_for(database.get_candidate_messages_for_catchup(cutoff_str, known_bots, limit=100), timeout=30.0)
         if not rows:
             logger.info("📬 sync_recent_messages: входящих сообщений за окно офлайна не обнаружено")
             return 0
@@ -4624,7 +4759,7 @@ async def sync_recent_messages(bot_client=None, max_lookback_hours: int = 24, ma
             if msg_id in assistant.REPLIED_MSG_IDS:
                 continue
 
-            if await database.has_bot_replied_to_message(msg_id, known_bots):
+            if await asyncio.wait_for(database.has_bot_replied_to_message(msg_id, known_bots), timeout=30.0):
                 continue
 
             # Предохранитель 24 часа
@@ -4664,7 +4799,10 @@ async def sync_recent_messages(bot_client=None, max_lookback_hours: int = 24, ma
 
             is_reply_to_bot = False
             if reply_to_msg_id:
-                is_reply_to_bot = await database.is_bot_message_or_sender(reply_to_msg_id, known_bots, config.SOURCE_CHAT_ID)
+                is_reply_to_bot = await asyncio.wait_for(
+                    database.is_bot_message_or_sender(reply_to_msg_id, known_bots, config.SOURCE_CHAT_ID),
+                    timeout=30.0,
+                )
 
             if not (is_mention or is_ask or is_reply_to_bot):
                 continue
@@ -4829,6 +4967,10 @@ async def start_bot():
             "❌ User client не подключился (%s: %s). Пауза следующего запуска: %d с.",
             type(client_err).__name__, client_err, delay
         )
+        try:
+            await asyncio.wait_for(client.disconnect(), timeout=5.0)
+        except Exception:
+            pass
         raise
 
     start_media_analysis_workers()
@@ -4887,7 +5029,7 @@ async def start_bot():
         while True:
             try:
                 await asyncio.sleep(1800)
-                await database.checkpoint_wal_async(mode="PASSIVE")
+                await asyncio.wait_for(database.checkpoint_wal_async(mode="PASSIVE"), timeout=60.0)
                 logger.info("Periodic SQLite WAL checkpoint completed")
             except asyncio.CancelledError:
                 break

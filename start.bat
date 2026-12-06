@@ -16,6 +16,7 @@ if /I "%STOMCHAT_DRY_RUN%"=="1" (
 )
 
 :loop
+%PYTHON_CMD% -X utf8 -c "import runtime_guard; runtime_guard.disable_console_quick_edit()" >nul 2>nul
 echo %DATE% %TIME% - Starting stomat bot...
 >> "%SUPERVISOR_LOG%" echo %DATE% %TIME% - Starting stomat bot...
 %PYTHON_CMD% -X utf8 -u "%~dp0main.py"

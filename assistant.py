@@ -416,7 +416,7 @@ async def _safe_typing_action(client, chat_id):
         target_entity = chat_id
         try:
             if hasattr(client, "get_input_entity"):
-                target_entity = await client.get_input_entity(chat_id)
+                target_entity = await asyncio.wait_for(client.get_input_entity(chat_id), timeout=5.0)
         except Exception:
             target_entity = chat_id
 
@@ -433,7 +433,10 @@ async def _safe_typing_action(client, chat_id):
         from telethon.tl.types import SendMessageTypingAction
         while not stop_event.is_set():
             try:
-                await client(SetTypingRequest(target_entity, SendMessageTypingAction()))
+                await asyncio.wait_for(
+                    client(SetTypingRequest(target_entity, SendMessageTypingAction())),
+                    timeout=5.0,
+                )
             except Exception as loop_e:
                 logger.debug("Manual typing request failed for %s: %s", chat_id, loop_e)
             try:
@@ -544,10 +547,13 @@ class PmStatusTicker:
         if self.initial_delay == 0.0:
             first_text = self.initial_text or (self.stages[0] if self.stages else "⏳ <i>Обрабатываю запрос...</i>")
             try:
-                self.status_msg = await self.bot_client.send_message(
-                    entity=self.chat_id,
-                    message=first_text,
-                    parse_mode='html',
+                self.status_msg = await asyncio.wait_for(
+                    self.bot_client.send_message(
+                        entity=self.chat_id,
+                        message=first_text,
+                        parse_mode='html',
+                    ),
+                    timeout=15.0,
                 )
             except Exception as e:
                 if self.logger:
@@ -576,10 +582,13 @@ class PmStatusTicker:
 
                 first_text = self.initial_text or (self.stages[0] if self.stages else "⏳ <i>Обрабатываю запрос...</i>")
                 try:
-                    self.status_msg = await self.bot_client.send_message(
-                        entity=self.chat_id,
-                        message=first_text,
-                        parse_mode='html',
+                    self.status_msg = await asyncio.wait_for(
+                        self.bot_client.send_message(
+                            entity=self.chat_id,
+                            message=first_text,
+                            parse_mode='html',
+                        ),
+                        timeout=15.0,
                     )
                 except Exception as e:
                     if self.logger:
@@ -3887,7 +3896,7 @@ async def search_knowledge_corpus(keywords, query_text="", context_type="default
 
     try:
         loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(None, sync_search)
+        return await asyncio.wait_for(loop.run_in_executor(None, sync_search), timeout=25.0)
     except Exception as e:
         logger.error(f"Error in search_knowledge_corpus: {e}")
         return "", ""
@@ -4431,10 +4440,10 @@ VALIDATOR_REFERENCE_MAX_CHARS = _CORPUS_MAX_CHARS
 
 
 _META_DROP_RE = re.compile(r"""(?ix)
-    \b(?:как\s+указано|согласно|в\s+соответствии\s+с|следуя)\s+(?:в\s+)?(?:мо[емё]\w*|системн\w+|мастер[- ]|\s+)*(?:промпт\w*|системн\w+\s+инструкци\w*|правил\w*\s+(?:бота|чата|систем\w+|промпт\w*))\b|
+    \b(?:как\s+указано|согласно|в\s+соответствии\s+с|следуя)\s+(?:в\s+)?(?:(?:мо[емё]\w*|системн\w+|мастер[- ]?)\s+){0,4}(?:промпт\w*|системн\w+\s+инструкци\w*|правил\w*\s+(?:бота|чата|систем\w+|промпт\w*))\b|
     \b(?:мой|данный|системный|исходный)\s+промпт\b|
     \bмастер[- ]промпт\w*\b|
-    \bв\s+(?:(?:мо[емё]м|этом|системном)\s*)+промпте\b|
+    \bв\s+(?:(?:мо[емё]м|этом|системном)\s+){1,4}промпте\b|
     \b(?:не\s+отвечаю|не\s+могу\s+отвечать|не\s+имею\s+права\s+отвечать)\s+на\s+(?:посты|сообщения|фотограф\w*|картинк\w*|снимк\w*|запросы)|
     \b(?:фотограф\w*|картинк\w*|изображени\w*|снимок|пост|сообщение)\s+не\s+относится\s+к\s+(?:клиническ\w*|стоматологическ\w*)?\s*кейсу|
     \bданн(?:ое|ая|ый)\s+(?:фотограф\w*|картинк\w*|изображени\w*|снимок)\s+является\s+(?:бытов\w+|немедицинск\w+|неклиническ\w+)|
@@ -5037,7 +5046,10 @@ async def fetch_dynamic_chat_context(
                 )
                 if not row and event_client and event_chat_id:
                     try:
-                        tg_msg = await event_client.get_messages(event_chat_id, ids=curr_id)
+                        tg_msg = await asyncio.wait_for(
+                            event_client.get_messages(event_chat_id, ids=curr_id),
+                            timeout=10.0,
+                        )
                         if tg_msg:
                             s_sender = getattr(tg_msg, 'sender', None)
                             s_name = getattr(s_sender, 'first_name', '') or getattr(s_sender, 'title', '') or 'Участник'
@@ -14448,93 +14460,104 @@ async def handle_private_message(bot_client, event):
                 )
                 return
             keywords = extract_keywords(query_param)
-            protocol_results = []
-            wiki_facts = []
-
-            # 1. Поиск клинических протоколов (Gold EBM) с 1-тап форматированием для МИС
             bot_db_path = getattr(config, "DB_PATH", "stomat_bot.db") or "stomat_bot.db"
-            if keywords and bot_db_path and os.path.exists(bot_db_path):
-                try:
-                    with contextlib.closing(sqlite3.connect(f"file:{bot_db_path}?mode=ro", uri=True, timeout=10)) as conn:
-                        c = conn.cursor()
-                        for kw in keywords[:4]:
-                            w_title, p_title = like_any_case("title", kw)
-                            w_mat, p_mat = like_any_case("materials", kw)
-                            w_ind, p_ind = like_any_case("indication", kw)
-                            c.execute(
-                                f"SELECT id, title, category, indication, contraindications, steps_json, materials, key_nuances, author_doctor "
-                                f"FROM clinical_protocols WHERE {w_title} OR {w_mat} OR {w_ind} LIMIT 2",
-                                p_title + p_mat + p_ind
-                            )
-                            for proto_row in c.fetchall():
-                                proto_id, p_title_val, p_cat_val, p_ind_val, p_contra_val, p_steps_json, p_mat_val, p_nuances, p_author = proto_row
-                                title_esc = html.escape(str(p_title_val or "Клинический протокол"))
-                                cat_esc = html.escape(str(p_cat_val or "Общая стоматология"))
-                                proto_lines = [f"📋 <b>{title_esc}</b> (<i>{cat_esc}</i>)"]
-                                if p_ind_val:
-                                    proto_lines.append(f"💡 <b>Показания:</b> {html.escape(str(p_ind_val)[:180])}")
-                                if p_mat_val:
-                                    proto_lines.append(f"🧪 <b>Материалы:</b> {html.escape(str(p_mat_val)[:180])}")
-                                proto_steps = []
-                                if p_steps_json:
-                                    try:
-                                        s_data = json.loads(p_steps_json)
-                                        if isinstance(s_data, list):
-                                            for s_idx, s in enumerate(s_data, 1):
-                                                if isinstance(s, dict):
-                                                    s_name = s.get("name") or f"Этап {s.get('step', s_idx)}"
-                                                    s_desc = s.get("description", "")
-                                                    proto_steps.append(f"{s_idx}. {s_name}: {s_desc}")
-                                                elif isinstance(s, str):
-                                                    proto_steps.append(f"{s_idx}. {s}")
-                                    except Exception:
-                                        pass
-                                if proto_steps:
-                                    steps_esc = html.escape("\n".join(proto_steps[:5]))
-                                    proto_lines.append(f"📝 <b>Протокол для МИС (1 тап для копирования):</b>\n<code>{steps_esc}</code>")
-                                elif p_nuances:
-                                    nuances_esc = html.escape(str(p_nuances)[:250])
-                                    proto_lines.append(f"📝 <b>Клинический протокол для МИС:</b>\n<code>{nuances_esc}</code>")
-                                proto_formatted = "\n".join(proto_lines)
-                                if proto_formatted not in protocol_results:
-                                    protocol_results.append(proto_formatted)
-                                    if len(protocol_results) >= 2:
-                                        break
-                            if len(protocol_results) >= 2:
-                                break
-                except Exception as e:
-                    logger.error(f"Error direct searching clinical protocols: {e}")
 
-            # 2. Поиск по Базе Знаний (distilled_facts)
-            if os.path.exists("stomat_wiki.db") and keywords:
-                try:
-                    max_wiki_count = 2 if protocol_results else 4
-                    fact_char_limit = 260 if protocol_results else 380
-                    with contextlib.closing(sqlite3.connect("file:stomat_wiki.db?mode=ro", uri=True, timeout=10)) as conn:
-                        c = conn.cursor()
-                        for kw in keywords[:4]:
-                            _w, _p = like_any_case("content", kw)
-                            c.execute("SELECT category_code, content FROM distilled_facts "
-                                      f"WHERE {_w} LIMIT 4", _p)
-                            for row in c.fetchall():
-                                cat_code, content = row
-                                content_clean = re.sub(r'^\s*\[[\d\.,\s]+\]\s*', '', content).strip()
-                                if len(content_clean) > fact_char_limit:
-                                    content_clean = content_clean[:fact_char_limit].rstrip() + "..."
-                                content_esc = html.escape(content_clean)
-                                for k_word in keywords:
-                                    if len(k_word) >= 3:
-                                        kw_esc = html.escape(k_word)
-                                        content_esc = re.sub(f"(?i)({re.escape(kw_esc)})", r"<b>\1</b>", content_esc)
-                                fact = f"• {content_esc}"
-                                if fact not in wiki_facts:
-                                    wiki_facts.append(fact)
-                                    if len(wiki_facts) >= max_wiki_count:
-                                        break
-                            if len(wiki_facts) >= max_wiki_count:
-                                break
-                except Exception as e:
-                    logger.error(f"Error direct searching wiki: {e}")
+            def _sync_pm_search():
+                p_results = []
+                w_facts = []
+                if keywords and bot_db_path and os.path.exists(bot_db_path):
+                    try:
+                        with contextlib.closing(sqlite3.connect(f"file:{bot_db_path}?mode=ro", uri=True, timeout=10)) as conn:
+                            conn.execute("PRAGMA busy_timeout = 10000")
+                            c = conn.cursor()
+                            for kw in keywords[:4]:
+                                w_title, p_title = like_any_case("title", kw)
+                                w_mat, p_mat = like_any_case("materials", kw)
+                                w_ind, p_ind = like_any_case("indication", kw)
+                                c.execute(
+                                    f"SELECT id, title, category, indication, contraindications, steps_json, materials, key_nuances, author_doctor "
+                                    f"FROM clinical_protocols WHERE {w_title} OR {w_mat} OR {w_ind} LIMIT 2",
+                                    p_title + p_mat + p_ind
+                                )
+                                for proto_row in c.fetchall():
+                                    proto_id, p_title_val, p_cat_val, p_ind_val, p_contra_val, p_steps_json, p_mat_val, p_nuances, p_author = proto_row
+                                    title_esc = html.escape(str(p_title_val or "Клинический протокол"))
+                                    cat_esc = html.escape(str(p_cat_val or "Общая стоматология"))
+                                    proto_lines = [f"📋 <b>{title_esc}</b> (<i>{cat_esc}</i>)"]
+                                    if p_ind_val:
+                                        proto_lines.append(f"💡 <b>Показания:</b> {html.escape(str(p_ind_val)[:180])}")
+                                    if p_mat_val:
+                                        proto_lines.append(f"🧪 <b>Материалы:</b> {html.escape(str(p_mat_val)[:180])}")
+                                    proto_steps = []
+                                    if p_steps_json:
+                                        try:
+                                            s_data = json.loads(p_steps_json)
+                                            if isinstance(s_data, list):
+                                                for s_idx, s in enumerate(s_data, 1):
+                                                    if isinstance(s, dict):
+                                                        s_name = s.get("name") or f"Этап {s.get('step', s_idx)}"
+                                                        s_desc = s.get("description", "")
+                                                        proto_steps.append(f"{s_idx}. {s_name}: {s_desc}")
+                                                    elif isinstance(s, str):
+                                                        proto_steps.append(f"{s_idx}. {s}")
+                                        except Exception:
+                                            pass
+                                    if proto_steps:
+                                        steps_esc = html.escape("\n".join(proto_steps[:5]))
+                                        proto_lines.append(f"📝 <b>Протокол для МИС (1 тап для копирования):</b>\n<code>{steps_esc}</code>")
+                                    elif p_nuances:
+                                        nuances_esc = html.escape(str(p_nuances)[:250])
+                                        proto_lines.append(f"📝 <b>Клинический протокол для МИС:</b>\n<code>{nuances_esc}</code>")
+                                    proto_formatted = "\n".join(proto_lines)
+                                    if proto_formatted not in p_results:
+                                        p_results.append(proto_formatted)
+                                        if len(p_results) >= 2:
+                                            break
+                                if len(p_results) >= 2:
+                                    break
+                    except Exception as e:
+                        logger.error(f"Error direct searching clinical protocols: {e}")
+
+                if os.path.exists("stomat_wiki.db") and keywords:
+                    try:
+                        max_wiki_count = 2 if p_results else 4
+                        fact_char_limit = 260 if p_results else 380
+                        with contextlib.closing(sqlite3.connect("file:stomat_wiki.db?mode=ro", uri=True, timeout=10)) as conn:
+                            conn.execute("PRAGMA busy_timeout = 10000")
+                            c = conn.cursor()
+                            for kw in keywords[:4]:
+                                _w, _p = like_any_case("content", kw)
+                                c.execute("SELECT category_code, content FROM distilled_facts "
+                                          f"WHERE {_w} LIMIT 4", _p)
+                                for row in c.fetchall():
+                                    cat_code, content = row
+                                    content_clean = re.sub(r'^\s*\[[\d\.,\s]+\]\s*', '', content).strip()
+                                    if len(content_clean) > fact_char_limit:
+                                        content_clean = content_clean[:fact_char_limit].rstrip() + "..."
+                                    content_esc = html.escape(content_clean)
+                                    for k_word in keywords:
+                                        if len(k_word) >= 3:
+                                            kw_esc = html.escape(k_word)
+                                            content_esc = re.sub(f"(?i)({re.escape(kw_esc)})", r"<b>\1</b>", content_esc)
+                                    fact = f"• {content_esc}"
+                                    if fact not in w_facts:
+                                        w_facts.append(fact)
+                                        if len(w_facts) >= max_wiki_count:
+                                            break
+                                if len(w_facts) >= max_wiki_count:
+                                    break
+                    except Exception as e:
+                        logger.error(f"Error direct searching wiki: {e}")
+                return p_results, w_facts
+
+            try:
+                protocol_results, wiki_facts = await asyncio.wait_for(
+                    asyncio.to_thread(_sync_pm_search),
+                    timeout=15.0,
+                )
+            except Exception as search_err:
+                logger.warning("PM /search thread failed or timed out: %s", search_err)
+                protocol_results, wiki_facts = [], []
 
             if not protocol_results and not wiki_facts:
                 empty_search_msg = (
@@ -16944,11 +16967,14 @@ async def _execute_group_direct_ask(bot_client, event, question, chat_id, msg_id
             )
             if not parent_rows and hasattr(event, "client") and event.client:
                 try:
-                    parent_msg = await event.client.get_messages(chat_id, ids=reply_to_msg_id)
+                    parent_msg = await asyncio.wait_for(
+                        event.client.get_messages(chat_id, ids=reply_to_msg_id),
+                        timeout=10.0,
+                    )
                     if parent_msg:
                         p_name = "Коллега"
                         try:
-                            s = await parent_msg.get_sender()
+                            s = await asyncio.wait_for(parent_msg.get_sender(), timeout=5.0)
                             p_name = getattr(s, "first_name", "") or "Коллега"
                         except Exception as exc:
                             logger.debug("Failed to get parent_msg sender in dialogue: %s", exc)
@@ -16998,12 +17024,15 @@ async def _execute_group_direct_ask(bot_client, event, question, chat_id, msg_id
             )
             if not recent_rows and hasattr(event, "client") and event.client:
                 try:
-                    recent_fetch = await event.client.get_messages(chat_id, limit=30, max_id=msg_id)
+                    recent_fetch = await asyncio.wait_for(
+                        event.client.get_messages(chat_id, limit=30, max_id=msg_id),
+                        timeout=10.0,
+                    )
                     if recent_fetch:
                         for m in recent_fetch:
                             m_name = "Коллега"
                             try:
-                                ms = await m.get_sender()
+                                ms = await asyncio.wait_for(m.get_sender(), timeout=5.0)
                                 m_name = getattr(ms, "first_name", "") or "Коллега"
                             except Exception as exc:
                                 logger.debug("Failed to get recent_msg sender in dialogue: %s", exc)
@@ -17474,10 +17503,11 @@ async def _execute_group_direct_ask(bot_client, event, question, chat_id, msg_id
         # Супервизор догоняющего контекста и активной генерации
         restart_count = 0
         reply_text = None
+        gen_task = asyncio.create_task(_execute_single_generation(effective_question, multimodal_image_urls, target_media_desc))
+        session.set_current_task(gen_task)
+        wait_task = None
         try:
             while True:
-                gen_task = asyncio.create_task(_execute_single_generation(effective_question, multimodal_image_urls, target_media_desc))
-                session.set_current_task(gen_task)
                 wait_task = asyncio.create_task(session.wait_for_followup())
 
                 done, pending = await asyncio.wait(
@@ -17488,6 +17518,11 @@ async def _execute_group_direct_ask(bot_client, event, question, chat_id, msg_id
                 if gen_task in done:
                     wait_task.cancel()
                     try:
+                        await wait_task
+                    except (asyncio.CancelledError, Exception):
+                        pass
+                    wait_task = None
+                    try:
                         reply_text = gen_task.result()
                     except Exception as gen_err:
                         logger.exception("Error in group direct ask generation: %s", gen_err)
@@ -17497,6 +17532,7 @@ async def _execute_group_direct_ask(bot_client, event, question, chat_id, msg_id
                 # Догоняющее сообщение от автора пришло во время генерации!
                 followups = session.pop_unprocessed_followups()
                 if not followups:
+                    await asyncio.sleep(0.05)
                     continue
 
                 if restart_count >= inflight_triage.MAX_INFLIGHT_RESTARTS:
@@ -17572,7 +17608,13 @@ async def _execute_group_direct_ask(bot_client, event, question, chat_id, msg_id
 
                     restart_count += 1
                     logger.info("Restarting in-flight generation (#%d) with merged question: %r", restart_count, effective_question[:80])
+                    gen_task = asyncio.create_task(_execute_single_generation(effective_question, multimodal_image_urls, target_media_desc))
+                    session.set_current_task(gen_task)
         finally:
+            if wait_task and not wait_task.done():
+                wait_task.cancel()
+            if gen_task and not gen_task.done():
+                gen_task.cancel()
             session.mark_completed()
             await inflight_mgr.unregister_session(session)
 
@@ -18283,7 +18325,10 @@ async def wiki_subtopic_counts(cat_id):
         return result
 
     try:
-        counts = await asyncio.get_running_loop().run_in_executor(None, sync_count)
+        counts = await asyncio.wait_for(
+            asyncio.get_running_loop().run_in_executor(None, sync_count),
+            timeout=12.0,
+        )
     except Exception as exc:
         logger.warning("wiki counts failed cat=%s: %s", cat_id, exc)
         return {}
@@ -18376,7 +18421,10 @@ async def query_wiki_fact_page(subtopic_id, page_idx):
             return (row[0].strip() if row else None), total
 
     try:
-        fact, total = await asyncio.get_running_loop().run_in_executor(None, sync_query)
+        fact, total = await asyncio.wait_for(
+            asyncio.get_running_loop().run_in_executor(None, sync_query),
+            timeout=12.0,
+        )
     except Exception as e:
         logger.error(f"Error paging wiki subtopic {subtopic_id}: {e}")
         return await keyword_fallback()
@@ -18453,7 +18501,14 @@ async def query_wiki_subtopic(subtopic_id):
             logger.error(f"Error querying wiki subtopic: {e}")
         return facts
 
-    return await asyncio.get_running_loop().run_in_executor(None, _sync_query)
+    try:
+        return await asyncio.wait_for(
+            asyncio.get_running_loop().run_in_executor(None, _sync_query),
+            timeout=12.0,
+        )
+    except Exception as e:
+        logger.error(f"Error querying wiki subtopic {subtopic_id}: {e}")
+        return []
 
 
 async def query_random_wiki_fact():
@@ -18472,7 +18527,14 @@ async def query_random_wiki_fact():
             logger.error(f"Error querying random wiki fact: {e}")
             return None
 
-    return await asyncio.get_running_loop().run_in_executor(None, _sync_query)
+    try:
+        return await asyncio.wait_for(
+            asyncio.get_running_loop().run_in_executor(None, _sync_query),
+            timeout=12.0,
+        )
+    except Exception as e:
+        logger.error(f"Error querying random wiki fact: {e}")
+        return None
 
 
 async def edit_callback_message(bot_client, event, text, op, **kwargs):
@@ -21059,7 +21121,7 @@ async def handle_quiz_callback(bot_client, event):
     # Персистентная фиксация ответа в poll_storage для статистики и стрика врача
     try:
         import poll_storage
-        sender = await event.get_sender()
+        sender = await asyncio.wait_for(event.get_sender(), timeout=5.0)
         user_name = getattr(sender, "first_name", "Врач") or "Врач"
         await poll_storage.record_vote(
             poll_id=quiz_id,
@@ -21076,11 +21138,11 @@ async def handle_quiz_callback(bot_client, event):
     alert_text = f"{prefix}\n\n{explanation}"
     if len(alert_text) > 200:
         alert_text = alert_text[:197] + "..."
-    await event.answer(alert_text, alert=True)
+    await asyncio.wait_for(event.answer(alert_text, alert=True), timeout=8.0)
 
     # Update message text with stats
     try:
-        original_msg = await event.get_message()
+        original_msg = await asyncio.wait_for(event.get_message(), timeout=8.0)
         if original_msg and original_msg.message:
             lines = original_msg.message.split("\n")
             total_votes = sum(votes)
@@ -21596,8 +21658,11 @@ async def handle_xray_collage_callback(bot_client, event, data_str: str):
         import visiodent_enhancer
 
         os.makedirs(media_tools.MEDIA_TEMP_DIR, exist_ok=True)
-        temp_download = await target_msg.download_media(
-            file=os.path.join(media_tools.MEDIA_TEMP_DIR, f"xray_cb_{target_msg.id}_")
+        temp_download = await asyncio.wait_for(
+            target_msg.download_media(
+                file=os.path.join(media_tools.MEDIA_TEMP_DIR, f"xray_cb_{target_msg.id}_")
+            ),
+            timeout=30.0,
         )
         if not temp_download or not os.path.exists(temp_download):
             await bot_client.send_message(
@@ -21608,7 +21673,11 @@ async def handle_xray_collage_callback(bot_client, event, data_str: str):
             return
 
         try:
-            is_valid_img, rej_reason = visiodent_enhancer.validate_visiodent_candidate(temp_download, target_msg.message or "")
+            is_valid_img, rej_reason = await asyncio.to_thread(
+                visiodent_enhancer.validate_visiodent_candidate,
+                temp_download,
+                target_msg.message or "",
+            )
             if not is_valid_img:
                 await bot_client.send_message(
                     entity=chat_id,
@@ -21617,7 +21686,10 @@ async def handle_xray_collage_callback(bot_client, event, data_str: str):
                 )
                 return
 
-            collage_path, _ = visiodent_enhancer.generate_visiodent_collage(temp_download)
+            collage_path, _ = await asyncio.to_thread(
+                visiodent_enhancer.generate_visiodent_collage,
+                temp_download,
+            )
             if not collage_path or not os.path.exists(collage_path):
                 await bot_client.send_message(
                     entity=chat_id,
@@ -21711,15 +21783,22 @@ async def handle_group_xray(bot_client, event):
     os.makedirs(media_tools.MEDIA_TEMP_DIR, exist_ok=True)
     temp_download = None
     try:
-        temp_download = await target_msg.download_media(
-            file=os.path.join(media_tools.MEDIA_TEMP_DIR, f"xray_cmd_{target_msg.id}_")
+        temp_download = await asyncio.wait_for(
+            target_msg.download_media(
+                file=os.path.join(media_tools.MEDIA_TEMP_DIR, f"xray_cmd_{target_msg.id}_")
+            ),
+            timeout=30.0,
         )
         if not temp_download or not os.path.exists(temp_download):
             if status_msg:
                 await bot_client.edit_message(chat_id, status_msg.id, "❌ <i>Не удалось загрузить снимок.</i>", parse_mode="html")
             return
 
-        is_valid_img, rej_reason = visiodent_enhancer.validate_visiodent_candidate(temp_download, target_msg.message or "")
+        is_valid_img, rej_reason = await asyncio.to_thread(
+            visiodent_enhancer.validate_visiodent_candidate,
+            temp_download,
+            target_msg.message or "",
+        )
         if not is_valid_img:
             if status_msg:
                 await bot_client.edit_message(
@@ -21887,7 +21966,11 @@ def is_polite_dialog_closure(text: str) -> bool:
 
 
 async def check_and_send_pm_pings(bot_client):
-    """Проверяет неактивных пользователей в ЛС и отправляет им персонализированный пинг."""
+    """
+    Проверяет неактивных пользователей в ЛС и отправляет им персонализированный пинг
+    на основе Clinician Memory Intelligence и строгих антиспам-предохранителей
+    (строго БЕЗ экзаменующих вопросов и школярских тестов).
+    """
     if not getattr(config, "ENABLE_PM_PROACTIVE_PINGS", False):
         logger.debug("check_and_send_pm_pings skipped: PM proactive broadcast disabled in config.")
         return
@@ -21919,321 +22002,8 @@ async def check_and_send_pm_pings(bot_client):
             logger.debug("PM pings skipped: outside clinical work hours (11:00-17:00 MSK).")
             return
 
-        state = load_state()
-        pings = state.get("pm_pings", {})
-        if not pings:
-            return
-
-        now = get_msk_now()
-        current_bot_id = getattr(config, "BOT_ID", None) or BOT_ID
-        sent_this_cycle = 0
-
-        for chat_id_str, info in list(pings.items()):
-            try:
-                if sent_this_cycle >= MAX_PINGS_PER_CYCLE:
-                    logger.info(f"PM ping cycle limit reached ({MAX_PINGS_PER_CYCLE}); rest will be handled next cycle.")
-                    break
-
-                try:
-                    chat_id = int(chat_id_str)
-                    if chat_id <= 0:
-                        continue
-                except (ValueError, TypeError):
-                    continue
-
-                if not isinstance(info, dict):
-                    continue
-
-                entry_bot_id = info.get("bot_id")
-                if current_bot_id and entry_bot_id is not None and str(entry_bot_id) != str(current_bot_id):
-                    continue
-
-                if group_pm_linker.is_user_temporarily_unreachable(chat_id):
-                    continue
-
-                # Отписавшихся не трогаем никогда.
-                if info.get("pings_opted_out"):
-                    continue
-
-                if info.get("ping_failures", 0) >= MAX_PING_FAILURES:
-                    continue
-
-                last_activity = _parse_state_dt(info.get("last_activity"))
-                ping_sent = info.get("ping_sent", False)
-                unanswered_pings = info.get("unanswered_pings", 0)
-
-                # АНТИСПАМ: если пользователь пропустил даже 1 пинг — никогда больше не навязываемся!
-                if unanswered_pings >= 1 or ping_sent:
-                    continue
-
-                # Не перепроверять ту же неизменившуюся историю через LLM каждые 4 часа
-                last_triage_dt = _parse_state_dt(info.get("last_triage_evaluated"), default=None)
-                if last_triage_dt and last_triage_dt >= last_activity and (now - last_triage_dt).total_seconds() < 24 * 3600:
-                    continue
-
-                hours_since = (now - last_activity).total_seconds() / 3600.0
-
-                # 1. Пинговать ТОЛЬКО активных врачей: от 12 до 72 часов с последнего сообщения
-                # (не трогать древние аккаунты, писавшие недели/месяцы назад)
-                if hours_since < 12.0:
-                    continue
-                if hours_since > 72.0:
-                    commit_pm_ping(chat_id_str, ping_sent=True, ping_failures=0, unanswered_pings=1)
-                    continue
-
-                # 2. Не чаще 1 пинга в 48 часов
-                last_ping_dt = _parse_state_dt(info.get("last_ping_time"))
-                if last_ping_dt:
-                    hours_since_last_ping = (now - last_ping_dt).total_seconds() / 3600.0
-                    if hours_since_last_ping < 48.0:
-                        logger.debug("PM ping skipped for chat_id=%s: already pinged %.1fh ago (<48h)", chat_id, hours_since_last_ping)
-                        continue
-
-                chat_id = int(chat_id_str)
-                time_hint = "вчера" if hours_since < 36 else f"{max(1, int(hours_since // 24))} дн. назад"
-                logger.info(
-                    f"Evaluating clinical follow-up for chat_id={chat_id} "
-                    f"(silence={hours_since:.1f}h / {time_hint})..."
-                )
-
-                # Загружаем последние 10 сообщений для полного клинического контекста
-                history = await database.get_last_pm_messages(chat_id, limit=10)
-                if not history:
-                    commit_pm_ping(chat_id_str, ping_sent=True, ping_failures=0, unanswered_pings=1)
-                    continue
-
-                # 3. Детерминированный фильтр вежливого закрытия ДО вызова LLM
-                last_msg = history[-1].get("text", "") or ""
-                doctor_msgs = [
-                    m for m in history
-                    if str(m.get("sender_name") or "").strip().lower() not in ("assistant", "bot", "stomchat", "endochat")
-                    and not (m.get("text") or "").strip().startswith("/")
-                ]
-                last_doctor_msg = doctor_msgs[-1].get("text", "") if doctor_msgs else ""
-                if not doctor_msgs or is_polite_dialog_closure(last_msg) or is_polite_dialog_closure(last_doctor_msg):
-                    logger.debug("PM ping skipped for chat_id=%s: empty/command-only or polite closure (%r)", chat_id, last_msg[:40])
-                    commit_pm_ping(chat_id_str, ping_sent=True, ping_failures=0, unanswered_pings=1)
-                    continue
-
-                # 4. Проверка наличия клинического контекста (строго по репликам самого врача, без Assistant)
-                has_clinical_context = any(
-                    has_dental_term(m.get("text", "")) or m.get("has_media")
-                    for m in doctor_msgs
-                )
-                if not has_clinical_context:
-                    logger.debug("PM ping skipped for chat_id=%s: no clinical dental topics in doctor messages", chat_id)
-                    commit_pm_ping(chat_id_str, ping_sent=True, ping_failures=0, unanswered_pings=1)
-                    continue
-
-                context_str = "\n".join([f"{m['sender_name']}: {m['text']}" for m in history])
-
-                user_profile = await database.get_user_profile(chat_id)
-                portrait = user_profile.get("profile_portrait") or ""
-                portrait_hint = f"\nКлинический профиль врача: {portrait}\n" if portrait else ""
-
-                # ЭТАП 1: Триаж клинического контекста ("обдумывание спустя время")
-                # Объективная клиническая оценка необходимости коллегиального контроля динамики
-                community_title = _get_community_title()
-                triage_prompt = f"""Ты — клинический триаж-модератор врачебного консилиума "{community_title}".
-Проанализируй недавний профессиональный диалог с врачом-стоматологом ({time_hint}).
-{portrait_hint}
-Последние сообщения диалога:
-{context_str}
-
-Клинические критерии триажа:
-1. КЛИНИЧЕСКИЙ СТАТУС: Обсуждался ли конкретный клинический случай пациента у кресла (симптомы, осложнение, эндодонтическое лечение, преодоление ступеньки, обломок инструмента, перфорация, ожог/некроз слизистой, постпломбировочная боль, анестезия, хирургическое вмешательство)? Или это был чисто теоретический вопрос по материалам/классификациям, смолл-ток или интерактивные команды (/calc, /quiz, /stats)?
-2. КЛИНИЧЕСКАЯ ЗАВЕРШЕННОСТЬ: Достигнут ли в переписке окончательный лечебный результат (симптом купирован, канал пройден и обтурирован, гемостаз стабилен, зуб успешно восстановлен)? Если манипуляция осталась незавершенной или пациент ушел с открытым исходом — случай НЕ считается завершенным.
-3. ВРЕМЕННОЕ ОКНО ({time_hint}): Учитывай фазу патологического процесса (18–36 ч: острая воспалительная реакция, накусывание; 3–5 дней: стихание отека, заживление эпителия при эрозиях, риск альвеолита; 5–7 дней: повторный визит на обтурацию/снятие швов).
-4. КОНСИЛИУМ: Требуется ли консультация с экспертной моделью для точной оценки риска осложнений и формулировки вопроса у кресла?
-
-Ответь СТРОГО в формате JSON без разметки Markdown:
-{{
-  "has_active_case": true/false,
-  "case_topic": "краткая клиническая суть кейса или null",
-  "is_case_resolved": true/false,
-  "should_follow_up": true/false,
-  "consult_expert": true/false,
-  "clinical_focus": "что конкретно требует клинического контроля (например: динамика накусывания, заживление слизистой, прохождение канала) или null",
-  "reason": "краткое клиническое обоснование"
-}}"""
-                triage_ctx = {"kind": "pm_ping_triage", "chat_id": chat_id, "thinking_level": "MEDIUM"}
-                t_resp, t_err = await generate_gemini_text_async(triage_prompt, triage_ctx, timeout=50)
-
-                triage_data = {}
-                if not t_err and t_resp and getattr(t_resp, "text", None):
-                    raw_t = t_resp.text.strip()
-                    m = re.search(r"\{[\s\S]*\}", raw_t)
-                    if m:
-                        try:
-                            triage_data = json.loads(m.group(0))
-                        except Exception:
-                            pass
-
-                has_active = triage_data.get("has_active_case", False)
-                is_resolved = triage_data.get("is_case_resolved", False)
-                should_follow_up = triage_data.get("should_follow_up", False)
-                consult_expert = triage_data.get("consult_expert", False)
-                clinical_focus = triage_data.get("clinical_focus") or triage_data.get("case_topic") or ""
-
-                if not triage_data and t_resp and getattr(t_resp, "text", None):
-                    raw_upper = t_resp.text.upper()
-                    if "NONE" in raw_upper or "FALSE" in raw_upper:
-                        should_follow_up = False
-
-                # Фоллоу-ап запускается если триаж подтвердил необходимость контроля ЛИБО случай активный и требует экспертной консультации
-                requires_expert_review = (should_follow_up or (has_active and consult_expert)) and not is_resolved
-
-                if not requires_expert_review or not has_active:
-                    logger.info(
-                        f"PM ping triage for chat_id={chat_id}: no active follow-up needed "
-                        f"(active={has_active}, resolved={is_resolved}, consult={consult_expert}, reason={triage_data.get('reason')})."
-                    )
-                    if not has_active or is_resolved or hours_since >= MIN_CLINICAL_PING_DELAY_HOURS:
-                        commit_pm_ping(chat_id_str, ping_sent=True, ping_failures=0, unanswered_pings=1, last_triage_evaluated=now.isoformat())
-                    else:
-                        commit_pm_ping(chat_id_str, last_triage_evaluated=now.isoformat())
-                    continue
-
-                if not getattr(config, "ENABLE_PM_PROACTIVE_PINGS", False):
-                    logger.debug("check_and_send_pm_pings Stage 2 skipped: ENABLE_PM_PROACTIVE_PINGS disabled.")
-                    return
-
-                # ЭТАП 2: Экспертный синтез через флагманскую модель (HIGH thinking, flagship cascade)
-                logger.info(
-                    f"PM ping triage approved review for chat_id={chat_id} (consult={consult_expert}). "
-                    f"Consulting expert flagship model on focus: '{clinical_focus}'..."
-                )
-                expert_prompt = f"""Ты — опытный врач-стоматолог, модератор клинического консилиума "{community_title}".
-Ты общаешься с дипломированным коллегой в личных сообщениях. Врач обращался к тебе {time_hint}.
-{portrait_hint}
-Клинический фокус случая: {clinical_focus}
-Последние сообщения диалога:
-{context_str}
-
-Задачи консилиума:
-1. Проанализируй динамику: коллегиальный фоллоу-ап уместен ИСКЛЮЧИТЕЛЬНО при острых осложнениях или критических вмешательствах (обострение/flare-up, выведение гипохлорита, перфорация, отломок, острая боль).
-   Если случай штатный, стабильный, завершенный или сообщение будет навязчивым опросом/допросом — выведи СТРОГО: NO_PING.
-2. Если контроль критически оправдан: сформулируй строго 1 короткую, живую, коллегиальную реплику на «ты» у кресла (1-2 емких предложения: краткая контрольная точка безопасности или четкая рекомендация по дальнейшему ведению кейса БЕЗ экзаменующих вопросов и школярских тестов; если есть развилки — укажи их в утвердительной форме).
-   Не устраивай допрос и не оборачивай текст в <i>курсив</i>.
-3. КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО:
-   • Экзаменовать врача, устраивать викторины («Что увидел после очистки: гладкое дно или шероховатое?») или задавать встречные вопросы ради поддержания беседы.
-   • Обращения «коллега», «коллеги», «дорогой коллега». Обращайся напрямую по существу ситуации, без шаблонных приветствий.
-   • Канцелярщина и анкетный тон («Каков текущий уровень...», «Отмечаете ли пациентка...», «Отмечаете ли...», «каковы результаты...»), а также клиентский сервис («как дела», «куда вы пропали», «я ждал ответа», «надеюсь у вас всё хорошо»).
-   • СТРОГИЙ ЗАПРЕТ СМЕШИВАНИЯ КЕЙСОВ: пиши ИСКЛЮЧИТЕЛЬНО по последнему активному случаю из «Последние сообщения диалога». КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО подтягивать факты, номера зубов или прошлые операции (гемостаз, резекцию, периостотомию, имплантацию) из архивного профиля врача, если они не упоминались в текущих репликах!
-   • Несогласованное склонение и лишние пересказы уже сказанного.
-   • Длинные поучения, лекции, общие рассуждения.
-   • Смайлики и эмодзи.
-   • Любые отозванные препараты (Солкосерил, Актовегин) и токсические методики (депофорез, мышьяк, народные средства).
-4. Тон: живой, естественный разговор двух практикующих врачей, фокус на безопасности пациента.
-5. Разметка: только валидный HTML (<b>жирный</b> при необходимости). Без Markdown и без оборачивания в <i>...</i>.
-Начинай сразу с сути сообщения к врачу (или выведи NO_PING)."""
-
-                status_ctx = {"kind": "pm_ping", "chat_id": chat_id, "thinking_level": "HIGH"}
-                response, error = await generate_gemini_text_async(expert_prompt, status_ctx, timeout=180.0)
-
-                if not error and response and getattr(response, "text", None):
-                    reply_text = response.text.strip()
-                    if not reply_text or "NO_PING" in reply_text.upper() or reply_text.upper() == "NONE" or len(reply_text) < 15:
-                        logger.info(f"PM ping for chat_id={chat_id}: expert model decided NO_PING/NONE (no follow-up needed).")
-                        if hours_since >= MIN_CLINICAL_PING_DELAY_HOURS:
-                            commit_pm_ping(chat_id_str, ping_sent=True, ping_failures=0, unanswered_pings=1, last_triage_evaluated=now.isoformat())
-                        else:
-                            commit_pm_ping(chat_id_str, last_triage_evaluated=now.isoformat())
-                        continue
-
-                    # Санитарная и EBM-проверка ("чтобы херню не сморозить"):
-                    if _TOXIC_PRACTICE_RE.search(reply_text):
-                        logger.warning(f"PM ping rejected due to toxic practice mention: {reply_text[:80]}")
-                        commit_pm_ping(chat_id_str, last_triage_evaluated=now.isoformat())
-                        continue
-
-                    # Срезаем эмодзи и спам-клише
-                    reply_text = re.sub(r"[\U00010000-\U0010ffff]|[\u2600-\u27ff]", "", reply_text).strip()
-                    # Срезаем запрещенное обращение "коллега"
-                    reply_text = re.sub(r"^(?:(?:уважаемый|дорогой)\s+)?коллег[аеиуом][,\s!.:]*", "", reply_text, flags=re.IGNORECASE).strip()
-                    reply_text = re.sub(r"\bколлег[аеиуом]\b", "доктор", reply_text, flags=re.IGNORECASE).strip()
-                    reply_text = clean_html_formatting(reply_text)
-
-                    banned_cliches = ("как дела", "куда пропал", "давно не общались", "я ждал", "как ваши дела")
-                    if any(cliche in reply_text.lower() for cliche in banned_cliches):
-                        logger.warning(f"PM ping rejected due to banned cliche: {reply_text[:80]}")
-                        commit_pm_ping(chat_id_str, last_triage_evaluated=now.isoformat())
-                        continue
-
-                    fresh = load_state().get("pm_pings", {}).get(chat_id_str, {})
-                    if fresh.get("pings_opted_out") or fresh.get("ping_sent", False):
-                        continue
-                    # Проверяем не отправил ли врач новое сообщение во время генерации ответа LLM
-                    fresh_act = _parse_state_dt(fresh.get("last_activity"))
-                    if fresh_act > last_activity:
-                        logger.info(f"User {chat_id} sent message while ping was generating. Skipping.")
-                        continue
-
-                    try:
-                        await bot_client.send_message(entity=chat_id, message=reply_text, parse_mode='html')
-                        await database.save_pm_message(chat_id, "Assistant", reply_text)
-                        commit_kwargs = {
-                            "ping_sent": True,
-                            "ping_failures": 0,
-                            "unanswered_pings": unanswered_pings + 1,
-                            "last_ping_time": get_msk_now().isoformat(),
-                        }
-                        if current_bot_id:
-                            commit_kwargs["bot_id"] = current_bot_id
-                        commit_pm_ping(chat_id_str, **commit_kwargs)
-                        sent_this_cycle += 1
-                    except ValueError as ve:
-                        if "Could not find the input entity" in str(ve):
-                            logger.warning(f"User {chat_id} entity not found. Removing from PM pings.")
-                            drop_pm_ping(chat_id_str)
-                            continue
-                        raise
-                    except Exception as send_err:
-                        if tg_safety.classify(send_err) == tg_safety.KIND_FLOOD:
-                            wait_seconds = tg_safety.flood_wait_seconds(send_err)
-                            logger.warning(
-                                "DM ping hit FloodWait chat_id=%s wait=%ss — рассылка остановлена до следующего цикла",
-                                chat_id, wait_seconds,
-                            )
-                            break
-                        _err_str = str(send_err).lower()
-                        if any(term in _err_str for term in (
-                            "could not find the input entity",
-                            "user was deleted",
-                            "the specified user was deleted",
-                            "user is deleted",
-                            "inputuserdeactivated",
-                            "userdeactivated",
-                        )):
-                            logger.warning(
-                                f"DM ping: user {chat_id} entity not found or deleted ({send_err}). Removing from PM pings."
-                            )
-                            drop_pm_ping(chat_id_str)
-                            continue
-
-                        _permanent = any(term in _err_str for term in (
-                            "invalid peer", "peeridinvalid", "peeridsinvalid", "user is blocked",
-                            "userblocked", "user_is_blocked", "bots can't", "bots cannot",
-                            "bots cannot start conversations",
-                            "an invalid peer was used", "chat_write_forbidden", "channel_private",
-                            "userprivacyrestricted", "privacy",
-                        ))
-                        if _permanent:
-                            group_pm_linker.mark_user_unreachable(chat_id, reason=_err_str)
-                        failures = MAX_PING_FAILURES if _permanent else info.get("ping_failures", 0) + 1
-                        commit_pm_ping(chat_id_str, ping_failures=failures)
-                        logger.warning(
-                            f"Failed to deliver DM ping to {chat_id} "
-                            f"(failure {failures}/{MAX_PING_FAILURES}{' — PERMANENT BLACKLIST' if _permanent else ''}): {send_err}"
-                        )
-                        continue
-
-                    logger.info(f"Proactive clinical DM ping sent to chat_id={chat_id}: '{reply_text}'")
-                else:
-                    logger.error(f"Failed to generate DM ping for chat_id={chat_id}: {error}")
-            except Exception as single_err:
-                logger.error(f"Error processing PM ping candidate {chat_id_str}: {single_err}")
-                continue
+        import proactive_outreach
+        return await proactive_outreach.check_and_send_personalized_outreach(bot_client)
     except Exception as g_err:
         logger.error(f"Global error in check_and_send_pm_pings: {g_err}")
 
@@ -22249,7 +22019,7 @@ async def check_and_send_group_activity_pings(bot_client):
             return
 
         # --- 1. Bootstrap: завести записи для активных ЛС-собеседников ---
-        active_ids = await database.get_active_pm_users(days_limit=30)
+        active_ids = await asyncio.wait_for(database.get_active_pm_users(days_limit=30), timeout=15.0)
         state = load_state()
         pings = state.setdefault("pm_pings", {})
         changed = False
@@ -22263,11 +22033,21 @@ async def check_and_send_group_activity_pings(bot_client):
             save_state(state)
 
         # --- 2. LLM: проверяем, есть ли горячая тема в чате ---
-        recent_msgs = await database.get_last_n_messages(limit=25)
+        recent_msgs = await asyncio.wait_for(database.get_last_n_messages(limit=25), timeout=15.0)
         text_msgs = [m for m in recent_msgs if (m[3] or "").strip() and int(m[0] or 0) < 90000000]
         if len(text_msgs) < 5:
             logger.debug("Group ping: not enough recent messages (%d < 5), skipping.", len(text_msgs))
             return
+
+        # Не сжигать квоту LLM каждые 15 минут на позавчерашней переписке при тихом чате
+        dated_msgs = [m for m in text_msgs if len(m) > 5 and m[5]]
+        if dated_msgs:
+            is_recent_fn = getattr(group_pm_linker, "_is_recent_group_message", None)
+            if callable(is_recent_fn):
+                fresh_count = sum(1 for m in dated_msgs if is_recent_fn(m[5], now, max_hours=12.0))
+                if fresh_count < 2:
+                    logger.debug("Group ping: no fresh discussion in last 12h (%d fresh), skipping LLM.", fresh_count)
+                    return
 
         chat_sample = "\n".join(f"{m[1] or 'Врач'}: {(m[3] or '').strip()[:200]}" for m in text_msgs[-20:])
         status_ctx = {"kind": "group_ping_hot_check"}
@@ -22275,7 +22055,7 @@ async def check_and_send_group_activity_pings(bot_client):
             "Ты — клинический координатор стоматологического сообщества.\n"
             "Оцени последние сообщения из группы ниже:\n"
             f"{chat_sample}\n\n"
-            "Если в чате сейчас идёт активное, содержательное клиническое обсуждение сложного случая или профессионального вопроса, "
+            "Если в чате сейчас идёт активное, содержательное клиническое обсуждение, спор коллег, разбор сложного случая или ценный практический инсайт («годнота»), "
             "верни JSON строго в формате: {\"is_hot\": true, \"topic\": \"коротко тема обсуждения\", \"teaser\": \"интригующая краткая фраза для коллег\"}.\n"
             "Если обсуждения нет, обычный бытовой флуд или мало активности — верни: {\"is_hot\": false}."
         )
@@ -22299,6 +22079,28 @@ async def check_and_send_group_activity_pings(bot_client):
 
         teaser = data.get("teaser", "В чате идёт горячее обсуждение!")
         topic = data.get("topic", "")
+
+        # --- 2.5. Безопасная связка со спорами и «годнотой» (таргетированный ЛС-отклик коллегам) ---
+        dispute_fn = getattr(group_pm_linker, "evaluate_and_send_dispute_and_highlight_pings", None)
+        if callable(dispute_fn):
+            try:
+                sig_params = inspect.signature(dispute_fn).parameters
+                disp_kwargs = {}
+                if "recent_msgs" in sig_params:
+                    disp_kwargs["recent_msgs"] = recent_msgs
+                if "topic" in sig_params:
+                    disp_kwargs["topic"] = topic
+                if "teaser" in sig_params:
+                    disp_kwargs["teaser"] = teaser
+                if "now" in sig_params:
+                    disp_kwargs["now"] = now
+                if "chat_id" in sig_params:
+                    disp_kwargs["chat_id"] = getattr(config, "SOURCE_CHAT_ID", None)
+                disp_res = dispute_fn(bot_client, **disp_kwargs)
+                if inspect.isawaitable(disp_res):
+                    await asyncio.wait_for(disp_res, timeout=180.0)
+            except Exception as disp_err:
+                logger.warning("Group dispute/highlight pings failed: %s", disp_err)
 
         # --- 3. Фильтруем кандидатов ---
         state = load_state()
@@ -22370,7 +22172,14 @@ async def check_and_send_group_activity_pings(bot_client):
         for idx, chat_id in enumerate(targets):
             chat_id_str = str(chat_id)
             try:
-                await bot_client.send_message(chat_id, text, buttons=ping_buttons, parse_mode='html')
+                if is_real_tg:
+                    entry_bot_id = pings.get(chat_id_str, {}).get("bot_id")
+                    if entry_bot_id is None:
+                        await asyncio.wait_for(bot_client.get_input_entity(chat_id), timeout=10.0)
+                await asyncio.wait_for(
+                    bot_client.send_message(chat_id, text, buttons=ping_buttons, parse_mode='html'),
+                    timeout=20.0,
+                )
                 _cur_unanswered = pings.get(chat_id_str, {}).get("unanswered_group_pings", 0)
                 commit_kwargs = {
                     "last_group_ping": now.isoformat(),
@@ -22409,9 +22218,8 @@ async def check_and_send_group_activity_pings(bot_client):
                 # Постоянные ошибки: юзер никогда не открывал бота или заблокировал —
                 # сразу выставляем MAX_PING_FAILURES, чтобы исключить навсегда (1 попытка).
                 _permanent = any(x in _err_str for x in (
-                    "invalid peer", "peeridinvalid", "peeridsinvalid", "user is blocked",
+                    "invalid peer", "peeridsinvalid", "user is blocked",
                     "userblocked", "user_is_blocked", "bots can't", "bots cannot",
-                    "bots cannot start conversations",
                     "an invalid peer was used", "chat_write_forbidden", "channel_private",
                     "userprivacyrestricted", "privacy",
                 ))

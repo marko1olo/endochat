@@ -187,6 +187,109 @@ class TestRuntimeCrashResilience(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(ctx.exception.code, 78)
         mock_arm.assert_called_once_with(78, runtime_guard.WATCHDOG_LOG_GRACE_SECONDS)
 
+    def test_watchdog_loop_survives_maintenance_error_and_exits_78(self):
+        with patch.object(runtime_guard._watchdog_stop, "wait", side_effect=[False, False, True]), \
+             patch.object(runtime_guard, "_maintenance_thread", None), \
+             patch.object(runtime_guard, "_run_watchdog_maintenance_step", side_effect=RuntimeError("boom")), \
+             patch.object(runtime_guard, "_last_heartbeat_monotonic", 0.0), \
+             patch.object(runtime_guard, "_arm_hard_exit") as mock_arm, \
+             patch.object(runtime_guard, "dump_active_tasks"), \
+             patch.object(runtime_guard, "_log_watchdog_exit"), \
+             patch("runtime_guard.time.monotonic", side_effect=[10.0, 9999.0]), \
+             patch("os._exit", side_effect=SystemExit(78)):
+            with self.assertRaises(SystemExit) as ctx:
+                runtime_guard._watchdog_loop()
+            self.assertEqual(ctx.exception.code, 78)
+        mock_arm.assert_called_once_with(78, runtime_guard.WATCHDOG_LOG_GRACE_SECONDS)
+
+    def test_disable_console_quick_edit_in_real_console_and_pipe(self):
+        if sys.platform != "win32":
+            self.skipTest("Windows console QuickEdit check only")
+        import subprocess
+        # При перенаправленном pipe stdin функция должна безопасно возвращать False
+        proc_pipe = subprocess.run(
+            [sys.executable, "-c", "import runtime_guard; print(runtime_guard.disable_console_quick_edit())"],
+            cwd=ROOT_DIR,
+            input="",
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(proc_pipe.returncode, 0)
+        self.assertEqual(proc_pipe.stdout.strip(), "False")
+
+        # В настоящей новой консоли (CREATE_NEW_CONSOLE) QuickEdit (0x0040) должен быть сброшен
+        out_json = os.path.join(self.temp_dir, "qe_result.json")
+        script = (
+            "import ctypes, ctypes.wintypes as wt, json, runtime_guard\n"
+            "k32 = ctypes.WinDLL('kernel32', use_last_error=True)\n"
+            "k32.GetStdHandle.argtypes = [wt.DWORD]; k32.GetStdHandle.restype = wt.HANDLE\n"
+            "k32.GetConsoleMode.argtypes = [wt.HANDLE, ctypes.POINTER(wt.DWORD)]; k32.GetConsoleMode.restype = wt.BOOL\n"
+            "k32.SetConsoleMode.argtypes = [wt.HANDLE, wt.DWORD]; k32.SetConsoleMode.restype = wt.BOOL\n"
+            "h = k32.GetStdHandle(-10)\n"
+            "m = wt.DWORD(0); k32.GetConsoleMode(h, ctypes.byref(m))\n"
+            "k32.SetConsoleMode(h, m.value | 0x0040 | 0x0010 | 0x0080)\n"
+            "ok = runtime_guard.disable_console_quick_edit()\n"
+            "after = wt.DWORD(0); k32.GetConsoleMode(h, ctypes.byref(after))\n"
+            f"open({out_json!r}, 'w', encoding='utf-8').write(json.dumps({{'ok': ok, 'after': after.value}}))\n"
+        )
+        proc = subprocess.Popen(
+            [sys.executable, "-c", script],
+            cwd=ROOT_DIR,
+            creationflags=subprocess.CREATE_NEW_CONSOLE,
+        )
+        self.assertEqual(proc.wait(timeout=15), 0)
+        with open(out_json, encoding="utf-8") as f:
+            data = json.loads(f.read())
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["after"] & 0x0040, 0)
+        self.assertEqual(data["after"] & 0x0010, 0)
+        self.assertNotEqual(data["after"] & 0x0080, 0)
+
+    def test_c_watchdog_faulthandler_kills_process_even_when_gil_held(self):
+        if sys.platform != "win32":
+            self.skipTest("PyDLL kernel32.Sleep GIL-hold check is Windows-specific")
+        import subprocess
+        import time
+        dump_path = os.path.join(self.temp_dir, "c_watchdog_dump.txt")
+        hb_path = os.path.join(self.temp_dir, "c_watchdog_hb.json")
+        child = (
+            "import ctypes, runtime_guard\n"
+            f"runtime_guard.WATCHDOG_DUMP_PATH = {dump_path!r}\n"
+            f"runtime_guard.HEARTBEAT_PATH = {hb_path!r}\n"
+            "runtime_guard.HEARTBEAT_INTERVAL_SECONDS = 0.1\n"
+            "runtime_guard.WATCHDOG_STALE_SECONDS = 0.2\n"
+            "runtime_guard.C_WATCHDOG_EXTRA_SECONDS = 0.3\n"
+            "runtime_guard.start_watchdog()\n"
+            "ctypes.PyDLL('kernel32').Sleep(5000)\n"
+        )
+        t0 = time.monotonic()
+        proc = subprocess.run(
+            [sys.executable, "-c", child],
+            cwd=ROOT_DIR,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        elapsed = time.monotonic() - t0
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertLess(elapsed, 3.0)
+        self.assertTrue(os.path.exists(dump_path))
+        with open(dump_path, encoding="utf-8", errors="replace") as f:
+            dump_txt = f.read()
+        self.assertIn("Timeout", dump_txt)
+
+    def test_terminate_current_process_now_exits_with_code_78(self):
+        import subprocess
+        proc = subprocess.run(
+            [sys.executable, "-c", "import runtime_guard; runtime_guard._terminate_current_process_now(78)"],
+            cwd=ROOT_DIR,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(proc.returncode, 78)
+
 
 if __name__ == "__main__":
     unittest.main()

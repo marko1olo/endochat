@@ -81,6 +81,7 @@ def connect_db(db_path: Optional[str] = None, timeout: float = 30.0) -> sqlite3.
     path_obj = Path(path)
     if not path_obj.is_absolute():
         path_obj = Path(__file__).resolve().parent / path_obj
+    path_obj = path_obj.resolve()
     path = str(path_obj)
     parent_dir = path_obj.parent
     if not parent_dir.exists():
@@ -168,7 +169,8 @@ def run_with_lock_retry(
 
 async def run_in_db_worker(
     operation: Callable[[], Any],
-    max_retries: int = DB_LOCK_RETRY_ATTEMPTS
+    max_retries: int = DB_LOCK_RETRY_ATTEMPTS,
+    timeout: Optional[float] = None,
 ) -> Any:
     """
     Асинхронно отправляет операцию в рабочий поток SQLite с контролем глубины очереди
@@ -191,10 +193,13 @@ async def run_in_db_worker(
             )
 
     loop = asyncio.get_running_loop()
-    return await loop.run_in_executor(
+    fut = loop.run_in_executor(
         get_db_executor(),
         lambda: run_with_lock_retry(operation, max_retries=max_retries)
     )
+    if timeout is not None:
+        return await asyncio.wait_for(fut, timeout=timeout)
+    return await fut
 
 
 def shutdown_db_worker(wait: bool = True):

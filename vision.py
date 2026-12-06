@@ -714,10 +714,13 @@ async def _translate_description_to_russian(
             if provider == "gemini"
             else (model_name or "qwen/qwen3.8-27b")
         )
-        resp = await client.chat.completions.create(
-            model=trans_model,
-            messages=[{"role": "user", "content": translate_prompt}],
-            max_tokens=1000,
+        resp = await asyncio.wait_for(
+            client.chat.completions.create(
+                model=trans_model,
+                messages=[{"role": "user", "content": translate_prompt}],
+                max_tokens=1000,
+            ),
+            timeout=GROQ_HTTP_TIMEOUT_SECONDS + 10.0,
         )
         raw = resp.choices[0].message.content if (resp.choices and len(resp.choices) > 0) else None
         cleaned = gemini_client.strip_reasoning(raw)
@@ -749,9 +752,12 @@ async def _describe_bytes_cascade(
     caption: str = None,
     allow_split: bool = True,
     english_fallback_init: str = None,
+    deadline: float = None,
 ):
     """Выполняет каскад моделей зрения с адаптивным сжатием и покадровым fallback при 413."""
     english_fallback = english_fallback_init
+    if deadline is None:
+        deadline = time.monotonic() + float(vision_cascade_budget_seconds())
 
     # Load balancing pool (fallback: gemini-3.8-flash, gemini-3.7-flash): высококвотные Flash-Lite для фонового разбора и Qwen (Groq) fallback.
     # Не сжигает дефицитные квоты умных 3.8/3.7 на рутинные фоновые снимки.
@@ -787,6 +793,9 @@ async def _describe_bytes_cascade(
     async with httpx.AsyncClient(verify=VISION_TLS_VERIFY, trust_env=False, timeout=timeout) as http_client:
         idx_model = 0
         while idx_model < len(models_cascade):
+            if time.monotonic() >= deadline:
+                logger.warning("Vision cascade budget exhausted before model loop; stopping.")
+                break
             model_name, provider = models_cascade[idx_model]
             idx_model += 1
 
@@ -830,6 +839,10 @@ async def _describe_bytes_cascade(
 
                 switch_model = False
                 for _compress_attempt in range(3):
+                    if time.monotonic() >= deadline:
+                        logger.warning("Vision cascade budget exhausted during attempts; stopping.")
+                        switch_model = True
+                        break
                     try:
                         await _pace_vision_calls()
 
@@ -846,10 +859,13 @@ async def _describe_bytes_cascade(
                         for iu in batch_urls:
                             content_arr.append({"type": "image_url", "image_url": {"url": iu}})
 
-                        resp = await client.chat.completions.create(
-                            model=model_name,
-                            messages=[{"role": "user", "content": content_arr}],
-                            max_tokens=800 if provider == "groq" else 4096,
+                        resp = await asyncio.wait_for(
+                            client.chat.completions.create(
+                                model=model_name,
+                                messages=[{"role": "user", "content": content_arr}],
+                                max_tokens=800 if provider == "groq" else 4096,
+                            ),
+                            timeout=GROQ_HTTP_TIMEOUT_SECONDS + 10.0,
                         )
                         choice = resp.choices[0] if resp.choices else None
                         finish_reason = getattr(choice, "finish_reason", None) if choice else None
@@ -923,6 +939,7 @@ async def _describe_bytes_cascade(
                                                 is_passive=is_passive,
                                                 caption=caption,
                                                 allow_split=False,
+                                                deadline=deadline,
                                             )
                                             if chunk_res:
                                                 extra_results.append((offset + 1, chunk_res))
@@ -980,6 +997,7 @@ async def _describe_bytes_cascade(
                                         is_passive=is_passive,
                                         caption=caption,
                                         allow_split=False,
+                                        deadline=deadline,
                                     )
                                     if single_res:
                                         frame_results.append((idx + 1, single_res))

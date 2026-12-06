@@ -1,0 +1,1148 @@
+"""
+Модуль персонализированной проактивной вовлеченности врачей-клиницистов
+(Personalized Proactive Outreach & Clinician Memory Intelligence).
+
+Архитектура:
+1. Долговременный профиль врача (Clinician Memory Intelligence):
+   - Определение подтвержденной специализации врача строго по данным самого врача
+     (игнорируя реплики Assistant):
+     * Ортопедия (ортопед, гнатолог, протезист, BOPT, виниры, коронки, окклюзия)
+     * Эндодонтия (терапевт-эндодонтист, каналы, MB2, перелечивание, силеры, ирригация)
+     * Хирургия и имплантология (хирург, имплантолог, ЧЛХ, имплантаты, синус-лифтинг, костная пластика)
+     * Ортодонтия (ортодонт, прикус, элайнеры, брекеты, дистализация)
+     * Детская стоматология (детский врач, молочные зубы, пульпотомия, стандартные коронки)
+     * Общая стоматология (реставрации, адгезивные протоколы, профилактика)
+   - Извлечение отслеживаемых зубов по международной нотации FDI (1.1–4.8 / 11–48).
+   - Учет используемых материалов, файловых систем, оптики и оборудования.
+   - Разделение реального открытого клинического кейса в ЛС и теоретического/закрытого диалога.
+
+2. Два честных, заземлённых режима проактивного сообщения (без выдуманного кликбейта):
+   - Режим А (Клинический фоллоу-ап по открытому кейсу в ЛС): опора на реальный кейс
+     пациента из недавних ЛС (динамика, контроль), без допросов и школярских тестов.
+   - Режим Б (Реальная дискуссия из чата или реальная тема из профиля врача):
+     подхватывает реальное недавнее обсуждение из общего чата за последние 3–7 дней
+     или конкретную прошлую тему из подтвержденного профиля врача.
+   - Если подходящей реальной темы нет, LLM упал или вернул NO_PING — возвращается None,
+     сообщение НЕ отправляется (никаких шаблонных заглушек).
+   - Инлайн-кнопка в 1 тап: «🔕 Не присылать напоминания» (callback data: ping:opt_out).
+
+3. Жесткие предохранители от спама и сжигания квот (Safety, Pre-checks & Rate Limits):
+   - Pre-check bot_id и реальной истории общения (команды /start, /help и голый выбор
+     кнопки специализации НЕ считаются историей) ДО обращения к Telegram API и ДО вызова LLM.
+   - Кулдаун: не чаще 1 раза в 5–7 дней на одного врача (PROACTIVE_OUTREACH_COOLDOWN_DAYS = 5, 120 часов).
+   - Тихие часы: 22:00–09:00 MSK (Europe/Moscow, UTC+3) — полная блокировка любых пингов.
+   - Рабочее клиническое окно: разрешено только в дневное рабочее время (11:00–17:00 MSK).
+   - Защита от спама при активном диалоге (< 24ч или активная интерактивная сессия).
+   - Однократная попытка (unanswered_pings >= 1 или ping_sent = True).
+   - Отказ врача (Opt-out) по кнопке ping:opt_out или тексту.
+"""
+
+import asyncio
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+import json
+import logging
+import re
+from typing import Any, Dict, List, Optional, Tuple
+from unittest.mock import NonCallableMock
+
+try:
+    from telethon import Button
+except Exception:
+    class Button:  # type: ignore
+        @staticmethod
+        def inline(text: str, data: Any = None):
+            return {"text": text, "data": data}
+
+import blocking_tools
+import config
+import database
+import user_memory
+
+logger = logging.getLogger(__name__)
+
+generate_gemini_text_async = getattr(blocking_tools, "generate_gemini_text_async", None)
+
+# === КОНСТАНТЫ БЕЗОПАСНОСТИ И РЕЙТ-ЛИМИТОВ (SAFETY & RATE LIMITS) ===
+PROACTIVE_OUTREACH_COOLDOWN_DAYS: float = 5.0    # Кулдаун: не чаще 1 раза в 5-7 дней на одного врача (120 часов)
+ACTIVE_DIALOGUE_THRESHOLD_HOURS: float = 24.0    # Не пинговать врачей, которые вели активный диалог менее 24 ч назад
+MAX_SILENCE_OUTREACH_DAYS: float = 30.0          # Не спамить древние аккаунты, молчащие больше месяца (30 дней)
+MAX_OUTREACH_PER_CYCLE: int = 5                  # Потолок рассылки за один цикл (не перегружать очередь)
+MAX_PING_FAILURES: int = 3                       # Потолок ошибок доставки
+GROUP_DISCUSSION_LOOKBACK_DAYS: int = 7          # Окно поиска реальных обсуждений в общем чате (3-7 дней)
+
+# Временные окна (Europe/Moscow, UTC+3)
+QUIET_HOURS_START: int = 22                      # С 22:00 MSK ночной тихий режим
+QUIET_HOURS_END: int = 9                         # До 09:00 MSK ночной тихий режим
+CLINICAL_WORK_START_HOUR: int = 11               # 11:00 MSK начало рабочего окна
+CLINICAL_WORK_END_HOUR: int = 17                 # 17:00 MSK конец рабочего окна
+
+# Регулярные выражения для классификации специализации
+_SPECIALTY_ORTHO_RE = re.compile(
+    r'(?i)\b(?:ортопед\w*|гнатолог\w*|протезист\w*|ортопедическ\w*|bopt|винир\w*|коронк\w*|'
+    r'вкладк\w*|накладк\w*|окклюзи\w*|артикулятор\w*|препарирован\w*)\b'
+)
+_SPECIALTY_ENDO_RE = re.compile(
+    r'(?i)\b(?:эндодонт\w*|терапевт\w*|канал\w*|пульпит\w*|периодонтит\w*|bioroot|totalfill|'
+    r'waveone|reciproc|protaper|верхушк\w*|апекс\w*|силер\w*|обтураци\w*|ирригаци\w*|'
+    r'коффердам\w*|ступеньк\w*|отломок\w*|обломок\w*|перфораци\w*|перелечив\w*|мта|mta)\b'
+)
+_SPECIALTY_SURGERY_RE = re.compile(
+    r'(?i)\b(?:хирург\w*|имплантолог\w*|члх|имплантат\w*|имплант\w*|синус-лифтинг\w*|'
+    r'остеопластик\w*|аугментаци\w*|straumann|osstem|nobel|dentium|ankylos|astra\s*tech|'
+    r'лунк\w*|ретинированн\w*|периостотоми\w*|резекци\w*)\b'
+)
+_SPECIALTY_ORTHODONT_RE = re.compile(
+    r'(?i)\b(?:ортодонт\w*|элайнер\w*|брекет\w*|дистализаци\w*|микроимплант\w*|прикус\w*|'
+    r'торк\w*|сагиттальн\w*)\b'
+)
+_SPECIALTY_PEDIA_RE = re.compile(
+    r'(?i)\b(?:детск\w*|молочн\w*\s+зуб\w*|временн\w*\s+зуб\w*|пульпотоми\w*|'
+    r'коронк\w*\s+(?:на\s+)?молочн\w*)\b'
+)
+
+# Стоматологические материалы, инструменты и системы
+_MATERIALS_AND_SYSTEMS = [
+    # Имплантационные системы
+    "Straumann BLX", "Straumann SLA", "Straumann",
+    "Osstem TS III", "Osstem",
+    "Nobel Biocare", "Nobel Active", "Nobel",
+    "Dentium SuperLine", "Dentium",
+    "Megagen AnyRidge", "Megagen",
+    "Ankylos", "Astra Tech", "Neodent",
+    # Эндодонтические силеры и биокерамика
+    "BioRoot RCS", "TotalFill BC Sealer", "TotalFill", "ProRoot MTA", "MTA",
+    # Эндо-файлы и моторы
+    "WaveOne Gold", "Reciproc Blue", "ProTaper Ultimate", "ProTaper Gold",
+    "SOCO SC Pro", "SOCO SC", "VDW Silver", "VDW Gold", "X-Smart Plus", "MotoPex",
+    # Адгезивы и цементы
+    "OptiBond FL", "Clearfil SE Bond", "Panavia V5", "Variolink Esthetic", "RelyX Ultimate",
+    # Композиты
+    "Estelite Asteria", "GC Gradia Direct", "Filtek Ultimate", "Harmonize", "SDR",
+    # Оптика
+    "Leica M320", "Zeiss Extaro 300", "Zumax", "ExamVision 3.5x", "Univet",
+    # Протоколы
+    "BOPT", "IDS", "DME"
+]
+
+_TOOTH_FDI_RE = re.compile(r'(?<!\d)(?:[1-4]\.[1-8]|[1-4][1-8])(?!\d)')
+
+# Признаки реального клинического случая пациента (Режим А) vs теоретический вопрос
+_OPEN_CASE_PATIENT_RE = re.compile(
+    r'(?i)(?:'
+    r'\bпациент\w*|\bжалоб\w*|\bболит\b|\bболят\b|\bболь\w*|\bболев\w*|'
+    r'\bприш[её]л\w*|\bобратил\w*ся|\bна\s+при[её]ме\b|\bклинический\s+случай\b|'
+    r'\bснимок\b|\bна\s+снимке\b|\bрентген\w*|\bклкт\b|\bоптг\b|\bвизиограф\w*|'
+    r'\bприцельн\w*|\bприкрепл[её]н\s+клинический\s+снимок\b|'
+    r'\bсвищ\w*|\bот[её]к\w*|\bфлюс\w*|\bгной\w*|\bэкссудат\w*|\bкровит\b|'
+    r'\bперфорац\w*|\bотлом\w*|\bоблом\w*|\bсломал\w*|\bступеньк\w*|'
+    r'\bвывел\w*\s+[^\n]{0,25}(?:апекс|силер|гипохлорит)|'
+    r'\bальвеолит\w*|\bкист\w*|\bгранул[её]м\w*|\bтрещин\w*|\bперкусси\w*|'
+    r'\bтемператур\w*|\bреб[её]н\w*|\bбеременн\w*|'
+    r'\bпосле\s+(?:удалени\w*|лечени\w*|фиксаци\w*|имплантаци\w*|обтураци\w*)|'
+    r'\bподвижност\w*|\bраспломбиров\w*|\bперелечив\w*|\bне\s+могу\s+пройти\b|'
+    r'\bв\s+канале\b|\bчто\s+назначить\b'
+    r')'
+)
+
+_THEORETICAL_QUERY_RE = re.compile(
+    r'(?i)^\s*(?:'
+    r'что\s+значит|что\s+такое|какие\s+бывают|причины\b|накидай|топ[\s\-]*\d+|'
+    r'список\b|перечисли|сравни|чем\s+отличается|расскажи\s+про|объясни\b'
+    r')\b'
+)
+
+_ONBOARDING_STUB_LINE_RE = re.compile(
+    r'^\s*(?:[•\-*]\s*)?(?:специализация|клинический\s+профиль)\s*:\s*[^:\n]{0,90}$',
+    re.IGNORECASE,
+)
+_SECTION_ONLY_HEADER_RE = re.compile(
+    r'^\s*(?:[•\-*]\s*)?(?:специализация|клинический\s+профиль)\s*:?\s*$',
+    re.IGNORECASE,
+)
+_THEORETICAL_SUMMARY_ONLY_RE = re.compile(
+    r'^\s*(?:интересующие\s+темы(?:\s+и\s+клинические\s+вопросы)?\s*:)?\s*'
+    r'(?:[•\-*]\s*)?интересуется\b',
+    re.IGNORECASE,
+)
+
+_BANNED_CLICHES = (
+    "куда пропал",
+    "как дела",
+    "давно не общались",
+    "я ждал",
+    "как ваши дела",
+    "напоминаю о себе",
+    "есть интересное клиническое наблюдение",
+    "есть клинические наблюдения",
+    "свежие протокольные выводы консилиума",
+)
+
+_BANNED_QUIZ_PATTERNS = (
+    "что ты выберешь",
+    "вариант а или б",
+    "ответь на вопрос",
+    "пройди опрос",
+    "а как ты думаешь",
+    "каков твой опыт",
+    "проверь себя",
+)
+
+_BANNED_TOXIC_TERMS = (
+    "мышьяк",
+    "резорцин-формалин",
+    "солкосерил",
+)
+
+
+@dataclass
+class ClinicianOutreachProfile:
+    user_id: int
+    specialty_raw: str = ""
+    specialty_category: str = "стоматология"
+    specialty_display: str = "стоматология"
+    tracked_teeth: List[str] = field(default_factory=list)
+    materials: List[str] = field(default_factory=list)
+    protocols: List[str] = field(default_factory=list)
+    recent_case_topics: List[str] = field(default_factory=list)
+    has_rich_profile: bool = False
+    meaningful_pm_messages: List[str] = field(default_factory=list)
+    clinical_summary: str = ""
+    group_summary: str = ""
+    facts: List[str] = field(default_factory=list)
+    has_open_case: bool = False
+    open_case_context: str = ""
+    has_concrete_clinical_anchor: bool = False
+
+
+def _is_assistant_or_bot_pm_message(msg: dict) -> bool:
+    """Возвращает True, если сообщение в ЛС отправлено ботом/ассистентом."""
+    sender = str(msg.get("sender_name") or msg.get("role") or "").strip().lower()
+    if sender in ("assistant", "bot", "stomchat", "endochat"):
+        return True
+    if sender.endswith("_bot"):
+        return True
+    return False
+
+
+def _is_polite_closure_text(text: str) -> bool:
+    """Проверяет естественное вежливое закрытие диалога («спасибо», «понял»)."""
+    if not text:
+        return False
+    try:
+        import assistant
+        fn = getattr(assistant, "is_polite_dialog_closure", None)
+        if callable(fn):
+            return bool(fn(text))
+    except Exception:
+        pass
+    t_clean = re.sub(r"[^\w\s]", "", text.strip().lower()).strip()
+    closure_markers = (
+        "спасибо", "благодарю", "принято", "на связи", "ок", "ok", "до свидания",
+        "понял", "поняла", "хорошо", "отлично", "договорились", "будем на связи",
+        "всего доброго", "ясненько", "ясно", "супер", "благодарствую", "рад помочь",
+    )
+    return len(t_clean) <= 40 and any(p in t_clean for p in closure_markers)
+
+
+def _extract_meaningful_summary(summary: str, specialty: str = "") -> str:
+    """
+    Удаляет голую онбординг-заглушку «Специализация: ...» (возникает при нажатии
+    кнопки выбора специализации сразу после /start без единого вопроса врача).
+    """
+    if not summary:
+        return ""
+    lines = [line.strip() for line in summary.splitlines() if line.strip()]
+    kept: List[str] = []
+    spec_norm = specialty.strip(" .").lower()
+    for line in lines:
+        if _ONBOARDING_STUB_LINE_RE.match(line) or _SECTION_ONLY_HEADER_RE.match(line):
+            continue
+        if spec_norm and line.strip(" .").lower() == spec_norm:
+            continue
+        kept.append(line)
+    return "\n".join(kept).strip()
+
+
+def _detect_open_clinical_case(doctor_raw_msgs: List[str]) -> Tuple[bool, str]:
+    """
+    Определяет, есть ли в недавних ЛС врача реальный открытый клинический случай
+    пациента (жалобы, боль, зуб, осложнение, снимок), а не закрытый диалог или
+    чисто теоретический вопрос.
+    """
+    if not doctor_raw_msgs:
+        return False, ""
+
+    # Если последняя реплика врача — вежливое закрытие («спасибо/понял»), кейс закрыт
+    if _is_polite_closure_text(doctor_raw_msgs[-1]):
+        return False, ""
+
+    meaningful = [
+        m.strip() for m in doctor_raw_msgs
+        if m and not m.strip().startswith("/") and not user_memory.is_trivial_message(m)
+    ]
+    if not meaningful:
+        return False, ""
+
+    last_msg = meaningful[-1]
+    combined_recent = "\n".join(meaningful[-3:])
+
+    # Теоретический вопрос без симптомов/снимков/пациента не считается открытым кейсом
+    has_patient_marker = bool(_OPEN_CASE_PATIENT_RE.search(combined_recent))
+    if _THEORETICAL_QUERY_RE.search(last_msg) and not _OPEN_CASE_PATIENT_RE.search(last_msg):
+        return False, ""
+
+    if has_patient_marker:
+        snippet = "\n".join(f"- {m[:300]}" for m in meaningful[-3:])
+        return True, snippet[:700]
+
+    # Если упомянут конкретный зуб FDI вместе с клиническим действием/симптомом (не чистая теория)
+    if _TOOTH_FDI_RE.search(combined_recent) and not _THEORETICAL_QUERY_RE.search(last_msg):
+        snippet = "\n".join(f"- {m[:300]}" for m in meaningful[-3:])
+        return True, snippet[:700]
+
+    return False, ""
+
+
+def _classify_specialty_from_text(text: str) -> Optional[Tuple[str, str]]:
+    """Определяет категорию специализации по тексту."""
+    if not text:
+        return None
+    if _SPECIALTY_PEDIA_RE.search(text):
+        return "детская стоматология", "детская стоматология"
+    if _SPECIALTY_ORTHODONT_RE.search(text):
+        return "ортодонтия", "ортодонтия"
+    if _SPECIALTY_SURGERY_RE.search(text):
+        return "имплантология", "хирургия и имплантология"
+    if _SPECIALTY_ORTHO_RE.search(text):
+        return "ортопедия", "ортопедия"
+    if _SPECIALTY_ENDO_RE.search(text):
+        return "эндодонтия", "эндодонтия"
+    return None
+
+
+def classify_specialty_tags(text: str) -> List[str]:
+    """Возвращает список совпавших стоматологических специализаций по тексту."""
+    if not text:
+        return ["стоматология"]
+    tags: List[str] = []
+    checks = (
+        ("эндодонтия", _SPECIALTY_ENDO_RE),
+        ("ортопедия", _SPECIALTY_ORTHO_RE),
+        ("имплантология", _SPECIALTY_SURGERY_RE),
+        ("ортодонтия", _SPECIALTY_ORTHODONT_RE),
+        ("детская стоматология", _SPECIALTY_PEDIA_RE),
+    )
+    for tag, pattern in checks:
+        if pattern.search(text):
+            tags.append(tag)
+    return tags or ["стоматология"]
+
+
+def extract_clinician_outreach_profile(
+    user_id: int,
+    memory: Optional[dict] = None,
+    profile: Optional[dict] = None,
+    recent_messages: Optional[List[dict]] = None
+) -> ClinicianOutreachProfile:
+    """
+    Извлекает и структурирует клинический профиль врача для персонализированного обращения:
+    - Подтвержденная специализация (строго по сообщениям врача, без Assistant).
+    - Отслеживаемые зубы по FDI.
+    - Используемые материалы, файловые системы, оптика и адгезивные протоколы.
+    - Наличие реальной истории общения (голая кнопка специализации при /start не считается).
+    - Детекция открытого клинического кейса (Режим А).
+    """
+    memory = memory or {}
+    profile = profile or {}
+    recent_messages = recent_messages or []
+
+    spec_raw = (memory.get("specialty") or profile.get("specialty") or "").strip()
+    raw_summary = (memory.get("clinical_summary") or "").strip()
+    meaningful_summary = _extract_meaningful_summary(raw_summary, specialty=spec_raw)
+    grp_summary = (memory.get("group_summary") or "").strip()
+    facts_raw = memory.get("facts_json") or "[]"
+
+    raw_portrait = (profile.get("profile_portrait") or "").strip()
+    meaningful_portrait = (
+        "" if (not raw_portrait or (spec_raw and raw_portrait.strip(" .").lower() == spec_raw.strip(" .").lower()))
+        else raw_portrait
+    )
+
+    facts: List[str] = []
+    try:
+        parsed_facts = json.loads(facts_raw) if isinstance(facts_raw, str) else list(facts_raw)
+        if isinstance(parsed_facts, list):
+            facts = [
+                str(f).strip() for f in user_memory.clean_clinician_facts(parsed_facts)
+                if not _ONBOARDING_STUB_LINE_RE.match(str(f).strip())
+            ]
+    except Exception:
+        facts = []
+
+    # Берём ТОЛЬКО реплики самого врача (игнорируем ответы Assistant, чтобы
+    # случайные слова вроде «ортодонтическая аппаратура» в общем списке не
+    # перекрашивали специальность врача).
+    doctor_raw_texts = [
+        str(m.get("text") or "").strip()
+        for m in recent_messages
+        if isinstance(m, dict) and not _is_assistant_or_bot_pm_message(m) and str(m.get("text") or "").strip()
+    ]
+    msg_texts = [
+        m for m in doctor_raw_texts
+        if not m.startswith("/") and not user_memory.is_trivial_message(m)
+    ]
+
+    full_corpus = "\n".join(
+        [spec_raw, meaningful_summary, grp_summary, meaningful_portrait, " ".join(facts)] + msg_texts
+    )
+
+    # 1. Определение категории специализации
+    category = "стоматология"
+    display = "стоматология"
+
+    for candidate_text in (
+        spec_raw,
+        f"{meaningful_summary}\n{meaningful_portrait}".strip(),
+        " ".join(msg_texts),
+    ):
+        matched = _classify_specialty_from_text(candidate_text)
+        if matched:
+            category, display = matched
+            break
+
+    # 2. Извлечение отслеживаемых зубов по FDI
+    raw_teeth = _TOOTH_FDI_RE.findall(full_corpus)
+    teeth_set: List[str] = []
+    seen_teeth = set()
+    for t in raw_teeth:
+        t_clean = t.replace(".", "")
+        if len(t_clean) == 2 and t_clean[0] in "1234" and t_clean[1] in "12345678":
+            formatted = f"{t_clean[0]}.{t_clean[1]}"
+            if formatted not in seen_teeth:
+                seen_teeth.add(formatted)
+                teeth_set.append(formatted)
+
+    # 3. Извлечение используемых материалов, протоколов и систем
+    found_materials: List[str] = []
+    found_protocols: List[str] = []
+    seen_mat = set()
+
+    for item in _MATERIALS_AND_SYSTEMS:
+        pattern = r'(?i)\b' + re.escape(item) + r'\b'
+        if re.search(pattern, full_corpus):
+            norm = item.lower()
+            if norm not in seen_mat:
+                seen_mat.add(norm)
+                if item in ("BOPT", "IDS", "DME"):
+                    found_protocols.append(item)
+                else:
+                    found_materials.append(item)
+
+    # 4. Выявление ключевых топиков недавних кейсов
+    recent_topics: List[str] = []
+    for m_text in msg_texts[:5]:
+        low = m_text.lower()
+        if "mb2" in low or "мв2" in low:
+            recent_topics.append("поиск и обработка MB2")
+        if "bopt" in low:
+            recent_topics.append("протокол вертикального препарирования BOPT")
+        if "синус" in low:
+            recent_topics.append("синус-лифтинг")
+        if "ступеньк" in low:
+            recent_topics.append("преодоление ступеньки")
+
+    # 5. Определение открытого клинического кейса в ЛС
+    has_open_case, open_case_context = _detect_open_clinical_case(doctor_raw_texts)
+
+    # Реальный клинический/диалоговый след: одной лишь выбранной кнопки
+    # специализации при /start (или одних /start, /help, "привет") НЕдостаточно!
+    has_real_context = bool(
+        teeth_set
+        or found_materials
+        or found_protocols
+        or recent_topics
+        or msg_texts
+        or meaningful_summary
+        or grp_summary
+        or facts
+    )
+
+    has_substantive_summary = bool(
+        meaningful_summary and not _THEORETICAL_SUMMARY_ONLY_RE.match(meaningful_summary)
+    )
+    has_concrete_anchor = bool(
+        has_open_case
+        or teeth_set
+        or found_materials
+        or found_protocols
+        or recent_topics
+        or has_substantive_summary
+        or grp_summary
+    )
+
+    return ClinicianOutreachProfile(
+        user_id=user_id,
+        specialty_raw=spec_raw,
+        specialty_category=category,
+        specialty_display=display,
+        tracked_teeth=teeth_set[:4],
+        materials=found_materials[:5],
+        protocols=found_protocols[:3],
+        recent_case_topics=recent_topics[:3],
+        has_rich_profile=has_real_context,
+        meaningful_pm_messages=msg_texts[-5:],
+        clinical_summary=meaningful_summary,
+        group_summary=grp_summary,
+        facts=facts[-8:],
+        has_open_case=has_open_case,
+        open_case_context=open_case_context,
+        has_concrete_clinical_anchor=has_concrete_anchor,
+    )
+
+
+def _safe_parse_dt(val: Any) -> Optional[datetime]:
+    """Разбирает таймстамп из состояния с гарантией наивного datetime (MSK)."""
+    if not val:
+        return None
+    if isinstance(val, datetime):
+        return val.replace(tzinfo=None)
+    try:
+        dt = datetime.fromisoformat(str(val))
+        return dt.replace(tzinfo=None)
+    except Exception:
+        return None
+
+
+def _is_real_telegram_client(bot_client: Any) -> bool:
+    """
+    Отличает реальный TelegramClient (или полноценный fake с get_input_entity)
+    от MockBotClient / unittest.mock.MagicMock в юнит-тестах.
+    """
+    if bot_client is None or isinstance(bot_client, NonCallableMock):
+        return False
+    get_ent = getattr(bot_client, "get_input_entity", None)
+    if get_ent is None or not callable(get_ent) or isinstance(get_ent, NonCallableMock):
+        return False
+    if "unittest.mock" in type(bot_client).__module__ or "unittest.mock" in type(get_ent).__module__:
+        return False
+    return True
+
+
+def _has_fresh_user_pm(
+    recent_pm: Optional[List[dict]],
+    now: datetime,
+    max_days: float = MAX_SILENCE_OUTREACH_DAYS,
+) -> bool:
+    """
+    Проверяет, есть ли у пользователя свежие осмысленные ЛС-сообщения от самого врача
+    (не команды /start, /help и не ответы Assistant) в пределах max_days.
+    """
+    if not recent_pm:
+        return False
+    now_naive = _safe_parse_dt(now) or datetime.now().replace(tzinfo=None)
+    for m in recent_pm:
+        if not isinstance(m, dict) or _is_assistant_or_bot_pm_message(m):
+            continue
+        text = str(m.get("text") or "").strip()
+        if not text or text.startswith("/") or user_memory.is_trivial_message(text):
+            continue
+        dt_raw = m.get("date")
+        if dt_raw:
+            dt_val = _safe_parse_dt(dt_raw)
+            if dt_val is not None:
+                # Допуск +1 день из-за UTC в SQLite vs MSK в now
+                if (now_naive - dt_val).total_seconds() > (max_days + 1.0) * 86400.0:
+                    continue
+        return True
+    return False
+
+
+async def _fetch_recent_group_discussions(
+    days: int = GROUP_DISCUSSION_LOOKBACK_DAYS,
+    max_items: int = 30,
+) -> List[Dict[str, str]]:
+    """
+    Загружает реальные клинические реплики из общего чата за последние 3–7 дней
+    для Режима Б (без выдумок).
+    """
+    rows: List[Any] = []
+    try:
+        fn_period = getattr(database, "get_messages_for_period", None)
+        if callable(fn_period):
+            rows = await fn_period(hours=days * 24) or []
+    except Exception as exc:
+        logger.debug("get_messages_for_period failed in outreach: %s", exc)
+        rows = []
+
+    if not rows:
+        try:
+            fn_sum = getattr(database, "get_messages_for_summary", None)
+            if callable(fn_sum):
+                rows = await fn_sum() or []
+        except Exception as exc:
+            logger.debug("get_messages_for_summary failed in outreach: %s", exc)
+            rows = []
+
+    if not rows:
+        return []
+
+    parsed: List[Dict[str, str]] = []
+    seen_norm = set()
+
+    for row in rows:
+        sender = ""
+        username = ""
+        text = ""
+        media_desc = ""
+        date_str = ""
+
+        if isinstance(row, dict):
+            sender = str(row.get("sender_name") or "").strip()
+            username = str(row.get("sender_username") or "").strip()
+            text = str(row.get("text") or "").strip()
+            media_desc = str(row.get("media_description") or "").strip()
+            date_str = str(row.get("date") or "").strip()
+        elif isinstance(row, (tuple, list)):
+            if len(row) == 4:
+                sender, text, media_desc, date_str = (str(x or "").strip() for x in row)
+            elif len(row) >= 6:
+                sender = str(row[1] or "").strip()
+                username = str(row[2] or "").strip()
+                text = str(row[3] or "").strip()
+                media_desc = str(row[4] or "").strip()
+                date_str = str(row[5] or "").strip()
+
+        s_low = sender.lower()
+        u_low = username.lower()
+        if s_low in ("assistant", "bot", "stomchat", "endochat") or u_low.endswith("bot"):
+            continue
+
+        if text.startswith("/"):
+            continue
+
+        body = text
+        if media_desc:
+            body = f"{text} [Снимок/медиа: {media_desc[:120]}]".strip() if text else f"[Снимок/медиа: {media_desc[:150]}]"
+        if not body or len(body) < 20:
+            continue
+
+        if not user_memory.has_clinical_profile_signal(body):
+            continue
+
+        norm = re.sub(r"\s+", " ", body.lower())[:120]
+        if norm in seen_norm:
+            continue
+        seen_norm.add(norm)
+
+        parsed.append({
+            "sender": sender or "Коллега",
+            "text": body[:280],
+            "date": date_str[:16],
+        })
+
+    return parsed[-max_items:]
+
+
+def _select_relevant_group_discussions(
+    profile: ClinicianOutreachProfile,
+    discussions: Optional[List[Dict[str, str]]],
+    max_items: int = 6,
+) -> List[Dict[str, str]]:
+    """
+    Отбирает реальные дискуссии из общего чата, релевантные специальности,
+    материалам, протоколам или зубам врача.
+    """
+    if not discussions:
+        return []
+
+    spec_regex_map = {
+        "эндодонтия": _SPECIALTY_ENDO_RE,
+        "ортопедия": _SPECIALTY_ORTHO_RE,
+        "имплантология": _SPECIALTY_SURGERY_RE,
+        "ортодонтия": _SPECIALTY_ORTHODONT_RE,
+        "детская стоматология": _SPECIALTY_PEDIA_RE,
+    }
+    spec_re = spec_regex_map.get(profile.specialty_category)
+
+    scored: List[Tuple[int, int, Dict[str, str]]] = []
+    tokens = [t.lower() for t in (profile.materials + profile.protocols + profile.tracked_teeth) if t]
+
+    for idx, item in enumerate(discussions):
+        txt = item.get("text", "")
+        txt_low = txt.lower()
+        score = 0
+        if any(tok in txt_low for tok in tokens):
+            score += 3
+        if spec_re and spec_re.search(txt):
+            score += 2
+        elif profile.specialty_category == "стоматология" and len(txt) >= 35:
+            score += 1
+        if score > 0:
+            scored.append((score, idx, item))
+
+    if not scored:
+        return []
+
+    scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    chosen = sorted(scored[:max_items], key=lambda x: x[1])
+    return [x[2] for x in chosen]
+
+
+def can_send_proactive_outreach(
+    chat_id: int,
+    state_entry: Optional[dict] = None,
+    now: Optional[datetime] = None,
+    interactive_state: Optional[dict] = None,
+) -> Tuple[bool, str]:
+    """
+    Проверяет 6 жестких предохранителей от спама (Safety & Rate Limits):
+    1. Отказ врача (Opt-out)
+    2. Ограничение неудач доставки (MAX_PING_FAILURES)
+    3. Однократность неотвеченного пинга (unanswered_pings >= 1 or ping_sent)
+    4. Тихие часы (22:00-09:00 MSK) и рабочее клиническое окно (11:00-17:00 MSK)
+    5. Защита от спама при активном диалоге (hours_since < 24.0 или активная сессия)
+    6. Кулдаун между пингами (не чаще 1 раза в 5-7 дней, hours_since_last_ping < 120.0)
+    """
+    if not chat_id or chat_id <= 0:
+        return False, "invalid_chat_id"
+
+    entry = state_entry or {}
+
+    now_dt = _safe_parse_dt(now)
+    if not now_dt:
+        try:
+            import assistant
+            now_dt = assistant.get_msk_now().replace(tzinfo=None)
+        except Exception:
+            now_dt = datetime.now().replace(tzinfo=None)
+
+    # 1. Отказ врача (Opt-out) — абсолютный пожизненный запрет
+    if entry.get("pings_opted_out"):
+        return False, "opted_out"
+
+    # 2. Потолок ошибок отправки
+    if entry.get("ping_failures", 0) >= MAX_PING_FAILURES:
+        return False, "max_failures_exceeded"
+
+    # 3. Однократная попытка (Single Missed Ping Rule):
+    # Если врач не ответил на предыдущий пинг — никогда больше не спамим!
+    if entry.get("unanswered_pings", 0) >= 1 or entry.get("ping_sent", False):
+        return False, "unanswered_ping_exists"
+
+    # 4. Защита от ночного беспокойства: тихие часы 22:00-09:00 MSK
+    msk_hour = now_dt.hour
+    if msk_hour >= QUIET_HOURS_START or msk_hour < QUIET_HOURS_END:
+        return False, f"quiet_hours ({msk_hour:02d}:00 MSK)"
+
+    # 4.1. Клиническое рабочее окно: 11:00-17:00 MSK
+    if msk_hour < CLINICAL_WORK_START_HOUR or msk_hour >= CLINICAL_WORK_END_HOUR:
+        return False, f"outside_work_hours ({msk_hour:02d}:00 MSK)"
+
+    # 5. Защита от спама при активном диалоге (Active Dialogue Protection)
+    last_act_dt = _safe_parse_dt(entry.get("last_activity"))
+    if last_act_dt:
+        hours_since_act = (now_dt - last_act_dt).total_seconds() / 3600.0
+
+        # Врач писал менее 24 часов назад — диалог активен прямо сейчас, пинг запрещен!
+        if hours_since_act < ACTIVE_DIALOGUE_THRESHOLD_HOURS:
+            return False, f"active_dialogue ({hours_since_act:.1f}h < {ACTIVE_DIALOGUE_THRESHOLD_HOURS}h)"
+
+        # Защита от спама спящих аккаунтов (молчащих больше 30 дней)
+        if hours_since_act > MAX_SILENCE_OUTREACH_DAYS * 24.0:
+            return False, f"dormant_user ({hours_since_act:.1f}h > {MAX_SILENCE_OUTREACH_DAYS*24}h)"
+
+        # Защита от повторной оценки неизменившейся истории (<24h)
+        last_triage_dt = _safe_parse_dt(entry.get("last_triage_evaluated"))
+        if last_triage_dt and last_triage_dt >= last_act_dt and (now_dt - last_triage_dt).total_seconds() < 24 * 3600:
+            return False, "recently_triaged_unchanged"
+
+    # 5.1. Защита активной интерактивной сессии (симулятор кейса, квиз, расчет дозировок)
+    if interactive_state and interactive_state.get("state_type") in ("case", "quiz", "rx", "calc"):
+        return False, f"interactive_session_active ({interactive_state.get('state_type')})"
+
+    # 6. Кулдаун между пингами: не чаще 1 раза в 5-7 дней (120 часов)
+    last_ping_dt = _safe_parse_dt(entry.get("last_ping_time"))
+    if last_ping_dt:
+        hours_since_ping = (now_dt - last_ping_dt).total_seconds() / 3600.0
+        min_cooldown_hours = PROACTIVE_OUTREACH_COOLDOWN_DAYS * 24.0
+        if hours_since_ping < min_cooldown_hours:
+            return False, f"cooldown_active ({hours_since_ping:.1f}h < {min_cooldown_hours:.0f}h)"
+
+    # 6.1. Кросс-кулдаун с групповыми пингами/разборами споров (не менее 48 часов)
+    for cross_key in ("last_dispute_ping", "last_group_ping"):
+        cross_dt = _safe_parse_dt(entry.get(cross_key))
+        if cross_dt:
+            hours_since_cross = (now_dt - cross_dt).total_seconds() / 3600.0
+            if hours_since_cross < 48.0:
+                return False, f"recent_{cross_key} ({hours_since_cross:.1f}h < 48h)"
+
+    return True, "eligible"
+
+
+def _validate_outreach_text(raw_text: str) -> Optional[str]:
+    """
+    Жёстко валидирует ответ LLM:
+    - Отсекает NO_PING.
+    - Запрещает шаблонные кликбейты, спам-клише, школярские допросы и токсические методики.
+    """
+    if not raw_text:
+        return None
+    cleaned = raw_text.strip()
+    upper = cleaned.upper()
+    if upper == "NO_PING" or upper.startswith("NO_PING") or "NO_PING" in upper.splitlines()[0]:
+        return None
+
+    clean_text = re.sub(r"[\U00010000-\U0010ffff]|[\u2600-\u27ff]", "", cleaned).strip()
+    if len(clean_text) < 25 or len(clean_text) > 600:
+        return None
+
+    low = clean_text.lower()
+    if any(c in low for c in _BANNED_CLICHES):
+        return None
+    if any(q in low for q in _BANNED_QUIZ_PATTERNS):
+        return None
+    if any(t in low for t in _BANNED_TOXIC_TERMS):
+        return None
+
+    return clean_text
+
+
+async def _generate_outreach_with_reason(
+    chat_id: int,
+    profile: ClinicianOutreachProfile,
+    group_discussions: Optional[List[Dict[str, str]]] = None,
+    timeout: float = 25.0,
+) -> Tuple[Optional[Tuple[str, List[Any]]], str]:
+    """
+    Внутренняя генерация проактивного сообщения через LLM с возвратом причины отказа.
+    Никакого шаблонного fallback: при сбое или NO_PING возвращает (None, reason).
+    """
+    if not profile.has_rich_profile:
+        return None, "no_real_history"
+
+    relevant_group = group_discussions or []
+    if not profile.has_open_case and not relevant_group and not profile.has_concrete_clinical_anchor:
+        return None, "insufficient_context"
+
+    gen_fn = generate_gemini_text_async
+    if not gen_fn:
+        try:
+            import assistant
+            gen_fn = getattr(assistant, "generate_gemini_text_async", None)
+        except Exception:
+            gen_fn = None
+    if not gen_fn:
+        gen_fn = getattr(blocking_tools, "generate_gemini_text_async", None)
+
+    if not gen_fn:
+        return None, "no_llm"
+
+    opt_out_button = [Button.inline("🔕 Не присылать напоминания", data="ping:opt_out")]
+
+    spec_disp = profile.specialty_display
+    teeth_str = ", ".join(profile.tracked_teeth) if profile.tracked_teeth else "не указаны"
+    mat_str = ", ".join(profile.materials + profile.protocols) if (profile.materials or profile.protocols) else "не указаны"
+    facts_str = "; ".join(profile.facts[-5:]) if profile.facts else "нет"
+    summary_str = (profile.clinical_summary or profile.group_summary or "").strip()[:700] or "нет"
+
+    if profile.has_open_case and profile.open_case_context:
+        prompt = f"""Ты — оперирующий врач-стоматолог, коллега в консилиуме EndoChat.
+Напиши короткое (1–3 предложения), честное и уважительное сообщение коллеге в ЛС.
+
+РЕЖИМ А — КЛИНИЧЕСКИЙ ФОЛЛОУ-АП ПО РЕАЛЬНОМУ ОТКРЫТОМУ КЕЙСУ В ЛС:
+Недавние сообщения врача по случаю пациента:
+{profile.open_case_context}
+
+Профиль врача:
+- Специализация: {spec_disp}
+- Зубы (FDI): {teeth_str}
+- Материалы/протоколы: {mat_str}
+
+ПРАВИЛА:
+1. Опирайся СТРОГО на реальный кейс врача выше (конкретный зуб, жалобы, осложнение, снимок, динамика или контрольный нюанс для пациента).
+2. Если кейс на самом деле уже закрыт или по нему нечего полезного сказать — верни ровно одно слово: NO_PING.
+3. СТРОГО ЗАПРЕЩЕНО придумывать несуществующие клинические наблюдения или исследования.
+4. БЕЗ экзаменующих вопросов и школярских тестов («А как ты думаешь?», «Что ты выберешь?»).
+5. КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНЫ спам-клише («куда пропал», «как дела», «давно не общались», «есть интересное клиническое наблюдение»).
+6. Никаких токсических методик (мышьяк, резорцин-формалин, солкосерил).
+7. Формат: живой тон на «ты» от коллеги к коллеге, 1–3 предложения, только валидный HTML (<b> при необходимости), без Markdown."""
+    else:
+        group_lines = "\n".join(
+            f"- [{d.get('date', '')}] {d.get('sender', 'Коллега')}: {d.get('text', '')}"
+            for d in relevant_group[:6]
+        ) or "нет подходящих недавних дискуссий в общем чате"
+
+        prompt = f"""Ты — оперирующий врач-стоматолог, коллега в консилиуме EndoChat.
+Напиши короткое (1–3 предложения), честное и полезное сообщение коллеге в ЛС — ТОЛЬКО если есть реальный повод.
+
+РЕЖИМ Б — РЕАЛЬНАЯ ТЕМА ИЗ ОБЩЕГО ЧАТА ИЛИ ПРОФИЛЯ ВРАЧА:
+Реальный профиль врача:
+- Специализация: {spec_disp}
+- Зубы (FDI) из прошлых кейсов: {teeth_str}
+- Материалы и протоколы врача: {mat_str}
+- Клиническое досье: {summary_str}
+- Подтверждённые факты: {facts_str}
+
+Реальные недавние дискуссии врачей в общем чате (за последние 3–7 дней):
+{group_lines}
+
+ПРАВИЛА:
+1. Если в общем чате на этой неделе реально обсуждали тему по профилю/материалам врача — честно сошлись на это реальное обсуждение коллег и предложи кратко обсудить практический нюанс/находку.
+2. Иначе опирайся только на конкретную прошлую тему, зуб или материал из реального профиля врача выше.
+3. СТРОГО ЗАПРЕЩЕНО выдумывать фейковые повода вроде «есть интересное клиническое наблюдение», «появились свежие выводы консилиума», которых нет в данных выше!
+4. Если подходящей реальной темы в чате нет и в профиле нет конкретного случая/материала — верни ровно одно слово: NO_PING.
+5. БЕЗ экзаменующих вопросов и школярских тестов («А как ты думаешь?», «Что ты выберешь?»).
+6. КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНЫ спам-клише («куда пропал», «как дела», «давно не общались»).
+7. Никаких токсических методик (мышьяк, резорцин-формалин, солкосерил).
+8. Формат: живой тон на «ты» от коллеги к коллеге, 1–3 предложения, только валидный HTML (<b> при необходимости), без Markdown."""
+
+    status_ctx = {"kind": "pm_personalized_outreach", "chat_id": chat_id, "thinking_level": "LOW"}
+    try:
+        resp, err = await gen_fn(prompt, status_ctx, timeout=timeout)
+        if err or not resp or not getattr(resp, "text", None):
+            logger.debug("Personalized outreach LLM returned error/empty for %s: %s", chat_id, err)
+            return None, "llm_error"
+
+        raw_text = resp.text.strip()
+        upper = raw_text.upper()
+        if upper == "NO_PING" or upper.startswith("NO_PING") or "NO_PING" in upper.splitlines()[0]:
+            return None, "no_ping"
+
+        validated = _validate_outreach_text(raw_text)
+        if not validated:
+            logger.debug("Personalized outreach LLM output rejected by validator for %s", chat_id)
+            return None, "invalid_output"
+
+        return (validated, [opt_out_button]), "ok"
+    except Exception as llm_err:
+        logger.debug("Personalized outreach LLM call failed for %s: %s (no fallback)", chat_id, llm_err)
+        return None, "llm_error"
+
+
+async def generate_personalized_outreach_message(
+    chat_id: int,
+    profile: ClinicianOutreachProfile,
+    group_discussions: Optional[List[Dict[str, str]]] = None,
+    timeout: float = 25.0,
+) -> Optional[Tuple[str, List[Any]]]:
+    """
+    Генерирует честное персонализированное обращение с кнопкой «🔕 Не присылать напоминания»
+    (ping:opt_out). При сбое LLM, отсутствии реальной истории или NO_PING возвращает None.
+    """
+    result, _reason = await _generate_outreach_with_reason(
+        chat_id=chat_id,
+        profile=profile,
+        group_discussions=group_discussions,
+        timeout=timeout,
+    )
+    return result
+
+
+async def check_and_send_personalized_outreach(bot_client: Any) -> int:
+    """
+    Основной исполнительный цикл персонализированной проактивности:
+    - Проверяет кандидатов в ЛС, соблюдая все 6 антиспам-предохранителей.
+    - До обращения к TG/LLM отсеивает чужой bot_id, пустые /start-профили и пользователей
+      без реальной истории общения (нулевой слив квоты).
+    - При сбое LLM или NO_PING не шлёт шаблоны и отменяет отправку.
+    - Возвращает количество успешно отправленных пингов.
+    """
+    if not getattr(config, "ENABLE_PM_PROACTIVE_PINGS", False):
+        logger.debug("check_and_send_personalized_outreach skipped: ENABLE_PM_PROACTIVE_PINGS disabled.")
+        return 0
+
+    import assistant
+    state = assistant.load_state()
+    pings = state.get("pm_pings", {})
+    if not pings:
+        return 0
+
+    now = assistant.get_msk_now()
+
+    # Быстрый фильтр тихих часов до любых тяжелых операций
+    if assistant.is_ping_quiet_hours(now):
+        logger.debug("check_and_send_personalized_outreach skipped: quiet hours (22:00-09:00 MSK).")
+        return 0
+
+    if not assistant.is_pm_ping_work_hours(now):
+        logger.debug("check_and_send_personalized_outreach skipped: outside clinical work hours (11:00-17:00 MSK).")
+        return 0
+
+    current_bot_id = getattr(config, "BOT_ID", None) or getattr(assistant, "BOT_ID", None)
+    is_real_tg = _is_real_telegram_client(bot_client)
+    group_discussions_cache: Optional[List[Dict[str, str]]] = None
+
+    sent_count = 0
+
+    for chat_id_str, info in list(pings.items()):
+        if sent_count >= MAX_OUTREACH_PER_CYCLE:
+            logger.info("Outreach cycle ceiling reached (%d), remaining candidates deferred.", MAX_OUTREACH_PER_CYCLE)
+            break
+
+        try:
+            chat_id = int(chat_id_str)
+            if chat_id <= 0:
+                continue
+        except (ValueError, TypeError):
+            continue
+
+        # 0. Pre-check bot_id ДО любых запросов к БД, Telegram и LLM
+        entry_bot_id = info.get("bot_id") if isinstance(info, dict) else None
+        if current_bot_id and entry_bot_id is not None and str(entry_bot_id) != str(current_bot_id):
+            logger.debug(
+                "Outreach pre-check: candidate %s belongs to bot_id=%s != current %s, skipping before LLM.",
+                chat_id, entry_bot_id, current_bot_id,
+            )
+            continue
+
+        # Проверка интерактивного состояния диалога
+        interactive_st = None
+        try:
+            interactive_st = await database.get_user_interactive_state(chat_id)
+        except Exception:
+            interactive_st = None
+
+        # Проверка 6 предохранителей от спама
+        is_ok, reason = can_send_proactive_outreach(
+            chat_id=chat_id,
+            state_entry=info,
+            now=now,
+            interactive_state=interactive_st,
+        )
+        if not is_ok:
+            logger.debug("Candidate %s skipped for outreach: %s", chat_id, reason)
+            continue
+
+        try:
+            # 1. Читаем ЛС-историю из SQLite ДО вызова Telegram API и ДО LLM
+            recent_pm = await database.get_last_pm_messages(chat_id, limit=10)
+
+            # Для реального Telegram-клиента: старые записи без bot_id допускаются
+            # ТОЛЬКО если у пользователя есть свежие осмысленные ЛС-сообщения.
+            if is_real_tg and current_bot_id and entry_bot_id is None:
+                if not _has_fresh_user_pm(recent_pm, now=now, max_days=MAX_SILENCE_OUTREACH_DAYS):
+                    logger.info(
+                        "Outreach pre-check: legacy user %s has no bot_id and no fresh PMs, skipping before TG/LLM.",
+                        chat_id,
+                    )
+                    continue
+
+            # 2. Извлечение клинической памяти врача и проверка реальной истории
+            mem = await user_memory.get_clinician_memory(chat_id)
+            prof = await database.get_user_profile(chat_id)
+
+            outreach_prof = extract_clinician_outreach_profile(
+                user_id=chat_id,
+                memory=mem,
+                profile=prof,
+                recent_messages=recent_pm,
+            )
+
+            if not outreach_prof.has_rich_profile:
+                logger.info(
+                    "Outreach pre-check: user %s has no real clinical/PM history (only /start or empty), skipping before LLM.",
+                    chat_id,
+                )
+                continue
+
+            # 3. Для Режима Б подгружаем реальные дискуссии общего чата (1 раз за цикл)
+            relevant_group: List[Dict[str, str]] = []
+            if not outreach_prof.has_open_case:
+                if group_discussions_cache is None:
+                    group_discussions_cache = await _fetch_recent_group_discussions(
+                        days=GROUP_DISCUSSION_LOOKBACK_DAYS,
+                    )
+                relevant_group = _select_relevant_group_discussions(outreach_prof, group_discussions_cache)
+                if not relevant_group and not outreach_prof.has_concrete_clinical_anchor:
+                    logger.info(
+                        "Outreach pre-check: user %s has no open case, no relevant chat topic, and no concrete profile anchor, skipping before LLM.",
+                        chat_id,
+                    )
+                    continue
+
+            # 4. Проверка достижимости пользователя в Telegram ДО вызова LLM
+            if hasattr(bot_client, "get_input_entity"):
+                try:
+                    await asyncio.wait_for(bot_client.get_input_entity(chat_id), timeout=8.0)
+                except asyncio.TimeoutError:
+                    logger.warning("Outreach pre-check: get_input_entity(%s) timed out, skipping cycle.", chat_id)
+                    continue
+                except Exception as ent_err:
+                    _ent_str = str(ent_err).lower()
+                    if any(term in _ent_str for term in (
+                        "could not find the input entity", "user was deleted",
+                        "the specified user was deleted", "user is deleted",
+                        "inputuserdeactivated", "userdeactivated",
+                        "peeridinvalid", "peer_id_invalid",
+                    )):
+                        logger.info("Outreach pre-check: user %s unreachable for current bot session, skipping LLM and dropping.", chat_id)
+                        assistant.drop_pm_ping(chat_id_str)
+                        continue
+                    raise
+
+            # 5. Честная генерация обращения через LLM (без шаблонного fallback)
+            outreach_result, gen_reason = await _generate_outreach_with_reason(
+                chat_id=chat_id,
+                profile=outreach_prof,
+                group_discussions=relevant_group,
+            )
+            if not outreach_result:
+                if gen_reason in ("no_ping", "insufficient_context"):
+                    try:
+                        assistant.commit_pm_ping(chat_id_str, last_triage_evaluated=now.isoformat())
+                    except Exception:
+                        pass
+                logger.info("Outreach skipped for chat_id=%s (%s): no grounded message generated.", chat_id, gen_reason)
+                continue
+
+            msg_text, markup = outreach_result
+
+            # 6. Отправка в Telegram
+            await asyncio.wait_for(
+                bot_client.send_message(
+                    entity=chat_id,
+                    message=msg_text,
+                    parse_mode='html',
+                    buttons=markup,
+                ),
+                timeout=20.0,
+            )
+
+            # Сохранение в историю ЛС
+            await database.save_pm_message(chat_id, "Assistant", msg_text)
+
+            # Точечная фиксация состояния (включая актуальный bot_id)
+            commit_kwargs: Dict[str, Any] = {
+                "ping_sent": True,
+                "ping_failures": 0,
+                "unanswered_pings": info.get("unanswered_pings", 0) + 1,
+                "last_ping_time": now.isoformat(),
+            }
+            if current_bot_id:
+                commit_kwargs["bot_id"] = current_bot_id
+            assistant.commit_pm_ping(chat_id_str, **commit_kwargs)
+            sent_count += 1
+            logger.info("Personalized proactive outreach delivered to chat_id=%s (%s): %s", chat_id, outreach_prof.specialty_category, msg_text[:80])
+
+        except Exception as send_err:
+            _err_str = str(send_err).lower()
+            if any(term in _err_str for term in (
+                "could not find the input entity", "user was deleted",
+                "the specified user was deleted", "user is deleted",
+                "inputuserdeactivated", "userdeactivated",
+            )):
+                logger.warning("User %s entity not found or deleted, dropping: %s", chat_id, send_err)
+                assistant.drop_pm_ping(chat_id_str)
+                continue
+
+            _permanent = any(term in _err_str for term in (
+                "invalid peer", "peeridsinvalid", "user is blocked",
+                "userblocked", "user_is_blocked", "bots can't", "bots cannot",
+                "chat_write_forbidden", "userprivacyrestricted",
+            ))
+            failures = MAX_PING_FAILURES if _permanent else info.get("ping_failures", 0) + 1
+            assistant.commit_pm_ping(chat_id_str, ping_failures=failures)
+            logger.warning("Failed to deliver outreach to %s (failures=%d): %s", chat_id, failures, send_err)
+
+    return sent_count

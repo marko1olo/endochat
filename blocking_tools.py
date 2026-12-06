@@ -646,19 +646,22 @@ async def _run_json_tool(action, payload, timeout=None):
 
 
 async def _run_json_tool_guarded(action, payload, timeout=None):
-    proc = await asyncio.create_subprocess_exec(
-        sys.executable,
-        "-X",
-        "utf8",
-        os.path.abspath(__file__),
-        action,
-        stdin=asyncio.subprocess.PIPE,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        # На POSIX своя группа процессов — единственный способ снять внуков одним
-        # сигналом; на Windows этот флаг означает совсем другое (отдельная группа
-        # для Ctrl-Break) и не нужен.
-        **({} if _IS_WINDOWS else {"start_new_session": True}),
+    proc = await asyncio.wait_for(
+        asyncio.create_subprocess_exec(
+            sys.executable,
+            "-X",
+            "utf8",
+            os.path.abspath(__file__),
+            action,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            # На POSIX своя группа процессов — единственный способ снять внуков одним
+            # сигналом; на Windows этот флаг означает совсем другое (отдельная группа
+            # для Ctrl-Break) и не нужен.
+            **({} if _IS_WINDOWS else {"start_new_session": True}),
+        ),
+        timeout=30.0,
     )
     request_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8", errors="replace")
 
@@ -1358,9 +1361,9 @@ async def transcribe_audio_async(file_path, timeout):
     )
     if error:
         try:
-            await asyncio.to_thread(_remove_converted_wav, file_path)
-        except Exception:
-            _remove_converted_wav(file_path)
+            await asyncio.wait_for(asyncio.to_thread(_remove_converted_wav, file_path), timeout=10.0)
+        except Exception as cleanup_exc:
+            logger.warning("Async converted wav cleanup skipped (%s): %s", type(cleanup_exc).__name__, cleanup_exc)
         return None, error
     return payload.get("text"), None
 

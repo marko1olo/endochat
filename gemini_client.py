@@ -1743,6 +1743,9 @@ def generate_text(prompt, status_context=None, timeout=None):
                                         if hasattr(ar_resp, "iter_lines"):
                                             try:
                                                 for raw_line in ar_resp.iter_lines():
+                                                    if deadline is not None and time.monotonic() >= deadline:
+                                                        logger.warning("AgentRouter SSE stream hit cascade deadline; stopping read")
+                                                        break
                                                     if not raw_line:
                                                         continue
                                                     line = raw_line.decode("utf-8", errors="replace") if isinstance(raw_line, bytes) else str(raw_line)
@@ -2374,9 +2377,16 @@ async def transcribe_audio_gemini_multimodal(
 
     active_stt_models = [m for m, _p in active_models([(m, "gemini") for m in models_to_try])]
     tls_verify = os.getenv("STOMCHAT_VISION_TLS_VERIFY", "1").strip().lower() not in ("0", "false", "no", "off")
+    stt_deadline = time.monotonic() + min(180.0, gemini_timeout + 30.0)
+    httpx_timeout = _httpx.Timeout(gemini_timeout, connect=15.0)
 
     for gkey in available[:3]:
+        if time.monotonic() >= stt_deadline:
+            last_error = "gemini multimodal stt overall deadline exceeded"
+            break
         for model_name in active_stt_models:
+            if time.monotonic() >= stt_deadline:
+                break
             # Перепроверяем здоровье ключа для конкретной модели на случай по-модельного 429
             if not available_keys("gemini", [gkey], model_name=model_name)[0]:
                 continue
@@ -2385,8 +2395,10 @@ async def transcribe_audio_gemini_multimodal(
                 f"{model_name}:generateContent?key={gkey}"
             )
             for proxy in proxies_to_try:
+                if time.monotonic() >= stt_deadline:
+                    break
                 try:
-                    async with _httpx.AsyncClient(proxy=proxy, verify=tls_verify, timeout=gemini_timeout) as hc:
+                    async with _httpx.AsyncClient(proxy=proxy, verify=tls_verify, timeout=httpx_timeout) as hc:
                         resp = await hc.post(url, json=payload)
                         if resp.status_code == 200:
                             gdata = resp.json()

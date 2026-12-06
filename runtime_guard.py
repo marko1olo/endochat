@@ -1,3 +1,4 @@
+import atexit
 import faulthandler
 import asyncio
 import io
@@ -127,10 +128,16 @@ def get_pre_startup_heartbeat_utc():
 # Сколько сторож даёт себе на запись дампа и строки в журнал перед os._exit(78).
 # См. _arm_hard_exit: выход не имеет права зависеть от того, удалась ли запись.
 WATCHDOG_LOG_GRACE_SECONDS = 5.0
+C_WATCHDOG_EXTRA_SECONDS = 30.0
 
 _last_heartbeat_monotonic = time.monotonic()
 _watchdog_stop = threading.Event()
 _watchdog_thread = None
+_maintenance_thread = None
+_watchdog_active = False
+_c_watchdog_lock = threading.Lock()
+_c_watchdog_file = None
+_c_watchdog_path = None
 
 # --- ограничитель частоты записей -------------------------------------------
 #
@@ -327,6 +334,55 @@ def check_and_enforce_memory_limits():
     return {"status": "ok", "rss": rss_mb, "action": "none"}
 
 
+def disable_console_quick_edit() -> bool:
+    """
+    Отключает QuickEdit Mode и Mouse Input на стандартном вводе консоли Windows.
+
+    В режиме QuickEdit случайный клик мышью по окну cmd/conhost переводит окно
+    в состояние "Select ...", после чего conhost.exe намертво блокирует любые
+    синхронные WriteFile/WriteConsoleW из процесса и его супервизора.
+    Для сброса ENABLE_QUICK_EDIT_MODE (0x0040) в Win32 SetConsoleMode обязательно
+    одновременное выставление ENABLE_EXTENDED_FLAGS (0x0080).
+    """
+    if os.name != "nt":
+        return False
+    try:
+        import ctypes
+        import ctypes.wintypes as wt
+
+        STD_INPUT_HANDLE = -10
+        FILE_TYPE_CHAR = 0x0002
+        ENABLE_MOUSE_INPUT = 0x0010
+        ENABLE_QUICK_EDIT_MODE = 0x0040
+        ENABLE_EXTENDED_FLAGS = 0x0080
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.GetStdHandle.argtypes = [wt.DWORD]
+        kernel32.GetStdHandle.restype = wt.HANDLE
+        kernel32.GetFileType.argtypes = [wt.HANDLE]
+        kernel32.GetFileType.restype = wt.DWORD
+        kernel32.GetConsoleMode.argtypes = [wt.HANDLE, ctypes.POINTER(wt.DWORD)]
+        kernel32.GetConsoleMode.restype = wt.BOOL
+        kernel32.SetConsoleMode.argtypes = [wt.HANDLE, wt.DWORD]
+        kernel32.SetConsoleMode.restype = wt.BOOL
+
+        handle = kernel32.GetStdHandle(wt.DWORD(STD_INPUT_HANDLE & 0xFFFFFFFF))
+        invalid_handle = ctypes.c_void_p(-1).value
+        if not handle or handle == invalid_handle:
+            return False
+        if kernel32.GetFileType(handle) != FILE_TYPE_CHAR:
+            return False
+
+        mode = wt.DWORD(0)
+        if not kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+            return False
+
+        new_mode = (mode.value & ~(ENABLE_QUICK_EDIT_MODE | ENABLE_MOUSE_INPUT)) | ENABLE_EXTENDED_FLAGS
+        return bool(kernel32.SetConsoleMode(handle, new_mode))
+    except Exception:
+        return False
+
+
 def _force_utf8_stdio():
     """Гарантирует UTF-8 для stdout/stderr (убирает mojibake 'D? DD' на Windows-консоли)."""
     import sys
@@ -405,6 +461,9 @@ class _NonBlockingConsoleHandler(logging.Handler):
             try:
                 self._stream.write(line)
                 self._stream.flush()
+            except ValueError:
+                # Поток уже закрыт — завершаем фоновый drain, чтобы не крутиться вхолостую.
+                break
             except Exception:
                 pass
 
@@ -415,6 +474,8 @@ class _NonBlockingConsoleHandler(logging.Handler):
 
 def configure_logging():
     _force_utf8_stdio()
+    if not _is_test_runner():
+        disable_console_quick_edit()
     import sys
     root = logging.getLogger()
     for handler in list(root.handlers):
@@ -479,9 +540,73 @@ def _atomic_write_json(path: str, payload: dict, *, suppress_errors: bool = Fals
             time.sleep(0.02)
 
 
+def _arm_c_watchdog() -> None:
+    """
+    Взводит/перезаряжает независимый C-уровневый сторож faulthandler.dump_traceback_later.
+
+    Работает в нативном C-потоке CPython без захвата GIL и без записи в stderr
+    (пишет напрямую в открытый fd WATCHDOG_DUMP_PATH / os.devnull), поэтому убивает
+    процесс даже при полном зависании GIL или блокировке консоли conhost.exe.
+    """
+    if not _watchdog_active:
+        return
+    timeout_s = max(0.2, float(WATCHDOG_STALE_SECONDS) + float(C_WATCHDOG_EXTRA_SECONDS))
+    with _c_watchdog_lock:
+        if not _watchdog_active:
+            return
+        global _c_watchdog_file, _c_watchdog_path
+        target_path = WATCHDOG_DUMP_PATH or os.devnull
+        if _c_watchdog_file is None or _c_watchdog_file.closed or _c_watchdog_path != target_path:
+            if _c_watchdog_file is not None and not _c_watchdog_file.closed:
+                try:
+                    faulthandler.cancel_dump_traceback_later()
+                except Exception:
+                    pass
+                try:
+                    _c_watchdog_file.close()
+                except Exception:
+                    pass
+                _c_watchdog_file = None
+            for candidate in (target_path, os.devnull):
+                try:
+                    _c_watchdog_file = open(candidate, "a", encoding="utf-8")
+                    _c_watchdog_path = target_path
+                    break
+                except OSError:
+                    _c_watchdog_file = None
+        if _c_watchdog_file is not None:
+            try:
+                faulthandler.dump_traceback_later(
+                    timeout_s,
+                    repeat=False,
+                    file=_c_watchdog_file,
+                    exit=True,
+                )
+            except Exception:
+                pass
+
+
+def _disarm_c_watchdog() -> None:
+    """Отключает C-уровневый сторож и закрывает дескриптор дампа."""
+    with _c_watchdog_lock:
+        global _c_watchdog_file, _c_watchdog_path
+        try:
+            faulthandler.cancel_dump_traceback_later()
+        except Exception:
+            pass
+        if _c_watchdog_file is not None:
+            try:
+                _c_watchdog_file.close()
+            except Exception:
+                pass
+            _c_watchdog_file = None
+        _c_watchdog_path = None
+
+
 def write_heartbeat(reason):
     global _last_heartbeat_monotonic
     _last_heartbeat_monotonic = time.monotonic()
+    _arm_c_watchdog()
 
     payload = {
         "utc": utc_now_text(),
@@ -698,6 +823,29 @@ def dump_runtime_state(reason):
         )
 
 
+def _terminate_current_process_now(code: int) -> None:
+    """
+    Жёстко завершает текущий процесс на уровне ОС.
+
+    На Windows os._exit(code) вызывает ExitProcess(code), который может зависнуть на
+    LdrpLoaderLock / DllMain при заблокированном другом потоке. TerminateProcess
+    сразу вызывает NtTerminateProcess без ожидания DllMain.
+    """
+    if os.name == "nt":
+        try:
+            import ctypes
+            import ctypes.wintypes as wt
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.GetCurrentProcess.restype = wt.HANDLE
+            kernel32.TerminateProcess.argtypes = [wt.HANDLE, wt.UINT]
+            kernel32.TerminateProcess.restype = wt.BOOL
+            kernel32.TerminateProcess(kernel32.GetCurrentProcess(), wt.UINT(code & 0xFFFFFFFF))
+        except Exception:
+            pass
+    os._exit(code)
+
+
 def _arm_hard_exit(code, grace_seconds):
     """
     Назначить выход, который случится независимо от того, удалась ли запись.
@@ -709,13 +857,13 @@ def _arm_hard_exit(code, grace_seconds):
     процесс не убит, не перезапущен, врач ждёт бесконечно. Это было бы хуже
     исходной ошибки — молчаливого, но БЫСТРОГО выхода.
 
-    Поэтому os._exit(78) назначается ДО попытки записи. Это не смена поведения:
-    выход с кодом 78 и был единственным исходом этой ветки, страховка лишь
-    гарантирует его при любом состоянии журнала и файла дампа.
+    Поэтому жёсткий выход назначается ДО попытки записи. На Windows после
+    grace_seconds вызывается TerminateProcess, чтобы не зависнуть даже на
+    LdrpLoaderLock внутри ExitProcess.
     """
     def _hard_exit():
         time.sleep(grace_seconds)
-        os._exit(code)
+        _terminate_current_process_now(code)
 
     threading.Thread(target=_hard_exit, name="stomchat-hard-exit", daemon=True).start()
 
@@ -762,80 +910,124 @@ def _log_watchdog_exit(age, dump_error=None):
         pass
 
 
-def _watchdog_loop():
-    while not _watchdog_stop.wait(HEARTBEAT_INTERVAL_SECONDS):
-        # Проверка heartbeat ВСЕГДА идёт ДО любых проверок памяти и логирования:
-        # если главный поток застрял на локе logging/console, сторож обязан успеть
-        # взвести _arm_hard_exit(78) и не повиснуть на throttled_log().
-        age = time.monotonic() - _last_heartbeat_monotonic
-        if age > WATCHDOG_STALE_SECONDS:
-            _arm_hard_exit(78, WATCHDOG_LOG_GRACE_SECONDS)
-            dump_error = None
-            try:
-                with open(WATCHDOG_DUMP_PATH, "a", encoding="utf-8") as dump_file:
-                    dump_file.write("\n=== STOMCHAT WATCHDOG EXIT ===\n")
-                    dump_file.write(
-                        f"utc={utc_now_text()} pid={os.getpid()} reason=event_loop_heartbeat_stale_{age:.1f}s\n"
-                    )
-                    faulthandler.dump_traceback(file=dump_file, all_threads=True)
-                    dump_active_tasks(dump_file)
-                    dump_file.write("=== END WATCHDOG EXIT ===\n")
-                    dump_file.flush()
-            except Exception as exc:
-                dump_error = f"{type(exc).__name__}: {exc}"
-            _log_watchdog_exit(age, dump_error)
-            os._exit(78)
-
+def _run_watchdog_maintenance_step():
+    """Проверяет лимиты памяти и зависшие разовые задачи изолированно от liveness-потока."""
+    try:
+        check_and_enforce_memory_limits()
+    except Exception as mem_exc:
         try:
-            check_and_enforce_memory_limits()
-        except Exception as mem_exc:
             throttled_log(
                 logging.WARNING,
                 "watchdog_memory_check_failed",
                 "ошибка проверки лимитов памяти: %s",
                 f"{type(mem_exc).__name__}: {mem_exc}",
             )
+        except Exception:
+            pass
 
-        # Мониторинг аномально зависших разовых задач (утечка корутин без таймаута)
+    # Мониторинг аномально зависших разовых задач (утечка корутин без таймаута)
+    try:
+        now_mono = time.monotonic()
+        for meta in list(_ACTIVE_TASK_METADATA.values()):
+            name = meta.get("name", "")
+            if any(d in name for d in _DAEMON_TASK_NAMES):
+                continue
+            task_age = now_mono - meta.get("created_at", now_mono)
+            if task_age > TASK_STALE_WARN_SECONDS:
+                throttled_log(
+                    logging.WARNING,
+                    f"stale_task_{name}",
+                    "Обнаружена зависшая фоновая задача: name=%s возраст=%.0f с (порог %.0f с)",
+                    name, task_age, TASK_STALE_WARN_SECONDS,
+                )
+    except Exception as task_scan_exc:
         try:
-            now_mono = time.monotonic()
-            for meta in list(_ACTIVE_TASK_METADATA.values()):
-                name = meta.get("name", "")
-                if any(d in name for d in _DAEMON_TASK_NAMES):
-                    continue
-                task_age = now_mono - meta.get("created_at", now_mono)
-                if task_age > TASK_STALE_WARN_SECONDS:
-                    throttled_log(
-                        logging.WARNING,
-                        f"stale_task_{name}",
-                        "Обнаружена зависшая фоновая задача: name=%s возраст=%.0f с (порог %.0f с)",
-                        name, task_age, TASK_STALE_WARN_SECONDS,
-                    )
-        except Exception as task_scan_exc:
             throttled_log(
                 logging.WARNING,
                 "watchdog_task_scan_failed",
                 "watchdog task scan error: %s",
                 task_scan_exc,
             )
+        except Exception:
+            pass
+
+
+def _maintenance_loop():
+    while not _watchdog_stop.wait(HEARTBEAT_INTERVAL_SECONDS):
+        _run_watchdog_maintenance_step()
+
+
+def _watchdog_loop():
+    while not _watchdog_stop.wait(HEARTBEAT_INTERVAL_SECONDS):
+        try:
+            # Проверка heartbeat ВСЕГДА идёт ДО любых проверок памяти и логирования:
+            # если главный поток застрял на локе logging/console, сторож обязан успеть
+            # взвести _arm_hard_exit(78) и не повиснуть на throttled_log().
+            age = time.monotonic() - _last_heartbeat_monotonic
+            if age > WATCHDOG_STALE_SECONDS:
+                try:
+                    _arm_hard_exit(78, WATCHDOG_LOG_GRACE_SECONDS)
+                except Exception:
+                    _terminate_current_process_now(78)
+                dump_error = None
+                try:
+                    with open(WATCHDOG_DUMP_PATH, "a", encoding="utf-8") as dump_file:
+                        dump_file.write("\n=== STOMCHAT WATCHDOG EXIT ===\n")
+                        dump_file.write(
+                            f"utc={utc_now_text()} pid={os.getpid()} reason=event_loop_heartbeat_stale_{age:.1f}s\n"
+                        )
+                        faulthandler.dump_traceback(file=dump_file, all_threads=True)
+                        dump_active_tasks(dump_file)
+                        dump_file.write("=== END WATCHDOG EXIT ===\n")
+                        dump_file.flush()
+                except Exception as exc:
+                    dump_error = f"{type(exc).__name__}: {exc}"
+                _log_watchdog_exit(age, dump_error)
+                os._exit(78)
+                _terminate_current_process_now(78)
+
+            # Поддерживаем обратную совместимость: если _maintenance_thread не запущен
+            # (например, при прямом вызове _watchdog_loop() в тестах), запускаем шаг здесь.
+            if not (_maintenance_thread and _maintenance_thread.is_alive()):
+                _run_watchdog_maintenance_step()
+        except SystemExit:
+            raise
+        except Exception:
+            # Исключение на итерации не имеет права убить поток сторожа.
+            pass
 
 
 def start_watchdog():
-    global _watchdog_thread
-    if _watchdog_thread and _watchdog_thread.is_alive():
-        return
+    global _watchdog_thread, _maintenance_thread, _watchdog_active
+    if not _is_test_runner():
+        disable_console_quick_edit()
     _watchdog_stop.clear()
+    _watchdog_active = True
     write_heartbeat("watchdog_start")
-    _watchdog_thread = threading.Thread(
-        target=_watchdog_loop,
-        name="stomchat-watchdog",
-        daemon=True,
-    )
-    _watchdog_thread.start()
+    if not (_maintenance_thread and _maintenance_thread.is_alive()):
+        _maintenance_thread = threading.Thread(
+            target=_maintenance_loop,
+            name="stomchat-maintenance",
+            daemon=True,
+        )
+        _maintenance_thread.start()
+    if not (_watchdog_thread and _watchdog_thread.is_alive()):
+        _watchdog_thread = threading.Thread(
+            target=_watchdog_loop,
+            name="stomchat-watchdog",
+            daemon=True,
+        )
+        _watchdog_thread.start()
 
 
 def stop_watchdog():
+    global _watchdog_active
+    _watchdog_active = False
     _watchdog_stop.set()
+    _disarm_c_watchdog()
+
+
+atexit.register(stop_watchdog)
 
 
 _ACTIVE_TASKS = set()

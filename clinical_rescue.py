@@ -535,7 +535,10 @@ async def generate_clinical_rescue_text(candidate: Dict[str, Any], db_path: str,
                 multimodal_image_urls.append(cached_url)
             elif bot_client:
                 chat_id = candidate.get("chat_id")
-                fetched_urls = await media_tools.extract_multimodal_images_async(bot_client, chat_id, [msg_id], max_images=4)
+                fetched_urls = await asyncio.wait_for(
+                    media_tools.extract_multimodal_images_async(bot_client, chat_id, [msg_id], max_images=4),
+                    timeout=60.0,
+                )
                 if fetched_urls:
                     multimodal_image_urls.extend(fetched_urls)
         except Exception as img_err:
@@ -701,6 +704,30 @@ async def generate_clinical_rescue_text(candidate: Dict[str, Any], db_path: str,
     return None
 
 
+def _record_bot_sent_rescue_sync(
+    db_path: str,
+    chat_id: int,
+    msg_id: int,
+    sent_id: Optional[int],
+    rescue_text: str,
+) -> None:
+    """Синхронно записывает отправленный rescue в таблицу bot_sent_messages (для исполнения в thread pool)."""
+    with _open_rescue_db(db_path, timeout=30.0) as conn:
+        bot_cols = _get_table_columns(conn, "bot_sent_messages")
+        if "reply_to_msg_id" in bot_cols and "sent_at" in bot_cols:
+            now_iso = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+            conn.execute("""
+                INSERT INTO bot_sent_messages (chat_id, reply_to_msg_id, message, sent_at)
+                VALUES (?, ?, ?, ?)
+            """, (chat_id, msg_id, rescue_text[:500], now_iso))
+        elif sent_id:
+            conn.execute("""
+                INSERT OR REPLACE INTO bot_sent_messages (msg_id, chat_id)
+                VALUES (?, ?)
+            """, (sent_id, chat_id))
+        conn.commit()
+
+
 async def execute_rescue_for_candidate(
     bot_client,
     candidate: Dict[str, Any],
@@ -718,23 +745,29 @@ async def execute_rescue_for_candidate(
         logger.warning("Empty rescue text generated for msg_id=%s (rejected or suppressed)", msg_id)
         return False
 
-    # Безопасная отправка с защитой от удаленного сообщения (Ghost Reply)
+    # Безопасная отправка с защитой от удаленного сообщения (Ghost Reply) и таймаутом
     sent_msg = None
     try:
-        sent_msg = await bot_client.send_message(
-            entity=chat_id,
-            message=rescue_text,
-            reply_to=msg_id,
-            parse_mode="html"
+        sent_msg = await asyncio.wait_for(
+            bot_client.send_message(
+                entity=chat_id,
+                message=rescue_text,
+                reply_to=msg_id,
+                parse_mode="html"
+            ),
+            timeout=30.0,
         )
     except Exception as reply_err:
         logger.warning("Reply_to failed for rescue msg_id=%s: %s. Retrying directly without reply_to.",
                        msg_id, reply_err)
         try:
-            sent_msg = await bot_client.send_message(
-                entity=chat_id,
-                message=rescue_text,
-                parse_mode="html"
+            sent_msg = await asyncio.wait_for(
+                bot_client.send_message(
+                    entity=chat_id,
+                    message=rescue_text,
+                    parse_mode="html"
+                ),
+                timeout=30.0,
             )
         except Exception as send_err:
             logger.error("Failed direct rescue send for msg_id=%s: %s", msg_id, send_err)
@@ -764,22 +797,16 @@ async def execute_rescue_for_candidate(
     except Exception as assist_err:
         logger.debug("Failed to update assistant state from rescue: %s", assist_err)
 
-    # Сохраняем в bot_sent_messages
+    # Сохраняем в bot_sent_messages (строго в thread pool, без блокировки event loop)
     try:
-        with _open_rescue_db(db_path, timeout=30.0) as conn:
-            bot_cols = _get_table_columns(conn, "bot_sent_messages")
-            if "reply_to_msg_id" in bot_cols and "sent_at" in bot_cols:
-                now_iso = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
-                conn.execute("""
-                    INSERT INTO bot_sent_messages (chat_id, reply_to_msg_id, message, sent_at)
-                    VALUES (?, ?, ?, ?)
-                """, (chat_id, msg_id, rescue_text[:500], now_iso))
-            elif sent_id:
-                conn.execute("""
-                    INSERT OR REPLACE INTO bot_sent_messages (msg_id, chat_id)
-                    VALUES (?, ?)
-                """, (sent_id, chat_id))
-            conn.commit()
+        await asyncio.to_thread(
+            _record_bot_sent_rescue_sync,
+            db_path,
+            chat_id,
+            msg_id,
+            sent_id,
+            rescue_text,
+        )
     except Exception as log_err:
         logger.warning("Failed to log bot_sent_messages for rescue %s: %s", msg_id, log_err)
 
@@ -874,7 +901,7 @@ async def clinical_rescue_daemon(
                 bot_id = resolve_bot_id(bot_client)
                 if bot_id == 0 and bot_client:
                     try:
-                        me = await bot_client.get_me()
+                        me = await asyncio.wait_for(bot_client.get_me(), timeout=10.0)
                         if me and getattr(me, "id", None):
                             bot_id = int(me.id)
                     except Exception as exc:

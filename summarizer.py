@@ -424,12 +424,15 @@ async def _deliver_digest_pdf_or_fallback(
     if sent_msg:
         try:
             from digest_pdf import generate_digest_pdf
-            pdf_path = await generate_digest_pdf(
-                html_content=full_html,
-                title=pdf_title,
-                subtitle=pdf_subtitle,
-                msg_count=msg_count,
-                date_str=date_str,
+            pdf_path = await asyncio.wait_for(
+                generate_digest_pdf(
+                    html_content=full_html,
+                    title=pdf_title,
+                    subtitle=pdf_subtitle,
+                    msg_count=msg_count,
+                    date_str=date_str,
+                ),
+                timeout=180.0,
             )
             if pdf_path and os.path.exists(pdf_path) and hasattr(client, "send_file"):
                 pdf_params = {'caption': pdf_caption, 'parse_mode': 'HTML'}
@@ -1059,11 +1062,18 @@ async def _generate_text_singleflight(prompt, kind, chat_id, topic_id, message_c
     _write_summary_stage("waiting_for_generation_slot", **context)
     async with _summary_generation_lock:
         _write_summary_stage("gemini_generation_start", **context)
-        response, error = await generate_gemini_text_async(
-            prompt,
-            context,
-            timeout=GEMINI_GENERATION_TIMEOUT_SECONDS,
-        )
+        try:
+            response, error = await asyncio.wait_for(
+                generate_gemini_text_async(
+                    prompt,
+                    context,
+                    timeout=GEMINI_GENERATION_TIMEOUT_SECONDS,
+                ),
+                timeout=GEMINI_GENERATION_TIMEOUT_SECONDS + 30.0,
+            )
+        except asyncio.TimeoutError:
+            logger.error("Gemini singleflight timed out after %ss", GEMINI_GENERATION_TIMEOUT_SECONDS + 30.0)
+            return None
         if error:
             logger.error("Gemini subprocess failed: %s", error)
         return response
@@ -1636,8 +1646,11 @@ async def process_summary_batch(messages, client, chat_id, topic_id=None, msg_co
     users_chunk_context = ""
     if active_user_ids:
         try:
-            users_chunk_context = await user_memory.format_users_chunk_context(
-                active_user_ids, max_chars=MAX_USERS_CONTEXT_CHARS
+            users_chunk_context = await asyncio.wait_for(
+                user_memory.format_users_chunk_context(
+                    active_user_ids, max_chars=MAX_USERS_CONTEXT_CHARS
+                ),
+                timeout=30.0,
             )
         except Exception as e:
             logger.error(f"Error fetching clinical profiles for daily summary: {e}")
@@ -2079,8 +2092,11 @@ async def process_weekly_batch(messages, client, chat_id, topic_id=None, deliver
     users_chunk_context = ""
     if active_user_ids:
         try:
-            users_chunk_context = await user_memory.format_users_chunk_context(
-                active_user_ids, max_chars=MAX_USERS_CONTEXT_CHARS
+            users_chunk_context = await asyncio.wait_for(
+                user_memory.format_users_chunk_context(
+                    active_user_ids, max_chars=MAX_USERS_CONTEXT_CHARS
+                ),
+                timeout=30.0,
             )
         except Exception as e:
             logger.error(f"Error fetching clinical profiles for weekly summary: {e}")

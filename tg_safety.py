@@ -642,8 +642,8 @@ async def _run_bounded(make_awaitable, budget):
         return task
     task.cancel()
     try:
-        await task
-    except (asyncio.CancelledError, Exception):
+        await asyncio.wait_for(task, timeout=2.0)
+    except (asyncio.TimeoutError, asyncio.CancelledError, Exception):
         pass
     return None
 

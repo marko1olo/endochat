@@ -1239,10 +1239,13 @@ async def update_clinician_memory_async(
             _LAST_PM_UPDATE_TS.pop(uid, None)
 
     try:
-        mem = await get_clinician_memory(user_id)
+        mem = await asyncio.wait_for(get_clinician_memory(user_id), timeout=30.0)
         current_spec = mem.get("specialty", "")
         current_summary = mem.get("clinical_summary", "")
-        current_pm_count = await database.increment_user_pm_count(user_id, username=username, first_name=first_name)
+        current_pm_count = await asyncio.wait_for(
+            database.increment_user_pm_count(user_id, username=username, first_name=first_name),
+            timeout=30.0,
+        )
 
         # Проверяем, наступил ли интервал обновления (раз в PM_UPDATE_EVERY_N_MESSAGES реплик)
         # либо это первое сообщение или объемный/содержательный клинический кейс (FDI зубы, патологии, протоколы)
@@ -1438,14 +1441,17 @@ async def update_clinician_memory_async(
             final_summary = html_safe.clip_at_sentence_text(final_summary, PM_USER_MEMORY_LIMIT)
 
         # Сохраняем актуализированную память в БД
-        await database.save_user_memory(
-            user_id=user_id,
-            specialty=final_spec,
-            clinical_summary=final_summary,
-            facts_json=json.dumps(current_facts, ensure_ascii=False),
-            pm_message_count=current_pm_count,
-            username=username,
-            first_name=first_name
+        await asyncio.wait_for(
+            database.save_user_memory(
+                user_id=user_id,
+                specialty=final_spec,
+                clinical_summary=final_summary,
+                facts_json=json.dumps(current_facts, ensure_ascii=False),
+                pm_message_count=current_pm_count,
+                username=username,
+                first_name=first_name
+            ),
+            timeout=30.0,
         )
 
         # Синхронизируем profile_portrait в user_profiles без заикания заголовков
@@ -1471,8 +1477,8 @@ async def update_clinician_memory_async(
         portrait_text = clean_profile_portrait(portrait_text, specialty=final_spec, summary=final_summary)
 
         if portrait_text:
-            last_msg_id = await database.get_last_msg_id()
-            await database.set_user_portrait(user_id, portrait_text, last_msg_id)
+            last_msg_id = await asyncio.wait_for(database.get_last_msg_id(), timeout=30.0)
+            await asyncio.wait_for(database.set_user_portrait(user_id, portrait_text, last_msg_id), timeout=30.0)
 
         logger.info(
             f"Successfully updated & rewritten clinician PM memory for user {user_id} "
@@ -1504,10 +1510,13 @@ async def process_group_memory_daemon_batch(min_new_messages: int = 3, limit: in
                 bot_id = int(env_id)
         bot_id = bot_id or 7971556097
 
-        users_to_process = await database.get_unprocessed_group_users(
-            min_new_messages=min_new_messages,
-            limit=limit,
-            bot_id=bot_id
+        users_to_process = await asyncio.wait_for(
+            database.get_unprocessed_group_users(
+                min_new_messages=min_new_messages,
+                limit=limit,
+                bot_id=bot_id
+            ),
+            timeout=30.0,
         )
         if not users_to_process:
             logger.info("Group memory daemon: в чате нет новых сообщений от участников. Пропуск такта (запросы к LLM опущены).")
@@ -1526,7 +1535,7 @@ async def process_group_memory_daemon_batch(min_new_messages: int = 3, limit: in
             sender_username = u.get("username", "")
 
             # Загружаем существующую память
-            mem = await database.get_user_memory(user_id)
+            mem = await asyncio.wait_for(database.get_user_memory(user_id), timeout=30.0)
             current_group_summary = mem.get("group_summary", "")
             current_spec = mem.get("specialty", "")
             last_analyzed = mem.get("last_group_analyzed_id", 0)
@@ -1539,7 +1548,7 @@ async def process_group_memory_daemon_batch(min_new_messages: int = 3, limit: in
                 current_facts = []
 
             # Получаем свежие сообщения пользователя из лога/дампа чата
-            msgs = await database.get_user_messages_since(user_id, since_msg_id=last_analyzed, limit=25)
+            msgs = await asyncio.wait_for(database.get_user_messages_since(user_id, since_msg_id=last_analyzed, limit=25), timeout=30.0)
             if not msgs:
                 continue
             last_processed_id = msgs[-1]["msg_id"]
@@ -1547,12 +1556,15 @@ async def process_group_memory_daemon_batch(min_new_messages: int = 3, limit: in
             # Pre-LLM Clinical Gate: не тратим LLM-квоту на бытовой флуд, зарплатные шутки и болтовню о боте.
             clinical_msgs = [m for m in msgs if has_clinical_profile_signal(m.get("text", ""))]
             if not clinical_msgs:
-                await database.save_user_memory(
-                    user_id=user_id,
-                    group_message_count=mem.get("group_message_count", 0) + len(msgs),
-                    last_group_analyzed_id=last_processed_id,
-                    username=sender_username,
-                    first_name=sender_name
+                await asyncio.wait_for(
+                    database.save_user_memory(
+                        user_id=user_id,
+                        group_message_count=mem.get("group_message_count", 0) + len(msgs),
+                        last_group_analyzed_id=last_processed_id,
+                        username=sender_username,
+                        first_name=sender_name
+                    ),
+                    timeout=30.0,
                 )
                 logger.info(
                     f"Group memory daemon: skipping LLM for doctor {user_id} ({sender_name}) — "
@@ -1653,15 +1665,18 @@ async def process_group_memory_daemon_batch(min_new_messages: int = 3, limit: in
                 import html_safe
                 final_grp_summary = html_safe.clip_at_sentence_text(final_grp_summary, GROUP_USER_MEMORY_LIMIT)
 
-            await database.save_user_memory(
-                user_id=user_id,
-                specialty=final_spec,
-                group_summary=final_grp_summary,
-                facts_json=json.dumps(current_facts, ensure_ascii=False),
-                group_message_count=mem.get("group_message_count", 0) + len(msgs),
-                last_group_analyzed_id=last_processed_id,
-                username=sender_username,
-                first_name=sender_name
+            await asyncio.wait_for(
+                database.save_user_memory(
+                    user_id=user_id,
+                    specialty=final_spec,
+                    group_summary=final_grp_summary,
+                    facts_json=json.dumps(current_facts, ensure_ascii=False),
+                    group_message_count=mem.get("group_message_count", 0) + len(msgs),
+                    last_group_analyzed_id=last_processed_id,
+                    username=sender_username,
+                    first_name=sender_name
+                ),
+                timeout=30.0,
             )
             logger.info(
                 f"Daemon updated group memory for doctor {user_id} ({sender_name}): "
@@ -1685,6 +1700,8 @@ async def group_memory_daemon_loop(interval_seconds: int = GROUP_MEMORY_DAEMON_I
     while True:
         try:
             await process_group_memory_daemon_batch(min_new_messages=3, limit=20)
+        except asyncio.CancelledError:
+            raise
         except Exception as e:
             logger.error(f"Unexpected error in group_memory_daemon_loop: {e}")
         await asyncio.sleep(interval_seconds)

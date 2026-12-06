@@ -204,6 +204,32 @@ async def run():
     check("LLM спрошен", len(LLM_CALLS) == 1, f"got {LLM_CALLS}")
     check("но никому не написано", SENT == [], f"got {SENT}")
 
+    print("\n[12] Устаревшие сообщения (>12ч) не сжигают квоту LLM на group_ping_hot_check")
+    reset()
+    stale_dt = assistant.get_msk_now() - timedelta(days=2)
+    stale_rows = [
+        (8000 + i, f"Врач {i}", None, f"старое сообщение о канале {i}", None, stale_dt, None, None, 100 + i, None)
+        for i in range(6)
+    ]
+    orig_get_last = database.get_last_n_messages
+    async def fake_stale_last(limit=25):
+        return stale_rows
+    database.get_last_n_messages = fake_stale_last
+    try:
+        await assistant.check_and_send_group_activity_pings(BOT)
+        check("при старых сообщениях LLM не вызывается", LLM_CALLS == [], f"got {LLM_CALLS}")
+        check("при старых сообщениях рассылка не идёт", SENT == [], f"got {SENT}")
+    finally:
+        database.get_last_n_messages = orig_get_last
+
+    print("\n[13] _META_DROP_RE не страдает от ReDoS на пробелах")
+    import time as _t
+    _t0 = _t.perf_counter()
+    assistant._META_DROP_RE.search("согласно " + " " * 120 + "текст")
+    assistant._META_DROP_RE.search("в моём системном " * 20 + "текст")
+    _dt_redos = _t.perf_counter() - _t0
+    check("_META_DROP_RE выполняется < 50мс на 120 пробелах", _dt_redos < 0.05, f"took {_dt_redos:.4f}s")
+
 
 def run_all(shutdown_executor: bool = False) -> bool:
     PASS.clear()

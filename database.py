@@ -63,7 +63,8 @@ def checkpoint_wal(mode: str = "TRUNCATE", max_retries: int = 5, retry_delay: fl
         db_path_obj = _Path(__file__).resolve().parent / db_path_obj
     if not db_path_obj.exists():
         return False
-    for attempt in range(max_retries):
+    effective_retries = min(max_retries, 2) if mode_upper == "PASSIVE" else max_retries
+    for attempt in range(effective_retries):
         try:
             with _connection() as db:
                 row = db.execute(f"PRAGMA wal_checkpoint({mode_upper})").fetchone()
@@ -74,20 +75,21 @@ def checkpoint_wal(mode: str = "TRUNCATE", max_retries: int = 5, retry_delay: fl
                         return True
                     logger.warning(
                         "WAL checkpoint (%s) busy (попытка %d/%d): log=%d, checkpointed=%d. Ожидание...",
-                        mode_upper, attempt + 1, max_retries, log_pages, ckpt_pages
+                        mode_upper, attempt + 1, effective_retries, log_pages, ckpt_pages
                     )
                 else:
                     return True
         except sqlite3.OperationalError as exc:
-            logger.warning("WAL checkpoint (%s) lock contention (попытка %d/%d): %s", mode_upper, attempt + 1, max_retries, exc)
+            logger.warning("WAL checkpoint (%s) lock contention (попытка %d/%d): %s", mode_upper, attempt + 1, effective_retries, exc)
         except Exception as exc:
-            logger.warning("WAL checkpoint (%s) error (попытка %d/%d): %s", mode_upper, attempt + 1, max_retries, exc)
-        if attempt + 1 < max_retries:
-            time.sleep(retry_delay * (attempt + 1))
+            logger.warning("WAL checkpoint (%s) error (попытка %d/%d): %s", mode_upper, attempt + 1, effective_retries, exc)
+        if attempt + 1 < effective_retries:
+            sleep_sec = 0.05 if mode_upper == "PASSIVE" else (retry_delay * (attempt + 1))
+            time.sleep(sleep_sec)
     if mode_upper == "PASSIVE":
         logger.debug("WAL checkpoint (PASSIVE) отложен из-за активных читателей")
         return False
-    logger.error("WAL checkpoint (%s) не завершился после %d попыток из-за блокировок", mode_upper, max_retries)
+    logger.error("WAL checkpoint (%s) не завершился после %d попыток из-за блокировок", mode_upper, effective_retries)
     return False
 
 
@@ -118,7 +120,10 @@ def close_db(checkpoint: bool = True) -> bool:
 async def close_db_async(checkpoint: bool = True) -> bool:
     """Асинхронное закрытие базы данных с выполнением wal_checkpoint(TRUNCATE)."""
     loop = asyncio.get_running_loop()
-    return await loop.run_in_executor(None, lambda: close_db(checkpoint=checkpoint))
+    return await asyncio.wait_for(
+        loop.run_in_executor(None, lambda: close_db(checkpoint=checkpoint)),
+        timeout=30.0,
+    )
 
 
 def _atexit_wal_checkpoint():

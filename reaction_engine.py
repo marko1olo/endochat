@@ -516,7 +516,14 @@ async def flush_chat_batch(chat_id: int):
         logger.info("[BatchReactions] Evaluating batch of %d messages for chat_id=%s...", len(batch_to_eval), chat_id)
 
         # Запуск LLM в отдельном потоке с таймаутом 30с и пейсингом
-        chosen_reactions = await asyncio.to_thread(evaluate_batch_sync, batch_to_eval, 30.0, True)
+        try:
+            chosen_reactions = await asyncio.wait_for(
+                asyncio.to_thread(evaluate_batch_sync, batch_to_eval, 30.0, True),
+                timeout=45.0,
+            )
+        except asyncio.TimeoutError:
+            logger.warning("[BatchReactions] evaluate_batch_sync timed out after 45s for chat_id=%s", chat_id)
+            return
 
         if not chosen_reactions:
             logger.info("[BatchReactions] Evaluated %d messages for chat_id=%s: 0 reactions needed.", len(batch_to_eval), chat_id)
@@ -608,8 +615,7 @@ async def flush_chat_batch(chat_id: int):
 
         logger.info("[BatchReactions] Batch completed: set %d reactions out of %d messages.", applied_count, len(batch_to_eval))
     finally:
-        async with lock:
-            _CHATS_BEING_FLUSHED.discard(chat_id)
+        _CHATS_BEING_FLUSHED.discard(chat_id)
 
 
 async def _flusher_loop():
@@ -715,7 +721,7 @@ async def process_incoming_event(
 
     if not sender_id and event is not None:
         try:
-            sender = await event.get_sender()
+            sender = await asyncio.wait_for(event.get_sender(), timeout=5.0)
             if not sender or getattr(sender, "bot", False):
                 return False
             sender_id = getattr(sender, "id", 0)

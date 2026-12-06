@@ -259,3 +259,209 @@ def test_runtime_guard_utf8_and_loop_scoped_semaphore(isolated_env, tmp_path):
     sem1 = asyncio.run(get_sem())
     sem2 = asyncio.run(get_sem())
     assert sem1 is not sem2
+
+
+def test_runtime_telemetry_skips_win32_open_files_and_never_stalls_event_loop(isolated_env, monkeypatch):
+    import psutil as _psutil
+
+    open_files_called = []
+    full_info_called = []
+
+    class FakeProc:
+        def memory_info(self):
+            return type("M", (), {"rss": 20 * 1024 * 1024, "vms": 40 * 1024 * 1024, "private": 16 * 1024 * 1024})()
+
+        def memory_full_info(self):
+            full_info_called.append(True)
+            return self.memory_info()
+
+        def open_files(self):
+            open_files_called.append(True)
+            raise AssertionError("open_files() must not be called on win32 by default")
+
+        def num_threads(self):
+            return 8
+
+        def num_handles(self):
+            return 142
+
+    monkeypatch.setattr(_psutil, "Process", lambda pid: FakeProc())
+    monkeypatch.setattr(main.sys, "platform", "win32")
+    monkeypatch.delenv("STOMCHAT_TELEMETRY_OPEN_FILES", raising=False)
+
+    metrics = main._collect_runtime_telemetry_sync()
+    assert metrics is not None
+    assert metrics["open_files"] == -1
+    assert metrics["handles"] == 142
+    assert metrics["threads"] == 8
+    assert open_files_called == []
+    assert full_info_called == []
+
+
+def test_runtime_telemetry_task_recovers_if_psutil_hangs(isolated_env, monkeypatch, caplog):
+    import threading
+    release_ev = threading.Event()
+
+    def hanging_collect():
+        release_ev.wait(timeout=3.0)
+        return None
+
+    monkeypatch.setattr(main, "_collect_runtime_telemetry_sync", hanging_collect)
+    monkeypatch.setattr(main.runtime_guard, "write_heartbeat", lambda reason: None)
+    monkeypatch.setattr(main.database, "cleanup_stale_interactive_states", AsyncMock(return_value=0))
+    monkeypatch.setattr(main, "cleanup_temp_media", lambda: 0)
+
+    async def run_once():
+        orig_wait_for = asyncio.wait_for
+
+        async def short_wait_for(coro, timeout=None):
+            eff = 0.05 if timeout == 5.0 else timeout
+            return await orig_wait_for(coro, timeout=eff)
+
+        with patch("main.asyncio.wait_for", side_effect=short_wait_for), \
+             patch("main.asyncio.sleep", side_effect=asyncio.CancelledError()):
+            try:
+                await main.runtime_telemetry_task()
+            except asyncio.CancelledError:
+                pass
+
+    try:
+        with caplog.at_level(logging.WARNING, logger="main"):
+            asyncio.run(run_once())
+    finally:
+        release_ev.set()
+
+    assert any("runtime_memory_error" in rec.message for rec in caplog.records)
+
+
+def test_health_watchdog_client_get_me_timeout_does_not_hang(isolated_env, monkeypatch):
+    async def hang_forever():
+        await asyncio.sleep(60.0)
+
+    fake_client = MagicMock()
+    fake_client.is_connected.return_value = True
+    fake_client.get_me = hang_forever
+
+    fake_bot = MagicMock()
+    fake_bot.is_connected.return_value = True
+    fake_bot.get_me = AsyncMock(return_value=MagicMock(id=1, bot=True))
+
+    monkeypatch.setattr(main, "client", fake_client)
+    monkeypatch.setattr(main, "bot_client", fake_bot)
+    monkeypatch.setattr(main.config, "SOURCE_CHAT_ID", -1001617420995)
+    monkeypatch.setattr(main, "TELEGRAM_REQUEST_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(main, "HEALTH_FAILURE_LIMIT", 10)
+
+    sleep_calls = []
+
+    async def fake_sleep(sec):
+        sleep_calls.append(sec)
+        if len(sleep_calls) >= 2:
+            raise asyncio.CancelledError()
+
+    async def run_once():
+        with patch("main.asyncio.sleep", side_effect=fake_sleep):
+            try:
+                await main.health_watchdog_task()
+            except asyncio.CancelledError:
+                pass
+
+    asyncio.run(run_once())
+    assert len(sleep_calls) == 2
+
+
+def test_transcribe_group_voice_falls_back_to_whisper_on_gemini_stt_timeout(isolated_env, tmp_path, monkeypatch):
+    voice_file = tmp_path / "voice.ogg"
+    voice_file.write_bytes(b"OggS" + b"\x00" * 64)
+
+    async def fake_download(file=None):
+        return str(voice_file)
+
+    fake_msg = MagicMock()
+    fake_msg.id = 98765
+    fake_msg.voice = MagicMock()
+    fake_msg.audio = None
+    fake_msg.video_note = None
+    fake_msg.download_media = fake_download
+
+    async def slow_gemini(*args, **kwargs):
+        await asyncio.sleep(5.0)
+        return "unreachable", None
+
+    whisper_mock = AsyncMock(return_value=("канал 36 зуба", None))
+    correct_mock = AsyncMock(return_value="канал 36 зуба")
+
+    async def run_case():
+        orig_wait_for = asyncio.wait_for
+
+        async def fast_stt_wait_for(coro, timeout=None):
+            eff = 0.05 if timeout and timeout >= 90.0 else timeout
+            return await orig_wait_for(coro, timeout=eff)
+
+        with patch("gemini_client.transcribe_audio_gemini_multimodal", side_effect=slow_gemini), \
+             patch("blocking_tools.transcribe_audio_async", whisper_mock), \
+             patch("blocking_tools.correct_dental_transcription_async", correct_mock), \
+             patch("main.asyncio.wait_for", side_effect=fast_stt_wait_for):
+            return await main.transcribe_group_voice(fake_msg)
+
+    text, err = asyncio.run(run_case())
+    assert err is None
+    assert text == "канал 36 зуба"
+    assert whisper_mock.await_count == 1
+
+
+def test_tg_safety_run_bounded_survives_stubborn_cancel(isolated_env):
+    import tg_safety
+
+    async def stubborn_coro():
+        try:
+            await asyncio.sleep(60.0)
+        finally:
+            await asyncio.sleep(60.0)
+
+    async def run_case():
+        res = await tg_safety._run_bounded(stubborn_coro, budget=0.05)
+        assert res is None
+
+    asyncio.run(run_case())
+
+
+def test_db_worker_timeout_and_passive_wal_checkpoint(isolated_env):
+    def slow_op():
+        import time
+        time.sleep(0.3)
+        return "done"
+
+    async def run_timeout_case():
+        with pytest.raises(asyncio.TimeoutError):
+            await db_worker.run_in_db_worker(slow_op, timeout=0.05)
+
+    asyncio.run(run_timeout_case())
+
+    # Passive checkpoint when busy=1 must not stall for 5 retries
+    src = Path(config.DB_PATH)
+    conn = sqlite3.connect(str(src))
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)")
+    conn.commit()
+    conn.close()
+
+    attempts = []
+
+    class FakeBusyConn:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def execute(self, sql):
+            attempts.append(sql)
+            return type("Cur", (), {"fetchone": lambda self: (1, 10, 0)})()
+
+    with patch("database._connection", return_value=FakeBusyConn()), \
+         patch("database.time.sleep") as mock_sleep:
+        ok = database.checkpoint_wal(mode="PASSIVE", max_retries=5)
+    assert ok is False
+    assert len(attempts) == 2
+    assert mock_sleep.call_count == 1
