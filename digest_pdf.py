@@ -103,8 +103,8 @@ def _get_branding_info() -> Dict[str, str]:
         return {
             "journal_title": "EndoChat • Клинический вестник эндодонтии",
             "journal_title_upper": "ENDOCHAT • КЛИНИЧЕСКИЙ ВЕСТНИК ЭНДОДОНТИИ",
-            "community_name": "EndoChat (Эндодонтия под микроскопом)",
-            "subtitle_default": "Клинический дайджест сообщества «EndoChat»",
+            "community_name": "EndoHelper чат (Эндодонтия под микроскопом)",
+            "subtitle_default": "Клинический дайджест сообщества «EndoHelper чат»",
             "standard_name": "Практическая клиническая эндодонтия",
             "source_name": "Практикующие врачи-эндодонтисты",
             "file_prefix": "EndoChat_Digest_",
@@ -144,8 +144,8 @@ def _get_branding_info() -> Dict[str, str]:
         return {
             "journal_title": "StomChat • Клинический вестник стоматологии",
             "journal_title_upper": "STOMCHAT • КЛИНИЧЕСКИЙ ВЕСТНИК СТОМАТОЛОГИИ",
-            "community_name": "«Учимся Вместе» (Стоматология и реконструкция)",
-            "subtitle_default": "Клинический дайджест сообщества «Учимся Вместе»",
+            "community_name": "«Чат УЧИМСЯ ВМЕСТЕ» (Учимся Вместе • Стоматология)",
+            "subtitle_default": "Клинический дайджест «Чат УЧИМСЯ ВМЕСТЕ»",
             "standard_name": "Доказательная клиническая стоматология",
             "source_name": "Практикующие врачи-стоматологи",
             "file_prefix": "StomChat_Digest_",

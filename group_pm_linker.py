@@ -1183,7 +1183,7 @@ async def _run_dispute_triage(
         hints_block = f"\nКонтекстная подсказка: topic={topic_hint!r}, teaser={teaser_hint!r}\n"
 
     prompt = (
-        "Ты — клинический координатор эндодонтического сообщества EndoChat.\n"
+        "Ты — клинический координатор эндодонтического сообщества «EndoHelper чат».\n"
         "Оцени свежие сообщения врачей из общего чата ниже:\n"
         + "\n".join(lines)
         + hints_block
@@ -1311,7 +1311,7 @@ async def _generate_dispute_commentary(
         f"- {m['sender_name']}: {m['text']}"
         for m in recent_msgs[-18:]
     )
-    prompt = f"""Ты — опытный врач-стоматолог и клинический коллега в EndoChat.
+    prompt = f"""Ты — опытный врач-стоматолог и клинический коллега в «EndoHelper чат».
 Напиши короткий, живой и предметный комментарий (3–6 предложений) в ЛС участникам спора/разбора из общего чата.
 
 Тема спора: {triage['topic']}
@@ -1350,7 +1350,7 @@ async def _generate_highlight_teaser(
         f"- {m['sender_name']}: {m['text']}"
         for m in recent_msgs[-14:]
     )
-    prompt = f"""Ты — координатор эндодонтического консилиума EndoChat.
+    prompt = f"""Ты — координатор эндодонтического консилиума «EndoHelper чат».
 Напиши короткий живой тизер в ЛС (2–4 предложения) для профильного коллеги о сильном обсуждении в общем чате.
 
 Тема: {triage['topic']}

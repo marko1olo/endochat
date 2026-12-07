@@ -1783,7 +1783,7 @@ async def send_db_backup_to_recipients(
             zip_path = meta["zip_path"]
             db_mb = meta["db_size"] / (1024 * 1024)
             zip_mb = meta["zip_size"] / (1024 * 1024)
-            bot_label = getattr(config, "BOT_DISPLAY_NAME", "") or "Bot"
+            bot_label = getattr(assistant, "_get_community_title", lambda: "")() or getattr(config, "BOT_DISPLAY_NAME", "") or "Bot"
             caption = (
                 f"🗄 <b>Резервная копия БД ({bot_label})</b>\n"
                 f"• Файл: <code>{meta['db_name']}</code> ({db_mb:.2f} MB → {zip_mb:.2f} MB ZIP)\n"

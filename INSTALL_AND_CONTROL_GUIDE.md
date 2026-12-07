@@ -1,6 +1,6 @@
-# EndoChat (`@endohelp_bot`): Полный гайд по установке, запуску, резервным копиям и управлению
+# EndoHelper чат (`@endohelp_bot`): Полный гайд по установке, запуску, резервным копиям и управлению
 
-> Подробное руководство для администраторов и совладельцев бота. В комплекте также есть видеогайд `INSTALL_AND_CONTROL_GUIDE.mp4`.
+> Подробное руководство для администраторов (**Николай**, **Матвей**, **Дмитрий Каляев**) и совладельцев бота **«EndoHelper чат»**. В комплекте также есть видеогайд `INSTALL_AND_CONTROL_GUIDE.mp4`.
 
 ---
 
@@ -17,34 +17,34 @@ Telethon MTProto не допускает одновременной работы
 ## 2. Права администратора и суточные бэкапы базы данных в ЛС
 
 ### 2.1 Настройка `.env`
-Список администраторов и получателей ежедневного бэкапа задаётся в локальном `.env` (этот файл не хранится в Git):
+Список администраторов (для чата **«EndoHelper чат»** — Николай, Матвей, Дмитрий Каляев) и получателей ежедневного бэкапа задаётся в локальном `.env` (этот файл не хранится в Git):
 
 ```env
-# Telegram ID администраторов через запятую
-ADMIN_USER_IDS=<id_владельца>,<id_админа_2>,<ваш_telegram_id>
+# Telegram ID администраторов через запятую (владелец, тех-админ, Дмитрий Каляев)
+ADMIN_USER_IDS=<id_владельца>,<id_админа_2>,<id_каляева>
 TG_MY_ID=<id_главного_админа>
 
-# Идентичность и основная БД EndoChat
+# Идентичность и основная БД для EndoHelper чат
 ENDOCHAT_BOT_USERNAME=endohelp_bot
 DB_PATH=endo_bot.db
 
 # Ежедневный горячий ZIP-бэкап базы данных в ЛС (по умолчанию в 03:00 МСК)
 ENABLE_DAILY_DB_BACKUP=true
 DAILY_BACKUP_HOUR=3
-BACKUP_RECIPIENT_IDS=<id_владельца>,<ваш_telegram_id>
+BACKUP_RECIPIENT_IDS=<id_владельца>,<id_каляева>
 ```
 
 > [!IMPORTANT]
-> **Обязательный первый шаг для нового администратора:**
+> **Обязательный первый шаг для администратора:**
 > Откройте личные сообщения с `@endohelp_bot` в Telegram и нажмите **`/start`** (хотя бы один раз).
-> Пока вы не напишете боту `/start` в ЛС, Telegram технически запрещает боту отправлять вам `.zip`-файлы резервных копий (`UserIsBlocked` / `PeerIdInvalid`).
+> Пока у бота нет открытого диалога в ЛС, Telegram запрещает боту отправлять `.zip`-файлы резервных копий (`UserIsBlocked` / `PeerIdInvalid`).
 
 ### 2.2 Команды администратора в Telegram
 - **В ЛС бота (`@endohelp_bot`):**
-  - `/backup` — мгновенно снимает горячий снимок `endo_bot.db` (с `PRAGMA wal_checkpoint(TRUNCATE)` и проверкой целостности `PRAGMA integrity_check`) и присылает ZIP-архив вам в ЛС.
+  - `/backup` — мгновенно снимает горячий снимок `endo_bot.db` (с `PRAGMA wal_checkpoint(TRUNCATE)` и проверкой целостности `PRAGMA integrity_check`) и присылает ZIP-архив для «EndoHelper чат» вам в ЛС.
   - `/backup all` — то же самое, но отправляет свежий архив сразу всем получателям из `BACKUP_RECIPIENT_IDS`.
-  - `/wipe [N]` — удаляет последние `N` (от 1 до 100, по умолчанию 10) сообщений бота в целевом групповом чате.
-- **В групповом чате:**
+  - `/wipe [N]` — удаляет последние `N` (от 1 до 100, по умолчанию 10) сообщений бота в целевом групповом чате **«EndoHelper чат»**.
+- **В групповом чате «EndoHelper чат»:**
   - `/wipe` или `/del` ответом (реплаем) на сообщение бота — удаляет выбранное сообщение бота и саму команду.
   - `/poll` или `/кейс` — вручную публикует клинический опрос/викторину в группе (обычным участникам доступна викторина только в ЛС).
   - `/summary` или `/итог` — сводка текущей ветки обсуждения.
@@ -68,18 +68,18 @@ git clone https://github.com/marko1olo/endochat.git
 cd endochat
 pip install -r requirements.txt
 ```
-> Для работы с голосовыми сообщениями и видео-кружками положите **`ffmpeg.exe`** в корень папки `endochat` (или добавьте `ffmpeg` в системный `PATH`).
+> Для работы с голосовыми сообщениями и видео-кружками положите **`ffmpeg.exe`** в корень папки проекта (или добавьте `ffmpeg` в системный `PATH`).
 
 ### Шаг 3. Конфигурация и файлы окружения
 1. Скопируйте шаблон конфигурации в рабочий файл `config.py` (`config.py` и `.env` защищены `.gitignore` и не уезжают в Git):
    ```powershell
    copy config.example.py config.py
    ```
-2. Создайте файл `.env` в корне `endochat` со всеми ключами и параметрами (возьмите у владельца проекта через защищённый канал — **не пересылайте `.env` в публичные чаты**):
+2. Создайте файл `.env` в корне с ключами и параметрами чата **«EndoHelper чат»** (передайте через защищённый канал — **не пересылайте `.env` в публичные чаты**):
    - `TG_BOT_TOKEN`, `TG_API_ID`, `TG_API_HASH`, `TG_SESSION_NAME`
    - `SOURCE_CHAT_ID`, `REPORT_CHAT_ID`, `REPORT_TARGETS`
    - `PROD_CHAT_IDS`, `TEST_CHAT_IDS`
-   - `ENDOCHAT_BOT_USERNAME=endohelp_bot`, `BOT_ID`, `BOT_DISPLAY_NAME=EndoChat`
+   - `ENDOCHAT_BOT_USERNAME=endohelp_bot`, `BOT_ID`, `BOT_DISPLAY_NAME`
    - `GOOGLE_API_KEYS`, `GROQ_API_KEYS`, `AGENTROUTER_API_KEYS`, `TAVILY_API_KEY`
    - `DB_PATH=endo_bot.db`
    - `ADMIN_USER_IDS`, `BACKUP_RECIPIENT_IDS`, `ENABLE_DAILY_DB_BACKUP=true`, `DAILY_BACKUP_HOUR=3`
@@ -166,7 +166,7 @@ python scripts/snapshot_backup.py --create   # Архивный снапшот �
 ### Восстановление из ZIP-архива, полученного в ЛС от бота
 1. Полностью **остановите бота** (`Ctrl + C` в `start.bat` или `sudo systemctl stop endochat.service`).
 2. Сохраните копию текущих файлов на всякий случай, затем **удалите** старые `endo_bot.db-wal` и `endo_bot.db-shm`.
-3. Распакуйте `endo_bot.db` из присланного ботом `.zip` в корень папки `endochat`.
+3. Распакуйте `endo_bot.db` из присланного ботом `.zip` в корень папки.
 4. Проверьте целостность восстановленной базы:
    ```powershell
    python backup_db.py --verify --src endo_bot.db

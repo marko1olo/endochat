@@ -1855,7 +1855,7 @@ async def process_summary_batch(messages, client, chat_id, topic_id=None, msg_co
             used_telegraph_branch = True
             # Создание Telegraph с каскадным даунсайзингом
             logger.info("📜 Создаем Telegraph страницу (Daily)...")
-            title = f"Дайджест {'EndoChat' if is_endo else 'Учимся Вместе'} — {date_str}"
+            title = f"Дайджест {'EndoHelper чат' if is_endo else 'Чат УЧИМСЯ ВМЕСТЕ'} — {date_str}"
             logger.info(f"summary telegraph start chat={chat_id} chars={len(telegraph_html)}")
             _write_summary_stage(
                 "telegraph_create",
@@ -1940,7 +1940,7 @@ async def process_summary_batch(messages, client, chat_id, topic_id=None, msg_co
 
             cta_telegram = build_clinical_assistant_cta("telegram")
             msg_to_send = (
-                f"🎓 <b>{'Эндодонтический дайджест EndoChat' if is_endo else 'Дайджест из чата'} ({date_str})</b>\n\n"
+                f"🎓 <b>{'Эндодонтический дайджест «EndoHelper чат»' if is_endo else 'Дайджест «Чат УЧИМСЯ ВМЕСТЕ»'} ({date_str})</b>\n\n"
                 f"{sel_intro}\n\n"
                 f"{sel_bullets}\n\n"
                 f"{sel_cta}\n\n"
@@ -1975,7 +1975,7 @@ async def process_summary_batch(messages, client, chat_id, topic_id=None, msg_co
 
         is_endo_pdf = "endo" in (getattr(config, "DB_PATH", "") or "").lower() or "endo" in os.path.basename(os.path.dirname(os.path.abspath(__file__))).lower()
         pdf_title = f"Клинический Дайджест {'EndoChat' if is_endo_pdf else 'StomChat'} ({date_str})"
-        pdf_subtitle = "Ежедневный клинический вестник эндодонтического сообщества EndoChat" if is_endo_pdf else "Ежедневный клинический вестник профессионального сообщества"
+        pdf_subtitle = "Ежедневный клинический вестник сообщества «EndoHelper чат»" if is_endo_pdf else "Ежедневный клинический вестник «Чат УЧИМСЯ ВМЕСТЕ»"
         pdf_caption = (
             f"📄 <b>{pdf_title}</b>\n\n"
             f"Полная иллюстрированная версия со всеми снимками, протоколами и кейсами дня."
@@ -2277,7 +2277,7 @@ async def process_weekly_batch(messages, client, chat_id, topic_id=None, deliver
 
         # Публикация в Telegraph с каскадным даунсайзингом
         date_str = get_russian_date(datetime.now())
-        title = f"WEEKLY: {'Клинический Вестник EndoChat' if is_endo else 'Большая Стоматологическая Газета'} ({date_str})"
+        title = f"WEEKLY: {'Клинический Вестник «EndoHelper чат»' if is_endo else 'Большая Стоматологическая Газета «Чат УЧИМСЯ ВМЕСТЕ»'} ({date_str})"
 
         logger.info(f"📤 Отправка в Telegraph (Title: {title})...")
         _write_summary_stage(
