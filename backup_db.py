@@ -21,7 +21,9 @@ import os
 import shutil
 import sqlite3
 import sys
+import tempfile
 import time
+import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
@@ -187,6 +189,72 @@ def backup_database(
         "size": size,
         "sha256": sha256,
         "timestamp": datetime.now(timezone.utc).isoformat()
+    }
+
+
+def create_compressed_db_backup(
+    src_path: Optional[Path] = None,
+    output_dir: Optional[Path] = None,
+    max_retries: int = 5,
+    timeout: float = 60.0,
+) -> Dict[str, Any]:
+    """Создаёт горячую копию SQLite БД (WAL checkpoint + integrity_check) и сжимает в .zip с manifest.json."""
+    src = Path(src_path) if src_path else get_default_db_path()
+    if not src.exists():
+        raise FileNotFoundError(f"Исходная база данных не найдена: {src}")
+
+    out_dir = Path(output_dir) if output_dir else (src.parent / "backups")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    zip_path = out_dir / f"{src.stem}_backup_{stamp}.zip"
+    tmp_zip_path = out_dir / f"{src.stem}_backup_{stamp}.zip.tmp"
+
+    with tempfile.TemporaryDirectory(prefix="db_zip_stage_", dir=str(out_dir)) as tmp_dir_str:
+        staged_db = Path(tmp_dir_str) / src.name
+        db_meta = backup_database(
+            src_path=src,
+            dest_path=staged_db,
+            max_retries=max_retries,
+            timeout=timeout,
+        )
+        manifest = {
+            "version": 1,
+            "db_name": src.name,
+            "db_size": db_meta["size"],
+            "db_sha256": db_meta["sha256"],
+            "integrity": "ok",
+            "created_at_utc": db_meta["timestamp"],
+        }
+        try:
+            with zipfile.ZipFile(tmp_zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+                zf.write(staged_db, arcname=src.name)
+                zf.writestr("manifest.json", json.dumps(manifest, indent=2, ensure_ascii=False))
+            os.replace(tmp_zip_path, zip_path)
+        finally:
+            if tmp_zip_path.exists():
+                try:
+                    tmp_zip_path.unlink()
+                except OSError:
+                    pass
+
+    zip_sha256 = calc_sha256(zip_path)
+    zip_size = zip_path.stat().st_size
+    logger.info(
+        "Сжатый ZIP-бекап готов: %s (db=%d байт -> zip=%d байт)",
+        zip_path.name,
+        db_meta["size"],
+        zip_size,
+    )
+    return {
+        "status": "ok",
+        "src": str(src),
+        "db_name": src.name,
+        "db_size": db_meta["size"],
+        "db_sha256": db_meta["sha256"],
+        "zip_path": str(zip_path),
+        "zip_size": zip_size,
+        "zip_sha256": zip_sha256,
+        "timestamp": db_meta["timestamp"],
     }
 
 

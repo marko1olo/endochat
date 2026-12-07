@@ -121,6 +121,9 @@ DB_PATH = get_env("DB_PATH", "stomat_bot.db")
 # Настройки администрирования и идентичности бота
 ADMIN_USER_IDS = []
 ADMIN_ID = 0
+BACKUP_RECIPIENT_IDS = []
+ENABLE_DAILY_DB_BACKUP = False
+DAILY_BACKUP_HOUR = 0
 PROD_CHAT_IDS = []
 TEST_CHAT_IDS = []
 BOT_USERNAME = ""

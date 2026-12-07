@@ -96,6 +96,57 @@ def get_admin_user_ids() -> set:
 
 MY_ID = getattr(config, "ADMIN_ID", _env_int("TG_MY_ID", _env_int("ADMIN_USER_ID", 7716348189)))
 
+
+def get_backup_recipient_ids() -> list:
+    """Возвращает упорядоченный список уникальных ID получателей суточных бекапов БД."""
+    seen = set()
+    recipients = []
+
+    def _add_val(raw_id):
+        try:
+            uid = int(raw_id)
+        except (TypeError, ValueError):
+            return
+        if uid > 0 and uid not in seen:
+            seen.add(uid)
+            recipients.append(uid)
+
+    cfg_rec = getattr(config, "BACKUP_RECIPIENT_IDS", None)
+    if cfg_rec:
+        for item in cfg_rec:
+            _add_val(item)
+
+    env_rec = os.getenv("BACKUP_RECIPIENT_IDS")
+    if env_rec:
+        for part in env_rec.split(","):
+            _add_val(part.strip())
+
+    if not recipients and isinstance(MY_ID, int) and MY_ID > 0:
+        recipients.append(MY_ID)
+    return recipients
+
+
+def is_daily_backup_enabled() -> bool:
+    """Проверяет, включена ли ежедневная отправка бекапа БД в ЛС."""
+    env_flag = os.getenv("ENABLE_DAILY_DB_BACKUP")
+    if env_flag is not None and env_flag.strip() != "":
+        return env_flag.strip().lower() in ("true", "1", "yes")
+    return bool(getattr(config, "ENABLE_DAILY_DB_BACKUP", False))
+
+
+def get_daily_backup_hour() -> int:
+    """Возвращает час суток (МСК) для запуска ежедневной отправки бекапа БД."""
+    env_hr = os.getenv("DAILY_BACKUP_HOUR")
+    if env_hr is not None and env_hr.strip() != "":
+        try:
+            return max(0, min(23, int(env_hr.strip())))
+        except ValueError:
+            pass
+    try:
+        return max(0, min(23, int(getattr(config, "DAILY_BACKUP_HOUR", 3))))
+    except (TypeError, ValueError):
+        return 3
+
 # Числовой id бота как запасной вариант. Основной источник —
 # assistant.BOT_ID, но он появляется только после init_assistant: до этого
 # момента (и если get_me не прошёл) свои сообщения всё равно надо уметь
@@ -429,12 +480,32 @@ def load_scheduler_state():
         parse_state_date(state.get("last_weekly_date")),
     )
 
-def save_scheduler_state(last_daily_date, last_weekly_date, deliveries=None):
+_SCHEDULER_UNSET = object()
+
+
+def load_backup_scheduler_date():
+    state = load_scheduler_state_raw()
+    if not state:
+        return None
+    return parse_state_date(state.get("last_backup_date"))
+
+
+def save_scheduler_state(last_daily_date, last_weekly_date, deliveries=None, last_backup_date=_SCHEDULER_UNSET):
+    raw_state = load_scheduler_state_raw()
     if deliveries is None:
-        deliveries = load_scheduler_state_raw().get("deliveries", {})
+        deliveries = raw_state.get("deliveries", {})
+    if last_backup_date is _SCHEDULER_UNSET:
+        backup_iso = raw_state.get("last_backup_date")
+    elif last_backup_date is None:
+        backup_iso = None
+    elif hasattr(last_backup_date, "isoformat"):
+        backup_iso = last_backup_date.isoformat()
+    else:
+        backup_iso = str(last_backup_date)
     state = {
         "last_daily_date": last_daily_date.isoformat() if last_daily_date else None,
         "last_weekly_date": last_weekly_date.isoformat() if last_weekly_date else None,
+        "last_backup_date": backup_iso,
         "deliveries": _prune_deliveries(deliveries),
     }
     temp_path = SCHEDULER_STATE_PATH + ".tmp"
@@ -492,6 +563,11 @@ def mark_target_delivered(report_kind, report_date, target_key, last_daily_date,
         "message_id": message_id,
     }
     save_scheduler_state(last_daily_date, last_weekly_date, deliveries)
+
+
+def save_backup_scheduler_date(last_backup_date):
+    last_daily_date, last_weekly_date = load_scheduler_state()
+    return save_scheduler_state(last_daily_date, last_weekly_date, last_backup_date=last_backup_date)
 
 def parse_status_utc(value):
     if not value:
@@ -952,6 +1028,8 @@ _PERMANENT_TARGET_ERROR_NAMES = frozenset({
     "ChannelInvalidError",
     "PeerIdInvalidError",
     "ChatIdInvalidError",
+    "UserIsBlockedError",
+    "InputUserDeactivatedError",
 })
 
 
@@ -970,6 +1048,9 @@ def is_permanent_report_target_error(exc: BaseException) -> bool:
         "chat_write_forbidden",
         "chat write forbidden",
         "user banned in channel",
+        "bot was blocked by the user",
+        "bot can't initiate conversation with a user",
+        "user is deactivated",
     ))
 
 
@@ -1613,11 +1694,221 @@ async def scheduler_task(bot_client):
                         except Exception:
                             pass
 
+            # 5. ЕЖЕДНЕВНЫЙ ГОРЯЧИЙ БЕКАП БД В ЛС АДМИНИСТРАТОРАМ
+            backup_date = now_msk.date()
+            last_backup_date = load_backup_scheduler_date()
+            backup_retry_time = summary_retry_after.get(("backup", backup_date)) or summary_retry_after.get("backup")
+            backup_backoff_active = backup_retry_time and now < backup_retry_time
+            if (
+                is_daily_backup_enabled()
+                and now_msk.hour >= get_daily_backup_hour()
+                and last_backup_date != backup_date
+                and not backup_backoff_active
+            ):
+                try:
+                    backup_outcome = await send_db_backup_to_recipients(
+                        bot_client,
+                        report_date=backup_date,
+                        source_label="daily_backup",
+                        force=False,
+                    )
+                    if backup_outcome.get("all_done"):
+                        _clear_summary_failure("backup", now)
+                    elif backup_outcome.get("transient_failed"):
+                        _handle_summary_failure("backup", now)
+                except Exception as backup_err:
+                    logger.exception("Daily DB backup cycle failed: %s", backup_err)
+                    _handle_summary_failure("backup", now)
+
             await asyncio.sleep(600) # Проверка каждые 10 минут
 
         except Exception as e:
             logger.error(f"Ошибка планировщика: {e}")
             await asyncio.sleep(60)
+
+_DB_BACKUP_LOCK = asyncio.Lock()
+
+
+async def send_db_backup_to_recipients(
+    bot_client,
+    recipient_ids=None,
+    report_date=None,
+    source_label: str = "daily_backup",
+    force: bool = False,
+) -> dict:
+    """Создаёт горячий сжатый ZIP-бекап БД и отправляет его в ЛС получателям."""
+    import shutil
+    import tempfile
+    from pathlib import Path
+    import backup_db
+
+    now_msk = assistant.get_msk_now()
+    target_date = report_date or now_msk.date()
+    targets = list(recipient_ids) if recipient_ids is not None else get_backup_recipient_ids()
+    targets = [int(uid) for uid in targets if uid]
+    if not targets:
+        return {"sent": [], "permanent_failed": [], "transient_failed": [], "all_done": True}
+
+    async with _DB_BACKUP_LOCK:
+        sent_targets = set() if force else load_sent_targets("backup", target_date)
+        pending = []
+        permanent_failed = []
+        for uid in targets:
+            key = str(uid)
+            if not force and key in sent_targets:
+                continue
+            if not force and _is_report_target_temporarily_unreachable(uid):
+                permanent_failed.append(uid)
+                continue
+            pending.append(uid)
+
+        if not pending:
+            if not force:
+                save_backup_scheduler_date(target_date)
+            return {
+                "sent": [],
+                "permanent_failed": permanent_failed,
+                "transient_failed": [],
+                "all_done": True,
+            }
+
+        sent_ok = []
+        transient_failed = []
+        tmp_dir = tempfile.mkdtemp(prefix="bot_pm_backup_")
+        try:
+            meta = await asyncio.wait_for(
+                asyncio.to_thread(backup_db.create_compressed_db_backup, None, Path(tmp_dir)),
+                timeout=150.0,
+            )
+            zip_path = meta["zip_path"]
+            db_mb = meta["db_size"] / (1024 * 1024)
+            zip_mb = meta["zip_size"] / (1024 * 1024)
+            bot_label = getattr(config, "BOT_DISPLAY_NAME", "") or "Bot"
+            caption = (
+                f"🗄 <b>Резервная копия БД ({bot_label})</b>\n"
+                f"• Файл: <code>{meta['db_name']}</code> ({db_mb:.2f} MB → {zip_mb:.2f} MB ZIP)\n"
+                f"• Integrity: <code>ok</code> (WAL truncated)\n"
+                f"• SHA-256 БД: <code>{meta['db_sha256'][:16]}…</code>\n"
+                f"• Время (МСК): {now_msk.strftime('%Y-%m-%d %H:%M')}"
+            )
+
+            last_daily_date, last_weekly_date = load_scheduler_state()
+            for uid in pending:
+                if not await _probe_report_target_reachable(bot_client, uid, context_label=source_label):
+                    permanent_failed.append(uid)
+                    continue
+                try:
+                    msg = await asyncio.wait_for(
+                        bot_client.send_file(
+                            entity=uid,
+                            file=zip_path,
+                            caption=caption,
+                            parse_mode="html",
+                            force_document=True,
+                        ),
+                        timeout=180.0,
+                    )
+                    sent_ok.append(uid)
+                    if not force:
+                        mark_target_delivered(
+                            "backup",
+                            target_date,
+                            str(uid),
+                            last_daily_date,
+                            last_weekly_date,
+                            getattr(msg, "id", None),
+                        )
+                    logger.info("🗄️ Бекап БД (%s) отправлен в ЛС user_id=%s", source_label, uid)
+                except Exception as exc:
+                    if is_permanent_report_target_error(exc):
+                        _mark_report_target_unreachable(uid, exc, context_label=source_label)
+                        permanent_failed.append(uid)
+                        logger.warning(
+                            "⚠️ Не удалось отправить бекап БД user_id=%s (требуется /start в ЛС бота): %s",
+                            uid,
+                            exc,
+                        )
+                    else:
+                        transient_failed.append(uid)
+                        logger.exception("Transient error sending DB backup to user_id=%s: %s", uid, exc)
+
+            if not force and not transient_failed:
+                save_backup_scheduler_date(target_date)
+
+            if permanent_failed and isinstance(MY_ID, int) and MY_ID > 0 and MY_ID in sent_ok:
+                need_start = [str(u) for u in permanent_failed if u != MY_ID]
+                if need_start:
+                    try:
+                        await asyncio.wait_for(
+                            bot_client.send_message(
+                                entity=MY_ID,
+                                message=(
+                                    f"⚠️ Бекап БД доставлен вам, но получатель(и) {', '.join(need_start)} "
+                                    "ещё не нажали /start в ЛС бота — Telegram заблокировал отправку файла."
+                                ),
+                            ),
+                            timeout=15.0,
+                        )
+                    except Exception as hint_err:
+                        logger.debug("Failed to notify MY_ID about /start for backup: %s", hint_err)
+
+            return {
+                "sent": sent_ok,
+                "permanent_failed": permanent_failed,
+                "transient_failed": transient_failed,
+                "all_done": len(transient_failed) == 0,
+            }
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+async def _handle_admin_backup_command(bot_client, event, raw_text: str):
+    """Обработчик админ-команды /backup и /backup all в ЛС бота."""
+    chat_id = event.chat_id
+    if chat_id not in get_admin_user_ids():
+        await tg_safety.send_message(
+            bot_client,
+            chat_id,
+            "⛔ Команда /backup доступна только администраторам бота.",
+            op="send_message:backup_denied",
+        )
+        return
+
+    parts = (raw_text or "").strip().split()
+    broadcast = len(parts) > 1 and parts[1].lower() in ("all", "всем", "broadcast")
+    recipients = get_backup_recipient_ids() if broadcast else [chat_id]
+    await tg_safety.send_message(
+        bot_client,
+        chat_id,
+        "📦 <i>Создаю горячий резервный архив базы данных (WAL checkpoint + integrity check)...</i>",
+        parse_mode="html",
+        op="send_message:backup_progress",
+    )
+    outcome = await send_db_backup_to_recipients(
+        bot_client,
+        recipient_ids=recipients,
+        source_label="manual_backup_cmd",
+        force=True,
+    )
+    if broadcast:
+        await tg_safety.send_message(
+            bot_client,
+            chat_id,
+            f"✅ Рассылка бекапа завершена. Доставлено: {outcome['sent'] or 'нет'}; недоступно (нужен /start): {outcome['permanent_failed'] or 'нет'}.",
+            op="send_message:backup_summary",
+        )
+    elif not outcome["sent"]:
+        await tg_safety.send_message(
+            bot_client,
+            chat_id,
+            "⚠️ Не удалось отправить архив бекапа. Подробности записаны в журнал бота.",
+            op="send_message:backup_failed",
+        )
+
+
+if hasattr(assistant, "register_admin_backup_handler"):
+    assistant.register_admin_backup_handler(_handle_admin_backup_command)
+
 
 # Потолок на один проход пингов. Своих таймаутов у этих двух вызовов не было ни
 # одного: зависший send_message (Telethon держит request_retries=10 и спит на
@@ -4051,8 +4342,9 @@ async def handle_private_message(event):
 
         async def run_pm_cmd():
             try:
+                pm_cmd_timeout = float(getattr(assistant, "get_pm_command_timeout", lambda _t: 60.0)(raw_text))
                 async with _pm_user_lock(chat_id):
-                    await asyncio.wait_for(assistant.handle_private_message(bot_client, event), timeout=60.0)
+                    await asyncio.wait_for(assistant.handle_private_message(bot_client, event), timeout=pm_cmd_timeout)
                 if _BOT_RUNTIME_ACTIVE and isinstance(pm_msg_id, int) and pm_msg_id > 0:
                     await database.mark_tg_update_processed(chat_id, pm_msg_id, kind="pm")
             except asyncio.TimeoutError:

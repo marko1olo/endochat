@@ -145,6 +145,23 @@ def get_admin_user_ids() -> set:
     return admins
 
 
+_ADMIN_BACKUP_HANDLER = None
+
+
+def register_admin_backup_handler(handler) -> None:
+    """Регистрирует обработчик ЛС-команды /backup из main.py."""
+    global _ADMIN_BACKUP_HANDLER
+    _ADMIN_BACKUP_HANDLER = handler
+
+
+def get_pm_command_timeout(raw_text: str) -> float:
+    """Возвращает таймаут выполнения быстрой команды в ЛС (увеличен для /backup)."""
+    low = (raw_text or "").strip().lower()
+    if low == "/backup" or low.startswith("/backup ") or low.startswith("/backup@"):
+        return 240.0
+    return 60.0
+
+
 def get_bot_username() -> str:
     """Возвращает актуальный username бота (динамический BOT_USERNAME -> config -> env -> fallback)."""
     if BOT_USERNAME:
@@ -14102,6 +14119,18 @@ async def handle_private_message(bot_client, event):
                 await bot_client.send_message(entity=chat_id, message="⛔ <i>У вас нет прав для выполнения этой команды.</i>", parse_mode='html')
             return
 
+        if text.lower() == "/backup" or text.lower().startswith("/backup "):
+            handler = _ADMIN_BACKUP_HANDLER
+            if handler is None:
+                import sys as _sys
+                _main_mod = _sys.modules.get("main") or _sys.modules.get("__main__")
+                handler = getattr(_main_mod, "_handle_admin_backup_command", None)
+            if callable(handler):
+                await handler(bot_client, event, text)
+            else:
+                await bot_client.send_message(entity=chat_id, message="⚠️ Модуль резервного копирования сейчас недоступен.", parse_mode='html')
+            return
+
         # 1. Обработка базовых команд
         if text.lower().startswith("/start "):
             _start_raw = text[7:].strip()
@@ -14461,6 +14490,7 @@ async def handle_private_message(bot_client, event):
                 "восстановить его нельзя. Синонимы — /delete, /wipe. В личке та же "
                 "команда с числом (/wipe 20) удаляет последние N моих сообщений в общем "
                 "чате — по умолчанию 10, максимум 100; ваши сообщения не трогает.\n\n"
+                "🔐 <b>Администрирование в ЛС:</b> <code>/backup</code> — горячий ZIP-бекап базы данных (только для администраторов бота).\n\n"
                 "• <b>Текстовый/Голосовой вопрос:</b> Просто напишите его или отправьте голосовое сообщение. Я отвечу с использованием базы знаний.\n"
                 "• <b>Анализ снимка:</b> Прикрепите фото или рентген. Я опишу, что на нем изображено, и предложу клиническую тактику.\n"
                 f"• <b>Контекстная память:</b> Я анализирую последние <b>{PM_HISTORY_LIMIT} сообщений</b> нашего диалога."
