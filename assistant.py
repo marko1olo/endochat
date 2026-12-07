@@ -2,6 +2,7 @@ import asyncio
 import contextlib
 import copy
 from datetime import datetime, timedelta, timezone
+import hashlib
 import html
 import inspect
 import json
@@ -15,6 +16,7 @@ import sqlite3
 import tempfile
 import threading
 import time
+import uuid
 
 from typing import Optional, List, Dict, Tuple, Any, Sequence
 from cachetools import TTLCache
@@ -221,6 +223,205 @@ def unmark_group_reply_in_flight(keys: list):
     """Удаляет ключи сообщений из in-flight множества."""
     for k in keys:
         _IN_FLIGHT_GROUP_REPLIES.discard(k)
+
+
+_PROCESS_BOOT_ID = uuid.uuid4().hex[:12]
+OFFLINE_CATCHUP_AGE_SECONDS = float(os.getenv("OFFLINE_CATCHUP_AGE_SECONDS", "90"))
+OFFLINE_DIRECT_MAX_AGE_MINUTES = float(os.getenv("OFFLINE_DIRECT_MAX_AGE_MINUTES", "1440"))
+REPLIED_CACHE_TTL_DAYS = 7
+REPLIED_GROUP_STATE_MAX = 500
+REPLIED_PM_STATE_MAX = 1000
+
+
+def _extract_msg_datetime_utc(msg_or_event) -> Optional[datetime]:
+    """Возвращает наивный UTC datetime сообщения, если поле date — реальный datetime."""
+    if msg_or_event is None:
+        return None
+    inner = getattr(msg_or_event, "message", None)
+    if inner is not None and not isinstance(inner, str):
+        dt = getattr(inner, "date", None) or getattr(msg_or_event, "date", None)
+    else:
+        dt = getattr(msg_or_event, "date", None)
+    if not isinstance(dt, datetime):
+        return None
+    if dt.tzinfo is not None:
+        return dt.astimezone(timezone.utc).replace(tzinfo=None)
+    return dt
+
+
+def _msg_age_seconds(msg_or_event, now_utc: Optional[datetime] = None) -> Optional[float]:
+    """Возвращает возраст сообщения в секундах (UTC), либо None при отсутствии реальной даты."""
+    dt = _extract_msg_datetime_utc(msg_or_event)
+    if dt is None:
+        return None
+    ref = now_utc or datetime.utcnow()
+    if ref.tzinfo is not None:
+        ref = ref.astimezone(timezone.utc).replace(tzinfo=None)
+    return max(0.0, (ref - dt).total_seconds())
+
+
+def _is_offline_catchup_message(msg_or_event, min_age_seconds: float = OFFLINE_CATCHUP_AGE_SECONDS) -> bool:
+    """True, если сообщение пришло из оффлайн-догона (старше min_age_seconds по message.date)."""
+    age = _msg_age_seconds(msg_or_event)
+    return bool(age is not None and age > min_age_seconds)
+
+
+def _normalize_text_hash(text: Optional[str]) -> str:
+    clean = (text or "").strip()
+    return hashlib.sha1(clean.encode("utf-8", errors="ignore")).hexdigest()[:16]
+
+
+def _prune_replied_records(state_dict: dict) -> None:
+    """Ограничивает размер персистентных кешей отвеченных msg_id в assistant_state.json."""
+    now_iso_cutoff = (datetime.utcnow() - timedelta(days=REPLIED_CACHE_TTL_DAYS)).isoformat()
+    for field, max_len in (("replied_group_msgs", REPLIED_GROUP_STATE_MAX), ("replied_pm_msgs", REPLIED_PM_STATE_MAX)):
+        bucket = state_dict.get(field)
+        if not isinstance(bucket, dict):
+            continue
+        stale = [k for k, v in bucket.items() if not isinstance(v, dict) or (v.get("ts") or "") < now_iso_cutoff]
+        for k in stale:
+            bucket.pop(k, None)
+        if len(bucket) > max_len:
+            ordered = sorted(bucket.keys(), key=lambda k: (bucket[k].get("ts") or ""), reverse=True)
+            for k in ordered[max_len:]:
+                bucket.pop(k, None)
+
+
+async def _safe_save_bot_sent_message(sent_msg, chat_id) -> None:
+    """Фиксирует id отправленного ответа бота в bot_sent_messages без падения на моках."""
+    sent_id = getattr(sent_msg, "id", None) if sent_msg is not None else None
+    if not isinstance(sent_id, int) or sent_id <= 0 or not chat_id:
+        return
+    try:
+        res = database.save_bot_sent_message(sent_id, chat_id)
+        if inspect.isawaitable(res):
+            await res
+    except Exception as save_err:
+        logger.debug("Failed to persist bot_sent_message msg_id=%s chat_id=%s: %s", sent_id, chat_id, save_err)
+
+
+async def _has_replied_group_persistent(msg_id, chat_id=None, msg_or_event=None) -> bool:
+    """
+    Персистентная проверка, отвечал ли бот на групповое сообщение msg_id (RAM + SQLite + state).
+    Учитывает перезапуски при catch_up, не ломая тесты с фиктивными msg_id без даты.
+    """
+    if not msg_id:
+        return False
+    if msg_id in REPLIED_MSG_IDS:
+        return True
+    try:
+        db_res = database.has_bot_replied_to_message(msg_id, known_bot_ids=get_known_bot_ids())
+        if inspect.isawaitable(db_res):
+            db_res = await db_res
+        if db_res is True:
+            REPLIED_MSG_IDS[msg_id] = True
+            return True
+    except Exception as db_err:
+        logger.debug("Persistent group dedup DB check failed for msg_id=%s: %s", msg_id, db_err)
+
+    msg_dt = _extract_msg_datetime_utc(msg_or_event)
+    if msg_dt is None:
+        return False
+    expected_date = msg_dt.isoformat()
+    try:
+        state = load_state()
+        replied = state.get("replied_group_msgs")
+        if isinstance(replied, dict):
+            key = f"{chat_id}:{msg_id}" if chat_id is not None else None
+            candidates = [replied.get(key)] if key else []
+            if not any(candidates):
+                suffix = f":{msg_id}"
+                candidates = [v for k, v in replied.items() if k.endswith(suffix)]
+            for entry in candidates:
+                if not isinstance(entry, dict):
+                    continue
+                if entry.get("boot_id") != _PROCESS_BOOT_ID and entry.get("msg_date") == expected_date:
+                    REPLIED_MSG_IDS[msg_id] = True
+                    return True
+    except Exception as st_err:
+        logger.debug("Persistent group dedup state check failed for msg_id=%s: %s", msg_id, st_err)
+    return False
+
+
+def _mark_replied_group_persistent(msg_ids, chat_id=None, msg_or_event=None) -> None:
+    """Записывает отвеченные групповые msg_id в RAM и (при наличии реальной даты) в state."""
+    if isinstance(msg_ids, int):
+        ids = [msg_ids]
+    else:
+        ids = [mid for mid in (msg_ids or []) if mid]
+    for mid in ids:
+        REPLIED_MSG_IDS[mid] = True
+    msg_dt = _extract_msg_datetime_utc(msg_or_event)
+    if msg_dt is None or not ids:
+        return
+    try:
+        state = load_state()
+        replied = state.setdefault("replied_group_msgs", {})
+        if not isinstance(replied, dict):
+            replied = {}
+            state["replied_group_msgs"] = replied
+        now_iso = datetime.utcnow().isoformat()
+        msg_date_iso = msg_dt.isoformat()
+        for mid in ids:
+            if isinstance(mid, int) and mid > 0:
+                replied[f"{chat_id}:{mid}"] = {
+                    "ts": now_iso,
+                    "msg_date": msg_date_iso,
+                    "boot_id": _PROCESS_BOOT_ID,
+                }
+        save_state(state)
+    except Exception as err:
+        logger.debug("Persistent group dedup save failed: %s", err)
+
+
+def _has_replied_pm_persistent(chat_id, msg_id, text: Optional[str], msg_or_event) -> bool:
+    """
+    Персистентная дедупликация ЛС по (chat_id, msg_id, msg_date, text_hash).
+    Активна только при реальном datetime в message.date, чтобы не затрагивать моки в тестах.
+    """
+    if not chat_id or not isinstance(msg_id, int) or msg_id <= 0:
+        return False
+    msg_dt = _extract_msg_datetime_utc(msg_or_event)
+    if msg_dt is None:
+        return False
+    key = f"{chat_id}:{msg_id}"
+    expected_date = msg_dt.isoformat()
+    expected_hash = _normalize_text_hash(text)
+    try:
+        state = load_state()
+        replied = state.get("replied_pm_msgs")
+        if isinstance(replied, dict):
+            entry = replied.get(key)
+            if isinstance(entry, dict):
+                if entry.get("msg_date") == expected_date and entry.get("text_hash") == expected_hash:
+                    return True
+    except Exception as err:
+        logger.debug("PM persistent dedup read failed for %s: %s", key, err)
+    return False
+
+
+def _mark_replied_pm_persistent(chat_id, msg_id, text: Optional[str], msg_or_event) -> None:
+    """Сохраняет факт успешной доставки ответа в ЛС для защиты от дублей при catch_up."""
+    if not chat_id or not isinstance(msg_id, int) or msg_id <= 0:
+        return
+    msg_dt = _extract_msg_datetime_utc(msg_or_event)
+    if msg_dt is None:
+        return
+    key = f"{chat_id}:{msg_id}"
+    try:
+        state = load_state()
+        replied = state.setdefault("replied_pm_msgs", {})
+        if not isinstance(replied, dict):
+            replied = {}
+            state["replied_pm_msgs"] = replied
+        replied[key] = {
+            "ts": datetime.utcnow().isoformat(),
+            "msg_date": msg_dt.isoformat(),
+            "text_hash": _normalize_text_hash(text),
+        }
+        save_state(state)
+    except Exception as err:
+        logger.debug("PM persistent dedup save failed for %s: %s", key, err)
 
 
 def is_group_reply_in_flight(chat_id: int, msg_ids) -> bool:
@@ -1209,9 +1410,23 @@ async def resolve_bot_identity(bot_client):
     except Exception as e:
         logger.error(f"Failed to resolve bot identity: {e}")
         return False
-    BOT_ID = me.id
-    BOT_USERNAME = (getattr(me, "username", None) or "").lstrip("@").lower() or None
+    me_id = getattr(me, "id", None)
+    if not isinstance(me_id, int) or me_id <= 0:
+        return False
+    BOT_ID = me_id
+    raw_uname = getattr(me, "username", None)
+    if isinstance(raw_uname, str) and raw_uname.strip():
+        BOT_USERNAME = raw_uname.lstrip("@").lower()
     return True
+
+
+async def _ensure_bot_identity_lazy(bot_client) -> bool:
+    """Подстраховывает идентификацию бота при раннем catch_up до/во время init_assistant."""
+    if BOT_ID and BOT_USERNAME:
+        return True
+    if bot_client is None:
+        return bool(BOT_ID)
+    return await resolve_bot_identity(bot_client)
 
 
 # Групповые команды. Разбирает их main.run_group_features, а объявлены они
@@ -1910,6 +2125,8 @@ STATE_DEFAULTS = {
     # файлы состояния продолжают работать без миграции.
     "processed_thread_dates": {},
     "pm_pings": {},
+    "replied_group_msgs": {},
+    "replied_pm_msgs": {},
 }
 
 # Пассивный триггер (бот сам влезает в разговор) throttling'уется двумя окнами.
@@ -2087,6 +2304,7 @@ def save_state(state):
             if "processed_threads" in merged and callable(globals().get("_prune_processed_threads")):
                 _prune_processed_threads(merged)
             _prune_pm_pings(merged)
+            _prune_replied_records(merged)
 
             payload = json.dumps(merged, ensure_ascii=False, indent=2)
 
@@ -6058,9 +6276,14 @@ async def check_and_trigger_assistant(bot_client, event, msg_id, text, reply_to_
         logger.info("Assistant already replied to message %s. Skipping text trigger.", msg_id)
         return False
 
+    if await _has_replied_group_persistent(msg_id, getattr(event, "chat_id", None), event):
+        logger.info("Assistant already replied persistently to message %s. Skipping text trigger.", msg_id)
+        return False
+
     # 1. Проверяем глобальную критику / требование выключить бота
     if await check_and_apply_silence(event, text, reply_to_msg_id):
         REPLIED_MSG_IDS[msg_id] = True  # извинение отправлено — это тоже ответ
+        _mark_replied_group_persistent([msg_id], getattr(event, "chat_id", None), event)
         return True
 
     state = load_state()
@@ -6082,7 +6305,7 @@ async def check_and_trigger_assistant(bot_client, event, msg_id, text, reply_to_
             sos_text, sos_buttons = format_emergency_response(sos_category, is_group=True)
             if sos_text:
                 try:
-                    await bot_client.send_message(
+                    sent_sos = await bot_client.send_message(
                         entity=event.chat_id,
                         message=sos_text,
                         reply_to=msg_id,
@@ -6090,6 +6313,8 @@ async def check_and_trigger_assistant(bot_client, event, msg_id, text, reply_to_
                         parse_mode='html'
                     )
                     REPLIED_MSG_IDS[msg_id] = True
+                    _mark_replied_group_persistent([msg_id], event.chat_id, event)
+                    await _safe_save_bot_sent_message(sent_sos, event.chat_id)
                     logger.warning(
                         "RULE MED-06 SOS Life-Threatening Fast-Path triggered in group chat_id=%s, msg_id=%s, type=%s",
                         event.chat_id, msg_id, sos_category
@@ -6127,8 +6352,8 @@ async def check_and_trigger_assistant(bot_client, event, msg_id, text, reply_to_
     try:
 
         # Try dynamic BOT_ID resolution if it is missing
-        if reply_to_msg_id and not BOT_ID:
-            if await resolve_bot_identity(bot_client):
+        if (reply_to_msg_id or text) and not BOT_ID:
+            if await _ensure_bot_identity_lazy(bot_client):
                 logger.info(f"Dynamically resolved BOT_ID: {BOT_ID} (@{BOT_USERNAME})")
 
         # 0. Check Direct Bot Mention / Tag / Explicit Call (always bypasses passive cooldown)
@@ -6252,13 +6477,15 @@ async def check_and_trigger_assistant(bot_client, event, msg_id, text, reply_to_
 
                     # Fast-fail entrance debounce: execute debounce checks on (chat_id, resolved_thread_id) and (chat_id, sender_id)
                     # BEFORE the slow async LLM triage (check_dialogue_continuation_triage).
-                    dialogue_cd = check_user_cooldown(event.chat_id, resolved_thread_id, "dialogue_thread", seconds=DIALOGUE_THREAD_DEBOUNCE_SECONDS)
-                    user_dialogue_cd = check_user_cooldown(event.chat_id, sender_id, "dialogue_sender", seconds=DIALOGUE_THREAD_DEBOUNCE_SECONDS) if sender_id else 0
-                    if dialogue_cd > 0 or user_dialogue_cd > 0:
-                        logger.info(
-                            f"Dialogue entrance debounce: thread {resolved_thread_id} / sender {sender_id} triggered too quickly (thread_cd={dialogue_cd}s, user_cd={user_dialogue_cd}s). Skipping to prevent double-reply race condition."
-                        )
-                        return False
+                    # При оффлайн-догоне сообщения прилетают пачкой за миллисекунды — не режем их настенным дебаунсом.
+                    if not _is_offline_catchup_message(event):
+                        dialogue_cd = check_user_cooldown(event.chat_id, resolved_thread_id, "dialogue_thread", seconds=DIALOGUE_THREAD_DEBOUNCE_SECONDS)
+                        user_dialogue_cd = check_user_cooldown(event.chat_id, sender_id, "dialogue_sender", seconds=DIALOGUE_THREAD_DEBOUNCE_SECONDS) if sender_id else 0
+                        if dialogue_cd > 0 or user_dialogue_cd > 0:
+                            logger.info(
+                                f"Dialogue entrance debounce: thread {resolved_thread_id} / sender {sender_id} triggered too quickly (thread_cd={dialogue_cd}s, user_cd={user_dialogue_cd}s). Skipping to prevent double-reply race condition."
+                            )
+                            return False
 
                     is_dialogue = True
 
@@ -6456,13 +6683,14 @@ async def check_and_trigger_assistant(bot_client, event, msg_id, text, reply_to_
 
                 # Fast-fail entrance debounce: execute debounce checks on (chat_id, resolved_thread_id) and (chat_id, sender_id)
                 # BEFORE the slow async LLM triage (check_dialogue_continuation_triage).
-                dialogue_cd = check_user_cooldown(event.chat_id, resolved_thread_id, "dialogue_thread", seconds=DIALOGUE_THREAD_DEBOUNCE_SECONDS)
-                user_dialogue_cd = check_user_cooldown(event.chat_id, sender_id, "dialogue_sender", seconds=DIALOGUE_THREAD_DEBOUNCE_SECONDS) if sender_id else 0
-                if dialogue_cd > 0 or user_dialogue_cd > 0:
-                    logger.info(
-                        f"Dialogue entrance debounce: thread {resolved_thread_id} / sender {sender_id} triggered too quickly (thread_cd={dialogue_cd}s, user_cd={user_dialogue_cd}s). Skipping to prevent double-reply race condition."
-                    )
-                    return False
+                if not _is_offline_catchup_message(event):
+                    dialogue_cd = check_user_cooldown(event.chat_id, resolved_thread_id, "dialogue_thread", seconds=DIALOGUE_THREAD_DEBOUNCE_SECONDS)
+                    user_dialogue_cd = check_user_cooldown(event.chat_id, sender_id, "dialogue_sender", seconds=DIALOGUE_THREAD_DEBOUNCE_SECONDS) if sender_id else 0
+                    if dialogue_cd > 0 or user_dialogue_cd > 0:
+                        logger.info(
+                            f"Dialogue entrance debounce: thread {resolved_thread_id} / sender {sender_id} triggered too quickly (thread_cd={dialogue_cd}s, user_cd={user_dialogue_cd}s). Skipping to prevent double-reply race condition."
+                        )
+                        return False
                 try:
                     ref_id = last_case_bot_msg or 0
                     msgs_since = await query_db_async(
@@ -6516,6 +6744,18 @@ async def check_and_trigger_assistant(bot_client, event, msg_id, text, reply_to_
                 # было нельзя без чтения assistant_state.json руками.
                 logger.info("Passive text trigger suppressed: %s", block_reason)
                 return False
+            # Возрастная отсечка для ПАССИВНОГО фонового трёпа при догоне оффлайна:
+            # если к боту никто не обращался, не вклиниваемся в давние (25-45+ мин) разговоры.
+            msg_age_sec = _msg_age_seconds(event)
+            if msg_age_sec is not None:
+                has_q_mark = bool(text and ("?" in text or "？" in text))
+                max_passive_text_age_min = 45.0 if has_q_mark else 25.0
+                if (msg_age_sec / 60.0) > max_passive_text_age_min:
+                    logger.info(
+                        "Passive text trigger suppressed: message is stale (age=%.1fm > %.1fm, msg_id=%s).",
+                        msg_age_sec / 60.0, max_passive_text_age_min, msg_id,
+                    )
+                    return False
 
         # 2. Check Reply Thread Reaction
         if not triggered and reply_to_msg_id:
@@ -6650,7 +6890,7 @@ async def check_and_trigger_assistant(bot_client, event, msg_id, text, reply_to_
         # Per-user group flood gate: защита от исчерпания токенов при спаме тегами @bot.
         # Ограничивает одного пользователя 1 триггером в 8 секунд (не затрагивает активный диалог).
         sender_id = getattr(event, "sender_id", None)
-        if sender_id and not is_dialogue:
+        if sender_id and not is_dialogue and not _is_offline_catchup_message(event):
             sender_flood_cd = check_user_cooldown(event.chat_id, sender_id, "group_trigger", seconds=8)
             if sender_flood_cd > 0:
                 logger.warning(
@@ -6671,12 +6911,14 @@ async def check_and_trigger_assistant(bot_client, event, msg_id, text, reply_to_
         is_adv, adv_refusal = check_adversarial_input(text)
         if is_adv:
             try:
-                await bot_client.send_message(
+                sent_adv = await bot_client.send_message(
                     entity=event.chat_id,
                     message=adv_refusal,
                     reply_to=msg_id,
                 )
                 REPLIED_MSG_IDS[msg_id] = True
+                _mark_replied_group_persistent([msg_id], event.chat_id, event)
+                await _safe_save_bot_sent_message(sent_adv, event.chat_id)
                 return True
             except Exception as adv_err:
                 logger.error(f"Failed to send adversarial refusal: {adv_err}")
@@ -7258,6 +7500,8 @@ async def check_and_trigger_assistant(bot_client, event, msg_id, text, reply_to_
                 # msg_id (sync_history после рестарта, снимок с подписью в двух
                 # обработчиках) дальше входа не пройдёт.
                 REPLIED_MSG_IDS[msg_id] = True
+                _mark_replied_group_persistent([msg_id], event.chat_id, event)
+                await _safe_save_bot_sent_message(sent_msg, event.chat_id)
                 if getattr(event, "sender_id", None):
                     record_author_group_reply(event.sender_id)
                 try:
@@ -7306,6 +7550,10 @@ async def check_and_trigger_assistant_media(bot_client, message, msg_id, text, m
     if any(mid in REPLIED_MSG_IDS for mid in all_media_ids):
         return False
     chat_id = getattr(message, "chat_id", None)
+    for mid in all_media_ids:
+        if await _has_replied_group_persistent(mid, chat_id, message):
+            logger.info("Media assistant: msg_id=%s already replied persistently, skipping.", mid)
+            return False
     if chat_id and is_group_reply_in_flight(chat_id, all_media_ids):
         logger.info("Media assistant: reply already in flight for msg_id=%s or album peers, skipping duplicate", msg_id)
         return False
@@ -7341,14 +7589,15 @@ async def check_and_trigger_assistant_media(bot_client, message, msg_id, text, m
     # разобрал, к кому обращались. Догоняющий резолв — как в
     # check_and_trigger_assistant.
     if (getattr(message, 'reply_to_msg_id', None) or text) and not BOT_ID:
-        if await resolve_bot_identity(bot_client):
+        if await _ensure_bot_identity_lazy(bot_client):
             logger.info(f"Dynamically resolved BOT_ID: {BOT_ID} (@{BOT_USERNAME})")
 
+    known_media_bots = get_known_bot_ids() | ({BOT_ID} if BOT_ID else set())
     is_direct_reply = False
-    if getattr(message, 'reply_to_msg_id', None) and BOT_ID:
+    if getattr(message, 'reply_to_msg_id', None) and known_media_bots:
         try:
             parent = await bot_client.get_messages(message.chat_id, ids=message.reply_to_msg_id)
-            if parent and parent.sender_id == BOT_ID:
+            if parent and getattr(parent, "sender_id", None) in known_media_bots:
                 is_direct_reply = True
         except Exception as parent_err:
             # Молчать нельзя: не опознав ответ боту, мы уводим снимок врача под
@@ -7359,7 +7608,7 @@ async def check_and_trigger_assistant_media(bot_client, message, msg_id, text, m
             )
         if not is_direct_reply:
             try:
-                if await database.is_bot_message_or_sender(message.reply_to_msg_id, BOT_ID, message.chat_id):
+                if await database.is_bot_message_or_sender(message.reply_to_msg_id, known_media_bots, message.chat_id):
                     is_direct_reply = True
                     logger.info(
                         "Direct reply identified via local DB for media reply_to_msg_id=%s",
@@ -7369,12 +7618,24 @@ async def check_and_trigger_assistant_media(bot_client, message, msg_id, text, m
                 logger.warning("Local DB bot check failed for media reply: %s", db_err)
 
     is_mentioned = False
-    if text and isinstance(BOT_USERNAME, str) and BOT_USERNAME:
+    if text:
+        known_media_handles = {
+            (BOT_USERNAME or "").lower().lstrip("@"),
+            get_bot_username().lower().lstrip("@"),
+            (getattr(config, "STOMCHAT_BOT_USERNAME", "") or "").lower().lstrip("@"),
+            (getattr(config, "ENDOCHAT_BOT_USERNAME", "") or "").lower().lstrip("@"),
+            "docendobot", "stomchat_bot", "stomat_bot", "endohelp_bot", "endochatbot", "endo_bot",
+        } - {""}
+        text_lower_m = text.lower()
         # Имя ищем с «@» и с границей слова, как strip_bot_mention в main.py.
         # Без «@» за обращение сходила любая подстрока, а без границы слова
         # «@stomchat_bot_old» — это ДРУГОЙ аккаунт, и принимать его за обращение
         # к нам значит разбирать снимок, которого у нас никто не просил.
-        if re.search(rf"(?i)@{re.escape(BOT_USERNAME)}\b", text):
+        if (
+            any(re.search(rf"(?i)@{re.escape(h)}\b", text) for h in known_media_handles)
+            or text_lower_m.startswith(("бот,", "бот "))
+            or text_lower_m == "бот"
+        ):
             is_mentioned = True
 
     # 0. Строгая проверка актуальности (защита от разбора старых снимков из истории):
@@ -7510,11 +7771,11 @@ async def check_and_trigger_assistant_media(bot_client, message, msg_id, text, m
                 )
                 return False
     else:
-        # Для прямого обращения/упоминания: максимум 240 минут и не более 500 сообщений
-        if age_minutes > 240.0 or count_since > 500:
+        # Для прямого обращения/упоминания: окно оффлайна до 24 часов (OFFLINE_DIRECT_MAX_AGE_MINUTES) и до 2000 сообщений
+        if age_minutes > OFFLINE_DIRECT_MAX_AGE_MINUTES or count_since > 2000:
             logger.info(
-                "Media Assistant: direct media msg_id=%s is stale (age=%.1fm > 240m, count=%s > 500). Skipping.",
-                msg_id, age_minutes, count_since,
+                "Media Assistant: direct media msg_id=%s is stale (age=%.1fm > %.1fm, count=%s > 2000). Skipping.",
+                msg_id, age_minutes, OFFLINE_DIRECT_MAX_AGE_MINUTES, count_since,
             )
             return False
 
@@ -7640,8 +7901,9 @@ async def check_and_trigger_assistant_media(bot_client, message, msg_id, text, m
             parent_rows = await query_db_async("SELECT date FROM messages WHERE msg_id = ?", (reply_to_msg_id,))
             if parent_rows and parent_rows[0][0]:
                 p_date = _parse_db_date(parent_rows[0][0])
-                if (datetime.utcnow() - p_date).total_seconds() > 240 * 60:
-                    logger.info("Media direct reply is stale (>240m). Suppressing trigger.")
+                max_parent_age_sec = OFFLINE_DIRECT_MAX_AGE_MINUTES * 60.0
+                if (datetime.utcnow() - p_date).total_seconds() > max_parent_age_sec and age_minutes > OFFLINE_DIRECT_MAX_AGE_MINUTES:
+                    logger.info("Media direct reply is stale (>%.1fm). Suppressing trigger.", OFFLINE_DIRECT_MAX_AGE_MINUTES)
                     return
         except Exception as stale_err:
             logger.debug("Error checking media reply staleness: %s", stale_err)
@@ -8032,6 +8294,8 @@ async def check_and_trigger_assistant_media(bot_client, message, msg_id, text, m
             bot_msg_id = getattr(sent_msg, 'id', msg_id)
             logger.info(f"Sent direct media assistant reply to chat {event.chat_id}, message {msg_id}.")
             REPLIED_MSG_IDS[msg_id] = True
+            _mark_replied_group_persistent(all_media_ids, event.chat_id, getattr(event, "message", None))
+            await _safe_save_bot_sent_message(sent_msg, event.chat_id)
             media_msg_date = getattr(getattr(event, "message", None), "date", None)
             if album_msg_ids:
                 for amid in album_msg_ids:
@@ -12546,11 +12810,8 @@ def classify_pm_dialogue_turn(text: str, prior_history: list, now_dt: datetime):
     return "STANDALONE_QUERY", None
 
 
-async def handle_private_message_bundle(bot_client, events_burst):
-    """
-    Интеллектуальный сборщик пакета быстрых сообщений от одного врача (снимок + голосовое/текст).
-    Объединяет реплики в один полноценный клинический запрос, устраняя ложное срабатывание рейт-лимита.
-    """
+async def _process_pm_sub_burst(bot_client, events_burst):
+    """Обрабатывает один плотный суб-пакет сообщений в ЛС (снимок + голос/текст)."""
     if not events_burst:
         return
     if len(events_burst) == 1:
@@ -12563,11 +12824,14 @@ async def handle_private_message_bundle(bot_client, events_burst):
     media_events = []
     voice_events = []
     text_parts = []
+    bundle_items = []
 
     for ev in events_burst:
         msg = getattr(ev, "message", None)
         if not msg:
             continue
+
+        bundle_items.append((getattr(msg, "id", None), (getattr(msg, "message", None) or "").strip(), ev))
 
         is_voice = (
             (getattr(msg, "voice", None) is not None and type(msg.voice).__name__ != "MagicMock")
@@ -12638,6 +12902,7 @@ async def handle_private_message_bundle(bot_client, events_burst):
         return
 
     target_event = media_events[0] if media_events else events_burst[-1]
+    target_event._pm_bundle_items = bundle_items
     if len(media_events) > 1:
         target_event._album_events = media_events
     if unified_text:
@@ -12646,6 +12911,65 @@ async def handle_private_message_bundle(bot_client, events_burst):
     # Сбрасываем таймер кулдауна: пакет сообщений уже прошел debouncing в очереди
     USER_COOLDOWNS[(chat_id, chat_id, "pm_chat")] = datetime.now() - timedelta(seconds=10)
     await handle_private_message(bot_client, target_event)
+
+
+async def handle_private_message_bundle(bot_client, events_burst):
+    """
+    Интеллектуальный сборщик пакета быстрых сообщений от одного врача (снимок + голосовое/текст).
+    При оффлайн-догоне отфильтровывает уже отвеченные сообщения и разделяет отдельные запросы,
+    отправленные с интервалом > OFFLINE_CATCHUP_AGE_SECONDS, не склеивая команды с вопросами.
+    """
+    if not events_burst:
+        return
+    if len(events_burst) == 1:
+        await handle_private_message(bot_client, events_burst[0])
+        return
+
+    # 1. Отбрасываем уже отвеченные сообщения при повторном catch_up
+    filtered_events = []
+    for ev in events_burst:
+        msg = getattr(ev, "message", None)
+        ev_chat_id = getattr(ev, "chat_id", None)
+        ev_mid = getattr(msg, "id", None) or getattr(ev, "id", None)
+        ev_txt = (getattr(msg, "message", None) or "").strip() if msg is not None else ""
+        if _has_replied_pm_persistent(ev_chat_id, ev_mid, ev_txt, ev):
+            logger.info("PM bundle: skipping already-replied msg_id=%s chat_id=%s", ev_mid, ev_chat_id)
+            continue
+        filtered_events.append(ev)
+
+    if not filtered_events:
+        return
+    if len(filtered_events) == 1:
+        await handle_private_message(bot_client, filtered_events[0])
+        return
+
+    # 2. Разделяем пакет на суб-пакеты по реальному времени отправки (если пауза > 90с или команда отдельно)
+    sub_bursts = []
+    current_group = [filtered_events[0]]
+    prev_dt = _extract_msg_datetime_utc(filtered_events[0])
+    for ev in filtered_events[1:]:
+        curr_dt = _extract_msg_datetime_utc(ev)
+        ev_msg = getattr(ev, "message", None)
+        ev_txt = (getattr(ev_msg, "message", None) or "").strip() if ev_msg is not None else ""
+        prev_msg = getattr(current_group[-1], "message", None)
+        prev_txt = (getattr(prev_msg, "message", None) or "").strip() if prev_msg is not None else ""
+        separate_cmd = ev_txt.startswith("/") or prev_txt.startswith("/")
+        large_gap = (
+            prev_dt is not None
+            and curr_dt is not None
+            and abs((curr_dt - prev_dt).total_seconds()) > OFFLINE_CATCHUP_AGE_SECONDS
+        )
+        if large_gap or separate_cmd:
+            sub_bursts.append(current_group)
+            current_group = [ev]
+        else:
+            current_group.append(ev)
+        if curr_dt is not None:
+            prev_dt = curr_dt
+    sub_bursts.append(current_group)
+
+    for sub in sub_bursts:
+        await _process_pm_sub_burst(bot_client, sub)
 
 def detect_pm_emergency(text: str) -> Optional[str]:
     """
@@ -13180,9 +13504,25 @@ async def _send_support_card(bot_client, chat_id, booking: bool = False):
 
 async def handle_private_message(bot_client, event):
     """Глубокий обработчик входящих личных сообщений (ЛС) бота с RAG, зрением и памятью."""
+    _pm_dedup_skipped = False
+    _pm_delivery_failed = False
+    chat_id = None
+    _pm_msg_id = None
+    _pm_orig_text = ""
     try:
         chat_id = event.chat_id
-        text = (event.message.message or "").strip()
+        _pm_msg_obj = getattr(event, "message", None)
+        _pm_msg_id = getattr(_pm_msg_obj, "id", None) or getattr(event, "id", None)
+        text = (getattr(_pm_msg_obj, "message", None) or "").strip()
+        _pm_orig_text = text
+
+        if _has_replied_pm_persistent(chat_id, _pm_msg_id, _pm_orig_text, event):
+            logger.info("PM dedup: already replied persistently to chat_id=%s msg_id=%s. Skipping.", chat_id, _pm_msg_id)
+            _pm_dedup_skipped = True
+            return
+
+        if not BOT_ID:
+            await _ensure_bot_identity_lazy(bot_client)
 
         # Обновляем ID активного запроса для инвалидации устаревших фоновых задач дополнения
         _ACTIVE_PM_REQUESTS[chat_id] = time.time()
@@ -13201,9 +13541,10 @@ async def handle_private_message(bot_client, event):
                 if not _own_uname or _at_uname.lower() == _own_uname or _at_uname.lower().endswith("bot"):
                     text = f"{_cmd_base} {_rest_tok}".strip() if _rest_tok else _cmd_base
 
-        # Rate limit & pacing: PM requests throttled safely (FIFO queue pacing, never drop messages)
+        # Rate limit & pacing: PM requests throttled safely (FIFO queue pacing, never drop messages).
+        # Для оффлайн-догона не тормозим пачку накопленных вопросов настенным 5с кулдауном.
         is_command = text.lower().startswith("/")
-        if not is_command:
+        if not is_command and not _is_offline_catchup_message(event):
             cooldown_secs = check_user_cooldown(chat_id, chat_id, "pm_chat", seconds=5)
             if cooldown_secs > 0:
                 logger.info(f"PM rate limit pacing for chat_id={chat_id}, waiting={cooldown_secs}s")
@@ -13238,7 +13579,7 @@ async def handle_private_message(bot_client, event):
             user_ping["unanswered_pings"] = 0
             user_ping["unanswered_group_pings"] = 0
             user_ping["ping_failures"] = 0
-            user_ping["bot_id"] = getattr(config, "BOT_ID", None)
+            user_ping["bot_id"] = getattr(config, "BOT_ID", None) or BOT_ID
             save_state(state)
             if isinstance(chat_id, int) and chat_id > 0:
                 group_pm_linker.clear_unreachable_user(chat_id)
@@ -16215,6 +16556,7 @@ async def handle_private_message(bot_client, event):
             # Жесткий барьер безопасности: запрет отправки системных токенов молчания и мусора
             if is_silence_or_service_output(reply_text):
                 logger.warning("CRITICAL: PM delivery blocked for chat_id=%s: output is silence/service token (%r).", chat_id, reply_text)
+                _pm_delivery_failed = True
                 return
 
             # Отправка развернутого ответа (Этап 1: Быстрый ответ с кнопками NBA)
@@ -16228,6 +16570,7 @@ async def handle_private_message(bot_client, event):
             if send_res and not getattr(send_res, "ok", True):
                 logger.warning("Failed to deliver PM response to chat_id=%s: %s (reason=%s)",
                                chat_id, getattr(send_res, "error", None), getattr(send_res, "reason", None))
+                _pm_delivery_failed = True
                 return
             if not is_silence_or_service_output(reply_text):
                 await database.save_pm_message(chat_id, "Assistant", reply_text)
@@ -16275,11 +16618,22 @@ async def handle_private_message(bot_client, event):
                 )  # [SYS-06 FIX] was bare asyncio.create_task -> GC could silently drop the task
 
     except Exception as e:
+        _pm_delivery_failed = True
         if type(e).__name__ == "UserIsBlockedError" or "User is blocked" in str(e):
             logger.info(f"User {chat_id} has blocked the bot in PM; response skipped.")
         else:
             logger.exception(f"Unexpected error in handle_private_message: {e}")
     finally:
+        if not _pm_dedup_skipped and not _pm_delivery_failed and chat_id:
+            try:
+                bundle_items = getattr(event, "_pm_bundle_items", None)
+                if isinstance(bundle_items, (list, tuple)) and bundle_items:
+                    for b_mid, b_txt, b_ev in bundle_items:
+                        _mark_replied_pm_persistent(chat_id, b_mid, b_txt, b_ev)
+                else:
+                    _mark_replied_pm_persistent(chat_id, _pm_msg_id, _pm_orig_text, event)
+            except Exception as pm_mark_err:
+                logger.warning("Failed to record PM persistent dedup for chat_id=%s: %s", chat_id, pm_mark_err)
         if 'ticker' in locals() and ticker:
             try:
                 await ticker.finish()
@@ -16307,8 +16661,17 @@ async def check_bot_mention_trigger(bot_client, event, msg_id, text, sender_firs
         logger.info("Bot mention ignored: sender_id=%s is bot.", sender_id)
         return False
 
+    if msg_id in REPLIED_MSG_IDS or await _has_replied_group_persistent(msg_id, getattr(event, "chat_id", None), event):
+        logger.info("Bot mention ignored: already replied to msg_id=%s.", msg_id)
+        return False
+
+    if not BOT_ID:
+        await _ensure_bot_identity_lazy(bot_client)
+
     # 1. Проверяем глобальную критику / требование выключить бота
     if await check_and_apply_silence(event, text, getattr(event.message, 'reply_to_msg_id', None)):
+        REPLIED_MSG_IDS[msg_id] = True
+        _mark_replied_group_persistent([msg_id], getattr(event, "chat_id", None), event)
         return True
 
     # 1.1. Перехват критики скорости/работы бота («тупит», «тормозит», «завис», «глючит», «долго отвечает», «бот тупой»)
@@ -16327,19 +16690,20 @@ async def check_bot_mention_trigger(bot_client, event, msg_id, text, sender_firs
         return False
 
     chat_id = event.chat_id
-    # Rate limit: защита от флуда упоминаниями "бот"
-    if sender_id:
-        user_mention_cd = check_user_cooldown(chat_id, sender_id, "bot_mention_user", seconds=15)
-        if user_mention_cd > 0:
-            logger.info("Bot mention trigger suppressed: user %s triggered too quickly (%ds left)", sender_id, user_mention_cd)
-            return False
+    # Rate limit: защита от флуда упоминаниями "бот" (при оффлайн-догоне не режем старые сообщения настенным кулдауном)
+    if not _is_offline_catchup_message(event):
+        if sender_id:
+            user_mention_cd = check_user_cooldown(chat_id, sender_id, "bot_mention_user", seconds=15)
+            if user_mention_cd > 0:
+                logger.info("Bot mention trigger suppressed: user %s triggered too quickly (%ds left)", sender_id, user_mention_cd)
+                return False
 
-    topic_id = tg_safety.extract_topic_id(event)
-    topic_key = topic_id if topic_id is not None else 0
-    topic_mention_cd = check_user_cooldown(chat_id, topic_key, "bot_mention_topic", seconds=10)
-    if topic_mention_cd > 0:
-        logger.info("Bot mention trigger suppressed: topic %s:%s rate limit active (%ds left)", chat_id, topic_key, topic_mention_cd)
-        return False
+        topic_id = tg_safety.extract_topic_id(event)
+        topic_key = topic_id if topic_id is not None else 0
+        topic_mention_cd = check_user_cooldown(chat_id, topic_key, "bot_mention_topic", seconds=10)
+        if topic_mention_cd > 0:
+            logger.info("Bot mention trigger suppressed: topic %s:%s rate limit active (%ds left)", chat_id, topic_key, topic_mention_cd)
+            return False
 
     BOT_MENTION_SHADOW_MODE = False  # Выкачено в боевой
 
@@ -16482,6 +16846,7 @@ NO — если это:
 
         # RAG + web grounding: учитываем не только голый текст обращения ("@bot что думаешь?"), но и недавний контекст ветки
         mention_rag_block = ""
+        mention_wiki = ""
         mention_search_src = (text or "").strip()
         if not has_dental_term(mention_search_src) and recent_texts:
             mention_search_src = (mention_search_src + " " + " ".join(recent_texts[-3:])).strip()
@@ -16615,12 +16980,25 @@ NO — если это:
             return False
         else:
             try:
-                await bot_client.send_message(
+                sent_mention = await bot_client.send_message(
                     entity=chat_id,
                     message=reply_text,
                     reply_to=msg_id,
                     parse_mode='html'
                 )
+                REPLIED_MSG_IDS[msg_id] = True
+                _mark_replied_group_persistent([msg_id], chat_id, event)
+                await _safe_save_bot_sent_message(sent_mention, chat_id)
+                if sender_id:
+                    record_author_group_reply(sender_id)
+                try:
+                    import clinical_rescue
+                    m_date_val = getattr(getattr(event, "message", None), "date", None) or getattr(event, "date", None)
+                    clinical_rescue.mark_case_rescued(
+                        config.DB_PATH, msg_id, chat_id, sender_id=sender_id, timestamp=m_date_val
+                    )
+                except Exception:
+                    pass
                 logger.info(f"Bot mention reply sent to chat {chat_id}, msg_id={msg_id}")
                 return True
             except Exception as send_err:
@@ -16710,13 +17088,22 @@ async def handle_group_summary(bot_client, event, reply_to_msg_id):
     chat_id = event.chat_id
     msg_id = event.message.id
 
-    cooldown = check_user_cooldown(chat_id, event.sender_id, "summary", seconds=30)
-    if cooldown > 0:
-        if chat_id > 0:
-            await bot_client.send_message(entity=chat_id, message=f"⚠️ Пожалуйста, подождите {cooldown} сек перед использованием команды.", reply_to=msg_id)
+    if msg_id in REPLIED_MSG_IDS or await _has_replied_group_persistent(msg_id, chat_id, event):
+        logger.info("Group command already replied persistently for msg_id=%s, skipping.", msg_id)
         return
 
+    if not BOT_ID:
+        await _ensure_bot_identity_lazy(bot_client)
+
+    if not _is_offline_catchup_message(event):
+        cooldown = check_user_cooldown(chat_id, event.sender_id, "summary", seconds=30)
+        if cooldown > 0:
+            if chat_id > 0:
+                await bot_client.send_message(entity=chat_id, message=f"⚠️ Пожалуйста, подождите {cooldown} сек перед использованием команды.", reply_to=msg_id)
+            return
+
     status_msg = await bot_client.send_message(entity=chat_id, message="📝 <i>Собираю и анализирую историю обсуждения... Подождите.</i>", reply_to=msg_id, parse_mode='html')
+    _mark_replied_group_persistent([msg_id], chat_id, event)
 
     try:
         # Область сводки. Параметр reply_to_msg_id передавался вызывающей
@@ -16875,6 +17262,13 @@ async def handle_group_direct_ask(bot_client, event, question):
     chat_id = event.chat_id
     msg_id = event.message.id
 
+    if msg_id in REPLIED_MSG_IDS or await _has_replied_group_persistent(msg_id, chat_id, event):
+        logger.info("Direct ask already replied persistently for msg_id=%s, skipping.", msg_id)
+        return
+
+    if not BOT_ID:
+        await _ensure_bot_identity_lazy(bot_client)
+
     reply_to_msg_id_check = (
         getattr(event, 'reply_to_msg_id', None)
         or getattr(getattr(event, 'message', None), 'reply_to_msg_id', None)
@@ -16904,13 +17298,16 @@ async def _execute_group_direct_ask(bot_client, event, question, chat_id, msg_id
         sos_text, sos_buttons = format_emergency_response(sos_category, is_group=True)
         if sos_text:
             try:
-                await bot_client.send_message(
+                sent_sos = await bot_client.send_message(
                     entity=chat_id,
                     message=sos_text,
                     reply_to=msg_id,
                     buttons=sos_buttons if sos_buttons else None,
                     parse_mode='html'
                 )
+                REPLIED_MSG_IDS[msg_id] = True
+                _mark_replied_group_persistent([msg_id], chat_id, event)
+                await _safe_save_bot_sent_message(sent_sos, chat_id)
                 logger.warning(
                     "RULE MED-06 SOS Fast-Path triggered in group direct ask for chat_id=%s, msg_id=%s, type=%s",
                     chat_id, msg_id, sos_category
@@ -16921,7 +17318,11 @@ async def _execute_group_direct_ask(bot_client, event, question, chat_id, msg_id
 
     import inflight_triage
     inflight_mgr = inflight_triage.get_inflight_manager()
-    if not inflight_mgr.has_active_session(chat_id, event.sender_id) and not inflight_mgr.has_waiter(chat_id, event.sender_id):
+    if (
+        not _is_offline_catchup_message(event)
+        and not inflight_mgr.has_active_session(chat_id, event.sender_id)
+        and not inflight_mgr.has_waiter(chat_id, event.sender_id)
+    ):
         cooldown = check_user_cooldown(chat_id, event.sender_id, "direct_ask", seconds=30)
         if cooldown > 0:
             logger.info("Direct ask on cooldown (%ss) for sender %s in chat %s", cooldown, event.sender_id, chat_id)
@@ -17141,7 +17542,7 @@ async def _execute_group_direct_ask(bot_client, event, question, chat_id, msg_id
             for c in collected_msgs:
                 c_sid = c[5] if len(c) > 5 else None
                 c_name = sanitize_user_input_xml(c[1] or "Коллега")
-                is_bot = (BOT_ID and c_sid == BOT_ID)
+                is_bot = is_bot_sender(c_sid)
                 if not is_bot and c_sid:
                     if target_sender_id and c_sid == target_sender_id:
                         target_author_name = c_name
@@ -17172,7 +17573,7 @@ async def _execute_group_direct_ask(bot_client, event, question, chat_id, msg_id
                 c_reply_to = c_row[7] if len(c_row) > 7 else None
 
                 clean_name = sanitize_user_input_xml(c_name or "Участник")
-                is_bot = (BOT_ID and c_sender_id == BOT_ID)
+                is_bot = is_bot_sender(c_sender_id)
 
                 is_target = bool(reply_to_msg_id and c_id == reply_to_msg_id)
                 is_current = (c_id == msg_id)
@@ -17679,6 +18080,9 @@ async def _execute_group_direct_ask(bot_client, event, question, chat_id, msg_id
             REPLIED_MSG_IDS[msg_id] = True
             if reply_to_msg_id:
                 REPLIED_MSG_IDS[reply_to_msg_id] = True
+            _mark_replied_group_persistent(
+                list(session.trigger_msg_ids) + [msg_id], chat_id, event
+            )
 
             try:
                 state = load_state()
@@ -17756,13 +18160,22 @@ async def handle_group_quiz(bot_client, event):
     chat_id = event.chat_id
     msg_id = event.message.id
 
-    cooldown = check_user_cooldown(chat_id, event.sender_id, "quiz", seconds=60)
-    if cooldown > 0:
-        if chat_id > 0:
-            await bot_client.send_message(entity=chat_id, message=f"⚠️ Пожалуйста, подождите {cooldown} сек перед генерацией новой викторины.", reply_to=msg_id)
+    if msg_id in REPLIED_MSG_IDS or await _has_replied_group_persistent(msg_id, chat_id, event):
+        logger.info("Group command already replied persistently for msg_id=%s, skipping.", msg_id)
         return
 
+    if not BOT_ID:
+        await _ensure_bot_identity_lazy(bot_client)
+
+    if not _is_offline_catchup_message(event):
+        cooldown = check_user_cooldown(chat_id, event.sender_id, "quiz", seconds=60)
+        if cooldown > 0:
+            if chat_id > 0:
+                await bot_client.send_message(entity=chat_id, message=f"⚠️ Пожалуйста, подождите {cooldown} сек перед генерацией новой викторины.", reply_to=msg_id)
+            return
+
     status_msg = await bot_client.send_message(entity=chat_id, message="🎲 <i>Конструирую клиническую задачу... Подождите.</i>", reply_to=msg_id, parse_mode='html')
+    _mark_replied_group_persistent([msg_id], chat_id, event)
 
     prompt = """
 ОТВЕЧАЙ СТРОГО НА РУССКОМ ЯЗЫКЕ. Все поля JSON — только на русском.
@@ -17886,6 +18299,13 @@ async def handle_native_group_poll(bot_client, event, force_type=None):
     chat_id = event.chat_id
     msg_id = event.message.id
 
+    if msg_id in REPLIED_MSG_IDS or await _has_replied_group_persistent(msg_id, chat_id, event):
+        logger.info("Group command already replied persistently for msg_id=%s, skipping.", msg_id)
+        return
+
+    if not BOT_ID:
+        await _ensure_bot_identity_lazy(bot_client)
+
     import config
     import tg_safety
     is_prod = tg_safety.is_prod_chat(chat_id)
@@ -17913,15 +18333,16 @@ async def handle_native_group_poll(bot_client, event, force_type=None):
         )
         return
 
-    cooldown = check_user_cooldown(chat_id, event.sender_id, "native_poll", seconds=30)
-    if cooldown > 0:
-        if chat_id > 0:
-            await bot_client.send_message(
-                entity=chat_id,
-                message=f"⚠️ Пожалуйста, подождите {cooldown} сек перед генерацией нового опроса.",
-                reply_to=msg_id
-            )
-        return
+    if not _is_offline_catchup_message(event):
+        cooldown = check_user_cooldown(chat_id, event.sender_id, "native_poll", seconds=30)
+        if cooldown > 0:
+            if chat_id > 0:
+                await bot_client.send_message(
+                    entity=chat_id,
+                    message=f"⚠️ Пожалуйста, подождите {cooldown} сек перед генерацией нового опроса.",
+                    reply_to=msg_id
+                )
+            return
 
     # Dedup guard: если сегодня опрос уже был отправлен планировщиком — не дублируем.
     # force_type передаётся только при явном ручном вызове с аргументом — тогда пропускаем.
@@ -21487,11 +21908,19 @@ async def handle_term_explainer(bot_client, event, term):
     chat_id = event.chat_id
     msg_id = event.message.id
 
-    cooldown = check_user_cooldown(chat_id, event.sender_id, "what", seconds=30)
-    if cooldown > 0:
-        if chat_id > 0:
-            await bot_client.send_message(entity=chat_id, message=f"⚠️ Пожалуйста, подождите {cooldown} сек перед повторным запросом термина.", reply_to=msg_id)
+    if msg_id in REPLIED_MSG_IDS or await _has_replied_group_persistent(msg_id, chat_id, event):
+        logger.info("Group command already replied persistently for msg_id=%s, skipping.", msg_id)
         return
+
+    if not BOT_ID:
+        await _ensure_bot_identity_lazy(bot_client)
+
+    if not _is_offline_catchup_message(event):
+        cooldown = check_user_cooldown(chat_id, event.sender_id, "what", seconds=30)
+        if cooldown > 0:
+            if chat_id > 0:
+                await bot_client.send_message(entity=chat_id, message=f"⚠️ Пожалуйста, подождите {cooldown} сек перед повторным запросом термина.", reply_to=msg_id)
+            return
 
     # Термин уходит в промпт как есть, поэтому его длина ограничена: запрос на
     # четыре тысячи символов раздул бы промпт и вытеснил из него справку.
@@ -21540,12 +21969,14 @@ async def handle_term_explainer(bot_client, event, term):
     reply_text = clean_html_formatting(reply_text)
 
     try:
-        await bot_client.send_message(
+        sent_term = await bot_client.send_message(
             entity=chat_id,
             message=f"📖 <b>{__import__('html').escape(term).upper()}:</b> {reply_text}",
             reply_to=msg_id,
             parse_mode='html'
         )
+        _mark_replied_group_persistent([msg_id], chat_id, event)
+        await _safe_save_bot_sent_message(sent_term, chat_id)
         logger.info(f"Term explanation sent for term={term}")
     except Exception as e:
         logger.error(f"Failed to send term explanation: {e}")
@@ -21562,22 +21993,30 @@ async def handle_group_calc(bot_client, event, calc_arg: str = ""):
     chat_id = event.chat_id
     msg_id = getattr(event, "id", None) or getattr(getattr(event, "message", None), "id", None)
 
-    cooldown = check_user_cooldown(chat_id, getattr(event, "sender_id", 0), "calc", seconds=10)
-    if cooldown > 0:
-        if chat_id > 0:
-            await bot_client.send_message(entity=chat_id, message=f"⏳ <i>Пожалуйста, подождите {cooldown} сек.</i>", reply_to=msg_id, parse_mode='html')
+    if msg_id and (msg_id in REPLIED_MSG_IDS or await _has_replied_group_persistent(msg_id, chat_id, event)):
+        logger.info("Group calc already replied persistently for msg_id=%s, skipping.", msg_id)
         return
+
+    if not _is_offline_catchup_message(event):
+        cooldown = check_user_cooldown(chat_id, getattr(event, "sender_id", 0), "calc", seconds=10)
+        if cooldown > 0:
+            if chat_id > 0:
+                await bot_client.send_message(entity=chat_id, message=f"⏳ <i>Пожалуйста, подождите {cooldown} сек.</i>", reply_to=msg_id, parse_mode='html')
+            return
 
     calc_arg = (calc_arg or "").strip()
     if calc_arg:
         instant_calc = calculate_anesthesia_instant(calc_arg) or calculate_endo_instant(calc_arg)
         if instant_calc:
-            await bot_client.send_message(
+            sent_calc = await bot_client.send_message(
                 entity=chat_id,
                 message=instant_calc,
                 reply_to=msg_id,
                 parse_mode='html'
             )
+            if msg_id:
+                _mark_replied_group_persistent([msg_id], chat_id, event)
+            await _safe_save_bot_sent_message(sent_calc, chat_id)
             logger.info("Sent instant group calc reply for query: %s", calc_arg)
             return
 

@@ -16,6 +16,7 @@ reaction_engine.py — Батчевый нейросетевой движок р
 
 import asyncio
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import json
 import logging
 import re
@@ -33,6 +34,7 @@ MAX_REACTIONS_PER_BATCH = 2        # Не более 2 реакций на па�
 MAX_REACTIONS_PER_HOUR = 12        # Защита от спама и FloodWait: не более 12 реакций в час на чат
 SENDER_COOLDOWN_SECONDS = 180.0    # Не чаще 1 реакции одному врачу раз в 3 минуты
 RPC_TIMEOUT_SECONDS = 10.0         # Таймаут на сетевой RPC-запрос реакции в Telegram
+MAX_REACTION_MSG_AGE_SECONDS = 1800.0  # При оффлайн-догоне не ставим реакции на сообщения старше 30 минут
 INTER_REACTION_SLEEP = 2.0         # Пауза между отправками реакций в Telegram
 LLM_CALL_PACING_SECONDS = 3.0      # Обязательный пейсинг между вызовами LLM для защиты ключей
 
@@ -752,7 +754,23 @@ async def process_incoming_event(
         return False
 
     if not msg_id and event is not None:
-        msg_id = getattr(event, "id", 0)
+        msg_id = getattr(event, "id", 0) or getattr(getattr(event, "message", None), "id", 0)
+
+    # При оффлайн-догоне не ставим реакции на старые сообщения (>30 мин)
+    msg_dt = (
+        getattr(getattr(event, "message", None), "date", None)
+        or getattr(event, "date", None)
+        or kwargs.get("msg_date")
+    )
+    if isinstance(msg_dt, datetime):
+        dt_utc = msg_dt.astimezone(timezone.utc).replace(tzinfo=None) if msg_dt.tzinfo is not None else msg_dt
+        age_sec = (datetime.utcnow() - dt_utc).total_seconds()
+        if age_sec > MAX_REACTION_MSG_AGE_SECONDS:
+            logger.debug(
+                "[BatchReactions] Skipping stale offline message msg_id=%s chat=%s (age=%.1fs > %.0fs)",
+                msg_id, chat_id, age_sec, MAX_REACTION_MSG_AGE_SECONDS
+            )
+            return False
 
     if not sender_name:
         sender_name = f"Doctor_{sender_id}"
@@ -780,6 +798,9 @@ async def process_incoming_event(
     should_flush = False
     async with lock:
         buf = _CHAT_BUFFERS.setdefault(chat_id, [])
+        if msg_id and any(b.msg_id == msg_id for b in buf):
+            logger.debug("[BatchReactions] Duplicate msg_id=%s skipped for chat %s", msg_id, chat_id)
+            return False
         buf.append(item)
         if len(buf) > 50:
             _CHAT_BUFFERS[chat_id] = buf[-50:]

@@ -641,6 +641,8 @@ async def init_db():
 
                 logger.debug("clinical_protocols_fts setup info: %s", exc)
 
+            _ensure_sync_tables(db)
+
     await _run_db(operation)
     await purge_broken_media_remote_urls()
     try:
@@ -2131,7 +2133,7 @@ async def has_bot_replied_to_message(msg_id, known_bot_ids=None):
     return await _run_db(operation)
 
 
-async def get_candidate_messages_for_catchup(since_date_str, known_bot_ids=None, limit=100):
+async def get_candidate_messages_for_catchup(since_date_str, known_bot_ids=None, limit=500):
     """
     Возвращает сообщения из messages начиная с since_date_str, исключая сообщения бота,
     в хронологическом порядке (ASC) для обработки пропущенных прямых обращений.
@@ -2147,21 +2149,125 @@ async def get_candidate_messages_for_catchup(since_date_str, known_bot_ids=None,
                     WHERE date >= ?
                       AND (sender_id IS NULL OR sender_id NOT IN ({placeholders}))
                       AND msg_id NOT IN (SELECT msg_id FROM bot_sent_messages)
-                    ORDER BY msg_id ASC
+                    ORDER BY msg_id DESC
                     LIMIT ?
                 """
-                return db.execute(query, [since_date_str] + ids + [limit]).fetchall()
+                rows = db.execute(query, [since_date_str] + ids + [limit]).fetchall()
             else:
                 query = """
                     SELECT msg_id, reply_to_msg_id, sender_id, sender_name, sender_username, text, date, has_media, media_type, media_description
                     FROM messages
                     WHERE date >= ?
                       AND msg_id NOT IN (SELECT msg_id FROM bot_sent_messages)
-                    ORDER BY msg_id ASC
+                    ORDER BY msg_id DESC
                     LIMIT ?
                 """
-                return db.execute(query, (since_date_str, limit)).fetchall()
+                rows = db.execute(query, (since_date_str, limit)).fetchall()
+            return rows[::-1]
     return await _run_db(operation)
+
+
+def _ensure_sync_tables(db):
+    db.execute(
+        """
+        CREATE TABLE IF NOT EXISTS bot_sync_state (
+            key TEXT PRIMARY KEY,
+            value TEXT,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+        """
+    )
+    db.execute(
+        """
+        CREATE TABLE IF NOT EXISTS processed_tg_updates (
+            chat_id INTEGER NOT NULL,
+            msg_id INTEGER NOT NULL,
+            kind TEXT NOT NULL DEFAULT 'msg',
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (chat_id, msg_id, kind)
+        )
+        """
+    )
+
+
+async def get_sync_state(key: str) -> Optional[str]:
+    """Возвращает сохранённое значение синхронизации из bot_sync_state."""
+    if not key:
+        return None
+    def operation():
+        with _connection() as db:
+            try:
+                row = db.execute("SELECT value FROM bot_sync_state WHERE key = ?", (key,)).fetchone()
+                return row[0] if row else None
+            except sqlite3.OperationalError:
+                return None
+    return await _run_db(operation)
+
+
+async def set_sync_state(key: str, value: str) -> bool:
+    """Атомарно сохраняет ключ-значение в bot_sync_state."""
+    if not key:
+        return False
+    def operation():
+        with _connection() as db:
+            _ensure_sync_tables(db)
+            db.execute(
+                """
+                INSERT OR REPLACE INTO bot_sync_state (key, value, updated_at)
+                VALUES (?, ?, CURRENT_TIMESTAMP)
+                """,
+                (key, str(value) if value is not None else ""),
+            )
+            return True
+    try:
+        return await _run_db(operation)
+    except Exception as exc:
+        logger.warning("set_sync_state(%s) failed: %s", key, exc)
+        return False
+
+
+async def is_tg_update_processed(chat_id: int, msg_id: int, kind: str = "msg") -> bool:
+    """Проверяет, был ли апдейт (chat_id, msg_id, kind) уже обработан ранее."""
+    if chat_id is None or msg_id is None:
+        return False
+    def operation():
+        with _connection() as db:
+            try:
+                row = db.execute(
+                    "SELECT 1 FROM processed_tg_updates WHERE chat_id = ? AND msg_id = ? AND kind = ? LIMIT 1",
+                    (int(chat_id), int(msg_id), str(kind or "msg")),
+                ).fetchone()
+                return bool(row)
+            except sqlite3.OperationalError:
+                return False
+    return await _run_db(operation)
+
+
+async def mark_tg_update_processed(chat_id: int, msg_id: int, kind: str = "msg") -> bool:
+    """Отмечает апдейт обработанным; возвращает True, если запись новая (ещё не обрабатывалась)."""
+    if chat_id is None or msg_id is None:
+        return True
+    def operation():
+        with _connection() as db:
+            _ensure_sync_tables(db)
+            cur = db.execute(
+                """
+                INSERT OR IGNORE INTO processed_tg_updates (chat_id, msg_id, kind)
+                VALUES (?, ?, ?)
+                """,
+                (int(chat_id), int(msg_id), str(kind or "msg")),
+            )
+            # Периодически подчищаем старые записи > 7 дней, чтобы таблица не росла вечно
+            if cur.rowcount and (int(msg_id) % 50 == 0):
+                db.execute(
+                    "DELETE FROM processed_tg_updates WHERE created_at < datetime('now', '-7 days')"
+                )
+            return bool(cur.rowcount and cur.rowcount > 0)
+    try:
+        return await _run_db(operation)
+    except Exception as exc:
+        logger.warning("mark_tg_update_processed failed chat_id=%s msg_id=%s: %s", chat_id, msg_id, exc)
+        return True
 
 
 async def get_recent_messages_for_dedup(chat_id=None, limit=50):

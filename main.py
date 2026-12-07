@@ -100,14 +100,98 @@ MY_ID = getattr(config, "ADMIN_ID", _env_int("TG_MY_ID", _env_int("ADMIN_USER_ID
 # assistant.BOT_ID, но он появляется только после init_assistant: до этого
 # момента (и если get_me не прошёл) свои сообщения всё равно надо уметь
 # опознавать, иначе бот отвечает на собственный дайджест.
-FALLBACK_BOT_ID = _env_int("BOT_ID", _env_int("STOMCHAT_BOT_ID", 7971556097))
+FALLBACK_BOT_ID = int(
+    getattr(config, "BOT_ID", None)
+    or _env_int("BOT_ID", 0)
+    or _env_int("STOMCHAT_BOT_ID", 0)
+    or _env_int("ENDOCHAT_BOT_ID", 0)
+    or 7971556097
+)
 
 # Имя, по которому бота зовут в группе, пока assistant.BOT_USERNAME не
 # отрезолвился. До этого литерал был единственным работающим способом:
 # соседняя проверка f"@{assistant.BOT_ID}" сравнивала текст с числовым id и
 # не срабатывала никогда.
-FALLBACK_BOT_USERNAME = (os.getenv("BOT_USERNAME") or os.getenv("STOMCHAT_BOT_USERNAME") or "stomchat_bot").lstrip("@").lower()
+FALLBACK_BOT_USERNAME = (
+    getattr(config, "BOT_USERNAME", None)
+    or os.getenv("BOT_USERNAME")
+    or os.getenv("STOMCHAT_BOT_USERNAME")
+    or os.getenv("ENDOCHAT_BOT_USERNAME")
+    or "stomchat_bot"
+).lstrip("@").lower()
 MIRROR_CHAT_ID = _env_int("MIRROR_CHAT_ID", 0) or None
+
+OFFLINE_LIVE_GRACE_SECONDS = max(30, _env_int("BOT_OFFLINE_LIVE_GRACE_SECONDS", 120))
+PM_CATCHUP_MAX_AGE_SECONDS = max(3600, _env_int("BOT_PM_CATCHUP_MAX_AGE_HOURS", 24) * 3600)
+TELETHON_CATCHUP_WAIT_SECONDS = max(5, _env_int("BOT_TELETHON_CATCHUP_WAIT_SECONDS", 25))
+BOT_GAP_PROBE_MAX_BATCHES = max(1, _env_int("BOT_GAP_PROBE_MAX_BATCHES", 30))
+
+_PROCESSED_PM_ORDER = deque(maxlen=2000)
+_PROCESSED_PM_SET = set()
+
+
+def _mark_pm_processed(chat_id, msg_id):
+    if chat_id is None or msg_id is None:
+        return True
+    key = (int(chat_id), int(msg_id))
+    if key in _PROCESSED_PM_SET:
+        return False
+    if len(_PROCESSED_PM_ORDER) == _PROCESSED_PM_ORDER.maxlen:
+        old = _PROCESSED_PM_ORDER[0]
+        _PROCESSED_PM_SET.discard(old)
+    _PROCESSED_PM_ORDER.append(key)
+    _PROCESSED_PM_SET.add(key)
+    return True
+
+
+def _is_pm_processed(chat_id, msg_id):
+    if chat_id is None or msg_id is None:
+        return False
+    return (int(chat_id), int(msg_id)) in _PROCESSED_PM_SET
+
+
+# Гейт готовности старта: вне start_bot() равен None (тесты вызывают хендлеры напрямую
+# без блокировок). Внутри start_bot() создаётся unset Event до подключения клиентов,
+# чтобы catch_up() внутри Telethon _update_loop не диспатчил апдейты раньше init_assistant().
+_STARTUP_READY_EVENT = None
+_BOT_RUNTIME_ACTIVE = False
+_STARTUP_CATCHUP_ACTIVE = False
+_STARTUP_CATCHUP_DONE = False
+_CLIENT_IS_BOT_DUPLICATE = False
+_CAUGHT_UP_OFFLINE_VOICES = []
+_CAUGHT_UP_OFFLINE_VOICE_IDS = set()
+_SYNC_RECENT_LOCK = None
+
+
+def _get_sync_recent_lock():
+    global _SYNC_RECENT_LOCK
+    if _SYNC_RECENT_LOCK is None:
+        _SYNC_RECENT_LOCK = asyncio.Lock()
+    return _SYNC_RECENT_LOCK
+
+
+async def _wait_until_startup_ready():
+    ev = _STARTUP_READY_EVENT
+    if ev is None or ev.is_set():
+        return
+    try:
+        await asyncio.wait_for(ev.wait(), timeout=START_TIMEOUT_SECONDS)
+    except asyncio.TimeoutError:
+        logger.warning("Timed out waiting for startup ready gate in handler; proceeding")
+
+
+def _message_age_seconds(msg_date, now_utc=None):
+    if not msg_date:
+        return None
+    try:
+        ref_now = now_utc or datetime.now(timezone.utc)
+        if getattr(msg_date, "tzinfo", None) is not None:
+            dt_utc = msg_date.astimezone(timezone.utc)
+        else:
+            dt_utc = msg_date.replace(tzinfo=timezone.utc)
+        return (ref_now - dt_utc).total_seconds()
+    except Exception:
+        return None
 
 HEALTH_CHECK_INTERVAL_SECONDS = _env_int("HEALTH_CHECK_INTERVAL_SECONDS", 300)
 HEALTH_FAILURE_LIMIT = _env_int("HEALTH_FAILURE_LIMIT", 3)
@@ -256,7 +340,20 @@ def _remember_transcribed(msg_id):
 
 async def get_my_id():
     global MY_ID
-    me = await asyncio.wait_for(client.get_me(), timeout=TELEGRAM_REQUEST_TIMEOUT_SECONDS)
+    me = None
+    if not _CLIENT_IS_BOT_DUPLICATE:
+        try:
+            me = await asyncio.wait_for(client.get_me(), timeout=TELEGRAM_REQUEST_TIMEOUT_SECONDS)
+        except Exception:
+            me = None
+    if me is None or getattr(me, "bot", False) is True:
+        try:
+            bot_me = await asyncio.wait_for(bot_client.get_me(), timeout=TELEGRAM_REQUEST_TIMEOUT_SECONDS)
+            if bot_me is not None:
+                me = bot_me
+        except Exception:
+            if me is None:
+                raise
     MY_ID = me.id
     # Меняем на числовой ID только если в конфиге реально написано 'me'
     if str(config.REPORT_CHAT_ID).lower() == 'me':
@@ -539,6 +636,23 @@ def cleanup_temp_media(max_age_seconds=TEMP_MEDIA_MAX_AGE_SECONDS):
     return removed
 
 
+async def _flush_telethon_session_state(cli):
+    """Сбрасывает pts/channel_pts Telethon на диск, чтобы при крэше не терять прогресс catch-up."""
+    if not isinstance(cli, TelegramClient):
+        return
+    try:
+        save_fn = getattr(cli, "_save_states_and_entities", None)
+        if callable(save_fn):
+            res = save_fn()
+            if inspect.isawaitable(res):
+                await asyncio.wait_for(res, timeout=5.0)
+        sess = getattr(cli, "session", None)
+        if sess is not None and callable(getattr(sess, "save", None)):
+            sess.save()
+    except Exception as exc:
+        logger.debug("Telethon session state flush skipped: %s", exc)
+
+
 async def heartbeat_task():
     # Единственный фоновый цикл, у которого не было try/except (остальные
     # обёрнуты). write_heartbeat делает os.replace и на Windows ловит
@@ -546,9 +660,15 @@ async def heartbeat_task():
     # после 5 ретраев он поднимает OSError. Таск умирал навсегда, heartbeat
     # переставал обновляться, и через WATCHDOG_STALE_SECONDS сторож убивал
     # процесс — как правило, посреди генерации саммари или анализа снимка.
+    last_sync_mark_mono = 0.0
     while True:
         try:
             runtime_guard.write_heartbeat("heartbeat")
+            now_mono = time.monotonic()
+            if _STARTUP_CATCHUP_DONE and (now_mono - last_sync_mark_mono) >= 60.0:
+                last_sync_mark_mono = now_mono
+                await database.set_sync_state("last_healthy_online_utc", runtime_guard.utc_now_text())
+                await _flush_telethon_session_state(bot_client)
         except asyncio.CancelledError:
             raise
         except Exception as e:
@@ -1727,7 +1847,7 @@ client = TelegramClient(
     proxy=_TG_PROXY,
 )
 
-# 2. Клиент Бота - только пишет и крепит
+# 2. Клиент Бота - слушает ЛС, группу, коллбеки, догоняет офлайн через catch_up=True
 bot_client = TelegramClient(
     MemorySession() if _is_test_proc else 'bot_session',
     config.API_ID,
@@ -1737,6 +1857,7 @@ bot_client = TelegramClient(
     connection_retries=1000,
     retry_delay=5,
     auto_reconnect=True,
+    catch_up=True,
     flood_sleep_threshold=TELETHON_FLOOD_SLEEP_THRESHOLD,
     proxy=_TG_PROXY,
 )
@@ -1913,6 +2034,13 @@ async def enqueue_media_analysis(messages, msg_id, text, media_type_hint=None, b
         return False
 
 
+def _resolve_group_fetch_client():
+    """Выбирает активный клиент для чтения сообщений группы по ID (channels.getMessages)."""
+    if _CLIENT_IS_BOT_DUPLICATE:
+        return bot_client
+    return client
+
+
 async def recover_pending_media_analysis():
     if MEDIA_RECOVERY_LIMIT <= 0:
         return
@@ -1943,19 +2071,21 @@ async def recover_pending_media_analysis():
     id_to_media_type = {msg_id: media_type for msg_id, _text, media_type in pending}
     ids = list(id_to_text.keys())
     try:
-        try:
-            me_u = await asyncio.wait_for(client.get_me(), timeout=10)
-        except Exception:
-            me_u = None
-        if getattr(me_u, "bot", False) is True:
-            logger.info("pending media recovery: user client is a bot, skipping GetMessagesRequest")
-            return
+        fetch_client = _resolve_group_fetch_client()
+        if fetch_client is client:
+            try:
+                me_u = await asyncio.wait_for(client.get_me(), timeout=10)
+            except Exception:
+                me_u = None
+            if getattr(me_u, "bot", False) is True and bot_client is not None:
+                # channels.GetMessagesRequest(ids=...) разрешён ботам; используем авторизованного бота группы
+                fetch_client = bot_client
         messages = await asyncio.wait_for(
-            client.get_messages(config.SOURCE_CHAT_ID, ids=ids),
+            fetch_client.get_messages(config.SOURCE_CHAT_ID, ids=ids),
             timeout=TELEGRAM_REQUEST_TIMEOUT_SECONDS,
         )
     except Exception as rec_fetch_err:
-        if type(rec_fetch_err).__name__ in ("ChannelInvalidError", "BotMethodInvalidError"):
+        if type(rec_fetch_err).__name__ in ("ChannelInvalidError", "BotMethodInvalidError", "ChannelPrivateError"):
             logger.warning("pending media recovery skipped (%s): %s", type(rec_fetch_err).__name__, rec_fetch_err)
         else:
             logger.exception("pending media recovery telegram fetch failed")
@@ -2089,11 +2219,16 @@ def bot_mention_names():
     resolved = getattr(assistant, "BOT_USERNAME", None)
     if resolved:
         names.append(resolved.lower())
-    for env_key in ("STOMCHAT_BOT_USERNAME", "ENDOCHAT_BOT_USERNAME"):
+    cfg_uname = getattr(config, "BOT_USERNAME", None)
+    if cfg_uname:
+        clean_cfg = str(cfg_uname).lstrip("@").lower()
+        if clean_cfg and clean_cfg not in names:
+            names.append(clean_cfg)
+    for env_key in ("BOT_USERNAME", "STOMCHAT_BOT_USERNAME", "ENDOCHAT_BOT_USERNAME"):
         val = (os.getenv(env_key) or "").lstrip("@").lower()
         if val and val not in names:
             names.append(val)
-    for fallback in ("docendobot", "stomchat_bot", "stomat_bot", "endohelp_bot", "endochatbot", "endo_bot"):
+    for fallback in ("docendo_bot", "docendobot", "stomchat_bot", "stomat_bot", "endohelp_bot", "endochatbot", "endo_bot"):
         if fallback not in names:
             names.append(fallback)
     return names
@@ -3030,6 +3165,10 @@ lifeline_manager = question_lifeline.QuestionLifelineManager(
 async def handle_new_message(event):
     """Обработчик новых сообщений в целевом чате."""
     try:
+        await _wait_until_startup_ready()
+        if _CLIENT_IS_BOT_DUPLICATE and getattr(event, "client", None) is client:
+            return
+
         msg_id = event.message.id
         chat_id = event.chat_id
 
@@ -3038,8 +3177,20 @@ async def handle_new_message(event):
             return
         _mark_processed(chat_id, msg_id)
 
-        # Пересылка в зеркало в реальном времени (не блокирует основной поток)
-        if MIRROR_CHAT_ID and chat_id == config.SOURCE_CHAT_ID:
+        if _BOT_RUNTIME_ACTIVE and isinstance(chat_id, int) and isinstance(msg_id, int) and msg_id > 0:
+            if await asyncio.wait_for(database.is_tg_update_processed(chat_id, msg_id, kind="group_ingest"), timeout=15.0):
+                logger.info("Persistent dedup: skipping already ingested group msg chat_id=%s msg_id=%s", chat_id, msg_id)
+                return
+
+        msg_age_sec = _message_age_seconds(getattr(event.message, "date", None))
+        is_offline_catchup = bool(
+            _BOT_RUNTIME_ACTIVE
+            and msg_age_sec is not None
+            and msg_age_sec > OFFLINE_LIVE_GRACE_SECONDS
+        )
+
+        # Пересылка в зеркало в реальном времени (не блокирует основной поток; офлайн-догон не спамит зеркало)
+        if MIRROR_CHAT_ID and chat_id == config.SOURCE_CHAT_ID and not is_offline_catchup:
             runtime_guard.create_task(forward_to_mirror(event.message, MIRROR_CHAT_ID), name=f"mirror_{event.message.id}")  # [SYS-06 FIX]
 
         sender_id = event.sender_id
@@ -3191,40 +3342,46 @@ async def handle_new_message(event):
         # должно уехать в платный Whisper дважды и не должно получить вторую
         # «🎤 Транскрипцию» в чате.
         if is_audio and not is_any_bot and msg_id not in _TRANSCRIBED_MSG_IDS:
-            _remember_transcribed(msg_id)
-            transcribed_text, voice_failure = await transcribe_group_voice(event.message)
-            if transcribed_text:
-                text = transcribed_text
-                if event.chat_id == config.SOURCE_CHAT_ID:
-                    # Результат записи ПРОВЕРЯЕТСЯ: без проверки транскрипция
-                    # уходила в чат и не доезжала до базы совершенно молча.
-                    # Поля для восстановления строки — те же, что у save_message
-                    # выше, и на руках они уже есть.
-                    await _store_voice_text(
-                        msg_id,
-                        text,
-                        repair={
-                            "msg_id": msg_id,
-                            "reply_to_msg_id": reply_to_msg_id,
-                            "sender_id": sender_id,
-                            "sender_name": sender_name,
-                            "sender_username": sender_username,
-                            "text": text,
-                            "date": date,
-                            "has_media": has_media,
-                            "media_type": media_type,
-                        },
-                    )
-                await _publish_voice_transcription(event.chat_id, msg_id, text)
-            elif voice_failure and voice_failure != VOICE_FAILURE_SILENCE:
-                # Наш отказ: врачу отвечаем вслух, а в базе оставляем отметку —
-                # иначе строка неотличима от стикера и диктовка теряется без
-                # следа. На VOICE_FAILURE_SILENCE не делаем ни того, ни другого:
-                # аудио разобрано, речи в нём нет, терять нечего.
-                if event.chat_id == config.SOURCE_CHAT_ID:
-                    await _mark_voice_unrecognized([event.message], voice_failure)
-                await _notify_voice_failure(event.chat_id, msg_id, voice_failure,
-                                            sender_id=sender_id)
+            if is_offline_catchup and _STARTUP_CATCHUP_ACTIVE:
+                if msg_id not in _CAUGHT_UP_OFFLINE_VOICE_IDS:
+                    _CAUGHT_UP_OFFLINE_VOICE_IDS.add(msg_id)
+                    _CAUGHT_UP_OFFLINE_VOICES.append(event.message)
+            else:
+                _remember_transcribed(msg_id)
+                transcribed_text, voice_failure = await transcribe_group_voice(event.message)
+                if transcribed_text:
+                    text = transcribed_text
+                    if event.chat_id == config.SOURCE_CHAT_ID:
+                        # Результат записи ПРОВЕРЯЕТСЯ: без проверки транскрипция
+                        # уходила в чат и не доезжала до базы совершенно молча.
+                        # Поля для восстановления строки — те же, что у save_message
+                        # выше, и на руках они уже есть.
+                        await _store_voice_text(
+                            msg_id,
+                            text,
+                            repair={
+                                "msg_id": msg_id,
+                                "reply_to_msg_id": reply_to_msg_id,
+                                "sender_id": sender_id,
+                                "sender_name": sender_name,
+                                "sender_username": sender_username,
+                                "text": text,
+                                "date": date,
+                                "has_media": has_media,
+                                "media_type": media_type,
+                            },
+                        )
+                    await _publish_voice_transcription(event.chat_id, msg_id, text)
+                elif voice_failure and voice_failure != VOICE_FAILURE_SILENCE:
+                    # Наш отказ: врачу отвечаем вслух, а в базе оставляем отметку —
+                    # иначе строка неотличима от стикера и диктовка теряется без
+                    # следа. На VOICE_FAILURE_SILENCE не делаем ни того, ни другого:
+                    # аудио разобрано, речи в нём нет, терять нечего.
+                    if event.chat_id == config.SOURCE_CHAT_ID:
+                        await _mark_voice_unrecognized([event.message], voice_failure)
+                    if not is_offline_catchup:
+                        await _notify_voice_failure(event.chat_id, msg_id, voice_failure,
+                                                    sender_id=sender_id)
 
         if event.chat_id == config.SOURCE_CHAT_ID:
             # Сообщение бота уже сохранено в базу выше — дальше ничего не делаем.
@@ -3323,7 +3480,7 @@ async def handle_new_message(event):
                 )
 
             if event.photo or event.video or snapshot_document is not None:
-                should_trigger_media = not is_media_command
+                should_trigger_media = (not is_media_command) and (not is_offline_catchup)
                 if getattr(event, "grouped_id", None):
                     # [SYS-03 FIX] Guard against late-arriving frames after album was already processed.
                     g_id = event.grouped_id
@@ -3334,7 +3491,7 @@ async def handle_new_message(event):
                     if g_id not in _pending_albums:
                         _pending_albums[g_id] = []
 
-                        async def _process_album_after_delay(target_gid, trig_asst=should_trigger_media):
+                        async def _process_album_after_delay(target_gid, trig_asst=should_trigger_media, is_bulk=is_offline_catchup):
                             try:
                                 last_len = 0
                                 # Wait for album to stabilize (up to 10s, 5 intervals of 2s)
@@ -3365,18 +3522,30 @@ async def handle_new_message(event):
                                                 album_has_command = True
                                                 break
                                     effective_trig_asst = trig_asst and not album_has_command
-                                    await enqueue_media_analysis(msgs, msgs[0].id, combined_text, trigger_assistant=effective_trig_asst)
+                                    await enqueue_media_analysis(
+                                        msgs,
+                                        msgs[0].id,
+                                        combined_text,
+                                        bulk=is_bulk,
+                                        trigger_assistant=effective_trig_asst,
+                                    )
                             except Exception as album_err:
                                 logger.error(f"Error processing album {target_gid}: {album_err}")
                             finally:
                                 # Only remove our own slot — not a newly arrived frame
                                 _pending_albums.pop(target_gid, None)
 
-                        runtime_guard.create_task(_process_album_after_delay(g_id, should_trigger_media), name=f"album_{g_id}")
+                        runtime_guard.create_task(_process_album_after_delay(g_id, should_trigger_media, is_offline_catchup), name=f"album_{g_id}")
 
                     _pending_albums[g_id].append(event.message)
                 else:
-                    await enqueue_media_analysis([event.message], msg_id, text, trigger_assistant=should_trigger_media)
+                    await enqueue_media_analysis(
+                        [event.message],
+                        msg_id,
+                        text,
+                        bulk=is_offline_catchup,
+                        trigger_assistant=should_trigger_media,
+                    )
         # Групповые команды и модерация
         async def run_group_features():
             try:
@@ -3599,6 +3768,11 @@ async def handle_new_message(event):
         # без этой проверки бот отвечал на собственные дайджесты.
         if is_any_bot:
             logger.info(f"Skipping assistant triggers for bot-authored msg_id={msg_id} in chat {event.chat_id}.")
+        elif is_offline_catchup:
+            # Догоняемые офлайн-сообщения сохранены в БД; ответы на прямые упоминания/вопросы
+            # выполняет sync_recent_messages (при старте) с лимитом и паузами против FloodWait.
+            if not _STARTUP_CATCHUP_ACTIVE and event.chat_id == config.SOURCE_CHAT_ID and (msg_age_sec is None or msg_age_sec <= 24 * 3600):
+                runtime_guard.create_task(sync_recent_messages(bot_client), name=f"catchup_recent_{msg_id}")
         else:
             # Оповещаем Lifeline менеджер о сообщении живого врача (отменяет зависший таймер, если ответил коллега)
             lifeline_manager.on_human_message(
@@ -3677,6 +3851,14 @@ async def handle_new_message(event):
                             media_description=media_description,
                             msg_date=getattr(event.message, 'date', None)
                         )
+        if _BOT_RUNTIME_ACTIVE and isinstance(chat_id, int) and isinstance(msg_id, int) and msg_id > 0:
+            try:
+                await asyncio.wait_for(
+                    database.mark_tg_update_processed(chat_id, msg_id, kind="group_ingest"),
+                    timeout=15.0,
+                )
+            except Exception as mark_err:
+                logger.debug("mark_tg_update_processed(group_ingest) failed: %s", mark_err)
         # --- НАЧАЛО НОВОГО БЛОКА ЛОГИРОВАНИЯ ---
         log_msg = f"📥 [Чат: {event.chat_id}] MSG_{msg_id} от {sender_name}"
         if sender_username:
@@ -3709,6 +3891,9 @@ EDIT_RESAVE_RETRY_SECONDS = 2.0
 async def handle_edited_message(event):
     """Догоняет правку сообщения: в базе должна лежать текущая редакция."""
     try:
+        await _wait_until_startup_ready()
+        if _CLIENT_IS_BOT_DUPLICATE and getattr(event, "client", None) is client:
+            return
         if event.chat_id != config.SOURCE_CHAT_ID:
             return
 
@@ -3752,6 +3937,9 @@ async def handle_edited_message(event):
 async def handle_deleted_messages(event):
     """Убирает удалённые сообщения из базы, чтобы бот перестал их цитировать."""
     try:
+        await _wait_until_startup_ready()
+        if _CLIENT_IS_BOT_DUPLICATE and getattr(event, "client", None) is client:
+            return
         # Для супергрупп Telegram присылает UpdateDeleteChannelMessages с
         # известным каналом. Удаления без чата (личка, обычные группы) до
         # обработчика не доходят из-за chats-фильтра — и правильно: применить
@@ -3808,8 +3996,32 @@ _PM_ACTIVE_GENERATION = set()  # set of chat_ids currently generating LLM respon
 @bot_client.on(events.NewMessage(incoming=True, func=lambda e: e.is_private))
 async def handle_private_message(event):
     """Обработчик входящих личных сообщений (ЛС) бота с debouncing-бандлингом быстрых реплик."""
+    await _wait_until_startup_ready()
     chat_id = event.chat_id
-    raw_text = (event.message.message or "").strip()
+    pm_msg = getattr(event, "message", None)
+    pm_msg_id = getattr(pm_msg, "id", None)
+    if _BOT_RUNTIME_ACTIVE:
+        if isinstance(pm_msg_id, int) and pm_msg_id > 0:
+            if _is_pm_processed(chat_id, pm_msg_id):
+                logger.debug("PM dedup: skipping already processed chat_id=%s msg_id=%s", chat_id, pm_msg_id)
+                return
+            try:
+                if await asyncio.wait_for(database.is_tg_update_processed(chat_id, pm_msg_id, kind="pm"), timeout=15.0):
+                    logger.info("PM persistent dedup: skipping chat_id=%s msg_id=%s", chat_id, pm_msg_id)
+                    _mark_pm_processed(chat_id, pm_msg_id)
+                    return
+            except Exception as dedup_err:
+                logger.debug("PM persistent dedup check failed: %s", dedup_err)
+            _mark_pm_processed(chat_id, pm_msg_id)
+        pm_age = _message_age_seconds(getattr(pm_msg, "date", None))
+        if pm_age is not None and pm_age > PM_CATCHUP_MAX_AGE_SECONDS:
+            logger.info(
+                "PM catchup: skipping stale PM chat_id=%s msg_id=%s (age=%.1fh > %.1fh)",
+                chat_id, pm_msg_id, pm_age / 3600.0, PM_CATCHUP_MAX_AGE_SECONDS / 3600.0,
+            )
+            return
+
+    raw_text = (pm_msg.message or "").strip() if pm_msg else ""
     _PM_LAST_ARRIVAL[chat_id] = time.time()
 
     # Команды (/start, /case, /quiz, /calc, /help, /wipe, /chairside, /torque, /anes, /fdi, /aae, /sos, /pharma, /preserve и текстовые кнопки нижнего меню) исполняются сразу, без задержки очереди
@@ -3833,12 +4045,16 @@ async def handle_private_message(event):
             _PM_ACTIVE_GENERATION.discard(chat_id)
 
         if await chairside_tools.handle_if_chairside_command(bot_client, event, raw_text):
+            if _BOT_RUNTIME_ACTIVE and isinstance(pm_msg_id, int) and pm_msg_id > 0:
+                await database.mark_tg_update_processed(chat_id, pm_msg_id, kind="pm")
             return
 
         async def run_pm_cmd():
             try:
                 async with _pm_user_lock(chat_id):
                     await asyncio.wait_for(assistant.handle_private_message(bot_client, event), timeout=60.0)
+                if _BOT_RUNTIME_ACTIVE and isinstance(pm_msg_id, int) and pm_msg_id > 0:
+                    await database.mark_tg_update_processed(chat_id, pm_msg_id, kind="pm")
             except asyncio.TimeoutError:
                 logger.error(f"PM command handler timed out (> 60s) for chat_id={chat_id}, raw_text={raw_text[:40]}")
             except Exception as e:
@@ -3930,6 +4146,11 @@ async def handle_private_message(event):
                             await asyncio.wait_for(assistant.handle_private_message(bot_client, burst[0]), timeout=pm_timeout)
                         else:
                             await asyncio.wait_for(assistant.handle_private_message_bundle(bot_client, burst), timeout=pm_timeout)
+                        if _BOT_RUNTIME_ACTIVE:
+                            for b_ev in burst:
+                                b_mid = getattr(getattr(b_ev, "message", None), "id", None)
+                                if isinstance(b_mid, int) and b_mid > 0:
+                                    await database.mark_tg_update_processed(chat_id, b_mid, kind="pm")
                     except asyncio.TimeoutError:
                         logger.error(f"PM burst item processing timed out (> {pm_timeout}s) for chat_id={chat_id}")
                         try:
@@ -3997,6 +4218,7 @@ DEFERRED_ALERT_PREFIXES = (
 @bot_client.on(events.CallbackQuery)
 async def handle_callback_query(event):
     """Централизованный диспетчер нажатий на инлайн-кнопки (навигация nav:*, меню menu:*, викторины quiz:*, кейсы case:*, калькулятор calc:*, стиль style:*)."""
+    await _wait_until_startup_ready()
     cb_id = getattr(event, "id", None)
     if cb_id is not None:
         if cb_id in _HANDLED_CALLBACK_SET:
@@ -4347,22 +4569,90 @@ class TelethonEventAdapter:
     async def get_sender(self):
         return await self.message.get_sender()
 
+async def _iter_bot_group_gap_messages(fetch_client, chat_id, min_id: int, max_batches: int = BOT_GAP_PROBE_MAX_BATCHES):
+    """
+    Резервный догон сообщений группы для бот-аккаунта через channels.GetMessagesRequest(ids=...).
+    В отличие от messages.getHistory (iter_messages), вызов get_messages(..., ids=...) разрешён ботам
+    и закрывает дыры при ChannelDifferenceTooLong или свежей бот-сессии без channel_pts.
+    """
+    if fetch_client is None or chat_id is None or min_id <= 0:
+        return
+    get_msgs_fn = getattr(fetch_client, "get_messages", None)
+    if not callable(get_msgs_fn):
+        return
+    # В unit-тестах MagicMock.get_messages не является корутиной и не возвращает список Message.
+    if not isinstance(fetch_client, TelegramClient) and not inspect.iscoroutinefunction(get_msgs_fn):
+        if type(get_msgs_fn).__name__ == "MagicMock":
+            return
+
+    cursor = int(min_id) + 1
+    batch_size = 100
+    for batch_idx in range(max_batches):
+        ids = list(range(cursor, cursor + batch_size))
+        try:
+            raw_res = get_msgs_fn(chat_id, ids=ids)
+            if inspect.isawaitable(raw_res):
+                batch = await asyncio.wait_for(raw_res, timeout=TELEGRAM_REQUEST_TIMEOUT_SECONDS)
+            else:
+                batch = raw_res
+        except Exception as probe_err:
+            if type(probe_err).__name__ in ("ChannelPrivateError", "ChannelInvalidError", "BotMethodInvalidError"):
+                logger.warning("bot gap probe stopped (%s): %s", type(probe_err).__name__, probe_err)
+            else:
+                logger.warning("bot gap probe failed at cursor=%s: %s", cursor, probe_err)
+            break
+
+        if not isinstance(batch, (list, tuple)):
+            break
+
+        valid_msgs = []
+        for m in batch:
+            m_id = getattr(m, "id", None)
+            if not isinstance(m_id, int) or m_id <= min_id:
+                continue
+            if isinstance(m, (types.MessageEmpty, types.MessageService)):
+                continue
+            valid_msgs.append(m)
+
+        if not valid_msgs:
+            break
+
+        valid_msgs.sort(key=lambda m: m.id)
+        for m in valid_msgs:
+            yield m
+
+        highest_id = valid_msgs[-1].id
+        cursor = max(cursor + batch_size, highest_id + 1)
+        if batch_idx + 1 < max_batches:
+            await asyncio.sleep(0.15)
+
+
 async def sync_history():
     """Докачивает сообщения, пропущенные во время офлайна."""
-    try:
-        me = await asyncio.wait_for(client.get_me(), timeout=15.0)
-        if getattr(me, "bot", False):
-            logger.info("ℹ️ User client авторизован как бот — синхронизация истории через iter_messages пропущена (ограничение Telegram API для ботов).")
-            return
-    except Exception as me_err:
-        logger.debug(f"sync_history: get_me check failed: {me_err}")
+    is_user_client_bot = _CLIENT_IS_BOT_DUPLICATE
+    if not is_user_client_bot:
+        try:
+            me = await asyncio.wait_for(client.get_me(), timeout=15.0)
+            if getattr(me, "bot", False) is True:
+                is_user_client_bot = True
+        except Exception as me_err:
+            logger.debug(f"sync_history: get_me check failed: {me_err}")
 
     last_id = await asyncio.wait_for(database.get_last_msg_id(), timeout=30)
     if last_id == 0:
         logger.info("🆕 База пуста, синхронизация пропущена.")
         return
 
-    logger.info(f"🔄 Проверка пропущенных сообщений с ID {last_id}...")
+    if is_user_client_bot:
+        logger.info(
+            "🔄 Резервный догон группы ботом с ID %s (Telethon catch_up + channels.GetMessages)...",
+            last_id,
+        )
+        msg_iter = _iter_bot_group_gap_messages(bot_client, config.SOURCE_CHAT_ID, last_id)
+    else:
+        logger.info(f"🔄 Проверка пропущенных сообщений с ID {last_id}...")
+        msg_iter = client.iter_messages(config.SOURCE_CHAT_ID, min_id=last_id, reverse=True)
+
     count = 0
     last_synced_message = None
 
@@ -4381,8 +4671,8 @@ async def sync_history():
     # незачем.
     sender_cache = {}
 
-    # Запрашиваем сообщения, которые ID которых больше последнего в базе
-    async for message in client.iter_messages(config.SOURCE_CHAT_ID, min_id=last_id, reverse=True):
+    # Запрашиваем сообщения, ID которых больше последнего в базе
+    async for message in msg_iter:
         try:
             # Используем ту же логику парсинга, что в handle_new_message
             cache_key = message.sender_id
@@ -4541,9 +4831,8 @@ async def sync_history():
                     f"🚀 Последнее пропущенное msg_id={last_synced_message.id} уже "
                     f"в очереди анализа медиа — повторно не обрабатываем."
                 )
-            else:
+            elif not is_user_client_bot:
                 logger.info(f"🚀 Обрабатываем последнее пропущенное сообщение msg_id={last_synced_message.id}...")
-                assistant.REPLIED_MSG_IDS[last_synced_message.id] = True
                 adapter_event = TelethonEventAdapter(last_synced_message)
                 runtime_guard.create_task(handle_new_message(adapter_event), name=f"sync_process_{last_synced_message.id}")
     else:
@@ -4568,7 +4857,7 @@ async def health_watchdog_task():
             # Даём Telethon 20 с на авто-реконнект MTProto, прежде чем считать
             # клиент потерянным. Без этого health_check ловил is_connected()==False
             # посреди нормального переподключения и стрелял рестартом.
-            if not client.is_connected():
+            if not _CLIENT_IS_BOT_DUPLICATE and not client.is_connected():
                 logger.warning("health_check: user client disconnected, waiting 20s for auto-reconnect…")
                 await asyncio.sleep(20)
                 if not client.is_connected():
@@ -4591,31 +4880,50 @@ async def health_watchdog_task():
                 failure_score = 0.0
                 continue
 
-            latest_messages = None
+            local_id = await asyncio.wait_for(database.get_last_msg_id(), timeout=30)
+            remote_id = 0
             try:
-                me_u = await asyncio.wait_for(client.get_me(), timeout=TELEGRAM_REQUEST_TIMEOUT_SECONDS)
-                if not getattr(me_u, "bot", False):
+                user_is_bot = _CLIENT_IS_BOT_DUPLICATE
+                if not user_is_bot:
+                    me_u = await asyncio.wait_for(client.get_me(), timeout=TELEGRAM_REQUEST_TIMEOUT_SECONDS)
+                    user_is_bot = getattr(me_u, "bot", False) is True
+                if not user_is_bot:
                     latest_messages = await asyncio.wait_for(
                         client.get_messages(config.SOURCE_CHAT_ID, limit=1),
                         timeout=TELEGRAM_REQUEST_TIMEOUT_SECONDS,
                     )
+                    if latest_messages:
+                        remote_id = getattr(latest_messages[0], "id", 0) or 0
+                elif local_id > 0:
+                    probe_ids = list(range(local_id + 1, local_id + 21))
+                    probe_msgs = await asyncio.wait_for(
+                        bot_client.get_messages(config.SOURCE_CHAT_ID, ids=probe_ids),
+                        timeout=TELEGRAM_REQUEST_TIMEOUT_SECONDS,
+                    )
+                    if isinstance(probe_msgs, (list, tuple)):
+                        valid_ids = [
+                            m.id for m in probe_msgs
+                            if isinstance(getattr(m, "id", None), int)
+                            and not isinstance(m, (types.MessageEmpty, types.MessageService))
+                        ]
+                        if valid_ids:
+                            remote_id = max(valid_ids)
             except telethon.errors.rpcerrorlist.BotMethodInvalidError:
                 pass
             except Exception as hc_fetch_err:
                 logger.debug("health_check fetch failed: %s", hc_fetch_err)
-            if latest_messages:
-                remote_id = latest_messages[0].id
-                local_id = await asyncio.wait_for(database.get_last_msg_id(), timeout=30)
 
-                if remote_id > local_id:
-                    logger.warning(
-                        "health_check нашел пропущенные сообщения: remote=%s local=%s. Запускаю sync_history.",
-                        remote_id,
-                        local_id,
-                    )
-                    await asyncio.wait_for(sync_history(), timeout=SYNC_HISTORY_TIMEOUT_SECONDS)
-                    await sync_recent_messages(bot_client)
+            if remote_id > local_id:
+                logger.warning(
+                    "health_check нашел пропущенные сообщения: remote=%s local=%s. Запускаю catch_up/sync_history.",
+                    remote_id,
+                    local_id,
+                )
+                await _trigger_and_wait_telethon_catch_up(bot_client, timeout_seconds=10.0)
+                await asyncio.wait_for(sync_history(), timeout=SYNC_HISTORY_TIMEOUT_SECONDS)
+                await sync_recent_messages(bot_client)
 
+            await _flush_telethon_session_state(bot_client)
             failure_score = 0.0
         except (asyncio.TimeoutError, TimeoutError) as exc:
             # Мягкий сбой: таймаут на get_messages или sync_history.
@@ -4659,12 +4967,109 @@ async def health_watchdog_task():
                 pass
             return
 
+def _read_trusted_pre_startup_heartbeat_utc():
+    """
+    Возвращает pre-startup heartbeat только если он записан здоровым процессом,
+    а не предыдущей неудавшейся попыткой старта ('start_bot' / 'connect_backoff_wait').
+    Это устраняет ловушку двойного рестарта, когда start #1 перезаписывал bot_heartbeat.json
+    и схлопывал окно офлайна на start #2 до 0.1 ч.
+    """
+    pre_hb = runtime_guard.get_pre_startup_heartbeat_utc() if hasattr(runtime_guard, "get_pre_startup_heartbeat_utc") else None
+    if pre_hb and pre_hb.tzinfo is None:
+        pre_hb = pre_hb.replace(tzinfo=timezone.utc)
+    if not pre_hb:
+        return None
+    try:
+        hb_path = getattr(runtime_guard, "HEARTBEAT_PATH", None)
+        if hb_path and os.path.exists(hb_path):
+            with open(hb_path, "r", encoding="utf-8") as fh:
+                hb_data = json.load(fh)
+            if isinstance(hb_data, dict):
+                hb_utc = parse_status_utc(hb_data.get("utc"))
+                hb_reason = str(hb_data.get("reason") or "").strip()
+                # Если pre_hb совпадает с текущим start_bot-маркером в файле (или прошлый старт умер до catchup),
+                # не доверяем ему как времени здоровой работы.
+                if hb_utc and abs((hb_utc - pre_hb).total_seconds()) < 2.0 and hb_reason in ("start_bot", "connect_backoff_wait"):
+                    return None
+    except Exception:
+        pass
+    return pre_hb
+
+
+async def _trigger_and_wait_telethon_catch_up(cli, timeout_seconds: float = TELETHON_CATCHUP_WAIT_SECONDS):
+    """
+    Гарантирует догон пропущенных ЛС (GetDifference) и супергрупп (GetChannelDifference) в Telethon 1.42:
+    1) Резолвит input_entity для WATCHED_CHATS, чтобы access_hash гарантированно лежал в _mb_entity_cache.
+    2) Явно будит try_begin_get_diff(channel_id) для каналов из MessageBox.map (т.к. Telethon catch_up()
+       сам будит только ENTRY_ACCOUNT, а не супергруппы без UpdateChannelTooLong).
+    3) Вызывает catch_up() и ждёт завершения getting_diff_for (ограниченно, чтобы не сорвать старт).
+    """
+    if cli is None:
+        return
+    is_real_tg = isinstance(cli, TelegramClient)
+    catch_up_fn = getattr(cli, "catch_up", None)
+    if not is_real_tg and not inspect.iscoroutinefunction(catch_up_fn):
+        return
+
+    try:
+        mb = getattr(cli, "_message_box", None)
+        entity_cache = getattr(cli, "_mb_entity_cache", None)
+        mb_map = getattr(mb, "map", None)
+
+        if is_real_tg and mb is not None and isinstance(mb_map, dict):
+            for chat_id in WATCHED_CHATS:
+                try:
+                    input_ent = await asyncio.wait_for(cli.get_input_entity(chat_id), timeout=10.0)
+                    channel_id = getattr(input_ent, "channel_id", None)
+                    access_hash = getattr(input_ent, "access_hash", None)
+                    if channel_id and entity_cache is not None and access_hash is not None:
+                        from telethon._updates import Entity, EntityType
+                        entity_cache.put(Entity(EntityType.CHANNEL, channel_id, access_hash))
+                    if channel_id and channel_id in mb_map:
+                        mb.try_begin_get_diff(channel_id, "startup_watched_channel_catchup")
+                        logger.info("🔄 Telethon channel catch_up scheduled for chat_id=%s (channel_id=%s)", chat_id, channel_id)
+                except Exception as ent_err:
+                    logger.debug("catch_up entity resolve skipped chat_id=%s: %s", chat_id, ent_err)
+
+        if callable(catch_up_fn):
+            res = catch_up_fn()
+            if inspect.isawaitable(res):
+                await asyncio.wait_for(res, timeout=10.0)
+
+        # Дожидаемся фактического вычитывания GetDifference / GetChannelDifference очередью _update_loop
+        getting_diff = getattr(mb, "getting_diff_for", None)
+        updates_q = getattr(cli, "_updates_queue", None)
+        deadline = time.monotonic() + max(1.0, float(timeout_seconds))
+        last_hb = time.monotonic()
+        while time.monotonic() < deadline:
+            pending_diff = isinstance(getting_diff, (set, list, tuple)) and bool(getting_diff)
+            pending_q = hasattr(updates_q, "empty") and callable(updates_q.empty) and (not updates_q.empty())
+            if not pending_diff and not pending_q:
+                break
+            await asyncio.sleep(0.15)
+            if time.monotonic() - last_hb >= 10.0:
+                runtime_guard.write_heartbeat("telethon_catch_up")
+                last_hb = time.monotonic()
+
+        # Даём диспетчеризованным таскам handle_new_message / handle_private_message время стартануть и сохранить в БД
+        handler_tasks = getattr(cli, "_event_handler_tasks", None)
+        if isinstance(handler_tasks, set) and handler_tasks:
+            snap = [t for t in list(handler_tasks) if hasattr(t, "done") and not t.done()]
+            if snap:
+                await asyncio.wait(snap, timeout=5.0)
+        await asyncio.sleep(0.2)
+        await _flush_telethon_session_state(cli)
+    except Exception as catchup_err:
+        logger.warning("Telethon catch_up finished with warning: %s", catchup_err)
+
+
 async def sync_recent_messages(bot_client=None, max_lookback_hours: int = 24, max_replies: int = 10):
     """
     Безопасный доответ на пропущенные прямые обращения к боту во время офлайна/перезагрузки.
 
     1. Определяет диапазон времени офлайна:
-       - по последнему зафиксированному heartbeat (до текущего запуска)
+       - по подтверждённой метке здоровой работы (bot_sync_state.last_healthy_online_utc), не затираемой неудачными стартами
+       - по доверенному pre-startup heartbeat
        - по последнему сообщению бота в базе
        - ограничен окном не более max_lookback_hours (по умолчанию 24 ч).
     2. Извлекает входящие сообщения за время офлайна (не от бота) в хронологическом порядке (ASC).
@@ -4683,6 +5088,16 @@ async def sync_recent_messages(bot_client=None, max_lookback_hours: int = 24, ma
         logger.warning("sync_recent_messages: bot_client недоступен")
         return 0
 
+    lock = _get_sync_recent_lock()
+    async with lock:
+        return await _sync_recent_messages_locked(
+            bot_client=bot_client,
+            max_lookback_hours=max_lookback_hours,
+            max_replies=max_replies,
+        )
+
+
+async def _sync_recent_messages_locked(bot_client, max_lookback_hours: int = 24, max_replies: int = 10):
     try:
         bot_username = (getattr(assistant, "BOT_USERNAME", None) or FALLBACK_BOT_USERNAME or "").lstrip("@").lower()
         bot_id = getattr(assistant, "BOT_ID", None) or FALLBACK_BOT_ID
@@ -4694,10 +5109,10 @@ async def sync_recent_messages(bot_client=None, max_lookback_hours: int = 24, ma
         max_window = timedelta(hours=max_lookback_hours)
         earliest_allowed = now_utc - max_window
 
-        # 1) Heartbeat перед текущим стартом
-        pre_hb = runtime_guard.get_pre_startup_heartbeat_utc() if hasattr(runtime_guard, "get_pre_startup_heartbeat_utc") else None
-        if pre_hb and pre_hb.tzinfo is None:
-            pre_hb = pre_hb.replace(tzinfo=timezone.utc)
+        # 1) Подтверждённая отметка здоровой работы (переживает двойные рестарты) + доверенный heartbeat
+        verified_online_str = await asyncio.wait_for(database.get_sync_state("last_healthy_online_utc"), timeout=15.0)
+        verified_online_utc = parse_status_utc(verified_online_str)
+        pre_hb = _read_trusted_pre_startup_heartbeat_utc()
 
         # 2) Последнее сообщение бота в базе
         last_bot_date_str = await asyncio.wait_for(database.get_last_bot_activity_timestamp(known_bots), timeout=30.0)
@@ -4713,7 +5128,7 @@ async def sync_recent_messages(bot_client=None, max_lookback_hours: int = 24, ma
             if last_bot_dt and last_bot_dt.tzinfo is None:
                 last_bot_dt = last_bot_dt.replace(tzinfo=timezone.utc)
 
-        candidates = [t for t in [pre_hb, last_bot_dt] if t]
+        candidates = [t for t in [verified_online_utc, pre_hb, last_bot_dt] if t]
         if candidates:
             detected_active = max(candidates)
             offline_start = detected_active - timedelta(minutes=3)
@@ -4729,10 +5144,19 @@ async def sync_recent_messages(bot_client=None, max_lookback_hours: int = 24, ma
         hours_offline = (now_utc - offline_start).total_seconds() / 3600.0
         logger.info("📬 sync_recent_messages: поиск пропущенных обращений с %s (окно офлайна %.1f ч)", cutoff_str, hours_offline)
 
-        rows = await asyncio.wait_for(database.get_candidate_messages_for_catchup(cutoff_str, known_bots, limit=100), timeout=30.0)
+        rows = await asyncio.wait_for(database.get_candidate_messages_for_catchup(cutoff_str, known_bots, limit=500), timeout=30.0)
         if not rows:
             logger.info("📬 sync_recent_messages: входящих сообщений за окно офлайна не обнаружено")
             return 0
+
+        fetch_client = _resolve_group_fetch_client()
+        if fetch_client is client:
+            try:
+                me_u = await asyncio.wait_for(client.get_me(), timeout=10.0)
+                if getattr(me_u, "bot", False) is True:
+                    fetch_client = bot_client
+            except Exception:
+                pass
 
         replies_count = 0
         for row in rows:
@@ -4809,11 +5233,18 @@ async def sync_recent_messages(bot_client=None, max_lookback_hours: int = 24, ma
 
             logger.info("📬 Catchup: обрабатываем пропущенное обращение msg_id=%s от %s (mention=%s, ask=%s, reply_to_bot=%s)", msg_id, sender_name, is_mention, is_ask, is_reply_to_bot)
 
+            tg_msg = None
             try:
-                tg_msg = await asyncio.wait_for(client.get_messages(config.SOURCE_CHAT_ID, ids=msg_id), timeout=15)
+                tg_msg = await asyncio.wait_for(fetch_client.get_messages(config.SOURCE_CHAT_ID, ids=msg_id), timeout=15)
             except Exception as fetch_err:
-                logger.warning("Catchup: не удалось получить msg_id=%s из Telegram: %s", msg_id, fetch_err)
-                continue
+                if fetch_client is not bot_client:
+                    try:
+                        tg_msg = await asyncio.wait_for(bot_client.get_messages(config.SOURCE_CHAT_ID, ids=msg_id), timeout=15)
+                    except Exception:
+                        pass
+                if tg_msg is None:
+                    logger.warning("Catchup: не удалось получить msg_id=%s из Telegram: %s", msg_id, fetch_err)
+                    continue
 
             if not tg_msg:
                 logger.warning("Catchup: сообщение msg_id=%s удалено из Telegram", msg_id)
@@ -4884,6 +5315,15 @@ async def _catchup_missed_mentions(bot_client, window_minutes: int = 30):
 # --- ОБНОВЛЕННЫЙ START_BOT ---
 async def start_bot():
     """Запуск бота и инициализация всех систем."""
+    global _STARTUP_READY_EVENT, _BOT_RUNTIME_ACTIVE, _STARTUP_CATCHUP_ACTIVE, _STARTUP_CATCHUP_DONE, _CLIENT_IS_BOT_DUPLICATE
+    _BOT_RUNTIME_ACTIVE = True
+    _STARTUP_CATCHUP_ACTIVE = True
+    _STARTUP_CATCHUP_DONE = False
+    _CLIENT_IS_BOT_DUPLICATE = False
+    _CAUGHT_UP_OFFLINE_VOICES.clear()
+    _CAUGHT_UP_OFFLINE_VOICE_IDS.clear()
+    _STARTUP_READY_EVENT = asyncio.Event()
+
     loop = asyncio.get_running_loop()
     def _loop_exception_handler(current_loop, context):
         msg = context.get("message", "Unhandled exception in event loop")
@@ -4924,125 +5364,194 @@ async def start_bot():
     # сторож проверяет живость цикла событий — во время подключения цикл жив.
     runtime_guard.create_task(heartbeat_task(), "heartbeat")
 
-    logger.info("🚀 Инициализация базы данных...")
-    await asyncio.wait_for(database.init_db(), timeout=30)
     try:
-        import poll_storage
-        await poll_storage.init_poll_tables()
-        logger.info("✅ Poll tables initialized in SQLite")
-    except Exception as poll_init_err:
-        logger.warning("Could not initialize poll tables: %s", poll_init_err)
-
-    # Нарастающий бэкофф подключения к Telegram (10s -> 30s -> 60s -> 120s -> 300s).
-    # Предотвращает бан по IP при падении серверов Telegram или сбоях сети.
-    connect_wait = runtime_guard.get_startup_connect_wait()
-    if connect_wait > 0:
-        failures = runtime_guard.get_consecutive_connect_failures()
-        logger.warning(
-            "⏳ Задержка бэкоффа подключения к Telegram: серия сбоев=%d, пауза %.1f с перед коннектом...",
-            failures,
-            connect_wait,
-        )
-        slept = 0.0
-        while slept < connect_wait:
-            chunk = min(15.0, connect_wait - slept)
-            await asyncio.sleep(chunk)
-            slept += chunk
-            runtime_guard.write_heartbeat("connect_backoff_wait")
-
-    logger.info("🔗 Подключение к Telegram...")
-    try:
-        if isinstance(client, TelegramClient) and not runtime_guard._is_test_runner():
-            await asyncio.wait_for(client.connect(), timeout=START_TIMEOUT_SECONDS)
-            if not await asyncio.wait_for(client.is_user_authorized(), timeout=START_TIMEOUT_SECONDS):
-                try:
-                    await asyncio.wait_for(client.disconnect(), timeout=5.0)
-                except Exception:
-                    pass
-                raise RuntimeError("User client session is not authorized (re-auth required; interactive stdin blocked)")
-        await asyncio.wait_for(client.start(), timeout=START_TIMEOUT_SECONDS)
-    except Exception as client_err:
-        delay = runtime_guard.record_connection_failure(f"client.start: {type(client_err).__name__}: {client_err}")
-        logger.error(
-            "❌ User client не подключился (%s: %s). Пауза следующего запуска: %d с.",
-            type(client_err).__name__, client_err, delay
-        )
+        logger.info("🚀 Инициализация базы данных...")
+        await asyncio.wait_for(database.init_db(), timeout=30)
         try:
-            await asyncio.wait_for(client.disconnect(), timeout=5.0)
-        except Exception:
-            pass
-        raise
+            import poll_storage
+            await poll_storage.init_poll_tables()
+            logger.info("✅ Poll tables initialized in SQLite")
+        except Exception as poll_init_err:
+            logger.warning("Could not initialize poll tables: %s", poll_init_err)
 
-    start_media_analysis_workers()
-    logger.info("🤖 Подключение bot client...")
-    try:
-        await asyncio.wait_for(bot_client.start(bot_token=config.BOT_TOKEN), timeout=START_TIMEOUT_SECONDS)
-    except Exception as bot_err:
-        delay = runtime_guard.record_connection_failure(f"bot_client.start: {type(bot_err).__name__}: {bot_err}")
-        logger.exception(
-            "❌ Bot client не подключился (%s: %s). Пауза следующего запуска: %d с.",
-            type(bot_err).__name__, bot_err, delay
-        )
-        await stop_media_analysis_workers()
-        reaction_engine.stop_engine_worker()
+        # Нарастающий бэкофф подключения к Telegram (10s -> 30s -> 60s -> 120s -> 300s).
+        # Предотвращает бан по IP при падении серверов Telegram или сбоях сети.
+        connect_wait = runtime_guard.get_startup_connect_wait()
+        if connect_wait > 0:
+            failures = runtime_guard.get_consecutive_connect_failures()
+            logger.warning(
+                "⏳ Задержка бэкоффа подключения к Telegram: серия сбоев=%d, пауза %.1f с перед коннектом...",
+                failures,
+                connect_wait,
+            )
+            slept = 0.0
+            while slept < connect_wait:
+                chunk = min(15.0, connect_wait - slept)
+                await asyncio.sleep(chunk)
+                slept += chunk
+                runtime_guard.write_heartbeat("connect_backoff_wait")
+
+        logger.info("🔗 Подключение к Telegram...")
         try:
-            await asyncio.wait_for(client.disconnect(), timeout=5.0)
-        except Exception:
-            pass
-        raise
-
-    # Оба клиента подключены успешно — сбрасываем серию сбоев
-    runtime_guard.record_connection_success()
-    await asyncio.wait_for(get_my_id(), timeout=TELEGRAM_REQUEST_TIMEOUT_SECONDS)
-    logger.info("🤖 Инициализация авто-ассистента...")
-    await assistant.init_assistant(bot_client)
-    # СИНХРОНИЗАЦИЯ ПЕРЕД ЗАПУСКОМ СЛУШАТЕЛЯ
-    try:
-        await asyncio.wait_for(sync_history(), timeout=SYNC_HISTORY_TIMEOUT_SECONDS)
-    except Exception as sync_exc:
-        logger.warning("sync_history пропущена или завершилась с ошибкой: %s", sync_exc)
-    await recover_pending_media_analysis()
-    await sync_recent_messages(bot_client)
-
-    # heartbeat уже запущен в начале start_bot — до сетевого подъёма.
-    runtime_guard.create_task(scheduler_task(bot_client), "scheduler")
-    runtime_guard.create_task(pm_ping_scheduler_task(bot_client), "pm_ping_scheduler")
-    runtime_guard.create_task(outbox_worker_task(bot_client), "outbox_worker")
-    runtime_guard.create_task(runtime_telemetry_task(), "runtime_telemetry")
-    runtime_guard.create_task(summary_watchdog_task(), "summary_watchdog")
-    runtime_guard.create_task(health_watchdog_task(), "health_watchdog")
-    runtime_guard.create_task(media_recovery_task(), "media_recovery")
-    runtime_guard.create_task(user_memory.group_memory_daemon_loop(), "group_memory_daemon")
-    if getattr(config, "ENABLE_CLINICAL_RESCUE", False) and not getattr(config, "SUMMON_ONLY_GROUP_MODE", False):
-        import clinical_rescue
-        runtime_guard.create_task(clinical_rescue.clinical_rescue_daemon(bot_client), "clinical_rescue_daemon")
-    else:
-        logger.info(
-            "Clinical rescue daemon is disabled (ENABLE_CLINICAL_RESCUE=%s, SUMMON_ONLY_GROUP_MODE=%s)",
-            getattr(config, "ENABLE_CLINICAL_RESCUE", False),
-            getattr(config, "SUMMON_ONLY_GROUP_MODE", False)
-        )
-    reaction_engine.start_engine_worker()
-
-    async def periodic_wal_checkpoint_loop():
-        """Периодический сброс SQLite WAL (раз в 30 минут) для предотвращения разрастания WAL-файла."""
-        while True:
+            if isinstance(client, TelegramClient) and not runtime_guard._is_test_runner():
+                await asyncio.wait_for(client.connect(), timeout=START_TIMEOUT_SECONDS)
+                if not await asyncio.wait_for(client.is_user_authorized(), timeout=START_TIMEOUT_SECONDS):
+                    try:
+                        await asyncio.wait_for(client.disconnect(), timeout=5.0)
+                    except Exception:
+                        pass
+                    raise RuntimeError("User client session is not authorized (re-auth required; interactive stdin blocked)")
+            await asyncio.wait_for(client.start(), timeout=START_TIMEOUT_SECONDS)
+        except Exception as client_err:
+            delay = runtime_guard.record_connection_failure(f"client.start: {type(client_err).__name__}: {client_err}")
+            logger.error(
+                "❌ User client не подключился (%s: %s). Пауза следующего запуска: %d с.",
+                type(client_err).__name__, client_err, delay
+            )
             try:
-                await asyncio.sleep(1800)
-                await asyncio.wait_for(database.checkpoint_wal_async(mode="PASSIVE"), timeout=60.0)
-                logger.info("Periodic SQLite WAL checkpoint completed")
-            except asyncio.CancelledError:
-                break
-            except Exception as e:
-                logger.warning("Periodic WAL checkpoint failed: %s", e)
+                await asyncio.wait_for(client.disconnect(), timeout=5.0)
+            except Exception:
+                pass
+            raise
 
-    runtime_guard.create_task(periodic_wal_checkpoint_loop(), "wal_checkpoint_daemon")
-    logger.info("bot started, history synchronized, chat listener active")
-    try:
-        user_runner = asyncio.create_task(client.run_until_disconnected(), name="user_client_runner")
-        bot_runner = asyncio.create_task(bot_client.run_until_disconnected(), name="bot_client_runner")
+        start_media_analysis_workers()
+        reaction_engine.start_engine_worker()
+        logger.info("🤖 Подключение bot client...")
+        try:
+            await asyncio.wait_for(bot_client.start(bot_token=config.BOT_TOKEN), timeout=START_TIMEOUT_SECONDS)
+        except Exception as bot_err:
+            delay = runtime_guard.record_connection_failure(f"bot_client.start: {type(bot_err).__name__}: {bot_err}")
+            logger.exception(
+                "❌ Bot client не подключился (%s: %s). Пауза следующего запуска: %d с.",
+                type(bot_err).__name__, bot_err, delay
+            )
+            await stop_media_analysis_workers()
+            reaction_engine.stop_engine_worker()
+            try:
+                await asyncio.wait_for(client.disconnect(), timeout=5.0)
+            except Exception:
+                pass
+            raise
+
+        # Оба клиента подключены успешно — сбрасываем серию сбоев
+        runtime_guard.record_connection_success()
+
+        # Фикс бага Telethon 1.42 (self_bot=None при восстановлении из сессии)
+        # и снятие конфликта двух бот-сессий (client == bot_client или client.bot == True)
+        client_me = None
+        bot_me = None
+        try:
+            client_me = await asyncio.wait_for(client.get_me(), timeout=15.0)
+        except Exception as cm_err:
+            logger.debug("client.get_me check failed: %s", cm_err)
+        try:
+            bot_me = await asyncio.wait_for(bot_client.get_me(), timeout=15.0)
+        except Exception as bm_err:
+            logger.debug("bot_client.get_me check failed: %s", bm_err)
+
+        if bot_me is not None and isinstance(bot_client, TelegramClient):
+            try:
+                mb_cache = getattr(bot_client, "_mb_entity_cache", None)
+                if mb_cache is not None:
+                    mb_cache.set_self_user(
+                        bot_me.id,
+                        bool(getattr(bot_me, "bot", True)),
+                        getattr(bot_me, "access_hash", None),
+                    )
+            except Exception as cache_err:
+                logger.debug("Failed to update bot_client self_bot entity cache: %s", cache_err)
+
+        if (getattr(client_me, "bot", False) is True) or (
+            bot_me is not None
+            and getattr(client_me, "id", None) is not None
+            and getattr(client_me, "id", None) == getattr(bot_me, "id", None)
+            and isinstance(client, TelegramClient)
+        ):
+            _CLIENT_IS_BOT_DUPLICATE = True
+            logger.info(
+                "🛡️ User client (id=%s) является ботом/дублем bot_client — отключаю дублирующий клиент во избежание конфликтов и 429.",
+                getattr(client_me, "id", None),
+            )
+            try:
+                if getattr(client, "is_connected", lambda: False)():
+                    await asyncio.wait_for(client.disconnect(), timeout=5.0)
+            except Exception as disc_err:
+                logger.debug("Duplicate client disconnect skipped: %s", disc_err)
+
+        await asyncio.wait_for(get_my_id(), timeout=TELEGRAM_REQUEST_TIMEOUT_SECONDS)
+        logger.info("🤖 Инициализация авто-ассистента...")
+        await assistant.init_assistant(bot_client)
+
+        # Все ID, команды и обработчики инициализированы — открываем гейт для catch_up апдейтов!
+        _STARTUP_READY_EVENT.set()
+
+        # Догоняем пропущенные ЛС и супергруппы через Telethon catch_up
+        await _trigger_and_wait_telethon_catch_up(bot_client, timeout_seconds=TELETHON_CATCHUP_WAIT_SECONDS)
+
+        # СИНХРОНИЗАЦИЯ ИСТОРИИ (userbot iter_messages или бот-зонд GetMessages при пробелах)
+        try:
+            await asyncio.wait_for(sync_history(), timeout=SYNC_HISTORY_TIMEOUT_SECONDS)
+        except Exception as sync_exc:
+            logger.warning("sync_history пропущена или завершилась с ошибкой: %s", sync_exc)
+
+        if _CAUGHT_UP_OFFLINE_VOICES:
+            voices_batch = list(_CAUGHT_UP_OFFLINE_VOICES)
+            _CAUGHT_UP_OFFLINE_VOICES.clear()
+            _CAUGHT_UP_OFFLINE_VOICE_IDS.clear()
+            logger.info("catch_up voice backlog: голосовых в окне %s", len(voices_batch))
+            runtime_guard.create_task(
+                transcribe_voice_backlog(voices_batch, source="catch_up"),
+                name=f"voice_catchup_{getattr(voices_batch[-1], 'id', 0)}",
+            )
+
+        await recover_pending_media_analysis()
+        await sync_recent_messages(bot_client)
+
+        _STARTUP_CATCHUP_ACTIVE = False
+        _STARTUP_CATCHUP_DONE = True
+        await database.set_sync_state("last_healthy_online_utc", runtime_guard.utc_now_text())
+        await _flush_telethon_session_state(bot_client)
+
+        # heartbeat уже запущен в начале start_bot — до сетевого подъёма.
+        runtime_guard.create_task(scheduler_task(bot_client), "scheduler")
+        runtime_guard.create_task(pm_ping_scheduler_task(bot_client), "pm_ping_scheduler")
+        runtime_guard.create_task(outbox_worker_task(bot_client), "outbox_worker")
+        runtime_guard.create_task(runtime_telemetry_task(), "runtime_telemetry")
+        runtime_guard.create_task(summary_watchdog_task(), "summary_watchdog")
+        runtime_guard.create_task(health_watchdog_task(), "health_watchdog")
+        runtime_guard.create_task(media_recovery_task(), "media_recovery")
+        runtime_guard.create_task(user_memory.group_memory_daemon_loop(), "group_memory_daemon")
+        if getattr(config, "ENABLE_CLINICAL_RESCUE", False) and not getattr(config, "SUMMON_ONLY_GROUP_MODE", False):
+            import clinical_rescue
+            runtime_guard.create_task(clinical_rescue.clinical_rescue_daemon(bot_client), "clinical_rescue_daemon")
+        else:
+            logger.info(
+                "Clinical rescue daemon is disabled (ENABLE_CLINICAL_RESCUE=%s, SUMMON_ONLY_GROUP_MODE=%s)",
+                getattr(config, "ENABLE_CLINICAL_RESCUE", False),
+                getattr(config, "SUMMON_ONLY_GROUP_MODE", False)
+            )
+
+        async def periodic_wal_checkpoint_loop():
+            """Периодический сброс SQLite WAL (раз в 30 минут) для предотвращения разрастания WAL-файла."""
+            while True:
+                try:
+                    await asyncio.sleep(1800)
+                    await asyncio.wait_for(database.checkpoint_wal_async(mode="PASSIVE"), timeout=60.0)
+                    logger.info("Periodic SQLite WAL checkpoint completed")
+                except asyncio.CancelledError:
+                    break
+                except Exception as e:
+                    logger.warning("Periodic WAL checkpoint failed: %s", e)
+
+        runtime_guard.create_task(periodic_wal_checkpoint_loop(), "wal_checkpoint_daemon")
+        logger.info("bot started, history synchronized, chat listener active")
+
+        runners = []
+        if not _CLIENT_IS_BOT_DUPLICATE:
+            runners.append(asyncio.create_task(client.run_until_disconnected(), name="user_client_runner"))
+        runners.append(asyncio.create_task(bot_client.run_until_disconnected(), name="bot_client_runner"))
         done, pending = await asyncio.wait(
-            [user_runner, bot_runner],
+            runners,
             return_when=asyncio.FIRST_COMPLETED
         )
         for completed_task in done:
@@ -5066,6 +5575,11 @@ async def start_bot():
             except (asyncio.CancelledError, Exception):
                 pass
     finally:
+        if _STARTUP_READY_EVENT is not None and not _STARTUP_READY_EVENT.is_set():
+            _STARTUP_READY_EVENT.set()
+        _STARTUP_CATCHUP_ACTIVE = False
+        _BOT_RUNTIME_ACTIVE = False
+        await _flush_telethon_session_state(bot_client)
         await stop_media_analysis_workers()
         reaction_engine.stop_engine_worker()
         runtime_guard.stop_watchdog()
