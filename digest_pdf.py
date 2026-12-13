@@ -16,6 +16,7 @@ import html
 import logging
 import os
 import re
+import sys
 import time
 from datetime import datetime
 from typing import Optional, Dict
@@ -1248,11 +1249,11 @@ async def generate_digest_pdf(
                     "--disable-background-networking",
                     "--js-flags=--max-old-space-size=256",
                 ]
-                launch_candidates = [
-                    {},
-                    {"channel": "chrome"},
-                    {"channel": "msedge"},
-                ]
+                launch_candidates = (
+                    [{"channel": "chrome"}, {"channel": "msedge"}, {}]
+                    if sys.platform == "win32"
+                    else [{}, {"channel": "chrome"}, {"channel": "msedge"}]
+                )
                 browser = None
                 last_launch_err = None
                 for cand in launch_candidates:
@@ -1265,7 +1266,7 @@ async def generate_digest_pdf(
                         break
                     except Exception as launch_err:
                         last_launch_err = launch_err
-                        logger.warning("Chromium launch attempt with %s failed: %s", cand, launch_err)
+                        logger.info("Chromium launch attempt with %s skipped: %s", cand, launch_err)
 
                 if browser is None:
                     raise RuntimeError(f"Could not launch any chromium browser: {last_launch_err}")

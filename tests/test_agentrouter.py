@@ -41,7 +41,7 @@ scrubbed_keys = gc._all_known_keys()
 check("AGENTROUTER_KEYS включен в _all_known_keys для очистки логов", "sk-test-agentrouter-key-12345" in scrubbed_keys)
 
 print("\n[2] AgentRouter: Маршрутизация каскада при наличии ключа")
-ar_model = getattr(config, "AGENTROUTER_MODEL", "gpt-6.2-sol")
+ar_model = getattr(config, "AGENTROUTER_MODEL", "deepseek-v4.1-flash") or "deepseek-v4.1-flash"
 cascade_chat = gc.cascade_for_context({"kind": "pm_chat", "thinking_level": "MEDIUM"})
 check(f"В CHAT_KINDS (pm_chat) {ar_model} идет первым", cascade_chat[0] == (ar_model, "agentrouter"))
 
@@ -90,82 +90,92 @@ check("Модель gpt-6-astra забанена", "gpt-6-astra" in gc.get_banne
 fresh, cooling, _ = gc.available_keys("agentrouter", config.AGENTROUTER_KEYS)
 check("Ключ остался активным (не попал под key_rate_limited)", len(fresh) == 1 and not cooling)
 
-print("\n[4] AgentRouter: Генерация с щедрым max_tokens для reasoning")
-CAPTURED_REQUESTS = []
+print("\n[4] AgentRouter (deepseek-v4.1-flash): /chat/completions, reasoning_effort и max_tokens")
+CAPTURED_CHAT_CALLS = []
+_orig_get_openai_client = gc.get_openai_client
 
-class MockHttpResponse:
-    status_code = 200
-    text = '{"output":[{"type":"message","content":[{"text":"Отличный ответ"}]}]}'
-    def json(self):
-        return {
-            "output": [
-                {
-                    "type": "message",
-                    "content": [{"text": "Отличный ответ"}]
-                }
-            ]
-        }
 
-import requests
-_orig_post = requests.post
+def _fake_ar_openai_client(api_key, base_url, timeout=650.0, **kwargs):
+    def _create(**create_kwargs):
+        CAPTURED_CHAT_CALLS.append({"api_key": api_key, "base_url": base_url, "timeout": timeout, "init_kwargs": kwargs, "payload": create_kwargs})
+        return type("Resp", (), {
+            "choices": [type("Choice", (), {
+                "message": type("Msg", (), {"content": "Отличный ответ"})(),
+                "finish_reason": "stop",
+            })()]
+        })()
+    return type("Client", (), {"chat": type("Chat", (), {"completions": type("Comp", (), {"create": staticmethod(_create)})()})()})()
 
-def mock_post(url, headers=None, json=None, timeout=None, **kwargs):
-    CAPTURED_REQUESTS.append({"url": url, "headers": headers, "json": json, "timeout": timeout})
-    return MockHttpResponse()
-
-requests.post = mock_post
 
 # Сброс банов и кулдаунов перед тестом генерации
 for f in (gc.BANNED_MODELS_FILE, gc.KEY_COOLDOWN_FILE):
-    if os.path.exists(f): os.remove(f)
+    if os.path.exists(f):
+        os.remove(f)
 
-res = gc.generate_text("Клинический вопрос", status_context={"kind": "assistant"})
-requests.post = _orig_post
+gc.get_openai_client = _fake_ar_openai_client
+try:
+    res = gc.generate_text("Клинический вопрос", status_context={"kind": "assistant"})
+finally:
+    gc.get_openai_client = _orig_get_openai_client
 
 check("Генерация завершилась успешно", res is not None and res.text == "Отличный ответ")
-check(f"Запрос был отправлен к {ar_model}", len(CAPTURED_REQUESTS) > 0 and CAPTURED_REQUESTS[0].get("json", {}).get("model") == ar_model)
-check("Таймаут запроса соответствует архитектурному запасу (>= 180с)", len(CAPTURED_REQUESTS) > 0 and (CAPTURED_REQUESTS[0].get("timeout") or 0) >= 180.0)
-check("AgentRouter передает reasoning effort high", len(CAPTURED_REQUESTS) > 0 and CAPTURED_REQUESTS[0].get("json", {}).get("reasoning", {}).get("effort") == "high")
+check(f"Запрос был отправлен к {ar_model}", len(CAPTURED_CHAT_CALLS) > 0 and CAPTURED_CHAT_CALLS[0]["payload"].get("model") == ar_model)
+check("Заголовок User-Agent opencode/1.18.25 передан в клиент", len(CAPTURED_CHAT_CALLS) > 0 and CAPTURED_CHAT_CALLS[0]["init_kwargs"].get("default_headers", {}).get("User-Agent") == "opencode/1.18.25")
+check("Таймаут запроса соответствует архитектурному запасу (>= 180с)", len(CAPTURED_CHAT_CALLS) > 0 and (CAPTURED_CHAT_CALLS[0].get("timeout") or 0) >= 180.0)
+check("AgentRouter DeepSeek передает reasoning_effort=high и max_tokens >= 8192", len(CAPTURED_CHAT_CALLS) > 0 and CAPTURED_CHAT_CALLS[0]["payload"].get("reasoning_effort") == "high" and (CAPTURED_CHAT_CALLS[0]["payload"].get("max_tokens") or 0) >= 8192)
 
-print("\n[5] AgentRouter: Мультимодальность с image_urls (Responses API)")
-CAPTURED_REQUESTS.clear()
-requests.post = mock_post
-
-res_media = gc.generate_text(
-    "Опиши снимок",
-    status_context={"kind": "assistant_media", "image_urls": ["https://example.com/xray.jpg"]}
-)
-requests.post = _orig_post
+print("\n[5] AgentRouter (deepseek-v4.1-flash): Мультимодальность с image_urls (/chat/completions)")
+CAPTURED_CHAT_CALLS.clear()
+gc.get_openai_client = _fake_ar_openai_client
+try:
+    res_media = gc.generate_text(
+        "Опиши снимок",
+        status_context={"kind": "assistant_media", "image_urls": ["https://example.com/xray.jpg"]}
+    )
+finally:
+    gc.get_openai_client = _orig_get_openai_client
 
 check("Мультимодальный запрос завершился успешно", res_media is not None and res_media.text == "Отличный ответ")
-media_payload = CAPTURED_REQUESTS[0].get("json", {}) if CAPTURED_REQUESTS else {}
+media_payload = CAPTURED_CHAT_CALLS[0]["payload"] if CAPTURED_CHAT_CALLS else {}
 check(f"Мультимодальный запрос ушел к {ar_model}", media_payload.get("model") == ar_model)
-ar_inp = media_payload.get("input", [])
-check("Вход оформлен списком сообщений Responses API", isinstance(ar_inp, list) and len(ar_inp) > 0 and ar_inp[0].get("type") == "message")
-user_msg = next((m for m in ar_inp if m.get("role") == "user"), ar_inp[0] if ar_inp else {})
-ar_content = user_msg.get("content", []) if user_msg else []
-check("Контент содержит input_text", any(c.get("type") == "input_text" for c in ar_content))
-check("Контент содержит input_image с переданным URL", any(c.get("type") == "input_image" and c.get("image_url") == "https://example.com/xray.jpg" for c in ar_content))
-check("Мультимодальный AgentRouter передает reasoning effort high", media_payload.get("reasoning", {}).get("effort") == "high")
+ar_msgs = media_payload.get("messages", [])
+check("Первое сообщение — system steering, второе — user с image_url", len(ar_msgs) >= 2 and ar_msgs[0].get("role") == "system" and ar_msgs[1].get("role") == "user")
+ar_content = ar_msgs[1].get("content", []) if len(ar_msgs) >= 2 and isinstance(ar_msgs[1].get("content"), list) else []
+check("Контент содержит text", any(c.get("type") == "text" for c in ar_content))
+check("Контент содержит image_url с переданным URL", any(c.get("type") == "image_url" and c.get("image_url", {}).get("url") == "https://example.com/xray.jpg" for c in ar_content))
 
-print("\n[6] AgentRouter: SSE стриминг (stream=True и парсинг дельт)")
+print("\n[6] AgentRouter /responses SSE: защита от утечки reasoning_summary_text.delta")
+CAPTURED_REQUESTS = []
+_orig_ar_model = getattr(config, "AGENTROUTER_MODEL", "deepseek-v4.1-flash")
+config.AGENTROUTER_MODEL = "gpt-6.2-sol"
+
+
 class MockStreamHttpResponse:
     status_code = 200
     text = ""
     def iter_lines(self):
+        yield 'data: {"type": "response.reasoning_summary_text.delta", "delta": "INTERNAL ENGLISH THOUGHT "}'.encode("utf-8")
         yield 'data: {"type": "response.output_text.delta", "delta": "Стриминговый "}'.encode("utf-8")
         yield 'data: {"type": "response.output_text.delta", "delta": "клинический ответ"}'.encode("utf-8")
         yield b'data: [DONE]'
+
+
 def mock_stream_post(url, headers=None, json=None, timeout=None, **kwargs):
     CAPTURED_REQUESTS.append({"url": url, "headers": headers, "json": json, "timeout": timeout, "kwargs": kwargs})
     return MockStreamHttpResponse()
 
+
+import requests
+_orig_post = requests.post
 CAPTURED_REQUESTS.clear()
 requests.post = mock_stream_post
-res_stream = gc.generate_text("Разбор случая", status_context={"kind": "pm_chat"})
-requests.post = _orig_post
+try:
+    res_stream = gc.generate_text("Разбор случая", status_context={"kind": "pm_chat"})
+finally:
+    requests.post = _orig_post
+    config.AGENTROUTER_MODEL = _orig_ar_model
 
-check("Стриминговый запрос завершился успешно", res_stream is not None and res_stream.text == "Стриминговый клинический ответ")
+check("Стриминговый запрос завершился без утечки reasoning_summary_text", res_stream is not None and res_stream.text == "Стриминговый клинический ответ")
 stream_payload = CAPTURED_REQUESTS[0].get("json", {}) if CAPTURED_REQUESTS else {}
 check("AgentRouter payload передает stream=True", stream_payload.get("stream") is True)
 check("requests.post вызывается с stream=True", CAPTURED_REQUESTS[0].get("kwargs", {}).get("stream") is True)

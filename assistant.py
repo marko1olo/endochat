@@ -4812,7 +4812,11 @@ async def check_response_quality(context_msgs: list, draft_reply: str, invited: 
                 return False, f"validator_unavailable: toxic_practice_blocked ({detail})"
             try:
                 import clinical_anatomy_guard
-                anat_ok, anat_errors = clinical_anatomy_guard.check_anatomical_integrity(draft_reply)
+                _fail_ctx = (
+                    context_msgs[-2000:] if isinstance(context_msgs, str)
+                    else (" ".join(str(m) for m in context_msgs[-5:] if m) if isinstance(context_msgs, (list, tuple)) else "")
+                )
+                anat_ok, anat_errors = clinical_anatomy_guard.verify_and_guard_anatomy(draft_reply, context=_fail_ctx)
                 if not anat_ok:
                     logger.warning("VALIDATOR UNAVAILABLE and anatomical guard failed: %s", anat_errors)
                     return False, f"validator_unavailable: anatomical_integrity_blocked ({anat_errors})"
@@ -6466,7 +6470,7 @@ async def check_and_trigger_assistant(bot_client, event, msg_id, text, reply_to_
                     found_bot_in_chain = False
 
                 is_group = bool(event.chat_id and event.chat_id < 0)
-                effective_bot_limit = 2 if is_group else (20 if is_parent_bot else MAX_DIALOGUE_BOT_REPLIES)
+                effective_bot_limit = (10 if is_parent_bot else 2) if is_group else (20 if is_parent_bot else MAX_DIALOGUE_BOT_REPLIES)
                 if found_bot_in_chain and bot_msg_count < effective_bot_limit:
                     ref_id = nearest_bot_msg_id or reply_to_msg_id
                     resolved_thread_id = ref_id
@@ -7929,7 +7933,7 @@ async def check_and_trigger_assistant_media(bot_client, message, msg_id, text, m
     context_msgs, _, _ = await fetch_dynamic_chat_context(
         msg_id, reply_to_msg_id, base_limit=25, max_limit=50, max_gap_minutes=90, event=event
     )
-    context_str = f"<user_dialogue>\n{'\n'.join(context_msgs)}\n</user_dialogue>" if context_msgs else "Нет предыдущего контекста."
+    context_str = f"<user_dialogue>\n{chr(10).join(context_msgs)}\n</user_dialogue>" if context_msgs else "Нет предыдущего контекста."
 
     is_dialogue = is_direct_reply or is_mentioned
     ignore_instruction = "ЕСЛИ тема чата или изображение — чистый флуд, приветствия, погода, политика, бытовые фото или оффтоп без связи со стоматологией/медициной — верни ровно одно слово: [SILENCE]"
@@ -12279,7 +12283,7 @@ async def generate_fast_pm_supplement_async(user_question: str, initial_answer: 
     Сверхбыстрая генерация клинического дополнения к первичному ответу:
     1. Первичный выбор: сверхбыстрая модель Groq (qwen/qwen3.8-27b / llama-3.3-70b-versatile) — 1.5–3.0с.
     2. Безопасный фоллбек: легкий Gemini Flash (gemini-3.1-flash-lite / gemini-3.5-flash-lite) через response_validator каскад — 3–6с.
-    Гарантированно укладывается в таймаут без CoT-задержек gpt-6.2-sol.
+    Гарантированно укладывается в таймаут без CoT-задержек глубокого анализа.
     """
     # 1. Попытка через Groq (скорость 1.5-3.0с)
     try:
@@ -12292,7 +12296,7 @@ async def generate_fast_pm_supplement_async(user_question: str, initial_answer: 
     except Exception as ge:
         logger.info(f"Fast Groq supplement attempt skipped/failed: {ge}")
 
-    # 2. Фоллбек: легкий Gemini Flash через каскад response_validator (без gpt-6.2-sol)
+    # 2. Фоллбек: легкий Gemini Flash через каскад response_validator (без тяжелого анализа)
     try:
         import gemini_client as _gc
         fallback_prompt = (
@@ -13013,6 +13017,19 @@ def detect_pm_emergency(text: str) -> Optional[str]:
         r'хроническ\w*|'
         r'вебинар\w*|стать[яеи]\w*|лекци[яеи]\w*|курс\w*|книг\w*|читал\w*|смотрел\w*|слушал\w*|исследован\w*)\b',
         norm
+    ):
+        return None
+
+    # Споры с коллегами, дискуссии и условно-теоретические конструкции («коллега утверждает, что если вывести... якобы...»)
+    if re.search(
+        r'(?:'
+        r'\bколлег\w*\s+(?:утвержда\w*|говорит|счита\w*|пишет|спорит|доказыва\w*|аргументиру\w*)\b|'
+        r'\b(?:утвержда\w*|аргументиру\w*)\s*,?\s*что\b|'
+        r'\b(?:якобы|поспорил\w*|рассуди\w*|дискусси\w*|спор\w*\s+с\s+коллег\w*|со\s+спором|миф\w*|правда\s+ли)\b|'
+        r'\bесли\s+(?:вывести|выдавить|промыть|попад[её]т|случит\w*|протолкн\w*)\b|'
+        r'\bможно\s+ли\s+(?:выводить|вымывать|промывать\s+за)\b'
+        r')',
+        norm,
     ):
         return None
 

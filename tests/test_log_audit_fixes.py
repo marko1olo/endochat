@@ -128,13 +128,15 @@ async def test_forward_to_mirror_skips_message_service():
         assert not mock_forward.called
 
 
-def test_acquire_single_instance_lock_retries_on_windows():
-    """Проверяет, что acquire_single_instance_lock пробует несколько попыток при занятом мьютексе."""
+def test_acquire_single_instance_lock_retries_on_windows(tmp_path, monkeypatch):
+    """Проверяет, что acquire_single_instance_lock пробует несколько попыток при занятом мьютексе и ловит ERROR_ACCESS_DENIED (5)."""
     if sys.platform != "win32":
         pytest.skip("Windows only test")
 
-    import ctypes
     ERROR_ALREADY_EXISTS = 183
+    ERROR_ACCESS_DENIED = 5
+    monkeypatch.setattr(main, "INSTANCE_LOCK_DIR", str(tmp_path))
+    monkeypatch.setattr(main, "_PID_LOCK_HANDLES", {})
 
     # Симулируем: 2 раза мьютекс занят, на 3-й освободился
     call_count = 0
@@ -153,3 +155,12 @@ def test_acquire_single_instance_lock_retries_on_windows():
         mutex = main.acquire_single_instance_lock(max_retries=5, retry_interval=0.01)
         assert mutex == 1234
         assert call_count == 3
+
+    monkeypatch.setattr(main, "_PID_LOCK_HANDLES", {})
+    with patch("ctypes.windll.kernel32.GetLastError", return_value=ERROR_ACCESS_DENIED), \
+         patch("ctypes.windll.kernel32.CreateMutexW", return_value=0), \
+         patch("ctypes.windll.kernel32.CloseHandle"), \
+         patch("time.sleep"):
+        with pytest.raises(SystemExit) as exc_denied:
+            main.acquire_single_instance_lock(max_retries=2, retry_interval=0.01)
+        assert exc_denied.value.code == 75

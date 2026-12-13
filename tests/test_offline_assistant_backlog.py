@@ -57,6 +57,9 @@ def _make_event(chat_id: int, msg_id: int, text: str, sender_id: int = 1001, dt:
 @pytest.fixture
 def isolated_state(tmp_path, monkeypatch):
     state_file = tmp_path / "assistant_state.json"
+    db_file = tmp_path / "offline_backlog_test.db"
+    monkeypatch.setattr(config, "DB_PATH", str(db_file))
+    asyncio.run(assistant.database.init_db())
     monkeypatch.setattr(assistant, "STATE_PATH", str(state_file))
     monkeypatch.setattr(assistant, "STATE_TMP_PATH", str(state_file) + ".tmp")
     monkeypatch.setattr(assistant, "STATE_BAK_PATH", str(state_file) + ".bak")
@@ -304,3 +307,91 @@ def test_reaction_engine_and_group_pm_linker_reject_stale_offline_backlog(monkey
         assert res_old is None
 
     asyncio.run(_run())
+
+
+def test_validator_fail_open_calls_verify_and_guard_anatomy_without_attribute_error(monkeypatch, caplog):
+    """При недоступном LLM-валидаторе _unavailable вызывает verify_and_guard_anatomy (не несуществующий check_anatomical_integrity) и блокирует бред."""
+    import clinical_anatomy_guard
+
+    async def _run():
+        monkeypatch.setattr(assistant, "generate_gemini_text_async", AsyncMock(return_value=(None, "503 timeout")))
+
+        good_ok, good_reason = await assistant.check_response_quality(
+            ["Пациент с болью в зубе 36"],
+            "При обработке зуба 36 проверьте дистальный и оба медиальных канала.",
+            invited=True,
+        )
+        assert good_ok is True
+        assert "validator_unavailable" in good_reason
+        assert "check_anatomical_integrity" not in caplog.text
+
+        with patch.object(clinical_anatomy_guard, "verify_and_guard_anatomy", side_effect=[(True, []), (False, ["root_hallucination"])]):
+            bad_ok, bad_reason = await assistant.check_response_quality(
+                ["Пациент с болью в зубе 36"],
+                "Нёбный корень 36 зуба.",
+                invited=True,
+            )
+        assert bad_ok is False
+        assert "anatomical_integrity_blocked" in bad_reason
+
+    asyncio.run(_run())
+
+
+def test_group_direct_reply_to_bot_not_dropped_after_two_replies(isolated_state, monkeypatch):
+    """Прямой Reply врачу на сообщение бота в группе при bot_msg_count >= 2 НЕ сбрасывается лимитом=2 под авторский кулдаун."""
+    async def _run():
+        sent = []
+
+        async def fake_send(entity=None, message=None, reply_to=None, **kwargs):
+            sent.append(message)
+            return types.SimpleNamespace(id=9901)
+
+        bot_client = MagicMock()
+        bot_client.get_messages = AsyncMock(return_value=types.SimpleNamespace(id=187710, sender_id=8775535374, date=_utc_ago(minutes=2)))
+        bot_client.send_message = AsyncMock(side_effect=fake_send)
+        bot_client.action = MagicMock(return_value=MagicMock(__aenter__=AsyncMock(), __aexit__=AsyncMock()))
+
+        ev = _make_event(-1001617420995, 187711, "Расскажи подробнее про тактику обтурации", sender_id=-1001641799065, dt=_utc_ago(seconds=5), reply_to_msg_id=187710)
+        ev.client = bot_client
+
+        assistant.AUTHOR_GROUP_REPLY_COOLDOWNS[-1001641799065] = 9999999999.0
+        monkeypatch.setattr(assistant, "BOT_ID", 8775535374)
+        monkeypatch.setattr(assistant, "BOT_USERNAME", "endohelp_bot")
+        monkeypatch.setattr(assistant, "SHADOW_TESTING", False)
+        monkeypatch.setattr(assistant, "fetch_dynamic_chat_context", AsyncMock(return_value=(["Доктор: вопрос", "Бот: ответ 2"], 2, 187710)))
+        monkeypatch.setattr(assistant, "check_dialogue_continuation_triage", AsyncMock(return_value=True))
+        monkeypatch.setattr(assistant, "search_knowledge_corpus", AsyncMock(return_value=("", "")))
+        monkeypatch.setattr(assistant, "_safe_search_knowledge_corpus", AsyncMock(return_value=("", "")))
+        monkeypatch.setattr(assistant, "generate_gemini_text_async", AsyncMock(return_value=(types.SimpleNamespace(text="Проверить апикальный упор и герметичность силера по рабочей длине."), None)))
+        monkeypatch.setattr(assistant, "check_response_quality", AsyncMock(return_value=(True, "ok")))
+        monkeypatch.setattr(assistant, "query_db_async", AsyncMock(return_value=[[1]]))
+        monkeypatch.setattr(assistant.database, "is_bot_message_or_sender", AsyncMock(return_value=True))
+        monkeypatch.setattr(assistant.database, "has_bot_replied_to_message", AsyncMock(return_value=False))
+        monkeypatch.setattr(assistant.database, "save_bot_sent_message", AsyncMock())
+
+        ok = await assistant.check_and_trigger_assistant(bot_client, ev, 187711, ev.message.message, 187710, "СЕРГЕЙ")
+        assert ok is True
+        assert len(sent) == 1
+
+    asyncio.run(_run())
+
+
+def test_blocking_tools_does_not_loop_zombie_summary_status(tmp_path, monkeypatch):
+    """_restore_foreign_summary_status не зацикливает протухший restored_from_utc статус навечно."""
+    import blocking_tools
+    import runtime_guard
+    from datetime import datetime, timezone, timedelta
+
+    status_file = tmp_path / "summary_status.json"
+    monkeypatch.setattr(runtime_guard, "SUMMARY_STATUS_PATH", str(status_file))
+    old_origin = (datetime.now(timezone.utc) - timedelta(seconds=blocking_tools.SUMMARY_STATUS_TTL_SECONDS + 120)).isoformat()
+    fresh_utc = datetime.now(timezone.utc).isoformat()
+    res = blocking_tools._restore_foreign_summary_status({
+        "kind": "daily",
+        "stage": "gemini_request",
+        "utc": fresh_utc,
+        "restored_from_utc": old_origin,
+        "active": True,
+        "pid": 12345,
+    })
+    assert res is False

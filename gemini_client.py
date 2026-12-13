@@ -875,9 +875,8 @@ def compute_call_timeout(
     # 4. Распределяем доступное время модели между оставшимися попытками (ключами)
     attempts_left = max(1, attempts_planned - attempt)
     if provider == "agentrouter":
-        # Для AgentRouter (gpt-6.2-sol) не делим время между ключами:
-        # глубокая рассуждающая модель CoT должна получить максимум доступного времени
-        # на первой попытке (не менее 80-100% доступного бюджета).
+        # Для AgentRouter (deepseek-v4.1-flash / CoT) не делим время между ключами:
+        # модель должна получить достаточный бюджет на первой попытке.
         # В случае быстрого сбоя ключа (401/429) следующий ключ динамически получит остаток.
         attempt_share = model_available
     else:
@@ -892,8 +891,8 @@ def compute_call_timeout(
     elif kind in summary_kinds:
         ceiling = 720.0 if provider == "agentrouter" else 240.0
     elif provider == "agentrouter":
-        # Флагман gpt-6.2-sol (AgentRouter) — глубокая рассуждающая модель CoT.
-        # Даем полный просторный потолок (300-650с) для глубокого контекстного синтеза без урезания.
+        # Модель AgentRouter (deepseek-v4.1-flash / CoT) с поддержкой рассуждений и мультимодальности.
+        # Даем просторный потолок (300-650с при больших бюджетах) для глубокого контекстного синтеза без урезания.
         if timeout is None or timeout >= 650.0:
             ceiling = 650.0
         elif timeout >= 480.0:
@@ -982,7 +981,7 @@ def _record_failure(reason, detail="", api_key=None):
     LAST_FAILURE = {"reason": reason, "detail": text, "ts": time.time()}
 
 
-GPT_62_SOL_STEERING_PAYLOAD = """
+CHAIRSIDE_PEER_STEERING_PAYLOAD = """
 [КЛИНИЧЕСКИЙ ПРОТОКОЛ: РАВНЫЙ КОЛЛЕГА В ОРДИНАТОРСКОЙ / CHAIRSIDE PEER]
 Ты — опытный клиницист-стоматолог (хирург, ортопед, эндодонтист, пародонтолог).
 Твой собеседник — равный дипломированный врач с многолетней практикой. Ты сидишь с ним за одним столом у клинического кресла или в ординаторской.
@@ -1005,6 +1004,7 @@ GPT_62_SOL_STEERING_PAYLOAD = """
    - Предлагай неочевидные клинические развилки, анализируй долгосрочную стабильность и делись альтернативными протоколами.
    - Если коллега просто делится случаем или ведёт живой разговор с другими врачами, и тебе нечего содержательно добавить — верни ровно одно слово: IGNORE.
 """
+GPT_62_SOL_STEERING_PAYLOAD = CHAIRSIDE_PEER_STEERING_PAYLOAD
 
 
 QUICK_REF_PATTERNS = [
@@ -1173,19 +1173,19 @@ def _adapt_prompt_for_text_model(prompt: str, status_context: dict | None = None
 def cascade_for_context(status_context=None, prompt=None):
     """
     Формирует каскад (model_name, provider) в зависимости от контекста задачи.
-    - Для response_validator и triage: строго легкие быстрые модели (без gpt-6.2-sol и без gemini-3.8).
-    - Для клинических кейсов с медиа/фото: флагман gpt-6.2-sol (AgentRouter) идёт ПЕРВЫМ, затем Gemini резерв.
-    - Для CHAT_KINDS: флагман gpt-6.2-sol (AgentRouter) идёт ПЕРВЫМ при HIGH/MEDIUM.
+    - Для response_validator и triage: строго легкие быстрые модели (без deepseek-v4.1-flash и без gemini-3.8).
+    - Для клинических кейсов с медиа/фото: флагман deepseek-v4.1-flash (AgentRouter) идёт ПЕРВЫМ, затем Gemini резерв.
+    - Для CHAT_KINDS: флагман deepseek-v4.1-flash (AgentRouter) идёт ПЕРВЫМ при HIGH/MEDIUM.
     """
     kind = status_context.get("kind") if status_context else None
     has_agentrouter = bool(provider_pool("agentrouter"))
-    agentrouter_model = getattr(config, "AGENTROUTER_MODEL", "gpt-6.2-sol") or "gpt-6.2-sol"
+    agentrouter_model = getattr(config, "AGENTROUTER_MODEL", "deepseek-v4.1-flash") or "deepseek-v4.1-flash"
     groq_primary = getattr(config, "GROQ_MODEL", "qwen/qwen3.8-27b") or "qwen/qwen3.8-27b"
     groq_secondary = "openai/gpt-oss-120b"
     is_triage = kind in TRIAGE_KINDS
 
     # 1. response_validator и triage (быстрый фильтр безопасности и классификаторы):
-    # Строго быстрые модели с таймаутом <= 7-15с. НИКАКИХ gpt-6.2-sol и НИКАКИХ gemini-3.8-flash!
+    # Строго быстрые модели с таймаутом <= 7-15с. НИКАКИХ deepseek-v4.1-flash и НИКАКИХ gemini-3.8-flash!
     if is_triage or kind == "response_validator":
         return [
             ("gemini-3.1-flash-lite", "gemini"),
@@ -1195,7 +1195,7 @@ def cascade_for_context(status_context=None, prompt=None):
         ]
 
     # 2. Фоновое распознавание картинок (vision):
-    # Быстрые Flash-модели без AgentRouter / gpt-6.2-sol
+    # Быстрые Flash-модели без AgentRouter / deepseek-v4.1-flash
     if kind in ("vision", "image_description", "chairside_vision"):
         return [
             ("gemini-3.5-flash-lite", "gemini"),
@@ -1274,7 +1274,7 @@ def cascade_for_context(status_context=None, prompt=None):
     if is_chatbot and is_quick_ref:
         # Лаконичные справочные вопросы (дозировки, артикулы, торки, клампы) у кресла:
         # Быстрый отклик за 3-8 секунд через Groq (openai/gpt-oss-120b) или gemini-3.6-flash!
-        # AgentRouter (gpt-6.2-sol) выступает надежным глубоким резервом в хвосте каскада.
+        # AgentRouter (deepseek-v4.1-flash) выступает надежным глубоким резервом в хвосте каскада.
         cascade = [
             ("openai/gpt-oss-120b", "groq"),
             ("gemini-3.6-flash", "gemini"),
@@ -1301,7 +1301,7 @@ def cascade_for_context(status_context=None, prompt=None):
         return cascade
     elif is_chatbot:
         # Развернутые клинические кейсы, сомнения, дифдиагнозы (HIGH):
-        # БЕЗУСЛОВНЫЙ ПРИОРИТЕТ: gpt-6.2-sol (AgentRouter) идёт ПЕРВЫМ с полным CoT-бюджетом (300-650с)!
+        # БЕЗУСЛОВНЫЙ ПРИОРИТЕТ: deepseek-v4.1-flash (AgentRouter) идёт ПЕРВЫМ.
         cascade = []
         if has_agentrouter:
             cascade.append((agentrouter_model, "agentrouter"))
@@ -1449,7 +1449,7 @@ def generate_text(prompt, status_context=None, timeout=None):
         if is_triage:
             req_timeout = max(7.0 if budget >= 7.0 else 2.5, min(req_timeout, 15.0))
         elif is_chatbot:
-            # Не душить интерактивные рассуждающие модели (gpt-6.2-sol / AgentRouter) потолком 120с!
+            # Не душить интерактивные рассуждающие модели (AgentRouter / deepseek-v4.1-flash) потолком 120с!
             # Для AgentRouter и HIGH thinking потолок до 480.0с.
             is_reasoning_cascade = (thinking_level == "HIGH") or any(p == "agentrouter" for _, p in active_cascade)
             chat_max = 120.0 if thinking_level == "HIGH" else 45.0
@@ -1610,13 +1610,13 @@ def generate_text(prompt, status_context=None, timeout=None):
 
                     requests_made += 1
                     last_provider_used = provider
-                    # Поддержка мультимодальности: если переданы image_urls, прикрепляем их для Gemini
+                    # Поддержка мультимодальности: если переданы image_urls, прикрепляем их для Gemini и DeepSeek (AgentRouter)
                     image_urls = status_context.get("image_urls") if isinstance(status_context, dict) else None
-                    can_vision = (provider == "gemini") or ("vision" in model_name.lower())
+                    can_vision = (provider == "gemini") or ("vision" in model_name.lower()) or (provider == "agentrouter")
 
                     if can_vision and image_urls:
                         user_content = [{"type": "text", "text": prompt}]
-                        max_imgs = 16 if provider == "gemini" else 3
+                        max_imgs = 16 if provider == "gemini" else (6 if provider == "agentrouter" else 3)
                         for iu in image_urls[:max_imgs]:
                             user_content.append({"type": "image_url", "image_url": {"url": iu}})
                         messages_payload = [{"role": "user", "content": user_content}]
@@ -1624,10 +1624,18 @@ def generate_text(prompt, status_context=None, timeout=None):
                         adapted_prompt = _adapt_prompt_for_text_model(prompt, status_context)
                         messages_payload = [{"role": "user", "content": adapted_prompt}]
 
-                    is_gpt_sol = (provider == "agentrouter") or ("gpt-6.2" in str(model_name).lower()) or ("gpt-6.1" in str(model_name).lower()) or ("sol" in str(model_name).lower())
-                    if is_gpt_sol:
+                    is_gpt_sol = ("gpt-6.2" in str(model_name).lower()) or ("gpt-6.1" in str(model_name).lower()) or ("sol" in str(model_name).lower())
+                    use_peer_steering = is_gpt_sol or (
+                        provider == "agentrouter"
+                        and (is_chatbot or is_clinical_review or is_media)
+                        and not is_triage
+                        and kind not in summary_kinds
+                        and kind != "daemon_memory"
+                        and not is_poll_gen
+                    )
+                    if use_peer_steering:
                         messages_payload = [
-                            {"role": "system", "content": GPT_62_SOL_STEERING_PAYLOAD.strip()}
+                            {"role": "system", "content": CHAIRSIDE_PEER_STEERING_PAYLOAD.strip()}
                         ] + messages_payload
 
                     # Using OpenAI SDK for BOTH Groq and Gemini now
@@ -1688,10 +1696,19 @@ def generate_text(prompt, status_context=None, timeout=None):
                             create_kwargs["reasoning_effort"] = "high"
                         else:  # MEDIUM
                             create_kwargs["reasoning_effort"] = "medium"
+                    elif provider == "agentrouter":
+                        if is_triage or thinking_level in ("NONE", "none") or call_timeout < 20.0:
+                            create_kwargs["reasoning_effort"] = "none"
+                        elif call_timeout < 35.0 or thinking_level == "LOW":
+                            create_kwargs["reasoning_effort"] = "low"
+                        elif thinking_level == "HIGH":
+                            create_kwargs["reasoning_effort"] = "high"
+                        else:
+                            create_kwargs["reasoning_effort"] = "medium"
 
                     while True:
                         try:
-                            if provider == "agentrouter":
+                            if provider == "agentrouter" and is_gpt_sol:
                                 import requests as _req
                                 ar_base = PROVIDER_BASE_URLS.get("agentrouter", "https://agentrouter.org/v1").rstrip("/")
                                 ar_headers = {
@@ -1713,7 +1730,7 @@ def generate_text(prompt, status_context=None, timeout=None):
                                         {
                                             "type": "message",
                                             "role": "developer",
-                                            "content": [{"type": "input_text", "text": GPT_62_SOL_STEERING_PAYLOAD.strip()}]
+                                            "content": [{"type": "input_text", "text": CHAIRSIDE_PEER_STEERING_PAYLOAD.strip()}]
                                         },
                                         {
                                             "type": "message",
@@ -1759,16 +1776,18 @@ def generate_text(prompt, status_context=None, timeout=None):
                                                         except Exception:
                                                             continue
                                                         ev_type = chunk.get("type", "")
-                                                        if "delta" in chunk:
+                                                        if ev_type in ("response.output_text.delta", "response.text.delta"):
+                                                            d = chunk.get("delta") if "delta" in chunk else chunk.get("text")
+                                                            if isinstance(d, str):
+                                                                stream_chunks.append(d)
+                                                            elif isinstance(d, dict) and "text" in d:
+                                                                stream_chunks.append(d["text"])
+                                                        elif not ev_type and "delta" in chunk:
                                                             d = chunk["delta"]
                                                             if isinstance(d, str):
                                                                 stream_chunks.append(d)
                                                             elif isinstance(d, dict) and "text" in d:
                                                                 stream_chunks.append(d["text"])
-                                                        elif ev_type in ("response.output_text.delta", "response.text.delta"):
-                                                            txt = chunk.get("text") or chunk.get("delta") or ""
-                                                            if isinstance(txt, str):
-                                                                stream_chunks.append(txt)
                                             except Exception as stream_err:
                                                 logger.warning("AgentRouter SSE stream read error: %s", stream_err)
 
@@ -1840,10 +1859,10 @@ def generate_text(prompt, status_context=None, timeout=None):
                     if response.choices and len(response.choices) > 0:
                         choice = response.choices[0]
                         finish_reason = getattr(choice, "finish_reason", "")
-                        if finish_reason == "length":
+                        if finish_reason in ("length", "max_tokens"):
                             logger.warning(
-                                "%s model %s hit finish_reason=length (token limit reached, potential truncation)",
-                                provider, model_name
+                                "%s model %s hit finish_reason=%s (token limit reached, potential truncation)",
+                                provider, model_name, finish_reason
                             )
 
                     # Срезаем размышления ДО проверки на непустоту: раньше проверка
@@ -2663,7 +2682,7 @@ def generate_pm_supplement(user_question, initial_answer, timeout=160.0):
 
     groq_primary = getattr(config, "GROQ_MODEL", "qwen/qwen3.8-27b") or "qwen/qwen3.8-27b"
     groq_secondary = "openai/gpt-oss-120b"
-    agentrouter_model = getattr(config, "AGENTROUTER_MODEL", "gpt-6.2-sol") or "gpt-6.2-sol"
+    agentrouter_model = getattr(config, "AGENTROUTER_MODEL", "deepseek-v4.1-flash") or "deepseek-v4.1-flash"
     cascade = []
     if provider_pool("agentrouter"):
         cascade.append((agentrouter_model, "agentrouter"))
@@ -2718,10 +2737,10 @@ def generate_pm_supplement(user_question, initial_answer, timeout=160.0):
             client = None
             try:
                 client = get_provider_client(provider, api_key, timeout=call_timeout)
-                is_gpt_sol = (provider == "agentrouter") or ("gpt-6.2" in str(model_name).lower()) or ("gpt-6.1" in str(model_name).lower()) or ("sol" in str(model_name).lower())
+                is_gpt_sol = ("gpt-6.2" in str(model_name).lower()) or ("gpt-6.1" in str(model_name).lower()) or ("sol" in str(model_name).lower())
                 supp_messages = []
                 if is_gpt_sol:
-                    supp_messages.append({"role": "system", "content": GPT_62_SOL_STEERING_PAYLOAD.strip()})
+                    supp_messages.append({"role": "system", "content": CHAIRSIDE_PEER_STEERING_PAYLOAD.strip()})
                 supp_messages.extend([
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": user_prompt}
@@ -2730,12 +2749,14 @@ def generate_pm_supplement(user_question, initial_answer, timeout=160.0):
                     "model": model_name,
                     "messages": supp_messages,
                     "temperature": 0.5,
-                    "max_tokens": 800 if provider == "groq" else 2048,
+                    "max_tokens": 800 if provider == "groq" else (4096 if provider == "agentrouter" else 2048),
                 }
                 if provider == "gemini" and "lite" not in model_name:
                     supp_kwargs["reasoning_effort"] = "high"
+                elif provider == "agentrouter":
+                    supp_kwargs["reasoning_effort"] = "low"
                 try:
-                    if provider == "agentrouter":
+                    if provider == "agentrouter" and is_gpt_sol:
                         import requests as _req
                         ar_base = PROVIDER_BASE_URLS.get("agentrouter", "https://agentrouter.org/v1").rstrip("/")
                         ar_headers = {
@@ -2748,7 +2769,7 @@ def generate_pm_supplement(user_question, initial_answer, timeout=160.0):
                                 {
                                     "type": "message",
                                     "role": "developer",
-                                    "content": [{"type": "input_text", "text": GPT_62_SOL_STEERING_PAYLOAD.strip()}]
+                                    "content": [{"type": "input_text", "text": CHAIRSIDE_PEER_STEERING_PAYLOAD.strip()}]
                                 },
                                 {
                                     "type": "message",

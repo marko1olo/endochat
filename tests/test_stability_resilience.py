@@ -215,11 +215,13 @@ def test_backup_database_atomic_and_verified(isolated_env):
     assert ok, msg
 
 
-def test_acquire_single_instance_lock_exits_75_and_start_bat_handles_75():
+def test_acquire_single_instance_lock_exits_75_and_start_bat_handles_75(tmp_path, monkeypatch):
     bat_text = Path(os.path.join(_REPO_ROOT, "start.bat")).read_text(encoding="utf-8")
     assert 'if "%BOT_EXIT%"=="75"' in bat_text
 
     if sys.platform == "win32":
+        monkeypatch.setattr(main, "INSTANCE_LOCK_DIR", str(tmp_path))
+        monkeypatch.setattr(main, "_PID_LOCK_HANDLES", {})
         with patch("ctypes.windll.kernel32.CreateMutexW", return_value=999), \
              patch("ctypes.windll.kernel32.GetLastError", return_value=183), \
              patch("ctypes.windll.kernel32.CloseHandle"), \
@@ -227,6 +229,16 @@ def test_acquire_single_instance_lock_exits_75_and_start_bat_handles_75():
             with pytest.raises(SystemExit) as exc_info:
                 main.acquire_single_instance_lock(max_retries=2, retry_interval=0.01)
             assert exc_info.value.code == 75
+
+        monkeypatch.setattr(main, "_PID_LOCK_HANDLES", {})
+        with patch("ctypes.windll.kernel32.CreateMutexW", return_value=999), \
+             patch("ctypes.windll.kernel32.GetLastError", return_value=0), \
+             patch("ctypes.windll.kernel32.CloseHandle"), \
+             patch("main._acquire_pid_lockfile", return_value=False), \
+             patch("time.sleep"):
+            with pytest.raises(SystemExit) as exc_pid:
+                main.acquire_single_instance_lock(max_retries=2, retry_interval=0.01)
+            assert exc_pid.value.code == 75
 
         proc = subprocess.run(
             ["cmd", "/c", os.path.join(_REPO_ROOT, "start.bat")],

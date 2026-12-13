@@ -61,7 +61,7 @@ VISION_413_RETRY_TIERS = ((560, 50), (420, 40), (300, 32))
 # Сколько моделей в пуле каскада зрения. Держим рядом с константами, потому что
 # от этого числа зависит внешний потолок разбора снимка в main.py, а сам пул
 # объявлен внутри describe_image.
-VISION_MODEL_POOL_SIZE = 3
+VISION_MODEL_POOL_SIZE = 4
 
 # Сколько ключей пробовать на ОДНУ модель. Отказ конкретного ключа почти всегда
 # означает квоту или 429, и от этого спасает следующая модель, а не двадцатый
@@ -709,11 +709,12 @@ async def _translate_description_to_russian(
         f"{text}"
     )
     try:
-        trans_model = (
-            "gemini-3.5-flash-lite"
-            if provider == "gemini"
-            else (model_name or "qwen/qwen3.8-27b")
-        )
+        if provider == "gemini":
+            trans_model = "gemini-3.5-flash-lite"
+        elif provider == "agentrouter":
+            trans_model = getattr(config, "AGENTROUTER_MODEL", "deepseek-v4.1-flash") or model_name or "deepseek-v4.1-flash"
+        else:
+            trans_model = model_name or "qwen/qwen3.8-27b"
         resp = await asyncio.wait_for(
             client.chat.completions.create(
                 model=trans_model,
@@ -765,6 +766,7 @@ async def _describe_bytes_cascade(
         ("gemini-3.5-flash-lite", "gemini"),
         ("gemini-3.1-flash-lite", "gemini"),
         ("qwen/qwen3.8-27b", "groq"),
+        ("deepseek-v4.1-flash", "agentrouter"),
     ]
     # Исключаем временно забаненные модели (по 503/404)
     banned_map = gemini_client.get_banned_models()
@@ -802,6 +804,9 @@ async def _describe_bytes_cascade(
             if provider == "gemini":
                 raw_keys = os.getenv("GOOGLE_API_KEYS", "") or os.getenv("GOOGLE_KEYS", "") or getattr(config, "GOOGLE_KEYS", [])
                 base_url = "https://generativelanguage.googleapis.com/v1beta/openai/"
+            elif provider == "agentrouter":
+                raw_keys = os.getenv("AGENTROUTER_API_KEYS", "") or getattr(config, "AGENTROUTER_KEYS", [])
+                base_url = getattr(gemini_client, "PROVIDER_BASE_URLS", {}).get("agentrouter", "https://agentrouter.org/v1")
             else:
                 raw_keys = os.getenv("GROQ_API_KEYS", "") or os.getenv("GROQ_KEYS", "") or getattr(config, "GROQ_KEYS", [])
                 base_url = "https://api.groq.com/openai/v1"
@@ -846,27 +851,59 @@ async def _describe_bytes_cascade(
                     try:
                         await _pace_vision_calls()
 
-                        client = AsyncOpenAI(
-                            api_key=api_key,
-                            base_url=base_url,
-                            http_client=http_client,
-                            max_retries=0,
-                            timeout=GROQ_HTTP_TIMEOUT_SECONDS,
-                        )
+                        if provider == "agentrouter":
+                            try:
+                                client = AsyncOpenAI(
+                                    api_key=api_key,
+                                    base_url=base_url,
+                                    http_client=http_client,
+                                    max_retries=0,
+                                    timeout=GROQ_HTTP_TIMEOUT_SECONDS,
+                                    default_headers={"User-Agent": "opencode/1.18.25"},
+                                )
+                            except TypeError:
+                                client = AsyncOpenAI(
+                                    api_key=api_key,
+                                    base_url=base_url,
+                                    http_client=http_client,
+                                    max_retries=0,
+                                    timeout=GROQ_HTTP_TIMEOUT_SECONDS,
+                                )
+                        else:
+                            client = AsyncOpenAI(
+                                api_key=api_key,
+                                base_url=base_url,
+                                http_client=http_client,
+                                max_retries=0,
+                                timeout=GROQ_HTTP_TIMEOUT_SECONDS,
+                            )
                         max_images = 3 if provider == "groq" else min(len(cur_image_urls), 6)
                         batch_urls = cur_image_urls[:max_images]
                         content_arr = [{"type": "text", "text": system_prompt}]
                         for iu in batch_urls:
                             content_arr.append({"type": "image_url", "image_url": {"url": iu}})
 
-                        resp = await asyncio.wait_for(
-                            client.chat.completions.create(
-                                model=model_name,
-                                messages=[{"role": "user", "content": content_arr}],
-                                max_tokens=800 if provider == "groq" else 4096,
-                            ),
-                            timeout=GROQ_HTTP_TIMEOUT_SECONDS + 10.0,
-                        )
+                        chat_kwargs = {
+                            "model": model_name,
+                            "messages": [{"role": "user", "content": content_arr}],
+                            "max_tokens": 800 if provider == "groq" else 4096,
+                        }
+                        if provider == "agentrouter":
+                            chat_kwargs["reasoning_effort"] = "low"
+                        try:
+                            resp = await asyncio.wait_for(
+                                client.chat.completions.create(**chat_kwargs),
+                                timeout=GROQ_HTTP_TIMEOUT_SECONDS + 10.0,
+                            )
+                        except TypeError as kw_err:
+                            if "unexpected keyword" in str(kw_err).lower() and "reasoning_effort" in chat_kwargs:
+                                chat_kwargs.pop("reasoning_effort", None)
+                                resp = await asyncio.wait_for(
+                                    client.chat.completions.create(**chat_kwargs),
+                                    timeout=GROQ_HTTP_TIMEOUT_SECONDS + 10.0,
+                                )
+                            else:
+                                raise
                         choice = resp.choices[0] if resp.choices else None
                         finish_reason = getattr(choice, "finish_reason", None) if choice else None
                         content = choice.message.content if choice else None
@@ -874,7 +911,7 @@ async def _describe_bytes_cascade(
                             text = gemini_client.strip_reasoning(content)
                             if text:
                                 is_truncated = False
-                                if finish_reason == "length":
+                                if finish_reason in ("length", "max_tokens"):
                                     is_truncated = True
                                 elif len(text.strip()) < 180:
                                     t_str = text.strip()
@@ -1015,13 +1052,13 @@ async def _describe_bytes_cascade(
                         if any(s in err_str for s in ("not support image", "image input", "unsupported content")):
                             logger.warning(f"Vision provider {provider} model {model_name} does not support image input: {e}")
                             if provider == "groq" and model_name != "meta-llama/llama-4-scout-17b-16e-instruct" and ("meta-llama/llama-4-scout-17b-16e-instruct", "groq") not in models_cascade:
-                                models_cascade.append(("meta-llama/llama-4-scout-17b-16e-instruct", "groq"))
+                                models_cascade.insert(idx_model, ("meta-llama/llama-4-scout-17b-16e-instruct", "groq"))
                             switch_model = True
                             break
                         if any(s in err_str for s in ("404", "not_found", "does not exist", "not found")):
                             logger.warning(f"Vision {provider} model {model_name} not found or unsupported for vision (404). Skipping provider.")
                             if provider == "groq" and model_name != "meta-llama/llama-4-scout-17b-16e-instruct" and ("meta-llama/llama-4-scout-17b-16e-instruct", "groq") not in models_cascade:
-                                models_cascade.append(("meta-llama/llama-4-scout-17b-16e-instruct", "groq"))
+                                models_cascade.insert(idx_model, ("meta-llama/llama-4-scout-17b-16e-instruct", "groq"))
                             switch_model = True
                             break
                         if gemini_client._SERVER_ERROR_RE.search(err_str) or any(s in err_str for s in ("unavailable", "503", "504", "overload")):

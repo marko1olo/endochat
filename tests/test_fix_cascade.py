@@ -430,9 +430,9 @@ check("боевые файлы не тронуты",
       and not os.path.exists(os.path.join(REPO_DIR, "banned_models.json.tmp")),
       f"{gc.BANNED_MODELS_FILE} / {runtime_guard.SUMMARY_STATUS_PATH}")
 
-print("\n[9] AgentRouter (gpt-6.2-sol) и Response Validator: новая архитектура")
+print("\n[9] AgentRouter (deepseek-v4.1-flash) и Response Validator: новая архитектура")
 config.AGENTROUTER_KEYS = ["ar-01-secretpart", "ar-02-secretpart"]
-ar_model = getattr(config, "AGENTROUTER_MODEL", "gpt-6.2-sol") or "gpt-6.2-sol"
+ar_model = getattr(config, "AGENTROUTER_MODEL", "deepseek-v4.1-flash") or "deepseek-v4.1-flash"
 
 # 1. Валидатор ответов и триаж: ТОЛЬКО быстрые модели, AgentRouter и Gemini 3.8 строго запрещены
 val_cascade = gc.cascade_for_context({"kind": "response_validator"})
@@ -486,6 +486,7 @@ gc.generate_text("проверь черновик", {"kind": "response_validator
 val_timeouts = timeouts_used()
 check("таймаут каждого запроса валидатора не превышает 15с", all(t <= 15.01 for t in val_timeouts), f"got {val_timeouts}")
 check("валидатор не делал запросов к agentrouter", not any(m == ar_model for m in models_used()))
+config.AGENTROUTER_KEYS = []
 
 print("\n[5] Защита от лимита Groq 413 TPM и pre-flight промпта")
 class Err413(Exception):
@@ -505,9 +506,6 @@ reset(spend_full_timeout=False)
 gc.generate_text("Сводка за день: " + "А" * 25000, {"kind": "daily"}, timeout=120)
 daily_groq_reqs = [m for m, p in [r for r in zip(models_used(), providers_used())] if p == "groq"]
 check("сводка с промптом > 24k символов пропускает Groq", len(daily_groq_reqs) == 0, f"got {daily_groq_reqs}")
-
-# Возвращаем исходное состояние
-config.AGENTROUTER_KEYS = []
 
 gc.BANNED_MODELS_FILE = _ORIG_BANNED
 gc.KEY_COOLDOWN_FILE = _ORIG_COOLDOWNS

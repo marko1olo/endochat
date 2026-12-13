@@ -375,6 +375,29 @@ class TestRealtimePipelineAndSpeed(unittest.IsolatedAsyncioTestCase):
             ok_no_config_bot_id = await group_pm_linker.is_eligible_recipient(998877, bot_client=RealLikeClient())
         self.assertFalse(ok_no_config_bot_id)
 
+    def test_outreach_and_linker_sanitize_p_tags_and_isolate_episode(self):
+        """Проверяет изоляцию эпизодов >6ч в proactive_outreach и санитизацию <p>/галлюцинаций в linker/outreach."""
+        import proactive_outreach
+        mixed_msgs = [
+            {"sender_name": "User", "date": "2026-12-03 18:37:37", "text": "На боковой поверхности языка язва слизистой полости рта."},
+            {"sender_name": "User", "date": "2026-12-09 12:37:33", "text": "Чем лучше закрыть перфорацию корня 3.6?"},
+        ]
+        prof = proactive_outreach.extract_clinician_outreach_profile(1585054298, recent_messages=mixed_msgs)
+        self.assertTrue(prof.has_open_case)
+        self.assertIn("перфорацию", prof.open_case_context)
+        self.assertNotIn("язва", prof.open_case_context)
+
+        clean_out = proactive_outreach._validate_outreach_text("<p>По 3.6: проверь герметичность MTA и контроль через неделю.</p>")
+        self.assertIsNotNone(clean_out)
+        self.assertNotIn("<p>", clean_out)
+        self.assertIsNone(proactive_outreach._validate_outreach_text("Я бы сразу взял биокерамический сеял для этого канала."))
+        self.assertIsNone(proactive_outreach._validate_outreach_text("Протаскивание канала в диапазоне 0,04–0,06 мм³ даёт результат."))
+
+        clean_link = group_pm_linker._validate_linker_text("<p>Привет! В чате разбирают <b>обтурацию 3.6</b> и выбор силера.</p>")
+        self.assertIsNotNone(clean_link)
+        self.assertNotIn("<p>", clean_link)
+        self.assertIsNone(group_pm_linker._validate_linker_text("<p>Коллега, файлы кросса и биокерамический сеял тут лучше всех.</p>"))
+
 
 if __name__ == "__main__":
     unittest.main()

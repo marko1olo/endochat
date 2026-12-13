@@ -1132,7 +1132,7 @@ def _build_dispute_and_highlight_buttons(group_link: Optional[str]) -> Optional[
 
 
 def _validate_linker_text(raw_text: str, *, min_len: int = 35, max_len: int = 1400) -> Optional[str]:
-    """Отсекает NO_PING, шаблонные клише, викторины и токсические методики."""
+    """Отсекает NO_PING, <p>-мусор, шаблонные клише, «я бы», викторины и токсические методики."""
     if not raw_text:
         return None
     cleaned = raw_text.strip()
@@ -1143,9 +1143,15 @@ def _validate_linker_text(raw_text: str, *, min_len: int = 35, max_len: int = 14
     if upper == "NO_PING" or upper.startswith("NO_PING") or "NO_PING" in upper.splitlines()[0]:
         return None
 
-    # Убираем случайный markdown bold
+    # Преобразуем случайный Markdown и неподдерживаемые теги (<p>, <br>) в строгий Telegram HTML
     cleaned = re.sub(r"\*\*([^\n*]+?)\*\*", r"<b>\1</b>", cleaned)
-    plain = re.sub(r"<[^>]+>", "", cleaned).strip()
+    try:
+        import html_safe
+        cleaned = html_safe.sanitize_telegram_html(cleaned)
+        plain = html_safe.html_to_plain(cleaned)
+    except Exception:
+        plain = re.sub(r"<[^>]+>", "", cleaned).strip()
+
     if len(plain) < min_len or len(cleaned) > max_len:
         return None
 
@@ -1159,6 +1165,9 @@ def _validate_linker_text(raw_text: str, *, min_len: int = 35, max_len: int = 14
         )
         for group in banned_groups:
             if any(marker in low for marker in group):
+                return None
+        for pat in getattr(proactive_outreach, "_BANNED_STYLE_REGEXES", ()):
+            if pat.search(plain):
                 return None
     except Exception:
         pass
@@ -1323,8 +1332,8 @@ async def _generate_dispute_commentary(
 1. Начни естественно, примерно в таком ключе: «Привет! Смотрю, вы с коллегами в чате сейчас обсуждаете ... Вот что я думаю по делу: ...»
 2. Дай конкретные аргументы по биомеханике, тактике, материалам или рискам — строго по сути их спора, без воды, общих фраз и менторского тона.
 3. Тон: уважительный, живой, от коллеги к коллеге на «ты». Без экзаменующих вопросов и клише.
-4. Запрещены токсические методики (мышьяк, резорцин-формалин, солкосерил).
-5. Только валидный HTML (<b> при необходимости), без Markdown-звёздочек.
+4. Запрещены токсические методики (мышьяк, резорцин-формалин, солкосерил), «я бы» и фразы от первого лица («я использую», «как сам однажды»).
+5. Только валидный Telegram HTML (<b> при необходимости; НИКАКИХ <p>, <br>, <ul>), без Markdown-звёздочек.
 6. Если по сути спора добавить нечего или это не клиническая дискуссия — верни ровно: NO_PING."""
 
     status_ctx = {"kind": "pm_ping", "chat_id": sample_uid, "thinking_level": "MEDIUM"}
@@ -1363,7 +1372,7 @@ async def _generate_highlight_teaser(
 ПРАВИЛА:
 1. Сразу дай реальную фактуру: что именно вкусного/полезного разбирают и кто из коллег участвует (без «куда пропал» и пустого кликбейта).
 2. Живой тон на «ты» от коллеги к коллеге, 2–4 предложения.
-3. Только валидный HTML (<b> при необходимости), без Markdown-звёздочек и без ссылок (кнопку и ссылку добавит система).
+3. Только валидный Telegram HTML (<b> при необходимости; НИКАКИХ <p>, <br>, <ul>), без Markdown-звёздочек и без ссылок (кнопку и ссылку добавит система).
 4. Если обсуждение не стоит внимания — верни ровно: NO_PING."""
 
     status_ctx = {"kind": "pm_ping", "chat_id": sample_uid, "thinking_level": "LOW"}

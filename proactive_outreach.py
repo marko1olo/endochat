@@ -194,6 +194,17 @@ _BANNED_TOXIC_TERMS = (
     "солкосерил",
 )
 
+_BANNED_STYLE_REGEXES = (
+    re.compile(r"(?i)\bя\s+бы\b"),
+    re.compile(r"(?i)\bкак\s+сам\s+однажды\b"),
+    re.compile(r"(?i)\bиспользую\b"),
+    re.compile(r"(?i)\b(?:endochat|stomchat)[a-zа-яё]{2,}\b"),
+    re.compile(r"(?i)файлы\s+кросса"),
+    re.compile(r"(?i)биокерамическ\w*\s+сеял"),
+    re.compile(r"(?i)профил[ья]\s+прорезинения"),
+    re.compile(r"(?i)(?:конус\w*|канал\w*|диапазон\w*|расширен\w*)[^.\n]{0,35}мм[³3]"),
+)
+
 
 @dataclass
 class ClinicianOutreachProfile:
@@ -264,11 +275,14 @@ def _extract_meaningful_summary(summary: str, specialty: str = "") -> str:
     return "\n".join(kept).strip()
 
 
-def _detect_open_clinical_case(doctor_raw_msgs: List[str]) -> Tuple[bool, str]:
+def _detect_open_clinical_case(
+    doctor_raw_msgs: List[str],
+    doctor_dates: Optional[List[Optional[datetime]]] = None,
+) -> Tuple[bool, str]:
     """
     Определяет, есть ли в недавних ЛС врача реальный открытый клинический случай
     пациента (жалобы, боль, зуб, осложнение, снимок), а не закрытый диалог или
-    чисто теоретический вопрос.
+    чисто теоретический вопрос. Изолирует разные эпизоды по паузе > 6 часов.
     """
     if not doctor_raw_msgs:
         return False, ""
@@ -277,15 +291,32 @@ def _detect_open_clinical_case(doctor_raw_msgs: List[str]) -> Tuple[bool, str]:
     if _is_polite_closure_text(doctor_raw_msgs[-1]):
         return False, ""
 
-    meaningful = [
-        m.strip() for m in doctor_raw_msgs
-        if m and not m.strip().startswith("/") and not user_memory.is_trivial_message(m)
-    ]
-    if not meaningful:
+    meaningful_pairs: List[Tuple[str, Optional[datetime]]] = []
+    for idx, raw_m in enumerate(doctor_raw_msgs):
+        m = (raw_m or "").strip()
+        if m and not m.startswith("/") and not user_memory.is_trivial_message(m):
+            dt_val = doctor_dates[idx] if (doctor_dates and idx < len(doctor_dates)) else None
+            meaningful_pairs.append((m, dt_val))
+    if not meaningful_pairs:
         return False, ""
 
-    last_msg = meaningful[-1]
-    combined_recent = "\n".join(meaningful[-3:])
+    # Отбираем реплики ТОЛЬКО последнего клинического эпизода (пауза <= 6 часов),
+    # чтобы старый кейс из прошлой недели (например, язва слизистой) не склеивался с новым снимком.
+    episode_msgs: List[str] = [meaningful_pairs[-1][0]]
+    newer_dt = meaningful_pairs[-1][1]
+    for prev_text, prev_dt in reversed(meaningful_pairs[:-1]):
+        if len(episode_msgs) >= 3:
+            break
+        if newer_dt is not None and prev_dt is not None:
+            gap_hours = abs((newer_dt - prev_dt).total_seconds()) / 3600.0
+            if gap_hours > 6.0:
+                break
+            newer_dt = prev_dt
+        episode_msgs.append(prev_text)
+    episode_msgs.reverse()
+
+    last_msg = episode_msgs[-1]
+    combined_recent = "\n".join(episode_msgs)
 
     # Теоретический вопрос без симптомов/снимков/пациента не считается открытым кейсом
     has_patient_marker = bool(_OPEN_CASE_PATIENT_RE.search(combined_recent))
@@ -293,12 +324,12 @@ def _detect_open_clinical_case(doctor_raw_msgs: List[str]) -> Tuple[bool, str]:
         return False, ""
 
     if has_patient_marker:
-        snippet = "\n".join(f"- {m[:300]}" for m in meaningful[-3:])
+        snippet = "\n".join(f"- {m[:300]}" for m in episode_msgs)
         return True, snippet[:700]
 
     # Если упомянут конкретный зуб FDI вместе с клиническим действием/симптомом (не чистая теория)
     if _TOOTH_FDI_RE.search(combined_recent) and not _THEORETICAL_QUERY_RE.search(last_msg):
-        snippet = "\n".join(f"- {m[:300]}" for m in meaningful[-3:])
+        snippet = "\n".join(f"- {m[:300]}" for m in episode_msgs)
         return True, snippet[:700]
 
     return False, ""
@@ -383,11 +414,13 @@ def extract_clinician_outreach_profile(
     # Берём ТОЛЬКО реплики самого врача (игнорируем ответы Assistant, чтобы
     # случайные слова вроде «ортодонтическая аппаратура» в общем списке не
     # перекрашивали специальность врача).
-    doctor_raw_texts = [
-        str(m.get("text") or "").strip()
+    doctor_pairs = [
+        (str(m.get("text") or "").strip(), _safe_parse_dt(m.get("date") or m.get("created_at")))
         for m in recent_messages
         if isinstance(m, dict) and not _is_assistant_or_bot_pm_message(m) and str(m.get("text") or "").strip()
     ]
+    doctor_raw_texts = [t for t, _ in doctor_pairs]
+    doctor_raw_dates = [d for _, d in doctor_pairs]
     msg_texts = [
         m for m in doctor_raw_texts
         if not m.startswith("/") and not user_memory.is_trivial_message(m)
@@ -453,7 +486,7 @@ def extract_clinician_outreach_profile(
             recent_topics.append("преодоление ступеньки")
 
     # 5. Определение открытого клинического кейса в ЛС
-    has_open_case, open_case_context = _detect_open_clinical_case(doctor_raw_texts)
+    has_open_case, open_case_context = _detect_open_clinical_case(doctor_raw_texts, doctor_dates=doctor_raw_dates)
 
     # Реальный клинический/диалоговый след: одной лишь выбранной кнопки
     # специализации при /start (или одних /start, /help, "привет") НЕдостаточно!
@@ -783,8 +816,8 @@ def can_send_proactive_outreach(
 def _validate_outreach_text(raw_text: str) -> Optional[str]:
     """
     Жёстко валидирует ответ LLM:
-    - Отсекает NO_PING.
-    - Запрещает шаблонные кликбейты, спам-клише, школярские допросы и токсические методики.
+    - Отсекает NO_PING и HTML-мусор (<p>, незакрытые теги).
+    - Запрещает шаблонные кликбейты, спам-клише, школярские допросы, «я бы», от 1-го лица и токсические методики.
     """
     if not raw_text:
         return None
@@ -794,15 +827,24 @@ def _validate_outreach_text(raw_text: str) -> Optional[str]:
         return None
 
     clean_text = re.sub(r"[\U00010000-\U0010ffff]|[\u2600-\u27ff]", "", cleaned).strip()
-    if len(clean_text) < 25 or len(clean_text) > 600:
+    try:
+        import html_safe
+        clean_text = html_safe.sanitize_telegram_html(clean_text)
+        plain = html_safe.html_to_plain(clean_text)
+    except Exception:
+        plain = re.sub(r"<[^>]+>", "", clean_text).strip()
+
+    if len(plain) < 25 or len(plain) > 600 or len(clean_text) > 700:
         return None
 
-    low = clean_text.lower()
+    low = plain.lower()
     if any(c in low for c in _BANNED_CLICHES):
         return None
     if any(q in low for q in _BANNED_QUIZ_PATTERNS):
         return None
     if any(t in low for t in _BANNED_TOXIC_TERMS):
+        return None
+    if any(pat.search(plain) for pat in _BANNED_STYLE_REGEXES):
         return None
 
     return clean_text
@@ -865,8 +907,8 @@ async def _generate_outreach_with_reason(
 3. СТРОГО ЗАПРЕЩЕНО придумывать несуществующие клинические наблюдения или исследования.
 4. БЕЗ экзаменующих вопросов и школярских тестов («А как ты думаешь?», «Что ты выберешь?»).
 5. КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНЫ спам-клише («куда пропал», «как дела», «давно не общались», «есть интересное клиническое наблюдение»).
-6. Никаких токсических методик (мышьяк, резорцин-формалин, солкосерил).
-7. Формат: живой тон на «ты» от коллеги к коллеге, 1–3 предложения, только валидный HTML (<b> при необходимости), без Markdown."""
+6. Никаких токсических методик (мышьяк, резорцин-формалин, солкосерил) и никакого «я бы» / советов от первого лица («я использую», «как сам однажды»).
+7. Формат: безличный живой тон на «ты» от коллеги к коллеге, 1–3 предложения, только валидный Telegram HTML (<b> при необходимости; НИКАКИХ <p>, <br>, <ul> или Markdown)."""
     else:
         group_lines = "\n".join(
             f"- [{d.get('date', '')}] {d.get('sender', 'Коллега')}: {d.get('text', '')}"
@@ -894,8 +936,8 @@ async def _generate_outreach_with_reason(
 4. Если подходящей реальной темы в чате нет и в профиле нет конкретного случая/материала — верни ровно одно слово: NO_PING.
 5. БЕЗ экзаменующих вопросов и школярских тестов («А как ты думаешь?», «Что ты выберешь?»).
 6. КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНЫ спам-клише («куда пропал», «как дела», «давно не общались»).
-7. Никаких токсических методик (мышьяк, резорцин-формалин, солкосерил).
-8. Формат: живой тон на «ты» от коллеги к коллеге, 1–3 предложения, только валидный HTML (<b> при необходимости), без Markdown."""
+7. Никаких токсических методик (мышьяк, резорцин-формалин, солкосерил) и никакого «я бы» / советов от первого лица («я использую», «как сам однажды»).
+8. Формат: безличный живой тон на «ты» от коллеги к коллеге, 1–3 предложения, только валидный Telegram HTML (<b> при необходимости; НИКАКИХ <p>, <br>, <ul> или Markdown)."""
 
     status_ctx = {"kind": "pm_personalized_outreach", "chat_id": chat_id, "thinking_level": "LOW"}
     try:

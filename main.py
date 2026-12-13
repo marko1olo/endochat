@@ -5162,10 +5162,20 @@ async def health_watchdog_task():
                     raise ConnectionError("Telethon bot client disconnected after 20s wait")
 
             # Активный пинг bot_client: проверяем, что MTProto-сокет бота реально жив и отвечает
-            await asyncio.wait_for(
-                bot_client.get_me(),
-                timeout=TELEGRAM_REQUEST_TIMEOUT_SECONDS,
-            )
+            try:
+                await asyncio.wait_for(
+                    bot_client.get_me(),
+                    timeout=TELEGRAM_REQUEST_TIMEOUT_SECONDS,
+                )
+            except Exception as get_me_err:
+                if type(get_me_err).__name__ == "TypeNotFoundError" and bot_client.is_connected():
+                    logger.warning(
+                        "health_check: Telethon TypeNotFoundError on get_me() while connected (%s); treating as non-fatal TL schema drift.",
+                        get_me_err,
+                    )
+                    failure_score = 0.0
+                    continue
+                raise
 
             if config.SOURCE_CHAT_ID is None:
                 logger.warning("health_check пропущен: SOURCE_CHAT_ID не задан")
@@ -5885,6 +5895,38 @@ async def start_bot():
 
 
 EXIT_CODE_ALREADY_RUNNING = 75
+INSTANCE_LOCK_DIR = os.path.dirname(os.path.abspath(__file__))
+_PID_LOCK_HANDLES = {}
+
+
+def _acquire_pid_lockfile(ident: str) -> bool:
+    """Кросс-сессионная OS-блокировка PID-файла на Windows (защита от Session 0/UAC обхода Global Mutex)."""
+    if sys.platform != "win32":
+        return True
+    existing = _PID_LOCK_HANDLES.get(ident)
+    if existing is not None and existing[0] == os.getpid():
+        return True
+    try:
+        import msvcrt
+        lock_dir = INSTANCE_LOCK_DIR or os.path.dirname(os.path.abspath(__file__))
+        os.makedirs(lock_dir, exist_ok=True)
+        lock_path = os.path.join(lock_dir, f"bot_instance_{ident}.lock")
+        fh = open(lock_path, "a+")
+        try:
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+            fh.seek(0)
+            fh.truncate()
+            fh.write(str(os.getpid()))
+            fh.flush()
+            _PID_LOCK_HANDLES[ident] = (os.getpid(), fh)
+            return True
+        except OSError:
+            fh.close()
+            return False
+    except Exception as lock_err:
+        logger.debug("PID lockfile check fallback failed for %s: %s", ident, lock_err)
+        return True
 
 
 def acquire_single_instance_lock(max_retries=5, retry_interval=2.0):
@@ -5898,25 +5940,32 @@ def acquire_single_instance_lock(max_retries=5, retry_interval=2.0):
             kernel32 = ctypes.windll.kernel32
             mutex_name = f"Global\\{ident}_Instance_Mutex"
             ERROR_ALREADY_EXISTS = 183
+            ERROR_ACCESS_DENIED = 5
             for attempt in range(max_retries):
                 mutex = kernel32.CreateMutexW(None, False, mutex_name)
                 last_err = kernel32.GetLastError()
-                if last_err != ERROR_ALREADY_EXISTS:
-                    return mutex
-                if mutex:
+                is_busy = (not mutex) or (last_err in (ERROR_ALREADY_EXISTS, ERROR_ACCESS_DENIED))
+                if not is_busy:
+                    if _acquire_pid_lockfile(ident):
+                        return mutex
+                    if mutex:
+                        kernel32.CloseHandle(mutex)
+                elif mutex:
                     kernel32.CloseHandle(mutex)
                 if attempt < max_retries - 1:
                     logger.warning(
-                        "Another instance mutex exists for %s (attempt %d/%d). Waiting %.1fs for previous instance to exit...",
-                        ident, attempt + 1, max_retries, retry_interval,
+                        "Another instance lock exists for %s (attempt %d/%d, last_err=%s). Waiting %.1fs for previous instance to exit...",
+                        ident, attempt + 1, max_retries, last_err, retry_interval,
                     )
                     time.sleep(retry_interval)
-            logger.warning(f"Another instance of {bot_display_name} bot is already running (Windows Named Mutex exists). Exiting with code {EXIT_CODE_ALREADY_RUNNING}.")
+            logger.warning(f"Another instance of {bot_display_name} bot is already running (Windows Single-Instance Lock active). Exiting with code {EXIT_CODE_ALREADY_RUNNING}.")
             sys.exit(EXIT_CODE_ALREADY_RUNNING)
         except SystemExit:
             raise
         except Exception as e:
             logger.warning(f"Failed to create Windows named mutex: {e}. Falling back to lockfile.")
+            if not _acquire_pid_lockfile(ident):
+                sys.exit(EXIT_CODE_ALREADY_RUNNING)
 
     try:
         import fcntl

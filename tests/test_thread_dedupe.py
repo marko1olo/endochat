@@ -56,7 +56,10 @@ _TMPDIR = tempfile.mkdtemp(prefix="stomchat_dedupe_")
 os.environ["STOMCHAT_LOG_PATH"] = os.path.join(_TMPDIR, "t.log")
 
 import assistant  # noqa: E402
+import config  # noqa: E402
 import database  # noqa: E402
+
+config.DB_PATH = os.path.join(_TMPDIR, "test_thread_dedupe.db")
 
 A = assistant
 assistant.STATE_PATH = os.path.join(_TMPDIR, "state.json")

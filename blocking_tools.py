@@ -271,7 +271,7 @@ def _create_telegraph_page_sync(title, html_content):
             if p.startswith(("<h", "<p", "<figure", "<blockquote", "<ul", "<ol", "<hr", "<img", "<div", "<table", "<pre")):
                 formatted_body += p
             else:
-                formatted_body += f"<p>{p.replace('\n', '<br>')}</p>"
+                formatted_body += f"<p>{p.replace(chr(10), '<br>')}</p>"
 
     # Преобразуем HTML таблицы в адаптивные карточки blockquote для Telegraph
     formatted_body = _convert_tables_to_telegraph(formatted_body)
@@ -981,10 +981,12 @@ def _restore_foreign_summary_status(snapshot):
         # Проверяем существование каталога статуса (os.path.exists) для совместимости с test_observability.py:
         # если каталог не существует, не отменяем по TTL, чтобы дать упасть write_summary_status
         if not status_dir or os.path.exists(status_dir):
-            if _is_summary_status_stale(snapshot, SUMMARY_STATUS_TTL_SECONDS):
+            origin_utc = snapshot.get("restored_from_utc") or snapshot.get("utc")
+            age_probe = {**snapshot, "utc": origin_utc} if origin_utc else snapshot
+            if _is_summary_status_stale(age_probe, SUMMARY_STATUS_TTL_SECONDS):
                 logger.info(
                     "отмена восстановления протухшей отметки сводки (возраст > %s с) kind=%s stage=%s utc=%s",
-                    SUMMARY_STATUS_TTL_SECONDS, snapshot.get("kind"), snapshot.get("stage"), snapshot.get("utc"),
+                    SUMMARY_STATUS_TTL_SECONDS, snapshot.get("kind"), snapshot.get("stage"), origin_utc,
                 )
                 return False
 
@@ -994,7 +996,7 @@ def _restore_foreign_summary_status(snapshot):
         if current.get("pid") == os.getpid():
             return False
         restored = dict(snapshot)
-        restored["restored_from_utc"] = snapshot.get("utc")
+        restored["restored_from_utc"] = snapshot.get("restored_from_utc") or snapshot.get("utc")
         restored["restored_by"] = "blocking_tools"
         runtime_guard.write_summary_status(restored)
         logger.warning(
