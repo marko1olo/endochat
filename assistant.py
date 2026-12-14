@@ -4190,7 +4190,7 @@ _DYNAMIC_WEB_TRIGGER_RE = re.compile(
 )
 
 
-async def fetch_dynamic_web_snippets_async(query_text: str, timeout: float = 4.0) -> str:
+async def fetch_dynamic_web_snippets_async(query_text: str, timeout: float = 12.0) -> str:
     """
     Динамический сбор свежих технических/клинических данных из открытых источников.
     Запускается ТОЛЬКО если запрос содержит технические или фармакологические маркеры.
@@ -4218,9 +4218,12 @@ async def fetch_dynamic_web_snippets_async(query_text: str, timeout: float = 4.0
             txt = (r.get("text") or "").strip()
             url = (r.get("url") or "").strip()
             if url:
-                host = web_lookup._host_of(url)
-                if web_lookup._is_ssrf_host(host):
+                if not url.lower().startswith(("http://", "https://")):
                     url = ""
+                else:
+                    host = web_lookup._host_of(url)
+                    if web_lookup._is_ssrf_host(host):
+                        url = ""
             txt = web_lookup.sanitize_excerpt(txt)
             if txt:
                 if len(txt) > 280:
@@ -6908,6 +6911,11 @@ async def check_and_trigger_assistant(bot_client, event, msg_id, text, reply_to_
         # влезает в разговор коллег примерно раз в сутки, и в половине случаев
         # разговор даже не про стоматологию.
         if triggered and not is_dialogue:
+            # Режим «только по вызову»: в группе без прямого вызова и без ответа боту никогда не встреваем.
+            if bool(event.chat_id and event.chat_id < 0) and getattr(config, "SUMMON_ONLY_GROUP_MODE", False) and not is_direct_mention:
+                logger.info("SUMMON_ONLY_GROUP_MODE active: skipping uninvited passive trigger for msg_id=%s.", msg_id)
+                return False
+
             # Fast local dental check BEFORE calling check_llm_triage:
             if not has_dental_term(text or ""):
                 has_thread_dental = any(has_dental_term(m) for m in (context_msgs or []))
@@ -7081,7 +7089,7 @@ async def check_and_trigger_assistant(bot_client, event, msg_id, text, reply_to_
         web_corpus = ""
         if not is_conversational_msg and keyword_source:
             try:
-                web_corpus = await fetch_dynamic_web_snippets_async(keyword_source, timeout=4.0)
+                web_corpus = await fetch_dynamic_web_snippets_async(keyword_source, timeout=12.0)
                 if web_corpus:
                     logger.info("Dynamic web grounding retrieved factual context for query.")
             except Exception as web_err:
@@ -7414,8 +7422,9 @@ async def check_and_trigger_assistant(bot_client, event, msg_id, text, reply_to_
 
         if not reply_text:
             is_group = bool(event.chat_id and event.chat_id < 0)
-            if is_group:
-                logger.info("All %s attempts rejected or failed for msg_id=%s in public group %s. Staying silent (zero fallback in public group).", max_retries + 1, msg_id, event.chat_id)
+            is_invited_call = bool(is_dialogue or is_direct_mention)
+            if is_group and not is_invited_call:
+                logger.info("All %s attempts rejected or failed for msg_id=%s in public group %s. Staying silent (zero fallback for uninvited group msg).", max_retries + 1, msg_id, event.chat_id)
                 if msg_id:
                     _LLM_SILENCED_MSG_IDS[msg_id] = True
                 return False
@@ -7424,8 +7433,8 @@ async def check_and_trigger_assistant(bot_client, event, msg_id, text, reply_to_
                 kw in (last_quality_reason or "").lower()
                 for kw in ("chad_sanitizer", "meta_leak", "silence", "оффтоп", "флуд", "не содержит клиническ", "нерелевантн", "нет клиническ", "бытов")
             )
-            if (is_dialogue or is_direct_mention) and not is_offtopic_or_meta:
-                logger.warning("Active dialogue reflection rejected for msg_id=%s in PM. Generating cautious LLM response.", msg_id)
+            if is_invited_call and not is_offtopic_or_meta:
+                logger.warning("Active dialogue reflection rejected for msg_id=%s (is_group=%s). Generating cautious LLM response.", msg_id, is_group)
                 ebm_ctx = dict(status_ctx) if isinstance(status_ctx, dict) else {}
                 ebm_ctx["kind"] = "dialogue_ebm_fallback"
                 fb_candidate, fb_reason = await generate_dialogue_fallback_async(
@@ -7441,6 +7450,16 @@ async def check_and_trigger_assistant(bot_client, event, msg_id, text, reply_to_
                     reply_text = fb_candidate
                 elif fb_reason:
                     logger.warning("Dialogue fallback rejected by chad sanitizer (%s)", fb_reason)
+            if not reply_text and is_invited_call and not is_offtopic_or_meta:
+                try:
+                    import chairside_clinical_routines
+                    routine_fb = chairside_clinical_routines.get_routine_clinical_protocol(text or "")
+                    if routine_fb:
+                        reply_text = routine_fb
+                except Exception as rt_err:
+                    logger.debug("Chairside routine fallback failed in check_and_trigger_assistant: %s", rt_err)
+            if not reply_text and is_group and is_invited_call and (not is_offtopic_or_meta or is_direct_mention):
+                reply_text = "🩺 <i>Высокая нагрузка на канал — повторите вопрос через минуту или напишите мне в ЛС, разберём подробно.</i>"
             if not reply_text:
                 logger.warning("All %s attempts rejected or failed in check_and_trigger_assistant msg_id=%s (offtopic_or_meta=%s). Suppressing reply.", max_retries + 1, msg_id, is_offtopic_or_meta)
                 return False
@@ -7682,8 +7701,9 @@ async def check_and_trigger_assistant_media(bot_client, message, msg_id, text, m
         # к нам значит разбирать снимок, которого у нас никто не просил.
         if (
             any(re.search(rf"(?i)@{re.escape(h)}\b", text) for h in known_media_handles)
-            or text_lower_m.startswith(("бот,", "бот "))
+            or text_lower_m.startswith(("бот,", "бот ", "бот:", "бот!"))
             or text_lower_m == "бот"
+            or bool(re.search(r'(?i)(?:^|[\s,])бот[,:!\s?]*$', text_lower_m))
         ):
             is_mentioned = True
 
@@ -7929,6 +7949,9 @@ async def check_and_trigger_assistant_media(bot_client, message, msg_id, text, m
         return
 
     if is_passive:
+        if getattr(config, "SUMMON_ONLY_GROUP_MODE", False):
+            logger.info("SUMMON_ONLY_GROUP_MODE active: skipping uninvited passive media trigger for msg_id=%s.", msg_id)
+            return False
         passive_media_prob = float(getattr(config, "PASSIVE_MEDIA_PROBABILITY", 0.66))
         roll = random.random()
         if roll >= passive_media_prob:
@@ -8142,7 +8165,7 @@ async def check_and_trigger_assistant_media(bot_client, message, msg_id, text, m
         if error:
             logger.error(f"Media Assistant Gemini generation error on attempt {attempt}: {error}")
             if attempt == max_retries:
-                return
+                break
             continue
 
         candidate_text = getattr(response, "text", None)
@@ -8224,8 +8247,8 @@ async def check_and_trigger_assistant_media(bot_client, message, msg_id, text, m
 
     if not reply_text:
         is_group = bool(getattr(message, 'chat_id', None) and getattr(message, 'chat_id') < 0)
-        if is_group:
-            logger.info("Media assistant: all attempts rejected for msg_id=%s in public group %s. Staying silent (zero fallback in public group).", msg_id, getattr(message, 'chat_id', None))
+        if is_group and is_passive:
+            logger.info("Media assistant: all attempts rejected for msg_id=%s in public group %s. Staying silent (uninvited passive trigger).", msg_id, getattr(message, 'chat_id', None))
             return False
 
         # Если валидатор забраковал черновики из-за оффтопа, флуда, meta-leak или отсутствия клинической темы —
@@ -8236,8 +8259,9 @@ async def check_and_trigger_assistant_media(bot_client, message, msg_id, text, m
         )
         if not is_passive and not is_offtopic_or_flood:
             logger.warning("Media direct query reflection rejected for msg_id=%s. Generating cautious LLM response.", msg_id)
+            chat_label = getattr(config, "BOT_DISPLAY_NAME", None) or "EndoChat"
             ebm_prompt = f"""
-Ты — опытный стоматолог-практик у кресла в чате «EndoHelper чат».
+Ты — опытный стоматолог-практик у кресла в чате «{chat_label}».
 Врач прислал клинический снимок/рентген: {media_description}
 Вопрос врача: {text}
 Замечание клинического рецензента к черновикам: "{last_media_reason}".
@@ -8259,6 +8283,8 @@ async def check_and_trigger_assistant_media(bot_client, message, msg_id, text, m
                     reply_text = fb_clean
                 else:
                     logger.warning("Media fallback rejected by chad sanitizer (%s): %s", fb_reason, candidate_fb[:80])
+        if not reply_text and is_group and not is_passive and (not is_offtopic_or_flood or is_mentioned):
+            reply_text = "🩺 <i>Снимок вижу, но сейчас высокая нагрузка на канал — повторите запрос чуть позже или отправьте его в ЛС для подробного разбора.</i>"
         if not reply_text:
             logger.warning("Media assistant all %s attempts rejected or failed for msg_id=%s (offtopic=%s). Suppressing reply.", max_retries + 1, msg_id, is_offtopic_or_flood)
             return False
@@ -15959,7 +15985,43 @@ async def handle_private_message(bot_client, event):
                     if search_keywords:
                         wiki_corpus, archive_corpus = await _safe_search_knowledge_corpus(search_keywords, query_text=rag_query_str, context_type="pm")
 
-        rag_prompt_section = format_rag_prompt_block(wiki_corpus, archive_corpus)
+        web_grounding_pm = ""
+        if not is_conversational_turn and not is_command:
+            try:
+                import blocking_tools as _pm_bt
+                import web_lookup as _pm_wl
+                if _pm_wl.detect_web_search_intent(current_text) and current_text:
+                    clean_pm_web_q = _pm_wl.clean_query(current_text) or current_text[:120]
+                    w_results, w_err = await _pm_bt.web_search_async(clean_pm_web_q, max_results=5, timeout=15.0)
+                    if not w_err and w_results:
+                        ranked_pm, _rep_pm = _pm_wl.rank_sources(w_results)
+                        lines_pm = []
+                        for r in (ranked_pm or [])[:4]:
+                            url = (r.get("url") or "").strip()
+                            txt = _pm_wl.sanitize_excerpt((r.get("text") or "").strip())
+                            if url and not url.lower().startswith(("http://", "https://")):
+                                url = ""
+                            if url and _pm_wl._is_ssrf_host(_pm_wl._host_of(url)):
+                                url = ""
+                            if txt and url:
+                                if len(txt) > 320:
+                                    txt = txt[:320].rsplit(" ", 1)[0] + "..."
+                                lines_pm.append(f"• {txt} ({url})")
+                        if lines_pm:
+                            web_grounding_pm = (
+                                "\n<web_grounding>\n"
+                                + "\n".join(lines_pm)
+                                + "\n</web_grounding>\n"
+                                + "Опирайся на эти проверенные источники и при необходимости приводи их URL."
+                            )
+                elif _DYNAMIC_WEB_TRIGGER_RE.search(current_clinical_str):
+                    dyn_snippets = await fetch_dynamic_web_snippets_async(current_clinical_str, timeout=12.0)
+                    if dyn_snippets:
+                        web_grounding_pm = f"\n<web_grounding>\n{dyn_snippets}\n</web_grounding>\n"
+            except Exception as pm_web_err:
+                logger.debug("PM web grounding skipped: %s", pm_web_err)
+
+        rag_prompt_section = format_rag_prompt_block(wiki_corpus, archive_corpus) + web_grounding_pm
 
         raw_chat_id = str(getattr(config, "SOURCE_CHAT_ID", "") or "")
         clean_chat_id = raw_chat_id[4:] if raw_chat_id.startswith("-100") else raw_chat_id.lstrip("-")
@@ -16806,21 +16868,6 @@ async def check_bot_mention_trigger(bot_client, event, msg_id, text, sender_firs
         return False
 
     chat_id = event.chat_id
-    # Rate limit: защита от флуда упоминаниями "бот" (при оффлайн-догоне не режем старые сообщения настенным кулдауном)
-    if not _is_offline_catchup_message(event):
-        if sender_id:
-            user_mention_cd = check_user_cooldown(chat_id, sender_id, "bot_mention_user", seconds=15)
-            if user_mention_cd > 0:
-                logger.info("Bot mention trigger suppressed: user %s triggered too quickly (%ds left)", sender_id, user_mention_cd)
-                return False
-
-        topic_id = tg_safety.extract_topic_id(event)
-        topic_key = topic_id if topic_id is not None else 0
-        topic_mention_cd = check_user_cooldown(chat_id, topic_key, "bot_mention_topic", seconds=10)
-        if topic_mention_cd > 0:
-            logger.info("Bot mention trigger suppressed: topic %s:%s rate limit active (%ds left)", chat_id, topic_key, topic_mention_cd)
-            return False
-
     BOT_MENTION_SHADOW_MODE = False  # Выкачено в боевой
 
     text_lower = (text or "").lower()
@@ -16843,6 +16890,22 @@ async def check_bot_mention_trigger(bot_client, event, msg_id, text, sender_firs
     # или тегнули юзернейм бота
     if not is_uname_mention and not _BOT_WORD_RE.search(text_lower):
         return False
+
+    # Rate limit: защита от флуда случайными упоминаниями слова "бот", НЕ блокируя явные клинические вызовы/@теги
+    if not _is_offline_catchup_message(event):
+        is_clinical_mention = is_uname_mention or has_dental_term(text or "") or "?" in (text or "")
+        if sender_id:
+            user_mention_cd = check_user_cooldown(chat_id, sender_id, "bot_mention_user", seconds=15)
+            if user_mention_cd > 0 and not is_clinical_mention:
+                logger.info("Bot mention trigger suppressed: user %s triggered too quickly (%ds left)", sender_id, user_mention_cd)
+                return False
+
+        topic_id = tg_safety.extract_topic_id(event)
+        topic_key = topic_id if topic_id is not None else 0
+        topic_mention_cd = check_user_cooldown(chat_id, topic_key, "bot_mention_topic", seconds=10)
+        if topic_mention_cd > 0 and not is_clinical_mention:
+            logger.info("Bot mention trigger suppressed: topic %s:%s rate limit active (%ds left)", chat_id, topic_key, topic_mention_cd)
+            return False
 
     if msg_id and msg_id in _LLM_SILENCED_MSG_IDS and not is_uname_mention:
         logger.info("Bot mention triage skipped: msg_id=%s already returned [SILENCE] from assistant LLM.", msg_id)
@@ -16934,14 +16997,18 @@ NO — если это:
             triage_resp, triage_err = await generate_gemini_text_async(triage_prompt, triage_ctx, timeout=30)
 
             if triage_err or not triage_resp:
-                logger.warning(f"Bot mention triage failed: {triage_err}")
-                return False
+                if has_dental_term(text or "") or "?" in (text or ""):
+                    logger.warning("Bot mention triage failed (%s), proceeding for clinical/question trigger msg_id=%s", triage_err, msg_id)
+                    decision = "YES (TRIAGE_FAIL_SAFE)"
+                else:
+                    logger.warning(f"Bot mention triage failed: {triage_err}")
+                    return False
+            else:
+                decision = (getattr(triage_resp, "text", "") or "").strip().upper()
+                logger.info(f"Bot mention triage decision: {decision!r} for msg_id={msg_id}")
 
-            decision = (getattr(triage_resp, "text", "") or "").strip().upper()
-            logger.info(f"Bot mention triage decision: {decision!r} for msg_id={msg_id}")
-
-            if not decision.startswith("YES"):
-                return False
+                if not decision.startswith("YES"):
+                    return False
         else:
             logger.info(f"Direct @username call detected for msg_id={msg_id}, bypassing mention triage.")
 
@@ -16975,7 +17042,7 @@ NO — если это:
                 )
                 mention_rag_block = format_rag_prompt_block(mention_wiki, mention_arch)
             try:
-                web_ctx = await fetch_dynamic_web_snippets_async(mention_search_src, timeout=4.0)
+                web_ctx = await fetch_dynamic_web_snippets_async(mention_search_src, timeout=12.0)
                 if web_ctx:
                     mention_rag_block += f"\n<web_grounding>\n{web_ctx}\n</web_grounding>\n"
             except Exception as web_m_err:
@@ -17081,8 +17148,29 @@ NO — если это:
                 break
 
         if not reply_text:
-            logger.warning("Bot mention all %s reflection attempts rejected msg_id=%s. Suppressing reply.", max_retries + 1, msg_id)
-            return False
+            logger.warning("Bot mention all %s reflection attempts rejected msg_id=%s. Generating cautious fallback.", max_retries + 1, msg_id)
+            ebm_ctx = {"kind": "bot_mention_ebm_fallback", "chat_id": chat_id, "thinking_level": "MEDIUM"}
+            fb_candidate, _fb_reason = await generate_dialogue_fallback_async(
+                context_msgs=marked_ctx_lines[-6:] if 'marked_ctx_lines' in locals() else [],
+                draft_reply="",
+                reference=mention_wiki if 'mention_wiki' in locals() else "",
+                quality_reason=mention_reason if 'mention_reason' in locals() else "",
+                current_text=text or "",
+                status_ctx=ebm_ctx,
+                timeout=60,
+            )
+            if fb_candidate and not _TOXIC_PRACTICE_RE.search(fb_candidate):
+                reply_text = fb_candidate
+            if not reply_text:
+                try:
+                    import chairside_clinical_routines
+                    routine_fb = chairside_clinical_routines.get_routine_clinical_protocol(text or "")
+                    if routine_fb:
+                        reply_text = routine_fb
+                except Exception as rt_err:
+                    logger.debug("Chairside fallback in mention trigger failed: %s", rt_err)
+            if not reply_text:
+                reply_text = "🩺 <i>Высокая нагрузка на канал — повторите вопрос через минуту или напишите мне в ЛС, разберём подробно.</i>"
 
         reply_text = clean_html_formatting(reply_text)
 
@@ -18020,6 +18108,7 @@ async def _execute_group_direct_ask(bot_client, event, question, chat_id, msg_id
         # Супервизор догоняющего контекста и активной генерации
         restart_count = 0
         reply_text = None
+        gen_crashed = False
         gen_task = asyncio.create_task(_execute_single_generation(effective_question, multimodal_image_urls, target_media_desc))
         session.set_current_task(gen_task)
         wait_task = None
@@ -18044,6 +18133,7 @@ async def _execute_group_direct_ask(bot_client, event, question, chat_id, msg_id
                     except Exception as gen_err:
                         logger.exception("Error in group direct ask generation: %s", gen_err)
                         reply_text = None
+                        gen_crashed = True
                     break
 
                 # Догоняющее сообщение от автора пришло во время генерации!
@@ -18059,13 +18149,14 @@ async def _execute_group_direct_ask(bot_client, event, question, chat_id, msg_id
                     except Exception as gen_err:
                         logger.exception("Error waiting for current task: %s", gen_err)
                         reply_text = None
+                        gen_crashed = True
                     break
 
                 # Быстрый In-Flight Триаж
                 triage_res = await inflight_triage.run_inflight_followup_triage(
                     effective_question,
                     followups,
-                    bot_name="StomChat",
+                    bot_name=getattr(config, "BOT_DISPLAY_NAME", None) or "EndoChat",
                     generate_gemini_fn=generate_gemini_text_async
                 )
                 action = triage_res.get("action", "SUPPLEMENT")
@@ -18136,6 +18227,16 @@ async def _execute_group_direct_ask(bot_client, event, question, chat_id, msg_id
             await inflight_mgr.unregister_session(session)
 
         if not reply_text:
+            if gen_crashed:
+                try:
+                    await bot_client.send_message(
+                        entity=chat_id,
+                        message="⚠️ <i>Не удалось сформировать ответ из-за сбоя — повторите запрос через минуту или напишите в ЛС.</i>",
+                        reply_to=msg_id,
+                        parse_mode='html',
+                    )
+                except Exception as fb_send_err:
+                    logger.warning("Failed to send direct-ask crash notice: %s", fb_send_err)
             return
 
         reply_text = clean_html_formatting(reply_text)
@@ -22096,6 +22197,121 @@ async def handle_term_explainer(bot_client, event, term):
         logger.info(f"Term explanation sent for term={term}")
     except Exception as e:
         logger.error(f"Failed to send term explanation: {e}")
+
+
+def extract_group_web_query(text: str) -> str | None:
+    """Извлекает поисковый запрос для /web, /найди, /search в группе либо None."""
+    raw = (text or "").strip()
+    m = re.match(r"^/(?:web|найди|search)(?:@\w+)?(?:\s+(.*))?$", raw, re.DOTALL | re.IGNORECASE)
+    if not m:
+        return None
+    return (m.group(1) or "").strip()
+
+
+async def handle_group_web_search(bot_client, event, query: str = ""):
+    """Живой веб-поиск в интернете по команде /web, /найди или /search в группе."""
+    import blocking_tools
+    import web_lookup
+    import inspect
+
+    chat_id = event.chat_id
+    msg_id = getattr(event, "id", None) or getattr(getattr(event, "message", None), "id", None)
+    clean_q = (query or "").strip()
+
+    if msg_id and (msg_id in REPLIED_MSG_IDS or await _has_replied_group_persistent(msg_id, chat_id, event)):
+        return
+
+    if not clean_q:
+        await bot_client.send_message(
+            entity=chat_id,
+            message="🌐 <i>Укажите запрос после команды:</i> <code>/web протокол BOPT</code>",
+            reply_to=msg_id,
+            parse_mode='html',
+        )
+        if msg_id:
+            _mark_replied_group_persistent([msg_id], chat_id, event)
+        return
+
+    is_adv, adv_refusal = check_adversarial_input(clean_q)
+    if is_adv:
+        await bot_client.send_message(entity=chat_id, message=adv_refusal, reply_to=msg_id)
+        if msg_id:
+            _mark_replied_group_persistent([msg_id], chat_id, event)
+        return
+
+    if not _is_offline_catchup_message(event):
+        cooldown = check_user_cooldown(chat_id, getattr(event, "sender_id", 0), "group_web", seconds=12)
+        if cooldown > 0:
+            return
+
+    status_msg = await bot_client.send_message(
+        entity=chat_id,
+        message="🌐 <i>Ищу актуальные источники в интернете...</i>",
+        reply_to=msg_id,
+        parse_mode='html',
+    )
+    if msg_id:
+        _mark_replied_group_persistent([msg_id], chat_id, event)
+
+    async def _grp_search(q, timeout):
+        return await blocking_tools.web_search_async(q, web_lookup.SEARCH_MAX_RESULTS, timeout=timeout)
+
+    async def _grp_answer(prompt, timeout):
+        w_ctx = {"kind": "group_web_lookup", "chat_id": chat_id, "thinking_level": "MEDIUM"}
+        resp, err = await generate_gemini_text_async(prompt, w_ctx, timeout=timeout)
+        return (getattr(resp, "text", None) or "").strip(), err
+
+    lookup_kwargs = {}
+    try:
+        sig = inspect.signature(web_lookup.run_lookup)
+        if "grounding_call" in sig.parameters or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+            async def _grp_grounding(q, timeout):
+                return await blocking_tools.google_grounding_async(q, timeout=timeout)
+            lookup_kwargs["grounding_call"] = _grp_grounding
+    except Exception:
+        pass
+
+    try:
+        lookup = await web_lookup.run_lookup(
+            clean_q,
+            _grp_search,
+            _grp_answer,
+            budget=min(WEB_LOOKUP_BUDGET_SECONDS, 180.0),
+            log=logger,
+            **lookup_kwargs,
+        )
+        outcome = lookup.get("outcome") if isinstance(lookup, dict) else "lookup_failed"
+        raw_txt = (lookup.get("text") or "").strip() if isinstance(lookup, dict) else ""
+
+        if outcome not in ("no_sources", "lookup_failed") and raw_txt:
+            final_msg = clean_html_formatting(WEB_ANSWER_HEADER + raw_txt, allow_long=False)
+        elif raw_txt:
+            final_msg = clean_html_formatting(raw_txt, allow_long=False)
+        elif outcome == "no_sources":
+            only_ads = bool(lookup.get("only_ads")) if isinstance(lookup, dict) else False
+            final_msg = (
+                "🌐 <i>По этому запросу в открытом поиске нашлась только реклама клиник. Попробуйте переформулировать запрос.</i>"
+                if only_ads else
+                "🌐 <i>По этому запросу в открытом поиске ничего не нашлось. Попробуйте переформулировать запрос.</i>"
+            )
+        else:
+            final_msg = "🌐 <i>Веб-поиск сейчас недоступен. Попробуйте через минуту или задайте вопрос через /ask.</i>"
+
+        await tg_safety.edit_message(
+            bot_client, chat_id, status_msg.id, final_msg,
+            timeout=SUMMARY_DELIVERY_TIMEOUT_SECONDS,
+            op="edit_message:group_web_lookup", logger=logger,
+            parse_mode='html',
+        )
+    except Exception as grp_web_err:
+        logger.warning("Group web search failed for query=%r: %s", clean_q[:60], grp_web_err)
+        await tg_safety.edit_message(
+            bot_client, chat_id, status_msg.id,
+            "🌐 <i>Веб-поиск сейчас недоступен. Попробуйте через минуту или задайте вопрос через /ask.</i>",
+            timeout=SUMMARY_DELIVERY_TIMEOUT_SECONDS,
+            op="edit_message:group_web_lookup_err", logger=logger,
+            parse_mode='html',
+        )
 
 
 def is_calc_command(text: str) -> bool:

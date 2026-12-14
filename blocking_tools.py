@@ -379,6 +379,11 @@ def _generate_gemini_text_sync(prompt, context, timeout=None):
     return getattr(response, "text", None) or ""
 
 
+def _is_valid_http_url(url: str) -> bool:
+    u = str(url or "").strip().lower()
+    return u.startswith(("http://", "https://")) and len(u) > 10
+
+
 def _web_search_sync(query, max_results):
     """
     Ищет и ОТДЕЛЬНО возвращает список отказов провайдеров.
@@ -388,36 +393,30 @@ def _web_search_sync(query, max_results):
     вызывающего ровно как «по запросу ничего нет». Врачу в обоих случаях
     печаталось «Информации не найдено», и отказ поиска не попадал ни в журнал,
     ни в разбор.
-
-    Результат — список {"text", "url"}, а не строк.
-    Раньше ссылка клеилась в текст, причём двумя разными способами: tavily
-    отдавал "текст (url)", ddgs — "текст\\n(Source: url)". Вынуть её обратно можно
-    было только регуляркой, а регулярка режет адрес по первой закрывающей скобке.
-    Замер по 556 живым ссылкам из stomat_archive.db и stomat_wiki.db: адрес
-    .../Оксид_циркония(IV) в обеих формах терял хвост и перестал открываться —
-    врач видит источник под утверждением, а проверить утверждение не может.
-    Хуже: если в тексте страницы есть свой маркер «(Источник: url)», регулярка
-    берёт ссылку ИЗ ТЕКСТА, и по чужому хосту считается уровень доверия —
-    измерено, что обзор с pubmed при этом выбрасывается как реклама клиники, а
-    врачу уходит «нашлась только реклама».
     """
     import config
 
     results = []
     errors = []
-    if config.SEARCH_PROVIDER == "tavily" and config.TAVILY_API_KEY:
+    tavily_key = getattr(config, "TAVILY_API_KEY", None)
+    prefer_tavily = getattr(config, "SEARCH_PROVIDER", "") == "tavily"
+
+    def _try_tavily(record_error=True):
+        out = []
+        if not tavily_key:
+            return out
         try:
             from tavily import TavilyClient
 
             try:
-                response = TavilyClient(api_key=config.TAVILY_API_KEY).search(
+                response = TavilyClient(api_key=tavily_key).search(
                     query=query,
                     search_depth="basic",
                     max_results=max_results,
                     timeout=15,
                 )
             except TypeError:
-                response = TavilyClient(api_key=config.TAVILY_API_KEY).search(
+                response = TavilyClient(api_key=tavily_key).search(
                     query=query,
                     search_depth="basic",
                     max_results=max_results,
@@ -425,23 +424,20 @@ def _web_search_sync(query, max_results):
             for item in response.get("results", []):
                 content = item.get("content")
                 url = item.get("url")
-                if content and url:
-                    results.append({"text": content, "url": url})
+                if content and url and _is_valid_http_url(url):
+                    out.append({"text": content, "url": url})
         except Exception as exc:
-            results = []
-            errors.append(f"tavily: {type(exc).__name__}: {_redact(str(exc))[:200]}")
-            # errors доезжает до вызывающего ТОЛЬКО когда пусты оба провайдера
-            # (:_json_exit ниже отдаёт ok: True и results, а errors выбрасывает).
-            # То есть «tavily не отвечает уже месяц, поиск втихую держится на
-            # ddgs» не видно нигде. Запись — единственный канал для этого случая.
-            #
-            # Ограничитель не берём: это дочерний процесс, он поднимается заново
-            # на каждый вызов, состояние окна не переживёт выход, а лишний импорт
-            # runtime_guard удлинил бы его старт. Частота здесь и так одна строка
-            # на один поиск врача.
-            logger.warning("web search: провайдер tavily отказал: %s", _describe_exception(exc))
+            out = []
+            if record_error:
+                errors.append(f"tavily: {type(exc).__name__}: {_redact(str(exc))[:200]}")
+                logger.warning("web search: провайдер tavily отказал: %s", _describe_exception(exc))
+        return out
 
-    if not results:
+    ddgs_failed = False
+
+    def _try_ddgs():
+        nonlocal ddgs_failed
+        out = []
         try:
             from ddgs import DDGS
 
@@ -458,12 +454,26 @@ def _web_search_sync(query, max_results):
                 for item in ddgs_gen:
                     body = item.get("body") if item else None
                     href = item.get("href") if item else None
-                    if body and href:
-                        results.append({"text": body, "url": href})
+                    if body and href and _is_valid_http_url(href):
+                        out.append({"text": body, "url": href})
         except Exception as exc:
-            results = []
-            errors.append(f"ddgs: {type(exc).__name__}: {_redact(str(exc))[:200]}")
-            logger.warning("web search: провайдер ddgs отказал: %s", _describe_exception(exc))
+            out = []
+            ddgs_failed = True
+            exc_name = type(exc).__name__
+            exc_msg = str(exc) or ""
+            if not (exc_name == "DDGSException" and "no results found" in exc_msg.lower() and tavily_key):
+                errors.append(f"ddgs: {exc_name}: {_redact(exc_msg)[:200]}")
+                logger.warning("web search: провайдер ddgs отказал: %s", _describe_exception(exc))
+        return out
+
+    if prefer_tavily and tavily_key:
+        results = _try_tavily(record_error=True)
+        if not results:
+            results = _try_ddgs()
+    else:
+        results = _try_ddgs()
+        if not results and tavily_key:
+            results = _try_tavily(record_error=ddgs_failed)
 
     return results, errors
 

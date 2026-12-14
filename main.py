@@ -3807,8 +3807,7 @@ async def handle_new_message(event):
                 cmd_test = text.strip().lower()
                 cmd_mentioned, _ = strip_bot_mention(text)
                 is_media_command = (
-                    cmd_test.startswith(("/", "итог", "викторина", "опрос", "удалить", "wipe", "бот,", "бот "))
-                    or cmd_test == "бот"
+                    cmd_test.startswith(("/", "итог", "викторина", "опрос", "удалить", "wipe"))
                     or cmd_mentioned
                 )
 
@@ -3848,8 +3847,7 @@ async def handle_new_message(event):
                                             m_low = m_text.strip().lower()
                                             m_m, _ = strip_bot_mention(m_text)
                                             if (
-                                                m_low.startswith(("/", "итог", "викторина", "опрос", "удалить", "wipe", "бот,", "бот "))
-                                                or m_low == "бот"
+                                                m_low.startswith(("/", "итог", "викторина", "опрос", "удалить", "wipe"))
                                                 or m_m
                                             ):
                                                 album_has_command = True
@@ -3975,7 +3973,14 @@ async def handle_new_message(event):
                         question = without_mention.strip()
                         if await assistant.check_and_apply_silence(event, question or text, reply_to_msg_id):
                             return True
-                        if question or reply_to_msg_id:
+                        has_event_media = bool(
+                            getattr(event, "photo", None)
+                            or getattr(event, "video", None)
+                            or snapshot_document is not None
+                            or getattr(event, "voice", None)
+                            or getattr(event, "video_note", None)
+                        )
+                        if question or reply_to_msg_id or has_event_media:
                             await assistant.handle_group_direct_ask(bot_client, event, question)
                         return True
 
@@ -4039,6 +4044,12 @@ async def handle_new_message(event):
                 # 6. Рентген-фильтры 2х2 HD (Визиограф) прямо в группе
                 if assistant.is_xray_command(cmd_no_mention_lower):
                     await assistant.handle_group_xray(bot_client, event)
+                    return True
+
+                # 7. Веб-поиск в интернете (/web, /найди, /search) прямо в группе
+                web_query = assistant.extract_group_web_query(cmd_no_mention)
+                if web_query is not None:
+                    await assistant.handle_group_web_search(bot_client, event, web_query)
                     return True
 
                 pass

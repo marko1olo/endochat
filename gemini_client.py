@@ -2954,11 +2954,11 @@ def generate_google_grounding(prompt_or_query, timeout=160.0):
     models_to_try = [m for m, _p in active_models([(m, "gemini") for m in models_to_try])]
     last_err = None
     deadline = time.monotonic() + float(timeout or 160.0)
-    consecutive_429 = 0
 
     for model_name in models_to_try:
-        if time.monotonic() >= deadline or consecutive_429 >= 2:
+        if time.monotonic() >= deadline:
             break
+        consecutive_429 = 0
         model_keys, _, _ = available_keys("gemini", candidates, model_name=model_name)
         if not model_keys:
             continue
@@ -2970,7 +2970,7 @@ def generate_google_grounding(prompt_or_query, timeout=160.0):
             ]
         if not model_keys:
             continue
-        for api_key in model_keys[:3]:
+        for api_key in model_keys[:5]:
             if time.monotonic() >= deadline or consecutive_429 >= 2:
                 break
             key_id = f"gemini...{api_key[-5:]}" if api_key else "none"
