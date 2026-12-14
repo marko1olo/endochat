@@ -708,6 +708,9 @@ async def extract_multimodal_images_async(client, chat_id, message_ids: list[int
 
     sem = asyncio.Semaphore(2)
 
+    img_max_dim = 960 if len(unique_ids) > 4 else 1200
+    img_quality = 75 if len(unique_ids) > 4 else 80
+
     async def _fetch_one(m):
         if not m:
             return
@@ -720,7 +723,7 @@ async def extract_multimodal_images_async(client, chat_id, message_ids: list[int
                     timeout=MEDIA_DOWNLOAD_TIMEOUT_SECONDS
                 )
                 if raw_bytes and isinstance(raw_bytes, (bytes, bytearray)):
-                    data_url = await asyncio.to_thread(prepare_image_bytes_sync, raw_bytes)
+                    data_url = await asyncio.to_thread(prepare_image_bytes_sync, raw_bytes, img_max_dim, img_quality)
                     if data_url:
                         cache_image_data_url(m.id, data_url)
                         results[m.id] = data_url
@@ -731,7 +734,15 @@ async def extract_multimodal_images_async(client, chat_id, message_ids: list[int
     if tasks:
         await asyncio.gather(*tasks, return_exceptions=True)
 
-    return [results[mid] for mid in unique_ids if mid in results][:max_images]
+    ordered = [results[mid] for mid in unique_ids if mid in results][:max_images]
+    capped = []
+    total_chars = 0
+    for u in ordered:
+        if total_chars + len(u) > 4_800_000 and capped:
+            break
+        capped.append(u)
+        total_chars += len(u)
+    return capped
 
 
 def clinical_media_kind(message):

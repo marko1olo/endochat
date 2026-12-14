@@ -2858,14 +2858,20 @@ class PollEngine:
         # Шаг 3–3.5: Генерация + дедупликатор + клинический рецензент, до 3 попыток (оригинал + 2 retry)
         MAX_GENERATION_ATTEMPTS = 3
         last_critique: Optional[List[str]] = None
+        import time as _time
+        pipeline_deadline = _time.monotonic() + 360.0
 
         if active_llm is not None:
             for attempt in range(1, MAX_GENERATION_ATTEMPTS + 1):
+                rem_pipeline = pipeline_deadline - _time.monotonic()
+                if rem_pipeline < 25.0:
+                    logger.warning("Poll pipeline budget exhausted (%.1fs left); switching to preset.", rem_pipeline)
+                    break
                 try:
                     candidate = await generate_poll_content(
                         triage=triage,
                         llm_caller=active_llm,
-                        timeout=150.0,
+                        timeout=min(150.0, rem_pipeline),
                         critique=last_critique,
                         recent_polls=recent_polls
                     )

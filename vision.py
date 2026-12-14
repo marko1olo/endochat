@@ -382,6 +382,9 @@ def clean_vision_artifacts(text: str) -> str:
     text = re.sub(r'\[(?:ПОДРОБНОЕ\s+ОПИСАНИЕ|КРАТКАЯ\s+ПОДПИСЬ|МЕТАДАННЫЕ|METADATA)\]', '', text, flags=re.IGNORECASE)
     # 4. Удаляем каркасные рубрикаторы (### Разбор снимков, ### Структурированный синтез, [КРАТКАЯ ПОДПИСЬ])
     text = re.sub(r'#{1,6}\s*(?:Разбор\s+снимков|Структурированный\s+синтез|Клиническое\s+описание)', '', text, flags=re.IGNORECASE)
+    # 5. Очищаем возможную примесь CJK-иероглифов (например от Qwen/DeepSeek thinking leaks)
+    text = re.sub(r'[\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff]+', '', text)
+    text = re.sub(r'[ \t]{2,}', ' ', text)
     return text.strip()
 
 def parse_dual_vision_description(raw_text: str) -> tuple[str, str]:
@@ -927,19 +930,21 @@ async def _describe_bytes_cascade(
                                         f"Vision {provider} ({model_name}) returned truncated/unfinished description (finish_reason={finish_reason}, len={len(text)}): {text[:60]}... Trying next model in cascade."
                                     )
                                     if english_fallback is None:
-                                        english_fallback = text
+                                        english_fallback = clean_vision_artifacts(text)
+                                    switch_model = True
                                     break
-                                russian_text = text
-                                if not _is_mostly_cyrillic(text):
+                                russian_text = clean_vision_artifacts(text)
+                                has_cjk = bool(re.search(r"[\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff]", text))
+                                if not _is_mostly_cyrillic(russian_text) or has_cjk:
                                     logger.info(
-                                        "Vision answered in non-Russian via %s (%s). Translating to Russian via lightweight call...",
+                                        "Vision answered with non-Russian/CJK via %s (%s). Translating to Russian via lightweight call...",
                                         provider, model_name,
                                     )
                                     translated = await _translate_description_to_russian(
                                         text, client, provider, model_name=model_name
                                     )
                                     if translated:
-                                        russian_text = translated
+                                        russian_text = clean_vision_artifacts(translated)
 
                                 if _is_mostly_cyrillic(russian_text):
                                     logger.info(f"Vision success via {provider} ({model_name})")
@@ -1042,12 +1047,11 @@ async def _describe_bytes_cascade(
                                     return _merge_album_descriptions(frame_results, cur_image_urls)
 
                             logger.warning(
-                                "Vision payload too large (413) for %s images. Stopping attempts.",
-                                len(cur_image_urls),
+                                "Vision payload too large (413) for %s images on %s (%s). Switching to next model in cascade.",
+                                len(cur_image_urls), provider, model_name,
                             )
-                            if english_fallback:
-                                return VisionDescription(english_fallback, image_urls=cur_image_urls)
-                            return None
+                            switch_model = True
+                            break
 
                         if any(s in err_str for s in ("not support image", "image input", "unsupported content")):
                             logger.warning(f"Vision provider {provider} model {model_name} does not support image input: {e}")
@@ -1096,8 +1100,8 @@ async def _describe_bytes_cascade(
                     break
 
     if english_fallback:
-        logger.warning("Vision: no Russian answer from cascade, using non-Russian description")
-        return VisionDescription(english_fallback, image_urls=cur_image_urls)
+        logger.warning("Vision: no Russian answer from cascade, using sanitized non-Russian fallback")
+        return VisionDescription(clean_vision_artifacts(english_fallback), image_urls=cur_image_urls)
     return None
 
 

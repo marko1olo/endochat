@@ -409,11 +409,19 @@ def _web_search_sync(query, max_results):
         try:
             from tavily import TavilyClient
 
-            response = TavilyClient(api_key=config.TAVILY_API_KEY).search(
-                query=query,
-                search_depth="basic",
-                max_results=max_results,
-            )
+            try:
+                response = TavilyClient(api_key=config.TAVILY_API_KEY).search(
+                    query=query,
+                    search_depth="basic",
+                    max_results=max_results,
+                    timeout=15,
+                )
+            except TypeError:
+                response = TavilyClient(api_key=config.TAVILY_API_KEY).search(
+                    query=query,
+                    search_depth="basic",
+                    max_results=max_results,
+                )
             for item in response.get("results", []):
                 content = item.get("content")
                 url = item.get("url")
@@ -441,11 +449,12 @@ def _web_search_sync(query, max_results):
                 ddgs_instance = DDGS(timeout=20)
             except TypeError:
                 ddgs_instance = DDGS()
+            ddgs_region = "wt-wt" if all(ord(c) < 128 for c in (query or "")) else "ru-ru"
             with ddgs_instance as ddgs:
                 try:
-                    ddgs_gen = ddgs.text(query, region="ru-ru", max_results=max_results)
+                    ddgs_gen = ddgs.text(query, region=ddgs_region, max_results=max_results)
                 except (TypeError, KeyError):
-                    ddgs_gen = ddgs.text(query, region="ru-ru", max_results=max_results, backend="auto")
+                    ddgs_gen = ddgs.text(query, region=ddgs_region, max_results=max_results, backend="auto")
                 for item in ddgs_gen:
                     body = item.get("body") if item else None
                     href = item.get("href") if item else None

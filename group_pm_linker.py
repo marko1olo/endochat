@@ -858,10 +858,28 @@ def _get_llm_fn():
     return getattr(blocking_tools, "generate_gemini_text_async", None)
 
 
+_CYR_TO_LAT_MAP = str.maketrans({
+    "а": "a", "б": "b", "в": "v", "г": "g", "д": "d", "е": "e", "ё": "e",
+    "ж": "zh", "з": "z", "и": "i", "й": "y", "к": "k", "л": "l", "м": "m",
+    "н": "n", "о": "o", "п": "p", "р": "r", "с": "s", "т": "t", "у": "u",
+    "ф": "f", "х": "h", "ц": "ts", "ч": "ch", "ш": "sh", "щ": "sch",
+    "ъ": "", "ы": "y", "ь": "", "э": "e", "ю": "yu", "я": "ya",
+})
+
+
+_TOPIC_STOPWORDS_LAT = frozenset({
+    "obsuzhdenie", "opyt", "raboty", "rabota", "vopros", "mnenie", "mneniya",
+    "tema", "sluchay", "razbor", "taktika", "protokol", "vybor", "kakoy",
+    "luchshe", "dlya", "pri", "pro", "ili", "chto", "kak", "kto",
+})
+
+
 def _normalize_topic(topic: str) -> str:
-    """Нормализует формулировку темы для устойчивой дедупликации."""
+    """Нормализует формулировку темы (включая транслит кириллицы/латиницы) для устойчивой дедупликации."""
     low = re.sub(r"[^\w\s]", " ", (topic or "").lower())
-    tokens = [t for t in low.split() if len(t) >= 3]
+    low = low.translate(_CYR_TO_LAT_MAP)
+    low = re.sub(r"(.)\1+", r"\1", low)
+    tokens = [t for t in low.split() if len(t) >= 3 and t not in _TOPIC_STOPWORDS_LAT]
     return " ".join(tokens[:10])
 
 
@@ -1498,8 +1516,24 @@ async def _select_highlight_peers(
             continue
 
         last_act = _safe_parse_dt(info.get("last_activity"))
-        if last_act and (now_msk - last_act).total_seconds() > 60.0 * 86400.0:
-            continue
+        if last_act:
+            act_age_sec = (now_msk - last_act).total_seconds()
+            if act_age_sec > 60.0 * 86400.0:
+                continue
+            # Не прерывать врача сторонним тизером, если он недавно (в последние 12ч) общался в ЛС
+            if 0.0 <= act_age_sec < 12.0 * 3600.0:
+                continue
+
+        try:
+            recent_pm = await database.get_last_pm_messages(uid, limit=1)
+            if recent_pm and isinstance(recent_pm, list):
+                pm_dt = _safe_parse_dt(recent_pm[-1].get("date"))
+                if pm_dt is not None:
+                    pm_age_sec = (now_msk - pm_dt).total_seconds()
+                    if 0.0 <= pm_age_sec < 12.0 * 3600.0:
+                        continue
+        except Exception:
+            pass
 
         try:
             ist = await database.get_user_interactive_state(uid)

@@ -1638,16 +1638,24 @@ async def scheduler_task(bot_client):
                                 poll_type=poll_data.get("poll_type")
                             )
                             res_reply_to = poll_msg_id if poll_msg_id else tgt_topic
+                            import html_safe as _hs
+                            res_chunks = _hs.split_html(res_text, limit=4000) if (isinstance(res_text, str) and len(res_text) > 4000) else [res_text]
+                            if not res_chunks:
+                                res_chunks = [res_text]
+                            res_msg = None
                             try:
-                                res_msg = await asyncio.wait_for(
-                                    bot_client.send_message(
-                                        entity=tgt_chat,
-                                        message=res_text,
-                                        reply_to=res_reply_to,
-                                        parse_mode='html',
-                                    ),
-                                    timeout=TELEGRAM_REQUEST_TIMEOUT_SECONDS,
-                                )
+                                for r_idx, r_chunk in enumerate(res_chunks):
+                                    cur_msg = await asyncio.wait_for(
+                                        bot_client.send_message(
+                                            entity=tgt_chat,
+                                            message=r_chunk,
+                                            reply_to=(res_reply_to if r_idx == 0 else None),
+                                            parse_mode='html',
+                                        ),
+                                        timeout=TELEGRAM_REQUEST_TIMEOUT_SECONDS,
+                                    )
+                                    if r_idx == 0:
+                                        res_msg = cur_msg
                             except Exception as send_err:
                                 exc_name = type(send_err).__name__
                                 if exc_name in ("ChannelPrivateError", "ChatAdminRequiredError", "ChatWriteForbiddenError", "UserBannedInChannelError"):
@@ -1661,15 +1669,18 @@ async def scheduler_task(bot_client):
                                         "Reply к poll_msg_id=%s не удался (%s, возможно опрос удален). Отправка разбора в топик/чат %s...",
                                         res_reply_to, send_err, tgt_topic
                                     )
-                                    res_msg = await asyncio.wait_for(
-                                        bot_client.send_message(
-                                            entity=tgt_chat,
-                                            message=res_text,
-                                            reply_to=tgt_topic,
-                                            parse_mode='html',
-                                        ),
-                                        timeout=TELEGRAM_REQUEST_TIMEOUT_SECONDS,
-                                    )
+                                    for r_idx, r_chunk in enumerate(res_chunks):
+                                        cur_msg = await asyncio.wait_for(
+                                            bot_client.send_message(
+                                                entity=tgt_chat,
+                                                message=r_chunk,
+                                                reply_to=(tgt_topic if r_idx == 0 else None),
+                                                parse_mode='html',
+                                            ),
+                                            timeout=TELEGRAM_REQUEST_TIMEOUT_SECONDS,
+                                        )
+                                        if r_idx == 0:
+                                            res_msg = cur_msg
                                 else:
                                     raise
 
@@ -2122,7 +2133,30 @@ def _resolve_telethon_proxy():
 
 _TG_PROXY = _resolve_telethon_proxy()
 
+def _enable_telethon_session_wal(session_name) -> None:
+    """Переключает существующий SQLite файл .session Telethon в WAL + busy_timeout=30000."""
+    if not session_name or not isinstance(session_name, str):
+        return
+    db_file = session_name if session_name.endswith(".session") else f"{session_name}.session"
+    if not os.path.exists(db_file):
+        return
+    import sqlite3 as _sqlite3
+    try:
+        conn = _sqlite3.connect(db_file, timeout=30.0)
+        try:
+            conn.execute("PRAGMA busy_timeout = 30000")
+            conn.execute("PRAGMA journal_mode = WAL")
+            conn.execute("PRAGMA synchronous = NORMAL")
+        finally:
+            conn.close()
+    except Exception as wal_err:
+        logger.debug("Telethon session WAL switch skipped for %s: %s", db_file, wal_err)
+
+
 _is_test_proc = runtime_guard._is_test_runner()
+if not _is_test_proc:
+    _enable_telethon_session_wal(config.SESSION_NAME)
+    _enable_telethon_session_wal("bot_session")
 
 # 1. Клиент Юзербота (Твой аккаунт) - только слушает
 client = TelegramClient(
@@ -3414,15 +3448,23 @@ async def _send_lifeline_to_chat(chat_id: int, reply_to_msg_id: int, text: str):
         return
 
     try:
-        sent_msg = await asyncio.wait_for(
-            bot_client.send_message(
-                entity=chat_id,
-                message=text,
-                reply_to=reply_to_msg_id,
-                parse_mode='html'
-            ),
-            timeout=TELEGRAM_REQUEST_TIMEOUT_SECONDS,
-        )
+        import html_safe as _hs
+        lifeline_chunks = _hs.split_html(text, limit=4000) if (isinstance(text, str) and len(text) > 4000) else [text]
+        if not lifeline_chunks:
+            lifeline_chunks = [text]
+        sent_msg = None
+        for l_idx, l_chunk in enumerate(lifeline_chunks):
+            cur_sent = await asyncio.wait_for(
+                bot_client.send_message(
+                    entity=chat_id,
+                    message=l_chunk,
+                    reply_to=(reply_to_msg_id if l_idx == 0 else None),
+                    parse_mode='html'
+                ),
+                timeout=TELEGRAM_REQUEST_TIMEOUT_SECONDS,
+            )
+            if l_idx == 0:
+                sent_msg = cur_sent
         if sent_msg and hasattr(sent_msg, 'id'):
             logger.info("Lifeline response sent to chat %s, msg_id=%s, bot_msg_id=%s", chat_id, reply_to_msg_id, sent_msg.id)
             assistant.REPLIED_MSG_IDS[reply_to_msg_id] = True
@@ -4502,7 +4544,13 @@ DEFERRED_ALERT_PREFIXES = (
     "pres_eval:ai:",     # Оценка витальности ИИ
     "bm:export_pdf",     # Формирование PDF
     "quiz:ans:",         # Тост 'Ответ зафиксирован в профиле!' или 'Разбор открыт!'
+    "quiz_pm:",          # Тост ответа на утренний квиз из ЛС
+    "nba:",              # Next Best Action уведомления/сохранение в закладки
+    "bm:view:",          # Пересмотр закладки (может показать alert если удалена)
+    "bm:del:",           # Удаление закладки с тостом
+    "bm:cdel:",          # Подтверждение удаления закладки с тостом
     "case:opt:",         # Тост о выборе варианта в симуляторе
+    "case:stale",        # Alert о завершённом/устаревшем кейсе
     "bm:save:",          # Тост о сохранении в закладки
 )
 
@@ -5911,7 +5959,11 @@ def _acquire_pid_lockfile(ident: str) -> bool:
         lock_dir = INSTANCE_LOCK_DIR or os.path.dirname(os.path.abspath(__file__))
         os.makedirs(lock_dir, exist_ok=True)
         lock_path = os.path.join(lock_dir, f"bot_instance_{ident}.lock")
-        fh = open(lock_path, "a+")
+        try:
+            fh = open(lock_path, "a+")
+        except OSError as open_err:
+            logger.warning("PID lockfile open failed for %s (%s): treating lock as busy", ident, open_err)
+            return False
         try:
             fh.seek(0)
             msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
@@ -5925,8 +5977,8 @@ def _acquire_pid_lockfile(ident: str) -> bool:
             fh.close()
             return False
     except Exception as lock_err:
-        logger.debug("PID lockfile check fallback failed for %s: %s", ident, lock_err)
-        return True
+        logger.warning("PID lockfile check unexpected failure for %s: %s", ident, lock_err)
+        return False
 
 
 def acquire_single_instance_lock(max_retries=5, retry_interval=2.0):
@@ -5966,11 +6018,18 @@ def acquire_single_instance_lock(max_retries=5, retry_interval=2.0):
             logger.warning(f"Failed to create Windows named mutex: {e}. Falling back to lockfile.")
             if not _acquire_pid_lockfile(ident):
                 sys.exit(EXIT_CODE_ALREADY_RUNNING)
+            return (_PID_LOCK_HANDLES.get(ident) or (None, None))[1]
 
     try:
         import fcntl
-        lock_file = open(f"bot_instance_{ident}.lock", "w")
+        lock_dir = INSTANCE_LOCK_DIR or "."
+        os.makedirs(lock_dir, exist_ok=True)
+        lock_file = open(os.path.join(lock_dir, f"bot_instance_{ident}.lock"), "a+")
         fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        lock_file.seek(0)
+        lock_file.truncate()
+        lock_file.write(str(os.getpid()))
+        lock_file.flush()
         return lock_file
     except (BlockingIOError, IOError, OSError) as e:
         logger.warning(f"Another instance of {bot_display_name} bot is already running (Linux flock: {e}). Exiting with code {EXIT_CODE_ALREADY_RUNNING}.")

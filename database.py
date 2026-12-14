@@ -316,6 +316,8 @@ async def init_db():
             # обесценивала уникальный индекс на msg_id.
             db.execute("CREATE INDEX IF NOT EXISTS idx_reply_to ON messages(reply_to_msg_id)")
             db.execute("CREATE INDEX IF NOT EXISTS idx_is_summarized ON messages(is_summarized, date)")
+            db.execute("CREATE INDEX IF NOT EXISTS idx_messages_lower_username ON messages(LOWER(sender_username))")
+            db.execute("CREATE INDEX IF NOT EXISTS idx_messages_sender_date ON messages(sender_id, date)")
             db.execute("CREATE INDEX IF NOT EXISTS idx_pending_media ON messages(msg_id) WHERE has_media = 1 AND (media_description IS NULL OR media_description = '')")
 
             db.execute(
@@ -2188,6 +2190,7 @@ def _ensure_sync_tables(db):
         )
         """
     )
+    db.execute("CREATE INDEX IF NOT EXISTS idx_processed_tg_updates_created ON processed_tg_updates(created_at)")
 
 
 async def get_sync_state(key: str) -> Optional[str]:
@@ -2344,6 +2347,22 @@ async def get_last_pm_messages(user_id, limit=25):
             )
             rows = cursor.fetchall()
             return [{"sender_name": row[0], "text": row[1], "date": str(row[2]) if row[2] else ""} for row in reversed(rows)]
+    return await _run_db(operation)
+
+
+async def get_latest_pm_message_id(user_id: int) -> int:
+    """Возвращает максимальный id сообщения в pm_messages для пользователя (или 0)."""
+    if not user_id:
+        return 0
+
+    def operation():
+        with _connection() as db:
+            row = db.execute(
+                "SELECT MAX(id) FROM pm_messages WHERE user_id = ?",
+                (user_id,),
+            ).fetchone()
+            return int(row[0]) if row and row[0] else 0
+
     return await _run_db(operation)
 
 

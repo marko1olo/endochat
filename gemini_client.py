@@ -5,6 +5,7 @@ import os
 import random
 import re
 import logging
+import threading
 import time
 
 # Force lowercase proxy environment variables for httpx / requests compatibility on Windows
@@ -777,6 +778,8 @@ CHAT_KINDS = frozenset({
     # config.GEMINI_MODEL, а бюджет брался сводочный (2100 с) вместо диалогового.
     # Поймано test_fix_cascade сразу после подключения команды.
     "pm_web_lookup",
+    "pm_nba_rec",
+    "pm_nba_memo",
     "daemon_memory",
     "pm_personalized_outreach",
     "dialogue_fallback",
@@ -1562,6 +1565,11 @@ def generate_text(prompt, status_context=None, timeout=None):
                 if provider == "groq" and model_name == "openai/gpt-oss-120b" and len(prompt) > 24000:
                     logger.info("Preemptively skipping %s on %s: prompt length %d chars exceeds ~8k TPM quota", model_name, provider, len(prompt))
                     break
+                if provider == "groq" and "qwen" in model_name.lower() and not (status_context.get("image_urls") if isinstance(status_context, dict) else None):
+                    est_qwen_tok = max(len(prompt) // 2, int(len(prompt) / 1.7))
+                    if est_qwen_tok > 6000:
+                        logger.info("Preemptively skipping %s on %s: est %d input tokens exceeds ~7k ITPM quota", model_name, provider, est_qwen_tok)
+                        break
 
                 if requests_made > 0 and last_provider_used is not None and last_provider_used != provider:
                     if last_failure_reason == "content_blocked":
@@ -1625,12 +1633,16 @@ def generate_text(prompt, status_context=None, timeout=None):
                         messages_payload = [{"role": "user", "content": adapted_prompt}]
 
                     is_gpt_sol = ("gpt-6.2" in str(model_name).lower()) or ("gpt-6.1" in str(model_name).lower()) or ("sol" in str(model_name).lower())
+                    _peer_steering_kinds = frozenset({
+                        "assistant", "assistant_media", "pm_chat", "pm_ping",
+                        "bot_mention_reply", "group_ask", "group_explainer", "group_referee",
+                        "lifeline_response", "clinical_rescue", "media_fallback",
+                        "pm_cautious_ebm", "dialogue_fallback",
+                    })
                     use_peer_steering = is_gpt_sol or (
                         provider == "agentrouter"
-                        and (is_chatbot or is_clinical_review or is_media)
+                        and kind in _peer_steering_kinds
                         and not is_triage
-                        and kind not in summary_kinds
-                        and kind != "daemon_memory"
                         and not is_poll_gen
                     )
                     if use_peer_steering:
@@ -1644,6 +1656,8 @@ def generate_text(prompt, status_context=None, timeout=None):
                         eff_temp = float(ctx_temp)
                     elif is_triage or is_clinical_review:
                         eff_temp = 0.2
+                    elif kind in ("poll_content_gen", "pm_nba_rec", "pm_nba_memo"):
+                        eff_temp = 0.25
                     else:
                         eff_temp = 0.95
 
@@ -1661,9 +1675,11 @@ def generate_text(prompt, status_context=None, timeout=None):
                     # Лимит OTPM для Groq (особенно бесплатные квоты Qwen): потолок 1000 токенов/мин
                     # Лимит токенов для Groq (учитываем reasoning-модели типа Qwen-32B / DeepSeek):
                     if provider == "groq":
-                        if "max_tokens" in create_kwargs:
+                        if "qwen" in model_name.lower():
+                            create_kwargs["max_tokens"] = min(int(create_kwargs.get("max_tokens") or 950), 950)
+                        elif "max_tokens" in create_kwargs:
                             create_kwargs["max_tokens"] = min(create_kwargs["max_tokens"], 4096)
-                        elif "qwen" in model_name.lower() or "deepseek" in model_name.lower() or "reason" in model_name.lower():
+                        elif "deepseek" in model_name.lower() or "reason" in model_name.lower():
                             create_kwargs["max_tokens"] = 4096
 
                     # Для AgentRouter (DeepSeek / рассуждающие модели) не ограничиваем токенами:
@@ -1846,7 +1862,10 @@ def generate_text(prompt, status_context=None, timeout=None):
                             if ("reasoning_effort" in err_str or "invalid argument" in err_str) and "reasoning_effort" in create_kwargs:
                                 create_kwargs.pop("reasoning_effort", None)
                                 continue
-                            if any(kw in err_str for kw in ("image_url", "image input", "not support image", "unsupported content")):
+                            if "temperature" in err_str and "temperature" in create_kwargs:
+                                create_kwargs.pop("temperature", None)
+                                continue
+                            if any(kw in err_str for kw in ("image_url", "image input", "not support image", "unsupported content", "did not match any variant", "expected a string")):
                                 logger.warning("Model %s rejected multimodal payload (%s); retrying with text only", model_name, err_str[:120])
                                 adapted_prompt = _adapt_prompt_for_text_model(prompt, status_context)
                                 create_kwargs["messages"] = [{"role": "user", "content": adapted_prompt}]
@@ -1856,9 +1875,10 @@ def generate_text(prompt, status_context=None, timeout=None):
                                 raise
                             raise
                     text_result = response.choices[0].message.content if (response.choices and len(response.choices) > 0) else None
+                    finish_reason = ""
                     if response.choices and len(response.choices) > 0:
                         choice = response.choices[0]
-                        finish_reason = getattr(choice, "finish_reason", "")
+                        finish_reason = getattr(choice, "finish_reason", "") or ""
                         if finish_reason in ("length", "max_tokens"):
                             logger.warning(
                                 "%s model %s hit finish_reason=%s (token limit reached, potential truncation)",
@@ -1869,6 +1889,24 @@ def generate_text(prompt, status_context=None, timeout=None):
                     # стояла до срезки, и ответ из одних размышлений уходил наружу
                     # пустым, но с признаком успеха — каскад обрывался.
                     text_result = strip_reasoning(text_result)
+                    if (
+                        not text_result
+                        and provider == "agentrouter"
+                        and finish_reason in ("length", "max_tokens")
+                        and create_kwargs.get("reasoning_effort") not in (None, "none")
+                        and (deadline is None or (deadline - time.monotonic()) > 10.0)
+                    ):
+                        logger.warning(
+                            "AgentRouter %s spent token budget on reasoning (finish_reason=%s); retrying once with reasoning_effort='none'",
+                            model_name, finish_reason,
+                        )
+                        try:
+                            create_kwargs["reasoning_effort"] = "none"
+                            retry_resp = client.chat.completions.create(**create_kwargs)
+                            retry_txt = retry_resp.choices[0].message.content if (retry_resp.choices and len(retry_resp.choices) > 0) else None
+                            text_result = strip_reasoning(retry_txt)
+                        except Exception as nr_err:
+                            logger.warning("AgentRouter no-reasoning retry failed for %s: %s", model_name, nr_err)
 
                     if text_result:
                         # Удача тоже событие учёта, не только отказ: см. note_success.
@@ -2855,12 +2893,26 @@ async def generate_pm_supplement_async(user_question, initial_answer, timeout=16
     return await blocking_tools.generate_pm_supplement_async(user_question, initial_answer, timeout=timeout)
 
 
+_GROUNDING_LOCK = threading.Lock()
+_GROUNDING_KEY_COOLDOWNS: dict[tuple[str, str], float] = {}
+_GROUNDING_CACHE: dict[str, tuple[float, dict]] = {}
+_GROUNDING_CACHE_TTL = 900.0
+_GROUNDING_429_COOLDOWN = 600.0
+
+
 def generate_google_grounding(prompt_or_query, timeout=160.0):
     """
     Генерация клинического ответа с заземлением на живой веб-поиск через Google Search Grounding.
     Модель: gemini-2.0-flash с tools=[google_search].
     Возвращает (result_dict, error_str).
     """
+    cache_key = " ".join((prompt_or_query or "").strip().lower().split())[:300]
+    now_mono = time.monotonic()
+    with _GROUNDING_LOCK:
+        cached = _GROUNDING_CACHE.get(cache_key)
+        if cached and (now_mono - cached[0]) < _GROUNDING_CACHE_TTL:
+            return dict(cached[1]), None
+
     keys = list(config.GOOGLE_KEYS)
     if not keys:
         return None, "no_google_keys"
@@ -2902,20 +2954,33 @@ def generate_google_grounding(prompt_or_query, timeout=160.0):
     models_to_try = [m for m, _p in active_models([(m, "gemini") for m in models_to_try])]
     last_err = None
     deadline = time.monotonic() + float(timeout or 160.0)
+    consecutive_429 = 0
 
     for model_name in models_to_try:
-        if time.monotonic() >= deadline:
+        if time.monotonic() >= deadline or consecutive_429 >= 2:
             break
         model_keys, _, _ = available_keys("gemini", candidates, model_name=model_name)
         if not model_keys:
             continue
+        now_g = time.monotonic()
+        with _GROUNDING_LOCK:
+            model_keys = [
+                k for k in model_keys
+                if _GROUNDING_KEY_COOLDOWNS.get((model_name, k), 0.0) <= now_g
+            ]
+        if not model_keys:
+            continue
         for api_key in model_keys[:3]:
-            if time.monotonic() >= deadline:
+            if time.monotonic() >= deadline or consecutive_429 >= 2:
                 break
             key_id = f"gemini...{api_key[-5:]}" if api_key else "none"
             client = None
             try:
-                client = genai.Client(api_key=api_key)
+                rem_call = max(5.0, min(deadline - time.monotonic(), 30.0))
+                try:
+                    client = genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=int(rem_call * 1000)))
+                except Exception:
+                    client = genai.Client(api_key=api_key)
                 cfg = types.GenerateContentConfig(
                     tools=[grounding_tool],
                     temperature=0.3,
@@ -2963,11 +3028,16 @@ def generate_google_grounding(prompt_or_query, timeout=160.0):
                     "Google Search Grounding success model=%s key=%s chars=%d sources=%d",
                     model_name, key_id, len(text), len(sources),
                 )
-                return {
+                payload_res = {
                     "text": text,
                     "sources": sources,
                     "queries": queries,
-                }, None
+                }
+                with _GROUNDING_LOCK:
+                    if len(_GROUNDING_CACHE) >= 64:
+                        _GROUNDING_CACHE.pop(next(iter(_GROUNDING_CACHE)))
+                    _GROUNDING_CACHE[cache_key] = (time.monotonic(), payload_res)
+                return payload_res, None
 
             except Exception as exc:
                 last_err = f"{type(exc).__name__}: {str(exc)[:200]}"
@@ -2975,13 +3045,17 @@ def generate_google_grounding(prompt_or_query, timeout=160.0):
                     "Google Search Grounding failed model=%s key=%s err=%s",
                     model_name, key_id, last_err,
                 )
+                exc_low = str(exc).lower()
+                if "429" in exc_low or "resource_exhausted" in exc_low or "quota" in exc_low:
+                    with _GROUNDING_LOCK:
+                        _GROUNDING_KEY_COOLDOWNS[(model_name, api_key)] = time.monotonic() + _GROUNDING_429_COOLDOWN
+                    consecutive_429 += 1
+                    if consecutive_429 >= 2:
+                        break
+                    continue
                 g_fail = note_key_failure("gemini", api_key, str(exc), model_name=model_name)
                 if g_fail in ("model_overloaded", "model_not_found", "content_blocked"):
                     break
-                if g_fail == "key_rate_limited":
-                    rem = deadline - time.monotonic()
-                    if rem > 3.0:
-                        time.sleep(min(2.5, rem - 1.0))
             finally:
                 if client is not None and hasattr(client, "close"):
                     try:

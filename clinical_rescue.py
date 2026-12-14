@@ -132,7 +132,7 @@ def is_case_already_rescued(db_path: str, msg_id: int, chat_id: Optional[int] = 
     """Проверяет, помечен ли кейс уже в таблице clinical_rescues."""
     try:
         with _open_rescue_db(db_path, timeout=10.0) as conn:
-            ensure_rescue_table(db_path)
+            ensure_rescue_table(db_path, conn=conn)
             cursor = conn.cursor()
             cols = _get_table_columns(conn, "clinical_rescues")
             if "chat_id" in cols and chat_id is not None:
@@ -144,19 +144,26 @@ def is_case_already_rescued(db_path: str, msg_id: int, chat_id: Optional[int] = 
         logger.debug("Error checking is_case_already_rescued: %s", e)
         return False
 
-def ensure_rescue_table(db_path: str):
-    """Гарантирует существование таблицы clinical_rescues в БД."""
+
+def ensure_rescue_table(db_path: str, conn=None):
+    """Гарантирует существование таблицы clinical_rescues в БД без вложенных соединений."""
+    def _create_on(c):
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS clinical_rescues (
+                msg_id INTEGER PRIMARY KEY,
+                chat_id INTEGER,
+                rescued_at TEXT
+            )
+        """)
+        c.execute("CREATE INDEX IF NOT EXISTS idx_clinical_rescues_chat_date ON clinical_rescues(chat_id, rescued_at)")
+
     try:
-        with _open_rescue_db(db_path, timeout=30.0) as conn:
-            conn.execute("""
-                CREATE TABLE IF NOT EXISTS clinical_rescues (
-                    msg_id INTEGER PRIMARY KEY,
-                    chat_id INTEGER,
-                    rescued_at TEXT
-                )
-            """)
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_clinical_rescues_chat_date ON clinical_rescues(chat_id, rescued_at)")
-            conn.commit()
+        if conn is not None:
+            _create_on(conn)
+            return
+        with _open_rescue_db(db_path, timeout=30.0) as own_conn:
+            _create_on(own_conn)
+            own_conn.commit()
     except Exception as e:
         logger.warning("Failed to ensure clinical_rescues table: %s", e)
 
@@ -435,6 +442,7 @@ def mark_case_and_album_rescued(
     """
     try:
         with _open_rescue_db(db_path, timeout=30.0) as conn:
+            ensure_rescue_table(db_path, conn=conn)
             now_iso = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
             conn.execute("""
                 INSERT OR REPLACE INTO clinical_rescues (msg_id, chat_id, rescued_at)

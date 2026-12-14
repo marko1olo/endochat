@@ -1440,7 +1440,18 @@ async def update_clinician_memory_async(
             import html_safe
             final_summary = html_safe.clip_at_sentence_text(final_summary, PM_USER_MEMORY_LIMIT)
 
-        # Сохраняем актуализированную память в БД
+        # Сохраняем актуализированную память в БД вместе с курсором last_pm_analyzed_id
+        latest_pm_id = mem.get("last_pm_analyzed_id") or 0
+        try:
+            db_latest_pm_id = await asyncio.wait_for(
+                database.get_latest_pm_message_id(user_id),
+                timeout=10.0,
+            )
+            if isinstance(db_latest_pm_id, int) and db_latest_pm_id > int(latest_pm_id or 0):
+                latest_pm_id = db_latest_pm_id
+        except Exception:
+            pass
+
         await asyncio.wait_for(
             database.save_user_memory(
                 user_id=user_id,
@@ -1448,6 +1459,7 @@ async def update_clinician_memory_async(
                 clinical_summary=final_summary,
                 facts_json=json.dumps(current_facts, ensure_ascii=False),
                 pm_message_count=current_pm_count,
+                last_pm_analyzed_id=latest_pm_id if latest_pm_id else None,
                 username=username,
                 first_name=first_name
             ),

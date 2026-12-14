@@ -2197,21 +2197,54 @@ async def _is_pm_consultation_message(event) -> bool:
 
 
 async def _safe_edit_chairside(event, text: str, buttons=None, parse_mode="html") -> bool:
-    """Безопасное редактирование сообщения у кресла с защитой от MessageNotModifiedError и сохранением ответов ЛС."""
-    try:
-        if await _is_pm_consultation_message(event) and hasattr(event, "respond") and callable(event.respond):
-            import inspect
-            res = event.respond(text, buttons=buttons, parse_mode=parse_mode)
+    """Безопасное редактирование сообщения у кресла с защитой от MessageNotModifiedError и MessageTooLongError."""
+    import html_safe
+    import inspect
+
+    raw_text = text or ""
+
+    def _split_for_tg(txt: str) -> list[str]:
+        if str(parse_mode).lower() == "html" and len(txt) > 4000:
+            return html_safe.split_html(txt, limit=4000) or [html_safe.clip_at_sentence_text(txt, 4000)]
+        if len(txt) > 4000:
+            return [txt[i:i + 4000] for i in range(0, len(txt), 4000)]
+        return [txt]
+
+    async def _send_chunks_via_respond(chunks_list):
+        if not (hasattr(event, "respond") and callable(event.respond)):
+            return False
+        for idx, ch in enumerate(chunks_list):
+            ch_btns = buttons if idx == len(chunks_list) - 1 else None
+            res = event.respond(ch, buttons=ch_btns, parse_mode=parse_mode)
             if inspect.isawaitable(res):
                 await res
-            return True
-        await event.edit(text, buttons=buttons, parse_mode=parse_mode)
+        return True
+
+    try:
+        if await _is_pm_consultation_message(event) and hasattr(event, "respond") and callable(event.respond):
+            return await _send_chunks_via_respond(_split_for_tg(raw_text))
+
+        await event.edit(raw_text, buttons=buttons, parse_mode=parse_mode)
         return True
     except Exception as e:
         err_str = str(e)
         if "MessageNotModifiedError" in type(e).__name__ or "Content of the message was not modified" in err_str:
             logger.debug("MessageNotModifiedError ignored in chairside callback")
             return True
+        if "too long" in err_str.lower() or "messagetoolong" in type(e).__name__.lower() or "caption" in err_str.lower():
+            chunks = _split_for_tg(raw_text)
+            try:
+                if len(chunks) > 1:
+                    try:
+                        await event.edit(chunks[0], buttons=None, parse_mode=parse_mode)
+                        await _send_chunks_via_respond(chunks[1:])
+                        return True
+                    except Exception:
+                        pass
+                if await _send_chunks_via_respond(chunks):
+                    return True
+            except Exception as fb_err:
+                logger.warning("Fallback respond failed after long chairside edit error: %s", fb_err)
         logger.warning(f"Error editing chairside callback message: {e}")
         return False
 
@@ -3351,15 +3384,30 @@ def format_composite_repair_card() -> str:
 
 
 async def _safe_send_chairside(bot_client, event, text: str, buttons=None):
-    """Безопасная отправка chairside-ответа с защитой от удаленного сообщения (Ghost Reply)."""
+    """Безопасная отправка chairside-ответа с защитой от удаленного сообщения (Ghost Reply) и разбивкой >4096."""
+    import html_safe
     chat_id = event.chat_id
     msg_id = getattr(getattr(event, "message", None), "id", getattr(event, "id", None))
     try:
         if msg_id:
             return await bot_client.send_message(chat_id, text, buttons=buttons, reply_to=msg_id, parse_mode="html")
-        else:
-            return await bot_client.send_message(chat_id, text, buttons=buttons, parse_mode="html")
+        return await bot_client.send_message(chat_id, text, buttons=buttons, parse_mode="html")
     except Exception as e:
+        err_l = str(e).lower()
+        if "too long" in err_l or "messagetoolong" in type(e).__name__.lower():
+            chunks = html_safe.split_html(text or "", limit=4000) or [html_safe.clip_at_sentence_text(text or "", 4000)]
+            last_sent = None
+            for idx, chunk in enumerate(chunks):
+                ch_btns = buttons if idx == len(chunks) - 1 else None
+                reply_target = msg_id if idx == 0 else None
+                try:
+                    if reply_target:
+                        last_sent = await bot_client.send_message(chat_id, chunk, buttons=ch_btns, reply_to=reply_target, parse_mode="html")
+                    else:
+                        last_sent = await bot_client.send_message(chat_id, chunk, buttons=ch_btns, parse_mode="html")
+                except Exception:
+                    last_sent = await bot_client.send_message(chat_id, chunk, buttons=ch_btns, parse_mode="html")
+            return last_sent
         logger.warning(f"Failed to send chairside with reply_to={msg_id}: {e}. Retrying directly without reply_to.")
         return await bot_client.send_message(chat_id, text, buttons=buttons, parse_mode="html")
 

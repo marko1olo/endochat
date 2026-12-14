@@ -198,6 +198,8 @@ _BANNED_STYLE_REGEXES = (
     re.compile(r"(?i)\bя\s+бы\b"),
     re.compile(r"(?i)\bкак\s+сам\s+однажды\b"),
     re.compile(r"(?i)\bиспользую\b"),
+    re.compile(r"(?i)\bделаю\b"),
+    re.compile(r"(?i)\bпробую\b"),
     re.compile(r"(?i)\b(?:endochat|stomchat)[a-zа-яё]{2,}\b"),
     re.compile(r"(?i)файлы\s+кросса"),
     re.compile(r"(?i)биокерамическ\w*\s+сеял"),
@@ -223,6 +225,7 @@ class ClinicianOutreachProfile:
     facts: List[str] = field(default_factory=list)
     has_open_case: bool = False
     open_case_context: str = ""
+    last_assistant_reply: str = ""
     has_concrete_clinical_anchor: bool = False
 
 
@@ -278,6 +281,7 @@ def _extract_meaningful_summary(summary: str, specialty: str = "") -> str:
 def _detect_open_clinical_case(
     doctor_raw_msgs: List[str],
     doctor_dates: Optional[List[Optional[datetime]]] = None,
+    reference_dt: Optional[datetime] = None,
 ) -> Tuple[bool, str]:
     """
     Определяет, есть ли в недавних ЛС врача реальный открытый клинический случай
@@ -299,6 +303,14 @@ def _detect_open_clinical_case(
             meaningful_pairs.append((m, dt_val))
     if not meaningful_pairs:
         return False, ""
+
+    # Старые кейсы старше 72 часов по дате последнего сообщения врача не считаем активным кейсом Режима А
+    latest_dt = meaningful_pairs[-1][1]
+    if reference_dt is not None and latest_dt is not None:
+        ref_naive = reference_dt.replace(tzinfo=None) if getattr(reference_dt, "tzinfo", None) else reference_dt
+        age_hours = (ref_naive - latest_dt).total_seconds() / 3600.0
+        if age_hours > 72.0:
+            return False, ""
 
     # Отбираем реплики ТОЛЬКО последнего клинического эпизода (пауза <= 6 часов),
     # чтобы старый кейс из прошлой недели (например, язва слизистой) не склеивался с новым снимком.
@@ -374,7 +386,8 @@ def extract_clinician_outreach_profile(
     user_id: int,
     memory: Optional[dict] = None,
     profile: Optional[dict] = None,
-    recent_messages: Optional[List[dict]] = None
+    recent_messages: Optional[List[dict]] = None,
+    reference_dt: Optional[datetime] = None,
 ) -> ClinicianOutreachProfile:
     """
     Извлекает и структурирует клинический профиль врача для персонализированного обращения:
@@ -486,7 +499,24 @@ def extract_clinician_outreach_profile(
             recent_topics.append("преодоление ступеньки")
 
     # 5. Определение открытого клинического кейса в ЛС
-    has_open_case, open_case_context = _detect_open_clinical_case(doctor_raw_texts, doctor_dates=doctor_raw_dates)
+    has_open_case, open_case_context = _detect_open_clinical_case(
+        doctor_raw_texts, doctor_dates=doctor_raw_dates, reference_dt=reference_dt
+    )
+
+    # Сохраняем последний ответ ассистента (если он был после последнего вопроса врача),
+    # чтобы Режим А не переотвечал с нуля на уже разобранный вопрос.
+    last_assistant_reply = ""
+    if recent_messages:
+        for m in reversed(recent_messages):
+            if not isinstance(m, dict):
+                continue
+            txt_m = str(m.get("text") or "").strip()
+            if not txt_m:
+                continue
+            if _is_assistant_or_bot_pm_message(m):
+                last_assistant_reply = txt_m[:600]
+                break
+            break
 
     # Реальный клинический/диалоговый след: одной лишь выбранной кнопки
     # специализации при /start (или одних /start, /help, "привет") НЕдостаточно!
@@ -530,6 +560,7 @@ def extract_clinician_outreach_profile(
         facts=facts[-8:],
         has_open_case=has_open_case,
         open_case_context=open_case_context,
+        last_assistant_reply=last_assistant_reply,
         has_concrete_clinical_anchor=has_concrete_anchor,
     )
 
@@ -889,12 +920,17 @@ async def _generate_outreach_with_reason(
     summary_str = (profile.clinical_summary or profile.group_summary or "").strip()[:700] or "нет"
 
     if profile.has_open_case and profile.open_case_context:
+        already_replied_block = (
+            f"\nКраткое содержание уже данного ответа консилиума (ЗАПРЕЩЕНО повторять, переотвечать с нуля на тот же вопрос или додумывать другие зубы): {profile.last_assistant_reply[:400]}\n"
+            if getattr(profile, "last_assistant_reply", "")
+            else ""
+        )
         prompt = f"""Ты — оперирующий врач-стоматолог, коллега в консилиуме «EndoHelper чат».
 Напиши короткое (1–3 предложения), честное и уважительное сообщение коллеге в ЛС.
 
 РЕЖИМ А — КЛИНИЧЕСКИЙ ФОЛЛОУ-АП ПО РЕАЛЬНОМУ ОТКРЫТОМУ КЕЙСУ В ЛС:
 Недавние сообщения врача по случаю пациента:
-{profile.open_case_context}
+{profile.open_case_context}{already_replied_block}
 
 Профиль врача:
 - Специализация: {spec_disp}
@@ -902,12 +938,12 @@ async def _generate_outreach_with_reason(
 - Материалы/протоколы: {mat_str}
 
 ПРАВИЛА:
-1. Опирайся СТРОГО на реальный кейс врача выше (конкретный зуб, жалобы, осложнение, снимок, динамика или контрольный нюанс для пациента).
+1. Опирайся СТРОГО на реальный кейс врача выше (конкретный зуб, жалобы, осложнение, снимок, динамика или контрольный нюанс для пациента). Если в «уже данном ответе консилиума» вопрос полностью разобран и нечего коротко уточнить по динамике — верни ровно: NO_PING.
 2. Если кейс на самом деле уже закрыт или по нему нечего полезного сказать — верни ровно одно слово: NO_PING.
 3. СТРОГО ЗАПРЕЩЕНО придумывать несуществующие клинические наблюдения или исследования.
 4. БЕЗ экзаменующих вопросов и школярских тестов («А как ты думаешь?», «Что ты выберешь?»).
-5. КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНЫ спам-клише («куда пропал», «как дела», «давно не общались», «есть интересное клиническое наблюдение»).
-6. Никаких токсических методик (мышьяк, резорцин-формалин, солкосерил) и никакого «я бы» / советов от первого лица («я использую», «как сам однажды»).
+5. КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНЫ спам-клише («куда пропал», «как дела», «давно не общались», «есть интересное клиническое наблюдение») и обращение «коллега»/«коллеги».
+6. Никаких токсических методик (мышьяк, резорцин-формалин, солкосерил) и никакого «я бы» / советов от первого лица («я использую», «я делаю», «как сам однажды»).
 7. Формат: безличный живой тон на «ты» от коллеги к коллеге, 1–3 предложения, только валидный Telegram HTML (<b> при необходимости; НИКАКИХ <p>, <br>, <ul> или Markdown)."""
     else:
         group_lines = "\n".join(
@@ -1079,6 +1115,7 @@ async def check_and_send_personalized_outreach(bot_client: Any) -> int:
                 memory=mem,
                 profile=prof,
                 recent_messages=recent_pm,
+                reference_dt=now,
             )
 
             if not outreach_prof.has_rich_profile:

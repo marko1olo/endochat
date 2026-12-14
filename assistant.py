@@ -413,6 +413,18 @@ def _has_replied_pm_persistent(chat_id, msg_id, text: Optional[str], msg_or_even
             if isinstance(entry, dict):
                 if entry.get("msg_date") == expected_date and entry.get("text_hash") == expected_hash:
                     return True
+        clean_t = (text or "").strip()
+        if expected_hash and len(clean_t) >= 30 and not clean_t.startswith("/"):
+            replied_hashes = state.get("replied_pm_hashes")
+            if isinstance(replied_hashes, dict):
+                h_ts_raw = replied_hashes.get(f"{chat_id}:{expected_hash}")
+                if h_ts_raw:
+                    try:
+                        h_dt = datetime.fromisoformat(str(h_ts_raw).replace("Z", "+00:00")).replace(tzinfo=None)
+                        if abs((msg_dt - h_dt).total_seconds()) <= 1200.0:
+                            return True
+                    except Exception:
+                        pass
     except Exception as err:
         logger.debug("PM persistent dedup read failed for %s: %s", key, err)
     return False
@@ -426,6 +438,7 @@ def _mark_replied_pm_persistent(chat_id, msg_id, text: Optional[str], msg_or_eve
     if msg_dt is None:
         return
     key = f"{chat_id}:{msg_id}"
+    text_hash = _normalize_text_hash(text)
     try:
         state = load_state()
         replied = state.setdefault("replied_pm_msgs", {})
@@ -435,8 +448,18 @@ def _mark_replied_pm_persistent(chat_id, msg_id, text: Optional[str], msg_or_eve
         replied[key] = {
             "ts": datetime.utcnow().isoformat(),
             "msg_date": msg_dt.isoformat(),
-            "text_hash": _normalize_text_hash(text),
+            "text_hash": text_hash,
         }
+        clean_t = (text or "").strip()
+        if text_hash and len(clean_t) >= 30 and not clean_t.startswith("/"):
+            replied_hashes = state.setdefault("replied_pm_hashes", {})
+            if not isinstance(replied_hashes, dict):
+                replied_hashes = {}
+                state["replied_pm_hashes"] = replied_hashes
+            replied_hashes[f"{chat_id}:{text_hash}"] = msg_dt.isoformat()
+            if len(replied_hashes) > 300:
+                for old_k in list(replied_hashes.keys())[:-300]:
+                    replied_hashes.pop(old_k, None)
         save_state(state)
     except Exception as err:
         logger.debug("PM persistent dedup save failed for %s: %s", key, err)
@@ -4749,7 +4772,11 @@ def sanitize_and_validate_chad_output(candidate_text: str) -> tuple[bool, str, s
     if _ANALOGY_RE.search(raw):
         return False, "", "cheap_analogy"
 
-    cleaned = raw
+    cleaned = re.sub(r"[\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff]+", "", raw)
+    cleaned = re.sub(r"[ \t]{2,}", " ", cleaned).strip()
+    if not cleaned:
+        return False, "", "cjk_leak"
+
     for _ in range(3):
         m = _THROAT_CLEARING_RE.search(cleaned)
         if m:
@@ -12019,7 +12046,7 @@ PM_FEW_SHOT_CONTRAST_BLOCK = """
 1. Обильная ирригация подогретым 3% NaOCl эндоиглой с боковым срезом на 2 мм короче длины без давления для вымывания металлического и дентинного детрита.
 2. Проверка проходимости канала ручным K-файлом #10/#15 до апикального сужения с апекслокатором и контрольная радиовизиография.
 3. Финишная хемомеханическая обработка и удаление смазанного слоя 17% EDTA на 60 сек.
-Контрольный снимок сделали, проходимость до апекса подтверждена?»
+После контрольного снимка и подтверждения проходимости до апекса переходят к постоянной обтурации или временной повязке с Ca(OH)2.»
 
 ---
 
@@ -12846,6 +12873,7 @@ async def _process_pm_sub_burst(bot_client, events_burst):
     media_events = []
     voice_events = []
     text_parts = []
+    seen_text_norms = set()
     bundle_items = []
 
     for ev in events_burst:
@@ -12874,7 +12902,10 @@ async def _process_pm_sub_burst(bot_client, events_burst):
 
         msg_text = (msg.message or "").strip()
         if msg_text:
-            text_parts.append(msg_text)
+            norm_part = re.sub(r"\s+", " ", msg_text).strip().lower()
+            if norm_part not in seen_text_norms:
+                seen_text_norms.add(norm_part)
+                text_parts.append(msg_text)
 
     # Распознаем аудио/видео заметки из бандла
     transcribed_voices = []
@@ -15596,6 +15627,36 @@ async def handle_private_message(bot_client, event):
             )
             return
 
+        _missing_photo_re = re.compile(
+            r"(?i)(?:проанализируй|посмотри|глянь|взгляни|оцени|разбери|что\s+скажешь\s+(?:по|на)|"
+            r"по\s+(?:этому|данному)|прикрепляю|прикрепил\w*|скинул\w*|скидываю|отправил\w*)\b"
+            r"[^.!?\n]{0,45}\b(?:снимок\w*|снимк\w*|фото(?:граф\w*)?|рентген\w*|визиограф\w*|оптг|клкт|кт|рг|скан\w*|изображен\w*)\b"
+            r"|\b(?:снимок\w*|снимк\w*|фото(?:граф\w*)?|рентген\w*|визиограф\w*|оптг|клкт|кт)\b[^.!?\n]{0,30}"
+            r"(?:проанализируй|посмотри|глянь|взгляни|оцени|разбери|прикрепил\w*|скинул\w*)\b"
+        )
+        _has_recent_vision_in_session = any(
+            "[Прикреплён клинический снимок" in str(m.get("text") or "")
+            for m in recent_session_history
+        )
+        _text_clean_guard = (text or "").strip()
+        _is_conditional_q = bool(re.search(r"(?i)\b(?:если|когда|зачем|нужно\s+ли|стоит\s+ли|покажет\s+ли)\b", _text_clean_guard))
+        if (
+            not has_media
+            and not is_command
+            and not _has_recent_vision_in_session
+            and _text_clean_guard
+            and len(_text_clean_guard.split()) <= 20
+            and not _is_conditional_q
+            and _missing_photo_re.search(_text_clean_guard)
+        ):
+            logger.info("PM missing-photo guard triggered for chat_id=%s (text=%r)", chat_id, _text_clean_guard[:80])
+            await bot_client.send_message(
+                entity=chat_id,
+                message="📷 <i>Вижу запрос на разбор снимка, но сам файл не прикрепился — пришлите фото или рентген в чат, и сразу разберём кейс.</i>",
+                parse_mode='html',
+            )
+            return
+
         status_msg = None
         ticker = None
         if has_media:
@@ -15668,7 +15729,10 @@ async def handle_private_message(bot_client, event):
                         )
                     # ПЕРЕДАЕМ ИСТОРИЮ ЧАТА В ВИЖН-МОДЕЛЬ ДЛЯ КОНТЕКСТА
                     vision_caption = f"Caption: {text or ''}\nContext: {history_context_text[:1000]}"
-                    media_description = await vision.describe_image(files_to_analyze, caption=vision_caption, is_passive=False)
+                    media_description = await asyncio.wait_for(
+                        vision.describe_image(files_to_analyze, caption=vision_caption, is_passive=False),
+                        timeout=180.0,
+                    )
                     try:
                         import visiodent_enhancer
                         meta = getattr(media_description, "metadata", {}) or {}
@@ -16072,7 +16136,8 @@ async def handle_private_message(bot_client, event):
                         "3) точные дозировки фармакотерапии, кратность и длительность приема; "
                         "4) профилактика осложнений, границы безопасности (чего делать нельзя), домашний режим пациенту и сроки контроля. "
                         "В тег <code>...</code> оборачивай ТОЛЬКО готовый блок записи в карту 043/у или формальный рецепт Rp., а не обычный текст протокола и не отдельные числа! "
-                        "Категорически запрещено выдавать обрезанные ответы-тизеры, вынуждающие врача дополнительно вытягивать шаги протокола."
+                        "Категорически запрещено выдавать обрезанные ответы-тизеры, вынуждающие врача дополнительно вытягивать шаги протокола. "
+                        "Целевой объём стандартного chairside-разбора — плотные 1500–3000 символов без воды (кроме запросов «подробно» или готовой 043/у)."
                     )
 
                 system_role = f"""Ты — опытный врач-стоматолог, модератор клинического консилиума сообщества «EndoHelper чат». Общаешься с дипломированным врачом-стоматологом в личных сообщениях.
@@ -16106,7 +16171,7 @@ async def handle_private_message(bot_client, event):
    - Разрешены ИСКЛЮЧИТЕЛЬНО валидные HTML-теги: <b>, <i>, <code>, <pre>.
    - КАТЕГОРИЧЕСКИ ЗАПРЕЩЕН Markdown (**жирный**, *курсив*, ### заголовки, ``` блоки) и неподдерживаемые HTML-теги (<mark>, <span>, <div>, <p>).
 6. СМАЙЛИКИ: Никаких смайликов и эмодзи.
-7. МЕТА-ПРАВИЛО: Категорически запрещено обсуждать разработку бота, триггеры, команды, админов или притворяться живым участником чата.
+7. МЕТА-ПРАВИЛО: Категорически запрещено обсуждать разработку бота, триггеры, команды, админов или притворяться живым участником чата. Если врач прямо спрашивает о твоих возможностях (голосовые сообщения, видеокружки, снимки/КТ, команды) — ответь прямо: принимаю голосовые сообщения, видеокружки и фото/снимки/КТ напрямую, а также есть /calc и /fdi; категорически запрещено употреблять слова «расшифровка», «транскрибация», STT, LLM или упоминать серверы.
 8. ЗАПРЕТ ОТОЗВАННЫХ ПРЕПАРАТОВ (СОЛКОСЕРИЛ, АКТОВЕГИН):
    КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО рекомендовать Солкосерил (дентальную пасту/мазь/желе) и Актовегин! Препарат отозван производителем с мирового рынка и из РФ еще в 2020 г., не продается и не имеет доказанной эффективности. При декубитальных язвах, афтах, травмах и ожогах слизистой (в т.ч. гипохлоритом NaOCl) назначай ТОЛЬКО современные доступные доказательные средства: Асепта бальзам адгезивный, Холисал гель, Винилин (бальзам Шостаковского), Афтофикс. Запрещено химическое прижигание спиртом/перекисью/марганцовкой.
 9. ПРОТОКОЛ БОЛИ ПРИ ИРРИГАЦИИ / ГИПОХЛОРИТОВОЙ АВАРИИ:
@@ -16159,7 +16224,7 @@ async def handle_private_message(bot_client, event):
    • <b>Клинические модули и команды у кресла</b>:
      - <b>Калькулятор анестезии и доз</b> (/calc, /anes, /pharma): мгновенный точный расчет карпул (артикаин, мепивакаин, лидокаин) по весу с учетом соматики, антибиотики, НПВП.
      - <b>Разбор снимков</b>: врач может прикрепить фото, прицельный рентген, ОПТГ или КТ — проводится компьютерный анализ анатомии, PAI и зон риска.
-     - <b>Голосовые и видео-кружки</b>: расшифровка аудиозаписей и видеозаметок с сохранением контекста приёма.
+     - <b>Голосовые и видео-кружки</b>: прямое восприятие и клинический разбор аудиосообщений и видеозаметок с сохранением контекста приёма.
      - <b>Поиск статей и протоколов</b> (/web <запрос>, /search <запрос>): поиск в PubMed/Cochrane с проверяемыми ссылками и по базе знаний сообщества.
      - <b>Интерактивная зубная формула FDI</b> (/fdi): анатомия каналов 11–48 и зоны риска перфораций.
      - <b>Эндодонтическая сложность</b> (/aae): калькулятор сложности эндодонтического лечения AAE.
@@ -16284,6 +16349,7 @@ async def handle_private_message(bot_client, event):
 </pm_dialogue_history>
 
 <active_case_anchors>{case_entities if case_entities else "(новый независимый запрос — не переноси зубы из закрытых сессий)"}</active_case_anchors>
+<attached_media>{'true' if has_media else 'false'}</attached_media>
 
 <current_turn>
 {dialogue_focus_block}
@@ -16299,6 +16365,8 @@ async def handle_private_message(bot_client, event):
    Сообщения из истории с маркерами давности (более 6 часов назад, вчера, на прошлой неделе) относятся к закрытым прошлым сессиям. Не переноси старые диагнозы и чужие номера зубов в новый независимый клинический вопрос врача.
 3. ЗАПРЕТ ПЕРЕОТВЕЧАНИЯ:
    Если в старой истории остались незакрытые вопросы из прошлых дней — не отвечай на них вместо текущей реплики врача. Твой фокус — текущий живой шаг диалога с коллегой.
+4. ЗАПРЕТ ВЫДУМЫВАНИЯ ОТСУТСТВУЮЩЕГО СНИМКА:
+   Если <attached_media>false</attached_media> и в свежем <pm_dialogue_history> за последние 3 часа нет разбора [Прикреплён клинический снимок...], категорически запрещено описывать несуществующий снимок или переносить рентген-находки из прошлых дней.
 """
 
         if media_failed:
@@ -19329,7 +19397,7 @@ async def handle_nba_callback(bot_client, event, data_str):
 
             lookup = await web_lookup.run_lookup(
                 effective_query, _nba_search, _nba_answer,
-                budget=min(WEB_LOOKUP_BUDGET_SECONDS, 75.0), log=logger,
+                budget=min(WEB_LOOKUP_BUDGET_SECONDS, 420.0), log=logger,
                 **lookup_kwargs,
             )
             if lookup and lookup.get("outcome") not in ("no_sources", "lookup_failed") and (lookup.get("text") or "").strip():
