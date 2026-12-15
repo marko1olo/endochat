@@ -27,7 +27,7 @@ _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
-import assistant as A
+import assistant as A  # noqa: E402
 
 PASS, FAIL = [], []
 
@@ -47,7 +47,15 @@ print("\n[1] Next Best Action (NBA) inline buttons")
 
 # 1.1 Генерация кнопок build_nba_markup
 markup = A.build_nba_markup("эндодонтия коффердам", has_media=False)
-check("NBA генерирует интерактивные ряды кнопок", len(markup) in (2, 4), f"Рядов: {len(markup)}")
+check("NBA генерирует интерактивные ряды кнопок", len(markup) in (2, 4, 5), f"Рядов: {len(markup)}")
+check("Контекстная разметка ЛС убирает спам кнопок на обычном вопросе",
+      A.build_pm_contextual_markup("эндодонтия", reply_text="Короткий клинический ответ.") is None)
+_xray_btn = A.build_pm_contextual_markup("рентген", msg_id=777, is_xray=True)
+check("Контекстная разметка ЛС даёт 1 кнопку фильтров на рентгене",
+      bool(_xray_btn) and len(_xray_btn) == 1 and _xray_btn[0][0].data == b"xray_filt:777")
+_deep_btn = A.build_pm_contextual_markup("пульпит", include_case_actions=True, reply_text="А" * 950)
+check("Контекстная разметка ЛС даёт PubMed и PDF на глубоком разборе >=900 симв.",
+      bool(_deep_btn) and len(_deep_btn) == 1 and len(_deep_btn[0]) == 2 and _deep_btn[0][0].data.startswith(b"nba:web:") and _deep_btn[0][1].data == b"nba:pdf")
 check("NBA ряд 1 содержит 'В закладки' и 'Протоколы'",
       len(markup[0]) == 2 and markup[0][0].data == b"nba:bm" and markup[0][1].data.startswith(b"nba:proto:"),
       f"Данные: {[b.data for b in markup[0]]}")
@@ -106,7 +114,7 @@ check("handle_quiz_callback обрабатывает onboard:spec:*",
 check("onboard:spec сохраняет профиль в database.save_user_memory",
       "await database.save_user_memory(" in SOURCE_A and "clinical_summary=summary_text" in SOURCE_A)
 check("onboard:spec подтверждает выбор и выдает кнопки навигации",
-      "Ваша специализация зафиксирована" in SOURCE_A and "nav:main" in SOURCE_A)
+      "Специализация зафиксирована" in SOURCE_A and "nav:main" in SOURCE_A)
 
 
 # ==========================================
@@ -133,7 +141,7 @@ check("assistant.py распознает серию pm_image_urls > 1 в про�
 
 # 3.4 Передача до 6 снимков в Gemini мультимодальность
 check("gemini_client передает до 16 снимков для Gemini провайдера",
-      ('max_imgs = 16 if provider == "gemini" else 3' in SOURCE_G or 'max_imgs = 6 if provider == "gemini" else 3' in SOURCE_G) and 'image_urls[:max_imgs]' in SOURCE_G,
+      ('max_imgs = 16 if provider == "gemini"' in SOURCE_G or 'max_imgs = 6 if provider == "gemini" else 3' in SOURCE_G) and 'image_urls[:max_imgs]' in SOURCE_G,
       "Лимит Gemini мультимодальности не расширен для фотопротоколов")
 
 

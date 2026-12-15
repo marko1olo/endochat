@@ -52,6 +52,10 @@ def _env_flag(name, default):
 
 VISION_CONCURRENCY = max(1, _env_int("STOMCHAT_VISION_CONCURRENCY", 1))
 GROQ_HTTP_TIMEOUT_SECONDS = max(5, _env_int("STOMCHAT_GROQ_HTTP_TIMEOUT_SECONDS", 30))
+AGENTROUTER_VISION_HTTP_TIMEOUT_SECONDS = max(
+    GROQ_HTTP_TIMEOUT_SECONDS,
+    _env_int("STOMCHAT_AGENTROUTER_VISION_TIMEOUT_SECONDS", 95),
+)
 VISION_IMAGE_PREP_TIMEOUT_SECONDS = max(5, _env_int("STOMCHAT_VISION_IMAGE_PREP_TIMEOUT_SECONDS", 45))
 VISION_MIN_CALL_INTERVAL_SECONDS = 3.0
 VISION_MAX_TOTAL_RAW_BYTES = max(40_000, _env_int("STOMCHAT_VISION_MAX_PAYLOAD_BYTES", 220_000))
@@ -118,6 +122,13 @@ VISION_MIN_CYRILLIC_RATIO = 0.3
 # — в базе есть «=`ື່ອ picojax expandingື່ອ associative romatРанее MAL». Такая
 # строка проходила порог по кириллице за счёт нескольких русских слов внутри.
 VISION_MAX_FOREIGN_SCRIPT_RATIO = 0.1
+
+
+_CJK_RE = re.compile(r"[\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff]")
+
+
+def _has_cjk(text: str) -> bool:
+    return bool(text and _CJK_RE.search(text))
 
 
 def _is_mostly_cyrillic(text):
@@ -694,44 +705,99 @@ def get_recent_image_urls(key=None) -> list[str]:
     return []
 
 
+def _provider_keys_and_url(provider: str) -> tuple[list[str], str]:
+    if provider == "gemini":
+        raw_keys = os.getenv("GOOGLE_API_KEYS", "") or os.getenv("GOOGLE_KEYS", "") or getattr(config, "GOOGLE_KEYS", [])
+        base_url = "https://generativelanguage.googleapis.com/v1beta/openai/"
+    elif provider == "agentrouter":
+        raw_keys = os.getenv("AGENTROUTER_API_KEYS", "") or getattr(config, "AGENTROUTER_KEYS", [])
+        base_url = getattr(gemini_client, "PROVIDER_BASE_URLS", {}).get("agentrouter", "https://agentrouter.org/v1")
+    else:
+        raw_keys = os.getenv("GROQ_API_KEYS", "") or os.getenv("GROQ_KEYS", "") or getattr(config, "GROQ_KEYS", [])
+        base_url = "https://api.groq.com/openai/v1"
+    if isinstance(raw_keys, list):
+        keys = [k for k in raw_keys if k]
+    else:
+        keys = [k.strip() for k in str(raw_keys).split(",") if k.strip()]
+    return keys, base_url
+
+
 async def _translate_description_to_russian(
     text: str,
     client: AsyncOpenAI = None,
     provider: str = None,
     model_name: str = None,
+    api_key: str = None,
+    http_client: httpx.AsyncClient = None,
 ) -> str:
     """
-    Быстрый легковесный перевод англоязычного описания на русский язык через активный клиент.
-    Исключает лишний спаун подпроцессов и повторный запуск тяжелого мультимодального каскада.
+    Переводит англоязычное или CJK-загрязнённое описание на русский язык.
+    При ответе Groq (qwen) НЕ бьёт повторно в тот же rate-limited Groq/qwen клиент:
+    переключается на альтернативный пул Gemini Flash-Lite с учётом note_key_failure.
     """
-    if not text or not client or not provider:
+    if not text:
         return ""
     translate_prompt = (
         "Переведи клиническое стоматологическое описание на профессиональный русский язык, "
-        "сохраняя FDI и термины. Выведи ТОЛЬКО русский перевод без тегов <think>:\n\n"
+        "сохраняя FDI и термины. Удали любые китайские/азиатские иероглифы и восстанови смысл. "
+        "Выведи ТОЛЬКО русский перевод без тегов <think>:\n\n"
         f"{text}"
     )
-    try:
-        if provider == "gemini":
-            trans_model = "gemini-3.5-flash-lite"
-        elif provider == "agentrouter":
-            trans_model = getattr(config, "AGENTROUTER_MODEL", "deepseek-v4.1-flash") or model_name or "deepseek-v4.1-flash"
-        else:
-            trans_model = model_name or "qwen/qwen3.8-27b"
-        resp = await asyncio.wait_for(
-            client.chat.completions.create(
-                model=trans_model,
-                messages=[{"role": "user", "content": translate_prompt}],
-                max_tokens=1000,
-            ),
-            timeout=GROQ_HTTP_TIMEOUT_SECONDS + 10.0,
-        )
-        raw = resp.choices[0].message.content if (resp.choices and len(resp.choices) > 0) else None
-        cleaned = gemini_client.strip_reasoning(raw)
-        if cleaned and _is_mostly_cyrillic(cleaned):
-            return cleaned
-    except Exception as exc:
-        logger.warning("Direct client translation failed (%s): %s", provider, exc)
+
+    candidates = []
+    if provider == "gemini" and client is not None:
+        candidates.append(("gemini", "gemini-3.5-flash-lite", api_key, client))
+    # Альтернативный пул Gemini Flash-Lite (приоритетен для Groq/AgentRouter или при отказе текущего Gemini-ключа)
+    g_keys, _ = _provider_keys_and_url("gemini")
+    if g_keys:
+        shuffled_g = list(g_keys)
+        random.shuffle(shuffled_g)
+        for gm in ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite"):
+            live_g, _, _ = gemini_client.available_keys("gemini", shuffled_g, model_name=gm)
+            for gk in live_g[:2]:
+                if gk == api_key and provider == "gemini":
+                    continue
+                candidates.append(("gemini", gm, gk, None))
+    # Если Gemini пуст/недоступен, пробуем нейтральный Groq (gpt-oss-120b), но НЕ qwen/qwen3.8-27b
+    if provider != "groq":
+        q_keys, _ = _provider_keys_and_url("groq")
+        if q_keys:
+            live_q, _, _ = gemini_client.available_keys("groq", q_keys, model_name="openai/gpt-oss-120b")
+            for qk in live_q[:1]:
+                candidates.append(("groq", "openai/gpt-oss-120b", qk, None))
+
+    for t_provider, t_model, t_key, existing_client in candidates:
+        t_client = existing_client
+        try:
+            if t_client is None:
+                if not t_key:
+                    continue
+                _, t_base_url = _provider_keys_and_url(t_provider)
+                t_client = AsyncOpenAI(
+                    api_key=t_key,
+                    base_url=t_base_url,
+                    http_client=http_client,
+                    max_retries=0,
+                    timeout=GROQ_HTTP_TIMEOUT_SECONDS,
+                )
+            resp = await asyncio.wait_for(
+                t_client.chat.completions.create(
+                    model=t_model,
+                    messages=[{"role": "user", "content": translate_prompt}],
+                    max_tokens=1000,
+                ),
+                timeout=GROQ_HTTP_TIMEOUT_SECONDS + 10.0,
+            )
+            raw = resp.choices[0].message.content if (resp.choices and len(resp.choices) > 0) else None
+            cleaned = gemini_client.strip_reasoning(raw)
+            if cleaned and _is_mostly_cyrillic(cleaned) and not _has_cjk(cleaned):
+                if t_key:
+                    gemini_client.note_success(t_provider, t_key, model_name=t_model)
+                return cleaned
+        except Exception as exc:
+            logger.warning("Direct client translation failed (%s/%s): %s", t_provider, t_model, exc)
+            if t_key:
+                gemini_client.note_key_failure(t_provider, t_key, str(exc), model_name=t_model)
 
     return ""
 
@@ -787,10 +853,11 @@ async def _describe_bytes_cascade(
     if not models_cascade:
         models_cascade = active_pool
 
+    max_http_timeout = max(GROQ_HTTP_TIMEOUT_SECONDS, AGENTROUTER_VISION_HTTP_TIMEOUT_SECONDS)
     timeout = httpx.Timeout(
-        GROQ_HTTP_TIMEOUT_SECONDS,
+        max_http_timeout,
         connect=min(10.0, GROQ_HTTP_TIMEOUT_SECONDS),
-        read=GROQ_HTTP_TIMEOUT_SECONDS,
+        read=max_http_timeout,
         write=min(15.0, GROQ_HTTP_TIMEOUT_SECONDS),
         pool=5.0,
     )
@@ -804,20 +871,7 @@ async def _describe_bytes_cascade(
             model_name, provider = models_cascade[idx_model]
             idx_model += 1
 
-            if provider == "gemini":
-                raw_keys = os.getenv("GOOGLE_API_KEYS", "") or os.getenv("GOOGLE_KEYS", "") or getattr(config, "GOOGLE_KEYS", [])
-                base_url = "https://generativelanguage.googleapis.com/v1beta/openai/"
-            elif provider == "agentrouter":
-                raw_keys = os.getenv("AGENTROUTER_API_KEYS", "") or getattr(config, "AGENTROUTER_KEYS", [])
-                base_url = getattr(gemini_client, "PROVIDER_BASE_URLS", {}).get("agentrouter", "https://agentrouter.org/v1")
-            else:
-                raw_keys = os.getenv("GROQ_API_KEYS", "") or os.getenv("GROQ_KEYS", "") or getattr(config, "GROQ_KEYS", [])
-                base_url = "https://api.groq.com/openai/v1"
-
-            if isinstance(raw_keys, list):
-                keys = [k for k in raw_keys if k]
-            else:
-                keys = [k.strip() for k in str(raw_keys).split(",") if k.strip()]
+            keys, base_url = _provider_keys_and_url(provider)
 
             if not keys:
                 continue
@@ -854,6 +908,12 @@ async def _describe_bytes_cascade(
                     try:
                         await _pace_vision_calls()
 
+                        rem_budget = max(10.0, deadline - time.monotonic())
+                        call_http_timeout = (
+                            min(float(AGENTROUTER_VISION_HTTP_TIMEOUT_SECONDS), rem_budget)
+                            if provider == "agentrouter"
+                            else float(GROQ_HTTP_TIMEOUT_SECONDS)
+                        )
                         if provider == "agentrouter":
                             try:
                                 client = AsyncOpenAI(
@@ -861,7 +921,7 @@ async def _describe_bytes_cascade(
                                     base_url=base_url,
                                     http_client=http_client,
                                     max_retries=0,
-                                    timeout=GROQ_HTTP_TIMEOUT_SECONDS,
+                                    timeout=call_http_timeout,
                                     default_headers={"User-Agent": "opencode/1.18.25"},
                                 )
                             except TypeError:
@@ -870,7 +930,7 @@ async def _describe_bytes_cascade(
                                     base_url=base_url,
                                     http_client=http_client,
                                     max_retries=0,
-                                    timeout=GROQ_HTTP_TIMEOUT_SECONDS,
+                                    timeout=call_http_timeout,
                                 )
                         else:
                             client = AsyncOpenAI(
@@ -878,7 +938,7 @@ async def _describe_bytes_cascade(
                                 base_url=base_url,
                                 http_client=http_client,
                                 max_retries=0,
-                                timeout=GROQ_HTTP_TIMEOUT_SECONDS,
+                                timeout=call_http_timeout,
                             )
                         max_images = 3 if provider == "groq" else min(len(cur_image_urls), 6)
                         batch_urls = cur_image_urls[:max_images]
@@ -889,21 +949,23 @@ async def _describe_bytes_cascade(
                         chat_kwargs = {
                             "model": model_name,
                             "messages": [{"role": "user", "content": content_arr}],
-                            "max_tokens": 800 if provider == "groq" else 4096,
                         }
                         if provider == "agentrouter":
-                            chat_kwargs["reasoning_effort"] = "low"
+                            chat_kwargs["reasoning_effort"] = "high"
+                        else:
+                            chat_kwargs["max_tokens"] = 800 if provider == "groq" else 4096
+                        wait_timeout = min(call_http_timeout + 10.0, max(10.0, deadline - time.monotonic() + 2.0))
                         try:
                             resp = await asyncio.wait_for(
                                 client.chat.completions.create(**chat_kwargs),
-                                timeout=GROQ_HTTP_TIMEOUT_SECONDS + 10.0,
+                                timeout=wait_timeout,
                             )
                         except TypeError as kw_err:
                             if "unexpected keyword" in str(kw_err).lower() and "reasoning_effort" in chat_kwargs:
                                 chat_kwargs.pop("reasoning_effort", None)
                                 resp = await asyncio.wait_for(
                                     client.chat.completions.create(**chat_kwargs),
-                                    timeout=GROQ_HTTP_TIMEOUT_SECONDS + 10.0,
+                                    timeout=wait_timeout,
                                 )
                             else:
                                 raise
@@ -933,20 +995,30 @@ async def _describe_bytes_cascade(
                                         english_fallback = clean_vision_artifacts(text)
                                     switch_model = True
                                     break
+                                has_cjk = _has_cjk(text)
                                 russian_text = clean_vision_artifacts(text)
-                                has_cjk = bool(re.search(r"[\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff]", text))
+                                cjk_untranslated = False
                                 if not _is_mostly_cyrillic(russian_text) or has_cjk:
                                     logger.info(
-                                        "Vision answered with non-Russian/CJK via %s (%s). Translating to Russian via lightweight call...",
+                                        "Vision answered with non-Russian/CJK via %s (%s). Translating to Russian via alternative pool...",
                                         provider, model_name,
                                     )
                                     translated = await _translate_description_to_russian(
-                                        text, client, provider, model_name=model_name
+                                        text,
+                                        client=client,
+                                        provider=provider,
+                                        model_name=model_name,
+                                        api_key=api_key,
+                                        http_client=http_client,
                                     )
                                     if translated:
                                         russian_text = clean_vision_artifacts(translated)
+                                    elif has_cjk:
+                                        # Вырезка CJK из середины русских слов оставляет обрубки («дляного налета»):
+                                        # не принимаем их как чистый русский успех, пробуем следующую модель.
+                                        cjk_untranslated = True
 
-                                if _is_mostly_cyrillic(russian_text):
+                                if not cjk_untranslated and not _has_cjk(russian_text) and _is_mostly_cyrillic(russian_text):
                                     logger.info(f"Vision success via {provider} ({model_name})")
                                     gemini_client.note_success(provider, api_key, model_name=model_name)
                                     metadata = extract_vision_metadata(russian_text)
@@ -1089,10 +1161,12 @@ async def _describe_bytes_cascade(
                                 )
                                 switch_model = True
                             break
-                        if any(s in err_str for s in ("timed out", "timeout")):
+                        if any(s in err_str for s in ("timed out", "timeout")) or isinstance(e, asyncio.TimeoutError):
+                            gemini_client.note_key_failure(provider, api_key, str(e) or "Request timed out", model_name=model_name)
                             logger.warning(f"Vision {provider} ({model_name}) request timed out; switching to next model.")
                             switch_model = True
                             break
+                        gemini_client.note_key_failure(provider, api_key, str(e), model_name=model_name)
                         logger.warning(f"Vision {provider} key failed ({model_name}): {e}")
                         break
 
@@ -1101,7 +1175,9 @@ async def _describe_bytes_cascade(
 
     if english_fallback:
         logger.warning("Vision: no Russian answer from cascade, using sanitized non-Russian fallback")
-        return VisionDescription(clean_vision_artifacts(english_fallback), image_urls=cur_image_urls)
+        fb_desc = VisionDescription(clean_vision_artifacts(english_fallback), image_urls=cur_image_urls)
+        fb_desc._is_fallback = True
+        return fb_desc
     return None
 
 
@@ -1141,6 +1217,11 @@ async def describe_image(file_paths, caption: str = None, is_passive: bool = Fal
                     cached_text = cached_entry.get("text") if isinstance(cached_entry, dict) else str(cached_entry)
                     cached_short = cached_entry.get("short_caption") if isinstance(cached_entry, dict) else None
                     cached_meta = cached_entry.get("metadata") if isinstance(cached_entry, dict) else None
+                    if cached_text and (_has_cjk(cached_text) or _has_cjk(cached_short or "")):
+                        logger.warning("Vision cache entry invalidated due to CJK leak for key=%s", cache_key[:12])
+                        _VISION_CACHE.pop(cache_key, None)
+                        await asyncio.to_thread(_save_vision_cache, dict(_VISION_CACHE))
+                        cached_text = None
                     if not cached_meta and cached_text:
                         cached_meta = {"modality": classify_modality_fallback(cached_text)}
                     if cached_text:
@@ -1206,15 +1287,25 @@ async def describe_image(file_paths, caption: str = None, is_passive: bool = Fal
             if result:
                 res_urls = getattr(result, "image_urls", None) or image_urls
                 _remember_recent_image_urls(str(result), res_urls)
-                if not skip_cache and cache_key:
-                    cache_payload = {"text": str(result), "ts": time.time()}
-                    if getattr(result, "short_caption", None):
-                        cache_payload["short_caption"] = result.short_caption
+                res_text = str(result)
+                res_short = getattr(result, "short_caption", None) or ""
+                is_clean_cacheable = (
+                    not getattr(result, "_is_fallback", False)
+                    and len(res_text.strip()) >= 20
+                    and not _has_cjk(res_text)
+                    and not _has_cjk(res_short)
+                )
+                if not skip_cache and cache_key and is_clean_cacheable:
+                    cache_payload = {"text": res_text, "ts": time.time()}
+                    if res_short:
+                        cache_payload["short_caption"] = res_short
                     if getattr(result, "metadata", None):
                         cache_payload["metadata"] = result.metadata
                     _VISION_CACHE[cache_key] = cache_payload
                     _trim_vision_cache(_VISION_CACHE)
                     await asyncio.to_thread(_save_vision_cache, dict(_VISION_CACHE))
+                elif not skip_cache and cache_key and not is_clean_cacheable:
+                    logger.warning("Vision cache skip: non-cacheable/CJK/fallback output for key=%s", cache_key[:12])
                 return result
             return None
 

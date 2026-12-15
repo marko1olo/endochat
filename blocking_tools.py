@@ -657,8 +657,8 @@ async def _run_json_tool(action, payload, timeout=None):
                 action,
             )
             return None, f"{action} rejected: critical host memory pressure"
-    except Exception:
-        pass
+    except Exception as mem_exc:
+        logger.warning("Memory headroom check failed for action=%s: %s", action, mem_exc)
 
     async with _get_subprocess_semaphore():
         return await _run_json_tool_guarded(action, payload, timeout=timeout)
@@ -1061,6 +1061,8 @@ EXHAUSTION_RETRY_KINDS = frozenset({
     "clinical_rescue",
     "pm-supplement",
     "media_ebm_fallback",
+    "group_web_lookup",
+    "bot_mention_ebm_fallback",
 })
 
 # Паузы между 3 шансами при вылете всех ключей/моделей

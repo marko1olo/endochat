@@ -13,7 +13,7 @@ import atexit
 
 import html
 
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Union
 
 
 
@@ -108,12 +108,12 @@ def close_db(checkpoint: bool = True) -> bool:
             success = False
     try:
         shrink_memory_sync()
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("close_db: shrink_memory_sync failed: %s", exc)
     try:
         db_worker.shutdown_db_worker(wait=True)
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("close_db: shutdown_db_worker failed: %s", exc)
     return success
 
 
@@ -789,8 +789,8 @@ async def init_db():
                     proto_c = db.execute("SELECT count(*) FROM clinical_protocols").fetchone()
                     if proto_c and proto_c[0] > 0 and (not fts_c or fts_c[0] == 0):
                         db.execute("INSERT INTO clinical_protocols_fts(clinical_protocols_fts) VALUES('rebuild')")
-                except Exception:
-                    pass
+                except sqlite3.Error as fts_err:
+                    logger.debug("clinical_protocols_fts rebuild skipped: %s", fts_err)
         await _run_db(seed_vdo_if_missing)
     except Exception as vdo_err:
         logger.debug("VDO protocol seeding: %s", vdo_err)
@@ -1080,8 +1080,8 @@ async def find_user_id_by_username(username: str) -> Optional[int]:
                 ).fetchone()
                 if m_row and m_row[0]:
                     return m_row[0]
-            except Exception:
-                pass
+            except sqlite3.Error as exc:
+                logger.debug("find_user_id_by_username users_memory fallback failed for %s: %s", clean, exc)
             return None
 
     return await _run_db(operation)
@@ -1113,8 +1113,8 @@ async def is_known_pm_user(user_id: int) -> bool:
                 ).fetchone()
                 if b_row:
                     return True
-            except Exception:
-                pass
+            except sqlite3.Error as exc:
+                logger.debug("is_known_pm_user bookmarks fallback failed for user_id=%s: %s", u_id, exc)
             return False
 
     return await _run_db(operation)
@@ -1765,8 +1765,8 @@ async def set_user_interactive_state(user_id, state_type, current_step, case_id,
                     """,
                     (user_id, state_type, current_step, case_id, history),
                 )
-            except sqlite3.OperationalError:
-                pass
+            except sqlite3.OperationalError as exc:
+                logger.warning("set_user_interactive_state failed user_id=%s state_type=%s: %s", user_id, state_type, exc)
     return await _run_db(operation)
 
 
@@ -1794,15 +1794,16 @@ async def get_user_interactive_state(user_id):
                             if ts and (time.time() - float(ts) > 3600):
                                 db.execute("DELETE FROM user_interactive_states WHERE user_id = ?", (user_id,))
                                 return None
-                    except Exception:
-                        pass
+                    except (json.JSONDecodeError, TypeError, ValueError) as exc:
+                        logger.debug("get_user_interactive_state invalid history JSON user_id=%s: %s", user_id, exc)
                 return {
                     "state_type": state_type,
                     "current_step": current_step,
                     "case_id": case_id,
                     "history": history
                 }
-            except sqlite3.OperationalError:
+            except sqlite3.OperationalError as exc:
+                logger.warning("get_user_interactive_state failed user_id=%s: %s", user_id, exc)
                 return None
     return await _run_db(operation)
 
@@ -1815,8 +1816,8 @@ async def clear_user_interactive_state(user_id):
                     "DELETE FROM user_interactive_states WHERE user_id = ?",
                     (user_id,),
                 )
-            except sqlite3.OperationalError:
-                pass
+            except sqlite3.OperationalError as exc:
+                logger.warning("clear_user_interactive_state failed user_id=%s: %s", user_id, exc)
     return await _run_db(operation)
 
 
@@ -1830,7 +1831,8 @@ async def cleanup_stale_interactive_states(max_age_seconds=3600, max_quiz_age_se
         with _connection() as db:
             try:
                 rows = db.execute("SELECT user_id, state_type, history FROM user_interactive_states").fetchall()
-            except sqlite3.OperationalError:
+            except sqlite3.OperationalError as exc:
+                logger.warning("cleanup_stale_interactive_states select failed: %s", exc)
                 return 0
             deleted = 0
             for user_id, state_type, hist_raw in rows:
@@ -1861,8 +1863,8 @@ async def cleanup_stale_interactive_states(max_age_seconds=3600, max_quiz_age_se
                                     u_int = int(user_id)
                                     if u_int < 0:
                                         ts = abs(u_int) / 1_000_000.0
-                                except Exception:
-                                    pass
+                                except (ValueError, TypeError):
+                                    ts = None
 
                             # Завершенные квизы удаляем через 10 минут
                             if is_completed:
@@ -1876,15 +1878,16 @@ async def cleanup_stale_interactive_states(max_age_seconds=3600, max_quiz_age_se
                                 is_stale = True
                         else:
                             is_stale = True
-                except Exception:
+                except Exception as exc:
+                    logger.debug("cleanup_stale_interactive_states invalid row user_id=%s: %s", user_id, exc)
                     is_stale = True
 
                 if is_stale:
                     try:
                         db.execute("DELETE FROM user_interactive_states WHERE user_id = ?", (user_id,))
                         deleted += 1
-                    except sqlite3.OperationalError:
-                        pass
+                    except sqlite3.OperationalError as exc:
+                        logger.warning("cleanup_stale_interactive_states delete failed user_id=%s: %s", user_id, exc)
             return deleted
     return await _run_db(operation)
 
@@ -2202,7 +2205,8 @@ async def get_sync_state(key: str) -> Optional[str]:
             try:
                 row = db.execute("SELECT value FROM bot_sync_state WHERE key = ?", (key,)).fetchone()
                 return row[0] if row else None
-            except sqlite3.OperationalError:
+            except sqlite3.OperationalError as exc:
+                logger.debug("get_sync_state(%s) failed: %s", key, exc)
                 return None
     return await _run_db(operation)
 
@@ -2241,7 +2245,8 @@ async def is_tg_update_processed(chat_id: int, msg_id: int, kind: str = "msg") -
                     (int(chat_id), int(msg_id), str(kind or "msg")),
                 ).fetchone()
                 return bool(row)
-            except sqlite3.OperationalError:
+            except sqlite3.OperationalError as exc:
+                logger.debug("is_tg_update_processed failed chat_id=%s msg_id=%s: %s", chat_id, msg_id, exc)
                 return False
     return await _run_db(operation)
 
@@ -2536,8 +2541,8 @@ async def save_user_memory(
             f_list = json.loads(facts_json) if isinstance(facts_json, str) else facts_json
             if isinstance(f_list, list) and len(f_list) > 30:
                 facts_json = json.dumps(f_list[-30:], ensure_ascii=False)
-        except Exception:
-            pass
+        except (json.JSONDecodeError, TypeError, ValueError) as exc:
+            logger.debug("save_user_memory facts_json parse failed user_id=%s: %s", user_id, exc)
     def operation():
         with _connection() as db:
             existing = db.execute(
@@ -2886,8 +2891,8 @@ async def get_clinical_protocols(category: Optional[str] = None, search: Optiona
                             (fts_match_query,)
                         ).fetchall()
                         fts_ids = [r[0] for r in fts_rows]
-                except Exception:
-                    pass
+                except sqlite3.Error as exc:
+                    logger.debug("clinical_protocols_fts query fallback: %s", exc)
 
                 if expanded_terms:
                     clauses = []
@@ -3029,7 +3034,8 @@ def format_protocol_mis(proto: Dict[str, Any]) -> str:
     steps_raw = proto.get("steps_json", "[]")
     try:
         steps_list = json.loads(steps_raw) if isinstance(steps_raw, str) else (steps_raw or [])
-    except Exception:
+    except (json.JSONDecodeError, TypeError, ValueError) as exc:
+        logger.debug("format_protocol_mis steps_json parse failed: %s", exc)
         steps_list = []
 
     steps_lines = []
@@ -3195,8 +3201,8 @@ async def enqueue_outbox_message(chat_id: int, text: str, parse_mode: str = "htm
     if _OUTBOX_NOTIFY_HOOK:
         try:
             _OUTBOX_NOTIFY_HOOK()
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("enqueue_outbox_message notify hook failed: %s", exc)
     return res
 
 

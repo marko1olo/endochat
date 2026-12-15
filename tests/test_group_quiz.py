@@ -118,6 +118,7 @@ def button_data():
 
 async def run_quiz(payload):
     SENT.clear()
+    assistant.REPLIED_MSG_IDS.clear()
     _reply["text"] = payload
     await assistant.handle_group_quiz(BOT, FakeEvent())
 

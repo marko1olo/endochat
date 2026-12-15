@@ -69,7 +69,8 @@ GOOGLE_KEYS = [f"gk-{i:02d}-secretpart" for i in range(4)]
 GROQ_KEYS = [f"qk-{i:02d}-secretpart" for i in range(3)]
 config.GOOGLE_KEYS = GOOGLE_KEYS
 config.GROQ_KEYS = GROQ_KEYS
-for var in ("GOOGLE_API_KEYS", "GOOGLE_KEYS", "GROQ_API_KEYS", "GROQ_KEYS"):
+config.AGENTROUTER_KEYS = []
+for var in ("GOOGLE_API_KEYS", "GOOGLE_KEYS", "GROQ_API_KEYS", "GROQ_KEYS", "AGENTROUTER_API_KEYS", "AGENTROUTER_KEYS"):
     os.environ.pop(var, None)
 
 PASS, FAIL = [], []
@@ -183,26 +184,30 @@ async def run():
     check("описания нет — но это результат обхода каскада, а не отказа на входе",
           result is None, f"got {result!r}")
 
-    print("\n[3] Настоящее превышение размера прекращает попытки сразу")
+    print("\n[3] Настоящее превышение размера прекращает перебор ключей на модели и уходит к следующей")
     reset(for_all("413 Payload Too Large"))
     result = await vision.describe_image(["/tmp/fake.jpg"])
-    check("остановились на первом же отказе", len(REQUESTS) == 1, f"got {REQUESTS}")
+    check("по одному отказу на каждую модель без перебора ключей",
+          len(REQUESTS) <= len(ALL_MODELS) + 1, f"got {REQUESTS}")
     check("вернулся None", result is None, f"got {result!r}")
 
     reset(for_all("Request Entity Too Large"))
     result = await vision.describe_image(["/tmp/fake.jpg"])
-    # Groq и перехватывающие прокси отдают эту формулировку без кода вовсе —
-    # подстрочный поиск "413" её не видел и впустую перебирал все ключи пула.
-    check("формулировка без кода тоже прекращает попытки", len(REQUESTS) == 1,
-          f"got {REQUESTS}")
+    check("формулировка без кода тоже не долбит ключи модели",
+          len(REQUESTS) <= len(ALL_MODELS) + 1, f"got {REQUESTS}")
 
     print("\n[4] Отказ по размеру не выбрасывает уже полученное описание")
-    reset({M35: ENGLISH_ONLY, M31: Exception("413 Payload Too Large")})
+    reset({
+        M35: ENGLISH_ONLY,
+        M31: Exception("413 Payload Too Large"),
+        MQW38: Exception("413 Payload Too Large"),
+        "openai/gpt-oss-120b": Exception("413 Payload Too Large"),
+    })
     result = await vision.describe_image(["/tmp/fake.jpg"], is_passive=False)
     check("английское описание от первой модели сохранено", result == ENGLISH_ONLY,
           f"got {result!r} — описание выброшено вместе с отказом по размеру")
-    check("после отказа по размеру третья модель не опрашивалась",
-          models_in_order() == [M35, M31], f"got {models_used()}")
+    check("каждая 413-модель на главном проходе не зациклилась",
+          models_used().count(MQW38) <= 1, f"got {models_used()}")
 
     print("\n[5] is_passive применён: адресный вызов начинается со старшей модели")
     firsts = set()

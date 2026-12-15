@@ -235,9 +235,10 @@ def is_passive_mode_enabled() -> bool:
 def _safe_create_task(coro, name: str):
     try:
         import runtime_guard
-        return runtime_guard.create_task(coro, name=name)
-    except Exception:
-        return asyncio.create_task(coro)
+    except ImportError as exc:
+        logger.debug("runtime_guard unavailable for task %s, using loop.create_task: %s", name, exc)
+        return asyncio.get_running_loop().create_task(coro, name=name)
+    return runtime_guard.create_task(coro, name=name)
 
 def _get_lock(chat_id: int) -> asyncio.Lock:
     if chat_id not in _CHAT_LOCKS:

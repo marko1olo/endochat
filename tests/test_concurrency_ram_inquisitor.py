@@ -131,13 +131,16 @@ class TestConcurrencyAndRamInvariants(unittest.IsolatedAsyncioTestCase):
 
     async def test_06_enforce_memory_headroom_shedding(self):
         """Проверка защитного механизма памяти: отказ в подпроцессе при критическом давлении."""
-        with patch.object(runtime_guard, "get_memory_usage_mb", return_value=830.0):
-            allowed = runtime_guard.enforce_memory_headroom()
-            self.assertFalse(allowed, "Must reject subprocess when host RAM exceeds safety ceiling (830MB >= 800MB)")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            dump_path = os.path.join(tmpdir, "watchdog_dump.txt")
+            with patch.object(runtime_guard, "WATCHDOG_DUMP_PATH", dump_path):
+                with patch.object(runtime_guard, "get_memory_usage_mb", return_value=830.0):
+                    allowed = runtime_guard.enforce_memory_headroom()
+                    self.assertFalse(allowed, "Must reject subprocess when host RAM exceeds safety ceiling (830MB >= 800MB)")
 
-        with patch.object(runtime_guard, "get_memory_usage_mb", return_value=450.0):
-            allowed = runtime_guard.enforce_memory_headroom()
-            self.assertTrue(allowed, "Must allow subprocess when host RAM is normal (450MB)")
+                with patch.object(runtime_guard, "get_memory_usage_mb", return_value=450.0):
+                    allowed = runtime_guard.enforce_memory_headroom()
+                    self.assertTrue(allowed, "Must allow subprocess when host RAM is normal (450MB)")
 
     async def test_07_media_tools_run_tool_uses_semaphore(self):
         """Проверка, что _run_tool в media_tools уважает глобальный семафор."""

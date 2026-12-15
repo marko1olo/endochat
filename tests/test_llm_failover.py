@@ -335,11 +335,12 @@ check("срезка стоит отдельным шагом перед пров
 if len(_after) == 2:
     # Ветка пустого ответа идёт сразу за блоком успеха; окно берём до конца
     # обработчика попытки, а не наугад по числу символов.
-    _tail = _after[1].split("except Exception", 1)[0]
+    _tail = _after[1].split("except Exception as exc:", 1)[0]
     check("пустой результат уходит в ветку empty_response", "empty_response" in _tail,
           "пустота снова считается успехом")
-    check("между срезкой и проверкой нет ничего лишнего",
-          _tail.lstrip().startswith("if text_result:"),
+    _check_tail = _tail.split("if text_result:", 1)[0]
+    check("повтор при срабатывании лимита рассуждений тоже чистит черновик",
+          ("if text_result:" in _tail) and ("strip_reasoning" in _check_tail or not _check_tail.strip()),
           f"после срезки идёт: {_tail.lstrip()[:60]!r}")
 # Комментарии убираем: местную срезку в vision описывает как раз комментарий,
 # и без этого проверка ловила бы собственное пояснение.

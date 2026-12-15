@@ -1,10 +1,39 @@
-import sys
+import asyncio
 import os
-sys.path.insert(0, r"c:\Users\danat\Desktop\stomchat")
+import sys
+import tempfile
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
-import vision
+import pytest
 
-raw_sample = """
+REPO_ROOT = str(Path(__file__).resolve().parents[1])
+if REPO_ROOT not in sys.path:
+    sys.path.insert(0, REPO_ROOT)
+
+import gemini_client  # noqa: E402
+import runtime_guard  # noqa: E402
+import vision  # noqa: E402
+
+
+def _patch_state_files(tmpdir: str):
+    return patch.multiple(
+        gemini_client,
+        BANNED_MODELS_FILE=os.path.join(tmpdir, "banned_models.json"),
+        KEY_COOLDOWN_FILE=os.path.join(tmpdir, "key_cooldowns.json"),
+        MODEL_KEY_COOLDOWN_FILE=os.path.join(tmpdir, "model_key_cooldowns.json"),
+        MODEL_FAILURES_FILE=os.path.join(tmpdir, "model_failures.json"),
+    )
+
+
+@pytest.fixture(autouse=True)
+def _isolate_vision_clean_status_path(tmp_path, monkeypatch):
+    monkeypatch.setattr(runtime_guard, "SUMMARY_STATUS_PATH", str(tmp_path / "bot_summary_status.json"))
+
+
+def test_vision_dual_parsing_clean():
+    raw_sample = """
 [ПОДРОБНОЕ ОПИСАНИЕ]
 <разбор>
 Клинический протокол 21: от деструкции до временной реабилитации.
@@ -15,13 +44,314 @@ raw_sample = """
 [МЕТАДАННЫЕ]
 {"modality":"CLINICAL_PHOTO","has_clinical_doubt":false,"target_tooth":21,"doubt_subject":null,"recommended_quadrant":2}
 """
+    detailed, short = vision.parse_dual_vision_description(raw_sample)
+    assert "<разбор>" not in detailed, "<разбор> leaked in detailed"
+    assert "<108 симв>" not in short, "<108 симв> leaked in short"
+    assert "modality" not in detailed, "JSON leaked in detailed"
+    assert "modality" not in short, "JSON leaked in short"
+    assert vision.AGENTROUTER_VISION_HTTP_TIMEOUT_SECONDS >= 65
 
-detailed, short = vision.parse_dual_vision_description(raw_sample)
-print("Detailed:", repr(detailed))
-print("Short:", repr(short))
 
-assert "<разбор>" not in detailed, "<разбор> leaked in detailed"
-assert "<108 симв>" not in short, "<108 симв> leaked in short"
-assert "modality" not in detailed, "JSON leaked in detailed"
-assert "modality" not in short, "JSON leaked in short"
-print("SUCCESS: vision dual parsing clean!")
+def test_note_key_failure_request_id_402_404_sensitive_words_not_banned():
+    with tempfile.TemporaryDirectory() as tmpdir, _patch_state_files(tmpdir):
+        reason = gemini_client.note_key_failure(
+            "agentrouter",
+            "sk-ar-test-0001",
+            'HTTP 500: {"error":"sensitive words detected","request_id":"req_402_404_500"}',
+            model_name="deepseek-v4.1-flash",
+        )
+        assert reason == "content_blocked"
+        assert "deepseek-v4.1-flash" not in gemini_client.get_banned_models()
+
+        # Digits 402/404 inside request_id must not trigger 402/404 model bans
+        reason_req_id = gemini_client.note_key_failure(
+            "agentrouter",
+            "sk-ar-test-0001",
+            "Gateway error request_id=40200404-abc request_id: 402",
+            model_name="deepseek-v4.1-flash",
+        )
+        assert reason_req_id == "request_failed"
+        assert "deepseek-v4.1-flash" not in gemini_client.get_banned_models()
+
+        # Real 402 budget pool error still bans the specific model
+        reason_402 = gemini_client.note_key_failure(
+            "agentrouter",
+            "sk-ar-test-0001",
+            "Error code: 402 - budget pool exhausted for model",
+            model_name="deepseek-v4.1-flash",
+        )
+        assert reason_402 == "model_overloaded"
+        assert "deepseek-v4.1-flash" in gemini_client.get_banned_models()
+
+
+def test_routing_kinds_and_validator_timeout_contract():
+    assert "group_web_lookup" in gemini_client.CHAT_KINDS
+    assert "bot_mention_ebm_fallback" in gemini_client.CHAT_KINDS
+    assert "inflight_triage" in gemini_client.TRIAGE_KINDS
+    assert "response_validator" in gemini_client.CHAT_KINDS
+    assert "response_validator" not in gemini_client.TRIAGE_KINDS
+
+    cascade = [
+        ("gemini-3.1-flash-lite", "gemini"),
+        ("openai/gpt-oss-120b", "groq"),
+    ]
+    summary_kinds = frozenset({"daily", "weekly", "group_summary"})
+
+    t_prod = gemini_client.compute_call_timeout(
+        provider="gemini",
+        model_name="gemini-3.1-flash-lite",
+        model_index=0,
+        active_cascade=cascade,
+        remaining_time=24.0,
+        timeout=25.0,
+        is_triage=False,
+        is_chatbot=False,
+        thinking_level="HIGH",
+        summary_kinds=summary_kinds,
+        kind="response_validator",
+        attempt=0,
+        attempts_planned=1,
+        is_validator=True,
+    )
+    assert 7.0 < t_prod <= 15.0
+
+    t_short = gemini_client.compute_call_timeout(
+        provider="gemini",
+        model_name="gemini-3.1-flash-lite",
+        model_index=0,
+        active_cascade=cascade,
+        remaining_time=14.5,
+        timeout=15.0,
+        is_triage=False,
+        is_chatbot=False,
+        thinking_level="HIGH",
+        summary_kinds=summary_kinds,
+        kind="response_validator",
+        attempt=0,
+        attempts_planned=1,
+        is_validator=True,
+    )
+    assert t_short <= 7.0
+
+
+def test_cyrillic_prompt_preemptively_skips_gpt_oss_120b():
+    called_models = []
+
+    class _FakeCompletions:
+        def __init__(self, provider: str):
+            self.provider = provider
+
+        def create(self, **kwargs):
+            model = kwargs["model"]
+            called_models.append((self.provider, model))
+            return SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        message=SimpleNamespace(
+                            content="Клинический ответ по эндодонтическому лечению зуба 36 с изоляцией коффердамом."
+                        ),
+                        finish_reason="stop",
+                    )
+                ]
+            )
+
+    def _fake_client(provider, api_key, timeout=650.0):
+        return SimpleNamespace(chat=SimpleNamespace(completions=_FakeCompletions(provider)))
+
+    cyr_prompt = "А" * 14000  # 14k chars < 24k old threshold, but > 7200 Cyrillic tokens
+    with (
+        tempfile.TemporaryDirectory() as tmpdir,
+        _patch_state_files(tmpdir),
+        patch.object(
+            gemini_client,
+            "cascade_for_context",
+            return_value=[("openai/gpt-oss-120b", "groq"), ("gemini-3.5-flash-lite", "gemini")],
+        ),
+        patch.object(gemini_client, "provider_pool", return_value=["fake-key-1"]),
+        patch.object(gemini_client, "get_banned_models", return_value={}),
+        patch.object(gemini_client, "available_keys", return_value=(["fake-key-1"], [], 0)),
+        patch.object(gemini_client, "get_provider_client", side_effect=_fake_client),
+        patch.object(gemini_client, "_sleep_with_status"),
+        patch.object(runtime_guard, "write_summary_status"),
+    ):
+        res = gemini_client.generate_text(
+            cyr_prompt,
+            status_context={"kind": "pm_chat", "thinking_level": "HIGH"},
+            timeout=90.0,
+        )
+
+    res_text = getattr(res, "text", res)
+    assert res_text and "эндодонтическому" in res_text
+    assert ("groq", "openai/gpt-oss-120b") not in called_models
+    assert ("gemini", "gemini-3.5-flash-lite") in called_models
+
+
+def test_agentrouter_responses_400_fallback_does_not_loop_to_responses():
+    responses_calls = []
+    chat_calls = []
+
+    class _FakeHttpResp:
+        status_code = 400
+        text = "bad request payload"
+
+        def close(self):
+            return None
+
+    class _FakeCompletions:
+        def create(self, **kwargs):
+            chat_calls.append(dict(kwargs))
+            if "reasoning_effort" in kwargs:
+                raise TypeError("create() got an unexpected keyword argument 'reasoning_effort'")
+            return SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        message=SimpleNamespace(content="Успешный ответ после fallback на chat.completions."),
+                        finish_reason="stop",
+                    )
+                ]
+            )
+
+    def _fake_post(url, **kwargs):
+        responses_calls.append(url)
+        return _FakeHttpResp()
+
+    with (
+        tempfile.TemporaryDirectory() as tmpdir,
+        _patch_state_files(tmpdir),
+        patch.object(gemini_client, "cascade_for_context", return_value=[("gpt-6.2-sol", "agentrouter")]),
+        patch.object(gemini_client, "provider_pool", return_value=["sk-ar-1"]),
+        patch.object(gemini_client, "get_banned_models", return_value={}),
+        patch.object(gemini_client, "available_keys", return_value=(["sk-ar-1"], [], 0)),
+        patch.object(
+            gemini_client,
+            "get_provider_client",
+            return_value=SimpleNamespace(chat=SimpleNamespace(completions=_FakeCompletions())),
+        ),
+        patch.object(gemini_client, "_sleep_with_status"),
+        patch.object(runtime_guard, "write_summary_status"),
+        patch("requests.post", side_effect=_fake_post),
+    ):
+        res = gemini_client.generate_text(
+            "Короткий клинический вопрос по ревизии зуба 26",
+            status_context={"kind": "pm_chat", "thinking_level": "HIGH"},
+            timeout=60.0,
+        )
+
+    res_text = getattr(res, "text", res)
+    assert res_text == "Успешный ответ после fallback на chat.completions."
+    assert len(responses_calls) == 1
+    assert len(chat_calls) == 2
+    assert "reasoning_effort" in chat_calls[0]
+    assert "reasoning_effort" not in chat_calls[1]
+
+
+def test_vision_cjk_cache_hit_invalidation_and_skip_fallback():
+    img_bytes = b"\xff\xd8\xff\xe0dummy-jpeg-bytes"
+    cache_key = vision._compute_vision_cache_key([img_bytes], None)
+    clean_text = (
+        "На прицельном рентгеновском снимке зуба 36 определяется очаг периапикального "
+        "разрежения костной ткани у дистального корня, корневые каналы обтурированы неравномерно."
+    )
+
+    async def _fake_prep(fp, timeout=45):
+        return img_bytes, None
+
+    cascade_calls = []
+
+    async def _fake_cascade(*args, **kwargs):
+        cascade_calls.append(True)
+        return vision.VisionDescription(
+            clean_text,
+            image_urls=["data:image/jpeg;base64,test"],
+            short_caption="36: периапикальное разрежение",
+            metadata={"modality": "PERIAPICAL_XRAY"},
+        )
+
+    with (
+        tempfile.TemporaryDirectory() as tmpdir,
+        _patch_state_files(tmpdir),
+        patch.object(vision, "VISION_CACHE_FILE", os.path.join(tmpdir, "vision_cache.json")),
+        patch.dict(
+            vision._VISION_CACHE,
+            {cache_key: {"text": "Прицельный снимок 宽ом апексе зуба 36", "short_caption": "36: 宽ом", "ts": 1.0}},
+            clear=True,
+        ),
+        patch("os.path.exists", return_value=True),
+        patch.object(vision, "prepare_image_for_analysis", side_effect=_fake_prep),
+        patch.object(vision, "_describe_bytes_cascade", side_effect=_fake_cascade),
+    ):
+        res = asyncio.run(vision.describe_image(["dummy.jpg"], use_cache=True))
+        assert len(cascade_calls) == 1
+        assert res is not None
+        assert not vision._has_cjk(str(res))
+        assert vision._VISION_CACHE[cache_key]["text"] == clean_text
+
+        # Fallback result must not be written into cache
+        vision._VISION_CACHE.clear()
+        fb_desc = vision.VisionDescription("Fallback English short note with 宽", image_urls=["data:..."])
+        fb_desc._is_fallback = True
+        with patch.object(vision, "_describe_bytes_cascade", return_value=fb_desc):
+            res_fb = asyncio.run(vision.describe_image(["dummy.jpg"], use_cache=True))
+        assert res_fb is not None
+        assert cache_key not in vision._VISION_CACHE
+
+
+def test_vision_cjk_translation_uses_gemini_not_groq_qwen():
+    groq_called = []
+    gemini_calls = []
+
+    class _BadGroqCompletions:
+        async def create(self, **kwargs):
+            groq_called.append(kwargs.get("model"))
+            raise AssertionError("Must not reuse rate-limited Groq/qwen client")
+
+    class _GoodGeminiCompletions:
+        async def create(self, **kwargs):
+            gemini_calls.append(kwargs.get("model"))
+            return SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        message=SimpleNamespace(
+                            content="На рентгенограмме зуба 36 определяется периапикальный очаг деструкции у медиального корня."
+                        )
+                    )
+                ]
+            )
+
+    bad_groq_client = SimpleNamespace(chat=SimpleNamespace(completions=_BadGroqCompletions()))
+
+    def _fake_async_openai(**kwargs):
+        return SimpleNamespace(chat=SimpleNamespace(completions=_GoodGeminiCompletions()))
+
+    with (
+        tempfile.TemporaryDirectory() as tmpdir,
+        _patch_state_files(tmpdir),
+        patch.dict(os.environ, {"GOOGLE_API_KEYS": "gkey-alt-1", "GROQ_API_KEYS": "qkey-1", "AGENTROUTER_API_KEYS": ""}, clear=False),
+        patch.object(gemini_client, "available_keys", side_effect=lambda prov, keys, model_name=None: (list(keys), [], 0)),
+        patch.object(vision, "AsyncOpenAI", side_effect=_fake_async_openai),
+    ):
+        translated = asyncio.run(
+            vision._translate_description_to_russian(
+                "У зуба 36 宽ом канале определяется периапикальный очаг.",
+                client=bad_groq_client,
+                provider="groq",
+                model_name="qwen/qwen3.8-27b",
+                api_key="qkey-1",
+            )
+        )
+
+    assert groq_called == []
+    assert gemini_calls and gemini_calls[0].startswith("gemini-")
+    assert translated and not vision._has_cjk(translated)
+    assert "периапикальный" in translated
+
+
+if __name__ == "__main__":
+    test_vision_dual_parsing_clean()
+    test_note_key_failure_request_id_402_404_sensitive_words_not_banned()
+    test_routing_kinds_and_validator_timeout_contract()
+    test_cyrillic_prompt_preemptively_skips_gpt_oss_120b()
+    test_agentrouter_responses_400_fallback_does_not_loop_to_responses()
+    test_vision_cjk_cache_hit_invalidation_and_skip_fallback()
+    test_vision_cjk_translation_uses_gemini_not_groq_qwen()
+    print("SUCCESS: vision and cascade regression checks passed!")

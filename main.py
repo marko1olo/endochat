@@ -151,12 +151,18 @@ def get_daily_backup_hour() -> int:
 # assistant.BOT_ID, но он появляется только после init_assistant: до этого
 # момента (и если get_me не прошёл) свои сообщения всё равно надо уметь
 # опознавать, иначе бот отвечает на собственный дайджест.
+_IS_ENDO_BOT = (
+    "endo" in str(getattr(config, "DB_PATH", "") or "").lower()
+    or "endo" in str(getattr(config, "BOT_DISPLAY_NAME", "") or "").lower()
+    or "endo" in os.path.basename(os.path.dirname(os.path.abspath(__file__))).lower()
+    or os.path.exists(os.path.join(os.path.dirname(os.path.abspath(__file__)), "endo_bot.db"))
+)
+
 FALLBACK_BOT_ID = int(
     getattr(config, "BOT_ID", None)
     or _env_int("BOT_ID", 0)
-    or _env_int("STOMCHAT_BOT_ID", 0)
-    or _env_int("ENDOCHAT_BOT_ID", 0)
-    or 7971556097
+    or (_env_int("ENDOCHAT_BOT_ID", 0) if _IS_ENDO_BOT else _env_int("STOMCHAT_BOT_ID", 0))
+    or (8775535374 if _IS_ENDO_BOT else 7971556097)
 )
 
 # Имя, по которому бота зовут в группе, пока assistant.BOT_USERNAME не
@@ -166,9 +172,8 @@ FALLBACK_BOT_ID = int(
 FALLBACK_BOT_USERNAME = (
     getattr(config, "BOT_USERNAME", None)
     or os.getenv("BOT_USERNAME")
-    or os.getenv("STOMCHAT_BOT_USERNAME")
-    or os.getenv("ENDOCHAT_BOT_USERNAME")
-    or "stomchat_bot"
+    or (os.getenv("ENDOCHAT_BOT_USERNAME") if _IS_ENDO_BOT else os.getenv("STOMCHAT_BOT_USERNAME"))
+    or ("endohelp_bot" if _IS_ENDO_BOT else "stomchat_bot")
 ).lstrip("@").lower()
 MIRROR_CHAT_ID = _env_int("MIRROR_CHAT_ID", 0) or None
 
@@ -625,6 +630,7 @@ def _collect_runtime_telemetry_sync():
 
 
 async def runtime_telemetry_task():
+    last_daily_cleanup_mono = None
     while True:
         try:
             runtime_guard.write_heartbeat("runtime_telemetry")
@@ -658,6 +664,25 @@ async def runtime_telemetry_task():
             raise
         except Exception as st_err:
             logger.warning("cleanup_stale_interactive_states error: %s", st_err)
+        now_mono = time.monotonic()
+        if last_daily_cleanup_mono is None or (now_mono - last_daily_cleanup_mono) >= 86400.0:
+            last_daily_cleanup_mono = now_mono
+            if hasattr(database, "cleanup_old_outbox_messages"):
+                try:
+                    removed_outbox = await asyncio.wait_for(database.cleanup_old_outbox_messages(days=14), timeout=30.0)
+                    if removed_outbox:
+                        logger.info("cleanup_old_outbox_messages: removed %s old rows", removed_outbox)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as outbox_err:
+                    logger.warning("cleanup_old_outbox_messages error: %s", outbox_err)
+            if hasattr(database, "cleanup_orphaned_quiz_configs"):
+                try:
+                    await asyncio.wait_for(database.cleanup_orphaned_quiz_configs(), timeout=30.0)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as quiz_err:
+                    logger.warning("cleanup_orphaned_quiz_configs error: %s", quiz_err)
         try:
             await asyncio.wait_for(asyncio.to_thread(cleanup_temp_media), timeout=30.0)
         except asyncio.CancelledError:
@@ -2041,7 +2066,7 @@ async def outbox_worker_task(bot_client):
 
 async def pm_ping_scheduler_task(bot_client):
     """Задача периодической проверки неактивности пользователей в ЛС и отправки им пинга."""
-    logger.info("📅 Планировщик пингов в ЛС и групповых дискуссий активен (цикл 900s).")
+    logger.info("📅 Планировщик пингов в ЛС и групповых дискуссий активен (цикл %ss).", GROUP_PING_CHECK_INTERVAL_SECONDS)
     while True:
         try:
             if assistant.is_ping_quiet_hours():
@@ -2269,9 +2294,25 @@ async def patched_send_message(*args, **kwargs):
                             await asyncio.wait_for(
                                 database.save_message(
                                     msg_id=sent_msg.id,
-                                    sender_id=getattr(assistant, "BOT_ID", None) or getattr(config, "BOT_ID", None) or getattr(config, "STOMCHAT_BOT_ID", None) or FALLBACK_BOT_ID or getattr(sent_msg, 'sender_id', None),
-                                    sender_name=getattr(config, "BOT_DISPLAY_NAME", None) or getattr(config, "STOMCHAT_BOT_USERNAME", FALLBACK_BOT_USERNAME) or "StomChat",
-                                    sender_username=(getattr(assistant, "BOT_USERNAME", None) or getattr(config, "BOT_USERNAME", None) or getattr(config, "STOMCHAT_BOT_USERNAME", None) or FALLBACK_BOT_USERNAME).lstrip("@"),
+                                    sender_id=(
+                                        getattr(assistant, "BOT_ID", None)
+                                        or getattr(config, "BOT_ID", None)
+                                        or (getattr(config, "ENDOCHAT_BOT_ID", None) if _IS_ENDO_BOT else getattr(config, "STOMCHAT_BOT_ID", None))
+                                        or FALLBACK_BOT_ID
+                                        or getattr(sent_msg, 'sender_id', None)
+                                    ),
+                                    sender_name=(
+                                        getattr(config, "BOT_DISPLAY_NAME", None)
+                                        or (getattr(config, "ENDOCHAT_BOT_USERNAME", None) if _IS_ENDO_BOT else getattr(config, "STOMCHAT_BOT_USERNAME", None))
+                                        or FALLBACK_BOT_USERNAME
+                                        or ("EndoChat" if _IS_ENDO_BOT else "StomChat")
+                                    ),
+                                    sender_username=(
+                                        getattr(assistant, "BOT_USERNAME", None)
+                                        or getattr(config, "BOT_USERNAME", None)
+                                        or (getattr(config, "ENDOCHAT_BOT_USERNAME", None) if _IS_ENDO_BOT else getattr(config, "STOMCHAT_BOT_USERNAME", None))
+                                        or FALLBACK_BOT_USERNAME
+                                    ).lstrip("@"),
                                     text=bot_text,
                                     date=getattr(sent_msg, 'date', None) or datetime.utcnow(),
                                     reply_to_msg_id=reply_to_id,
@@ -3232,8 +3273,15 @@ async def process_media_message(messages, msg_id, text, media_type_hint=None, tr
 
                 # Early silent drop for non-dental images in media queue worker
                 modality = getattr(media_description, "modality", None) or (getattr(media_description, "metadata", None) or {}).get("modality")
+                modality_norm = str(modality or "").strip().upper()
+                has_explicit_dental_modality = bool(
+                    modality_norm and modality_norm not in ("UNKNOWN", "NONE", "NON_DENTAL")
+                )
                 desc_str = str(media_description) if media_description else ""
-                is_non_dental = (modality == "NON_DENTAL") or bool(desc_str and assistant.is_explicitly_non_dental_media(desc_str))
+                is_non_dental = (modality_norm == "NON_DENTAL") or (
+                    not has_explicit_dental_modality
+                    and bool(desc_str and assistant.is_explicitly_non_dental_media(desc_str))
+                )
 
                 texts_to_check = [text] if text else []
                 for m in (messages or []):
@@ -3245,9 +3293,48 @@ async def process_media_message(messages, msg_id, text, media_type_hint=None, tr
                     strip_bot_mention(t)[0] for t in texts_to_check
                 )
 
+                is_direct_reply = False
                 if is_non_dental and not is_mentioned:
+                    known_media_bots = (
+                        (assistant.get_known_bot_ids() if hasattr(assistant, "get_known_bot_ids") else set())
+                        | ({assistant.BOT_ID} if getattr(assistant, "BOT_ID", None) else set())
+                        | ({FALLBACK_BOT_ID} if FALLBACK_BOT_ID else set())
+                    )
+                    for m in (messages or []):
+                        r_id = getattr(m, "reply_to_msg_id", None)
+                        if not isinstance(r_id, int):
+                            r_obj = getattr(m, "reply_to", None)
+                            r_cand = getattr(r_obj, "reply_to_msg_id", None) if r_obj is not None else None
+                            r_id = r_cand if isinstance(r_cand, int) else None
+                        if not r_id:
+                            continue
+                        m_chat_id = getattr(m, "chat_id", None) or getattr(config, "SOURCE_CHAT_ID", None)
+                        try:
+                            if await asyncio.wait_for(
+                                database.is_bot_message_or_sender(r_id, known_media_bots, m_chat_id),
+                                timeout=10.0,
+                            ):
+                                is_direct_reply = True
+                                break
+                        except Exception as db_err:
+                            logger.debug("Media worker: DB bot reply check failed for reply_to=%s: %s", r_id, db_err)
+                        conn_fn = getattr(bot_client, "is_connected", None) if bot_client is not None else None
+                        can_fetch = bot_client is not None and ((not callable(conn_fn)) or bool(conn_fn()))
+                        if not is_direct_reply and can_fetch and m_chat_id is not None:
+                            try:
+                                parent = await asyncio.wait_for(
+                                    bot_client.get_messages(m_chat_id, ids=r_id),
+                                    timeout=10.0,
+                                )
+                                if parent and getattr(parent, "sender_id", None) in known_media_bots:
+                                    is_direct_reply = True
+                                    break
+                            except Exception as parent_err:
+                                logger.debug("Media worker: get_messages bot reply check failed for reply_to=%s: %s", r_id, parent_err)
+
+                if is_non_dental and not is_mentioned and not is_direct_reply:
                     logger.info(
-                        "Media worker: non-dental image detected (%s) without explicit @ mention. Dropping silently to prevent chat spam.",
+                        "Media worker: non-dental image detected (%s) without explicit @ mention or bot reply. Dropping silently to prevent chat spam.",
                         modality or "non_dental",
                     )
                     try:
@@ -4072,13 +4159,18 @@ async def handle_new_message(event):
                 if event.photo or event.video or snapshot_document is not None:
                     return
 
-                # Сбрасываем счетчик неотвеченных групповых пингов при активности врача
+                # Сбрасываем счетчик неотвеченных групповых пингов при активности врача,
+                # только если запись уже существует в pm_pings (не создаём фантомов без bot_id
+                # и не перезаписываем PM last_activity групповой активностью).
                 try:
-                    assistant.commit_pm_ping(
-                        sender_id,
-                        unanswered_group_pings=0,
-                        last_activity=datetime.now().isoformat()
-                    )
+                    _ping_state = assistant.load_state()
+                    _pings_map = _ping_state.get("pm_pings", {}) if isinstance(_ping_state, dict) else {}
+                    if isinstance(_pings_map, dict) and str(sender_id) in _pings_map:
+                        assistant.commit_pm_ping(
+                            sender_id,
+                            unanswered_group_pings=0,
+                            last_group_activity=datetime.now().isoformat(),
+                        )
                 except Exception:
                     pass
 
@@ -4394,6 +4486,7 @@ async def handle_private_message(event):
             return
 
         async def run_pm_cmd():
+            pm_cmd_timeout = 60.0
             try:
                 pm_cmd_timeout = float(getattr(assistant, "get_pm_command_timeout", lambda _t: 60.0)(raw_text))
                 async with _pm_user_lock(chat_id):
@@ -4401,7 +4494,7 @@ async def handle_private_message(event):
                 if _BOT_RUNTIME_ACTIVE and isinstance(pm_msg_id, int) and pm_msg_id > 0:
                     await database.mark_tg_update_processed(chat_id, pm_msg_id, kind="pm")
             except asyncio.TimeoutError:
-                logger.error(f"PM command handler timed out (> 60s) for chat_id={chat_id}, raw_text={raw_text[:40]}")
+                logger.error(f"PM command handler timed out (> {pm_cmd_timeout:g}s) for chat_id={chat_id}, raw_text={raw_text[:40]}")
             except Exception as e:
                 logger.exception(f"Unexpected error in PM command handler: {e}")
 
@@ -4548,11 +4641,26 @@ _HANDLED_CALLBACK_SET = set()
 DEFERRED_ALERT_PREFIXES = (
     "qa:",               # Групповой квиз с развернутым клиническим объяснением в alert
     "wiki_save:",        # Сохранение статьи со всплывающим подтверждением
+    "wiki_page:",        # Постраничная навигация по вики (может показать alert)
     "noop",              # Информационный раздел
-    "sos:ai:",           # Клиническая генерация ИИ (показывает '⚡ Запускаю клинический ИИ...')
+    "ping:",             # Отписка/настройки проактивных уведомлений (alert=True)
+    "sos:ai",            # Клиническая генерация ИИ (показывает '⚡ Запускаю клинический ИИ...')
+    "sos:ai:",           # Совместимость с проверками префикса sos:ai:
+    "record:ai",         # Разбор медицинской карты с ИИ
+    "rx:ai",             # Назначение/рецептура с ИИ
+    "concilium:ai",      # Консилиум с ИИ
+    "trans:ai",          # Перевод/расшифровка с ИИ
+    "vs:ai",             # Сравнение/выбор с ИИ
     "file_frag:ai:",     # Извлечение фрагментов с ИИ
+    "file_sys:",         # Системы файлов (может показать alert если не найдена)
     "anes_sos:ai:",      # SOS анестезия ИИ
     "pres_eval:ai:",     # Оценка витальности ИИ
+    "xray_filt:",        # Фильтры рентгена (/xray) с тостами
+    "xray_pm:",          # Действия со снимком в ЛС с тостами
+    "onboard:spec:",     # Выбор специализации при онбординге с тостом
+    "style:",            # Переключение стиля общения с тостом
+    "proto:view:",       # Просмотр протокола (может показать alert)
+    "fdi:",              # Интерактивная карта FDI / анатомия (может показать alert)
     "bm:export_pdf",     # Формирование PDF
     "quiz:ans:",         # Тост 'Ответ зафиксирован в профиле!' или 'Разбор открыт!'
     "quiz_pm:",          # Тост ответа на утренний квиз из ЛС
@@ -4560,6 +4668,7 @@ DEFERRED_ALERT_PREFIXES = (
     "bm:view:",          # Пересмотр закладки (может показать alert если удалена)
     "bm:del:",           # Удаление закладки с тостом
     "bm:cdel:",          # Подтверждение удаления закладки с тостом
+    "case:start",        # Старт клинического кейса с тостом/уведомлением
     "case:opt:",         # Тост о выборе варианта в симуляторе
     "case:stale",        # Alert о завершённом/устаревшем кейсе
     "bm:save:",          # Тост о сохранении в закладки

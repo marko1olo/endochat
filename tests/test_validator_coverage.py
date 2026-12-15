@@ -76,7 +76,7 @@ print("\n[1] Клинические пути проверяются реценз
 CLINICAL = [
     ("handle_private_message", "ответ в личных сообщениях"),
     ("check_bot_mention_trigger", "прямое обращение к боту в чате"),
-    ("handle_group_direct_ask", "вопрос боту командой в чате"),
+    ("_execute_group_direct_ask", "вопрос боту командой в чате"),
     ("check_and_trigger_assistant", "пассивный ответ в чате"),
     ("check_and_trigger_assistant_media", "разбор снимка в чате"),
 ]
@@ -110,7 +110,7 @@ for name, human in CLINICAL[:3]:
 
 print("\n[4] Отказ рецензента виден врачу, а не проглочен")
 for name, human in (("handle_private_message", "в личных сообщениях"),
-                    ("handle_group_direct_ask", "на вопрос в чате")):
+                    ("_execute_group_direct_ask", "на вопрос в чате")):
     fn = FUNCS.get(name)
     seg = body_of(fn) if fn else ""
     tail = seg.split("check_response_quality(", 1)[1] if "check_response_quality(" in seg else ""
@@ -152,11 +152,11 @@ print(f"      осталось без проверки: {', '.join(uncovered)}")
 # Осознанно не покрыты: викторина и разбор кейса — там модель не отвечает на
 # клинический вопрос врача, а ведёт экзамен; пинги и итог чата не содержат
 # клинических утверждений от себя.
-check("непокрытыми остались только неклинические и экзаменационные пути",
+check("непокрытыми остались только неклинические, веб-поиск и экзаменационные пути",
       set(uncovered) <= {"handle_interactive_case_step", "start_interactive_case", "handle_group_summary",
                          "handle_group_quiz", "check_and_trigger_referee",
                          "handle_term_explainer", "check_and_send_pm_pings",
-                         "check_and_send_group_activity_pings"},
+                         "check_and_send_group_activity_pings", "handle_group_web_search"},
       f"без проверки остался клинический путь: {uncovered}")
 
 print(f"\n{'='*62}\nPASSED: {len(PASS)}   FAILED: {len(FAIL)}")

@@ -39,7 +39,7 @@
 
 import asyncio
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import datetime
 import json
 import logging
 import re
@@ -57,6 +57,7 @@ except Exception:
 import blocking_tools
 import config
 import database
+import tg_safety
 import user_memory
 
 logger = logging.getLogger(__name__)
@@ -833,13 +834,13 @@ def can_send_proactive_outreach(
         if hours_since_ping < min_cooldown_hours:
             return False, f"cooldown_active ({hours_since_ping:.1f}h < {min_cooldown_hours:.0f}h)"
 
-    # 6.1. Кросс-кулдаун с групповыми пингами/разборами споров (не менее 48 часов)
-    for cross_key in ("last_dispute_ping", "last_group_ping"):
-        cross_dt = _safe_parse_dt(entry.get(cross_key))
-        if cross_dt:
-            hours_since_cross = (now_dt - cross_dt).total_seconds() / 3600.0
-            if hours_since_cross < 48.0:
-                return False, f"recent_{cross_key} ({hours_since_cross:.1f}h < 48h)"
+    # 6.1. Кросс-кулдаун с точечными разборами споров в группе (не менее 48 часов).
+    # Групповые тизеры (last_group_ping) не должны блокировать персональный клинический фоллоу-ап.
+    dispute_dt = _safe_parse_dt(entry.get("last_dispute_ping"))
+    if dispute_dt:
+        hours_since_dispute = (now_dt - dispute_dt).total_seconds() / 3600.0
+        if hours_since_dispute < 48.0:
+            return False, f"recent_last_dispute_ping ({hours_since_dispute:.1f}h < 48h)"
 
     return True, "eligible"
 
@@ -1078,7 +1079,8 @@ async def check_and_send_personalized_outreach(bot_client: Any) -> int:
         interactive_st = None
         try:
             interactive_st = await database.get_user_interactive_state(chat_id)
-        except Exception:
+        except Exception as ist_err:
+            logger.debug("Outreach get_user_interactive_state failed for %s: %s", chat_id, ist_err)
             interactive_st = None
 
         # Проверка 6 предохранителей от спама
@@ -1170,23 +1172,53 @@ async def check_and_send_personalized_outreach(bot_client: Any) -> int:
                 if gen_reason in ("no_ping", "insufficient_context"):
                     try:
                         assistant.commit_pm_ping(chat_id_str, last_triage_evaluated=now.isoformat())
-                    except Exception:
-                        pass
+                    except Exception as commit_err:
+                        logger.debug("Failed to commit last_triage_evaluated for %s: %s", chat_id, commit_err)
                 logger.info("Outreach skipped for chat_id=%s (%s): no grounded message generated.", chat_id, gen_reason)
                 continue
 
             msg_text, markup = outreach_result
 
-            # 6. Отправка в Telegram
-            await asyncio.wait_for(
-                bot_client.send_message(
-                    entity=chat_id,
-                    message=msg_text,
-                    parse_mode='html',
-                    buttons=markup,
-                ),
+            # 6. Отправка в Telegram через tg_safety (с уважением FloodWait без штрафа ping_failures)
+            send_outcome = await tg_safety.send_message(
+                bot_client,
+                chat_id,
+                msg_text,
+                buttons=markup,
+                parse_mode="html",
                 timeout=20.0,
+                op="proactive_outreach:send",
             )
+
+            if not send_outcome.ok:
+                err_obj = getattr(send_outcome, "error", None)
+                if getattr(send_outcome, "kind", None) == tg_safety.KIND_FLOOD or tg_safety.classify(err_obj) == tg_safety.KIND_FLOOD:
+                    logger.warning(
+                        "Outreach hit FloodWait for %s (wait=%ss) — ping_failures NOT incremented, pausing cycle.",
+                        chat_id,
+                        getattr(send_outcome, "flood_seconds", None),
+                    )
+                    break
+
+                _err_str = str(err_obj or getattr(send_outcome, "reason", "") or "").lower()
+                if any(term in _err_str for term in (
+                    "could not find the input entity", "user was deleted",
+                    "the specified user was deleted", "user is deleted",
+                    "inputuserdeactivated", "userdeactivated",
+                )):
+                    logger.warning("User %s entity not found or deleted, dropping: %s", chat_id, err_obj or _err_str)
+                    assistant.drop_pm_ping(chat_id_str)
+                    continue
+
+                _permanent = bool(getattr(send_outcome, "user_at_fault", False)) or any(term in _err_str for term in (
+                    "invalid peer", "peeridsinvalid", "user is blocked",
+                    "userblocked", "user_is_blocked", "bots can't", "bots cannot",
+                    "chat_write_forbidden", "userprivacyrestricted",
+                ))
+                failures = MAX_PING_FAILURES if _permanent else info.get("ping_failures", 0) + 1
+                assistant.commit_pm_ping(chat_id_str, ping_failures=failures)
+                logger.warning("Failed to deliver outreach to %s (failures=%d): %s", chat_id, failures, err_obj or send_outcome.reason)
+                continue
 
             # Сохранение в историю ЛС
             await database.save_pm_message(chat_id, "Assistant", msg_text)
@@ -1205,6 +1237,9 @@ async def check_and_send_personalized_outreach(bot_client: Any) -> int:
             logger.info("Personalized proactive outreach delivered to chat_id=%s (%s): %s", chat_id, outreach_prof.specialty_category, msg_text[:80])
 
         except Exception as send_err:
+            if tg_safety.classify(send_err) == tg_safety.KIND_FLOOD:
+                logger.warning("Outreach hit FloodWait exception for %s — ping_failures NOT incremented, pausing cycle: %s", chat_id, send_err)
+                break
             _err_str = str(send_err).lower()
             if any(term in _err_str for term in (
                 "could not find the input entity", "user was deleted",

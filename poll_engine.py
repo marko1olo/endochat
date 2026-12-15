@@ -40,6 +40,7 @@ from __future__ import annotations
 import datetime
 import json
 import logging
+import os
 import random
 import re
 from dataclasses import dataclass
@@ -48,6 +49,20 @@ from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 from telethon import types
 from telethon.extensions import html
+
+def _poll_brand_name() -> str:
+    try:
+        import config
+        custom = str(getattr(config, "BOT_DISPLAY_NAME", "") or "").strip()
+        if custom:
+            return custom
+        if "endo" in str(getattr(config, "DB_PATH", "") or "").lower():
+            return "EndoChat"
+    except Exception:
+        pass
+    dirname = os.path.basename(os.path.dirname(os.path.abspath(__file__))).lower()
+    return "EndoChat" if "endo" in dirname else "StomChat"
+
 
 try:
     import clinical_cognitive_core
@@ -2067,7 +2082,7 @@ async def triage_topic_and_format(
     # Если передан LLM caller и есть достаточный контекст сообщений — используем AI-триаж
     if llm_caller is not None and len(chat_text) >= 50:
         triage_prompt = f"""
-Ты — клинический триажер стоматологического сообщества StomChat.
+Ты — клинический триажер стоматологического сообщества {_poll_brand_name()}.
 Проанализируй последние сообщения врачей в чате:
 \"\"\"
 {chat_text[:2500]}
@@ -2255,7 +2270,7 @@ async def generate_poll_content(
         if clinical_cognitive_core else ""
     )
 
-    prompt = f"""Ты — практикующий стоматолог с 15-летним стажем. Пишешь клинический опрос для своих коллег в StomChat.
+    prompt = f"""Ты — практикующий стоматолог с 15-летним стажем. Пишешь клинический опрос для своих коллег в {_poll_brand_name()}.
 {cognitive_arch}
 АУДИТОРИЯ: хирурги, терапевты, ортопеды, пародонтологи — 5–20 лет у кресла. Читают между приёмами. Воду пропускают мимо.
 
@@ -2784,7 +2799,7 @@ def build_poll_media(
 
 class PollEngine:
     """
-    Многошаговый AI-движок генерации опросов и викторин для StomChat.
+    Многошаговый AI-движок генерации стоматологических опросов и викторин.
     """
 
     def __init__(self, default_llm_caller: Optional[Callable] = None):
@@ -2975,7 +2990,7 @@ async def generate_poll(
     recent_polls: Optional[List[Dict[str, Any]]] = None
 ) -> Tuple[PollPayload, types.InputMediaPoll]:
     """
-    Единая точка входа для генерации опроса или викторины в StomChat.
+    Единая точка входа для генерации клинического опроса или викторины.
     """
     engine = PollEngine()
     return await engine.run_pipeline(

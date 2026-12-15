@@ -14,9 +14,9 @@ for proxy_var in ["HTTP_PROXY", "HTTPS_PROXY", "PROXY_URL"]:
     if val:
         os.environ[proxy_var.lower()] = val
         os.environ[proxy_var.upper()] = val
-import runtime_guard
-import httpx as _httpx
-from openai import OpenAI
+import runtime_guard  # noqa: E402
+import httpx as _httpx  # noqa: E402
+from openai import OpenAI  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
@@ -92,6 +92,9 @@ def _retry_sleep_seconds(attempt):
 _STATUS_CODE_RE = re.compile(r"\b(429|500|502|503|504)\b")
 _SERVER_ERROR_RE = re.compile(r"\b(500|502|503|504)\b")
 _RATE_LIMIT_RE = re.compile(r"\b429\b|rate ?limit|quota|resource[_ ]exhausted")
+_HTTP_402_RE = re.compile(r"\b402\b")
+_HTTP_404_RE = re.compile(r"\b404\b")
+_REQUEST_ID_RE = re.compile(r"(?i)\brequest[_\s-]*id\b\s*[:=]\s*['\"]?[a-z0-9._-]+['\"]?")
 
 
 def _is_retryable_gemini_error(error_text):
@@ -107,7 +110,8 @@ def _is_retryable_gemini_error(error_text):
     return any(marker in error_text for marker in retry_markers)
 
 def _write_generation_status(context, **updates):
-    if not context: return
+    if not context:
+        return
     payload = dict(context)
     payload.update(updates)
     payload["active"] = True
@@ -144,7 +148,8 @@ def _sleep_with_status(seconds, context, attempt, max_attempts, key_id):
     end_time = time.monotonic() + seconds
     while True:
         remaining = end_time - time.monotonic()
-        if remaining <= 0: return
+        if remaining <= 0:
+            return
         _write_generation_status(
             context, stage="retry_sleep", attempt=attempt,
             max_attempts=max_attempts, key=key_id,
@@ -599,8 +604,22 @@ def note_key_failure(provider, api_key, error_text, model_name=None):
     того, чтобы просто сменить ключ.
     """
     err_msg = str(error_text or "").lower()
+    err_clean = _REQUEST_ID_RE.sub(" ", err_msg)
+    # Content-blocked / sensitive-words errors are prompt-level refusals (even if gateway returns HTTP 500
+    # or request_id contains digits like 402/404): never ban the model globally.
+    if any(m in err_clean for m in (
+        "content-blocked",
+        "sensitive words detected",
+        "sensitive_words_detected",
+        "content_filter",
+        "content policy",
+    )):
+        logger.warning(f"{provider.capitalize()} content-blocked for {model_name}.")
+        _record_failure("content_blocked", error_text, api_key)
+        return "content_blocked"
+
     # 402 Budget pool quota for a specific model (AgentRouter)
-    if "402" in err_msg or "budget pool" in err_msg:
+    if _HTTP_402_RE.search(err_clean) or "budget pool" in err_clean:
         if model_name:
             ban_duration = 1800  # 30 mins
             ban_model(model_name, ban_duration)
@@ -611,12 +630,7 @@ def note_key_failure(provider, api_key, error_text, model_name=None):
         _record_failure("model_overloaded", error_text, api_key)
         return "model_overloaded"
 
-    if "content-blocked" in err_msg:
-        logger.warning(f"{provider.capitalize()} content-blocked for {model_name}.")
-        _record_failure("content_blocked", error_text, api_key)
-        return "content_blocked"
-
-    if _RATE_LIMIT_RE.search(err_msg):
+    if _RATE_LIMIT_RE.search(err_clean):
         pool = provider_pool(provider)
         if provider == "gemini" and is_gcp_project_quota_error(err_msg):
             applied_cd = GCP_PROJECT_COOLDOWN_SECONDS
@@ -705,7 +719,7 @@ def note_key_failure(provider, api_key, error_text, model_name=None):
         _record_failure("key_denied", error_text, api_key)
         return "key_denied"
 
-    if any(m in err_msg for m in ("404", "not_found", "not found", "does not exist")):
+    if _HTTP_404_RE.search(err_clean) or any(m in err_clean for m in ("not_found", "not found", "does not exist")):
         if model_name:
             ban_model(model_name, 3600) # 1 hour
             logger.warning(f"{provider.capitalize()} model {model_name} not found (404). Banned for 1h.")
@@ -713,15 +727,15 @@ def note_key_failure(provider, api_key, error_text, model_name=None):
         return "model_not_found"
 
     is_transient_overload = (
-        "503" in err_msg
-        or "504" in err_msg
-        or "service unavailable" in err_msg
-        or "temporarily unavailable" in err_msg
-        or "overload" in err_msg
-        or "deadline" in err_msg
-        or (provider == "gemini" and "unavailable" in err_msg and "project-unavailable" not in err_msg)
+        "503" in err_clean
+        or "504" in err_clean
+        or "service unavailable" in err_clean
+        or "temporarily unavailable" in err_clean
+        or "overload" in err_clean
+        or "deadline" in err_clean
+        or (provider == "gemini" and "unavailable" in err_clean and "project-unavailable" not in err_clean)
     )
-    if _SERVER_ERROR_RE.search(err_msg) or is_transient_overload:
+    if _SERVER_ERROR_RE.search(err_clean) or is_transient_overload:
         if model_name:
             if is_transient_overload:
                 ban_duration = _record_model_server_failure(model_name)
@@ -762,6 +776,7 @@ TRIAGE_KINDS = frozenset({
     "react_standalone_triage", "react_triage",  # реакции — дешёвый lite-каскад
     "poll_triage",
     "pm_ping_triage",
+    "inflight_triage",
     # response_validator убран: клинический рецензент требует HIGH thinking_level.
 })
 # Живой диалог: ответ ждёт врач в чате, поэтому впереди lite-модели.
@@ -770,6 +785,8 @@ CHAT_KINDS = frozenset({
     "group_ask", "group_quiz_gen", "group_explainer", "group_referee",
     "transcription_corrector",
     "response_validator",
+    "group_web_lookup",
+    "bot_mention_ebm_fallback",
     # pm_web_lookup — ответ по выдержкам веб-поиска на команду /web. Это живой
     # диалог: врач ждёт в чате, и впереди должны идти lite-модели. Вид добавлен
     # вместе с самой командой, и без этой строки он проваливался в else, то есть
@@ -842,6 +859,7 @@ def compute_call_timeout(
     kind,
     attempt: int,
     attempts_planned: int,
+    is_validator: bool = False,
 ) -> float:
     """
     Адаптивный расчет таймаута для текущего запроса модели (per-model adaptive slice).
@@ -856,15 +874,15 @@ def compute_call_timeout(
         fallback_reserve = 0.0
     else:
         fallback_reserve = sum(
-            model_min_budget_seconds(m, p, is_triage=is_triage)
+            model_min_budget_seconds(m, p, is_triage=(is_triage or is_validator))
             for m, p in tail
         )
 
     # 2. Если времени в обрез, защищаем хотя бы одну самую быструю модель из хвоста
-    min_current = model_min_budget_seconds(model_name, provider, is_triage=is_triage)
+    min_current = model_min_budget_seconds(model_name, provider, is_triage=(is_triage or is_validator))
     if fallback_reserve > 0 and (remaining_time - fallback_reserve) < min_current:
         fastest_tail = min(
-            model_min_budget_seconds(m, p, is_triage=is_triage)
+            model_min_budget_seconds(m, p, is_triage=(is_triage or is_validator))
             for m, p in tail
         )
         fallback_reserve = fastest_tail
@@ -886,8 +904,17 @@ def compute_call_timeout(
         attempt_share = model_available / attempts_left
 
     # 5. Интерактивные потолки для предотвращения зависания
-    if is_triage:
-        # Для триажа и валидатора таймаут одного запроса не должен раздуваться,
+    if is_validator:
+        # Валидатор несёт длинный контекст + черновик: при бюджете >= 20s даём до 15s (<= 15s инвариант),
+        # при коротком бюджете (например 15s) держим 7.0s, чтобы резерв Groq гарантированно успел.
+        if timeout and timeout < 20.0:
+            ceiling = 7.0
+        elif timeout:
+            ceiling = min(15.0, round(max(12.0, timeout * 0.55), 2))
+        else:
+            ceiling = 15.0
+    elif is_triage:
+        # Для триажа таймаут одного запроса не должен раздуваться,
         # чтобы гарантировать возможность опроса резервных моделей
         triage_ceiling = 7.0 if (timeout and timeout >= 14.0) else (min(15.0, timeout) if timeout else 15.0)
         ceiling = triage_ceiling
@@ -1382,7 +1409,7 @@ def generate_text(prompt, status_context=None, timeout=None):
     # test_fix_cascade.py:264. Живой флаг, вычисляемый из мёртвого условия, читается
     # как «здесь есть ветка для личных сообщений», которой нет.
     is_validator = (kind == "response_validator")
-    is_triage = (kind in TRIAGE_KINDS) or is_validator
+    is_triage = (kind in TRIAGE_KINDS)
     is_chatbot = (kind in CHAT_KINDS) and not is_validator
     is_clinical_review = (kind == "poll_clinical_review")
     is_poll_gen = kind in POLL_GEN_KINDS
@@ -1436,7 +1463,7 @@ def generate_text(prompt, status_context=None, timeout=None):
         # На резерв не жертвуем последней попыткой: при совсем малом бюджете
         # (меньше 8 с такие вызывающие сейчас не передают) лучше один запрос на
         # весь бюджет, чем ноль запросов и гарантированный None.
-        min_req_step = 2.0 if is_triage else 7.0
+        min_req_step = 2.0 if (is_triage or is_validator) else 7.0
         # Запас на безопасный выход подпроцесса до убийства родителем через asyncio.wait_for:
         guard_margin = min(3.0, max(0.5, budget * 0.05))
         if budget >= 180.0:
@@ -1446,18 +1473,22 @@ def generate_text(prompt, status_context=None, timeout=None):
         models_fit = max(1, min(len(active_cascade), int(usable // min_req_step)))
         share_divisor = max(1, min(models_fit, len(active_cascade)))
         model_share = usable / share_divisor
-        comfort_step = 4.0 if is_triage else 12.0
+        comfort_step = 4.0 if (is_triage or is_validator) else 12.0
         max_attempts = max(1, min(max_attempts, int(model_share // comfort_step)))
         req_timeout = model_share / max_attempts
-        if is_triage:
+        if is_triage or is_validator:
             req_timeout = max(7.0 if budget >= 7.0 else 2.5, min(req_timeout, 15.0))
         elif is_chatbot:
-            # Не душить интерактивные рассуждающие модели (AgentRouter / deepseek-v4.1-flash) потолком 120с!
-            # Для AgentRouter и HIGH thinking потолок до 480.0с.
-            is_reasoning_cascade = (thinking_level == "HIGH") or any(p == "agentrouter" for _, p in active_cascade)
-            chat_max = 120.0 if thinking_level == "HIGH" else 45.0
-            chat_ceiling = 120.0 if thinking_level == "HIGH" else 45.0
-            req_timeout = max(15.0, min(req_timeout, chat_max, chat_ceiling))
+            # Для AgentRouter и HIGH thinking потолок до 480.0с (если бюджет позволяет).
+            has_agentrouter_cascade = any(p == "agentrouter" for _, p in active_cascade)
+            is_reasoning_cascade = (thinking_level == "HIGH") or has_agentrouter_cascade
+            if has_agentrouter_cascade:
+                chat_ceiling = min(480.0, usable)
+            elif is_reasoning_cascade:
+                chat_ceiling = 150.0 if thinking_level == "HIGH" else 90.0
+            else:
+                chat_ceiling = 45.0
+            req_timeout = max(15.0, min(req_timeout, chat_ceiling))
         deadline = time.monotonic() + usable
         logger.debug(
             "Budget %.0fs: usable=%.1fs (guard=%.1fs), %s models in cascade, max_attempts=%s",
@@ -1530,14 +1561,15 @@ def generate_text(prompt, status_context=None, timeout=None):
                 # него влез, а ноль запросов — это гарантированное молчание бота.
                 if deadline is not None and requests_made:
                     remaining = deadline - time.monotonic()
-                    min_needed = model_min_budget_seconds(model_name, provider, is_triage=is_triage)
-                    if deadline is not None and timeout and float(timeout) >= 180.0 and not is_triage:
+                    is_fast_budget = is_triage or is_validator
+                    min_needed = model_min_budget_seconds(model_name, provider, is_triage=is_fast_budget)
+                    if deadline is not None and timeout and float(timeout) >= 180.0 and not is_fast_budget:
                         min_needed = max(min_needed, 10.0)
                     if (remaining + 0.05) < min_needed:
                         # Проверяем наличие быстрых моделей в хвосте каскада (для длинных сводок минимальный порог единый)
                         def _tail_min(sub_m, sub_p):
-                            base_m = model_min_budget_seconds(sub_m, sub_p, is_triage=is_triage)
-                            if timeout and float(timeout) >= 180.0 and not is_triage:
+                            base_m = model_min_budget_seconds(sub_m, sub_p, is_triage=is_fast_budget)
+                            if timeout and float(timeout) >= 180.0 and not is_fast_budget:
                                 return max(base_m, 10.0)
                             return base_m
                         faster_fallback_available = any(
@@ -1562,9 +1594,18 @@ def generate_text(prompt, status_context=None, timeout=None):
                             out_of_budget = True
                             break
 
-                if provider == "groq" and model_name == "openai/gpt-oss-120b" and len(prompt) > 24000:
-                    logger.info("Preemptively skipping %s on %s: prompt length %d chars exceeds ~8k TPM quota", model_name, provider, len(prompt))
-                    break
+                if provider == "groq" and model_name == "openai/gpt-oss-120b":
+                    cyr_chars = sum(1 for ch in prompt if "\u0400" <= ch <= "\u04ff")
+                    est_gpt_oss_tok = max(
+                        len(prompt) // 3,
+                        int(cyr_chars / 1.7 + (len(prompt) - cyr_chars) / 3.2),
+                    )
+                    if est_gpt_oss_tok > 7200:
+                        logger.info(
+                            "Preemptively skipping %s on %s: est %d input tokens (%d chars) exceeds ~8k TPM quota",
+                            model_name, provider, est_gpt_oss_tok, len(prompt),
+                        )
+                        break
                 if provider == "groq" and "qwen" in model_name.lower() and not (status_context.get("image_urls") if isinstance(status_context, dict) else None):
                     est_qwen_tok = max(len(prompt) // 2, int(len(prompt) / 1.7))
                     if est_qwen_tok > 6000:
@@ -1604,6 +1645,7 @@ def generate_text(prompt, status_context=None, timeout=None):
                     kind=kind,
                     attempt=attempt,
                     attempts_planned=attempts_planned,
+                    is_validator=is_validator,
                 )
 
                 client = None
@@ -1682,12 +1724,10 @@ def generate_text(prompt, status_context=None, timeout=None):
                         elif "deepseek" in model_name.lower() or "reason" in model_name.lower():
                             create_kwargs["max_tokens"] = 4096
 
-                    # Для AgentRouter (DeepSeek / рассуждающие модели) не ограничиваем токенами:
-                    # Даем просторный лимит (минимум 8192 для HIGH/MEDIUM), чтобы reasoning tokens не съедали ответ.
-                    # Для дайджестов выделяем расширенный лимит 16384 токенов.
+                    # Для AgentRouter (DeepSeek / рассуждающие модели) не ограничиваем max_tokens вовсе:
+                    # снимаем лимит выходных токенов, чтобы <think> (high) и ответ не резались ничем.
                     if provider == "agentrouter":
-                        default_max = 16384 if kind in summary_kinds else (8192 if thinking_level in ("HIGH", "MEDIUM") else 4096)
-                        create_kwargs["max_tokens"] = max(default_max, int(ctx_max_tokens or default_max))
+                        create_kwargs.pop("max_tokens", None)
 
                     # Нативный параметр размышлений для моделей:
                     # Передаем ТОЛЬКО Gemini, так как Groq API не поддерживает reasoning_effort.
@@ -1703,7 +1743,7 @@ def generate_text(prompt, status_context=None, timeout=None):
                             pass
                         elif "lite" in model_name.lower() and call_timeout < 45.0:
                             # Lite-модели на коротком бюджете зависают в HIGH-размышлениях (Request timed out)
-                            create_kwargs["reasoning_effort"] = "low" if call_timeout < 20.0 else "medium"
+                            create_kwargs["reasoning_effort"] = "low" if (call_timeout < 20.0 or thinking_level == "LOW") else "medium"
                         elif call_timeout < 25.0 and thinking_level == "HIGH":
                             create_kwargs["reasoning_effort"] = "medium"
                         elif thinking_level == "LOW":
@@ -1713,18 +1753,13 @@ def generate_text(prompt, status_context=None, timeout=None):
                         else:  # MEDIUM
                             create_kwargs["reasoning_effort"] = "medium"
                     elif provider == "agentrouter":
-                        if is_triage or thinking_level in ("NONE", "none") or call_timeout < 20.0:
-                            create_kwargs["reasoning_effort"] = "none"
-                        elif call_timeout < 35.0 or thinking_level == "LOW":
-                            create_kwargs["reasoning_effort"] = "low"
-                        elif thinking_level == "HIGH":
-                            create_kwargs["reasoning_effort"] = "high"
-                        else:
-                            create_kwargs["reasoning_effort"] = "medium"
+                        # DeepSeek / AgentRouter: мышление всегда на максимуме (high).
+                        create_kwargs["reasoning_effort"] = "high"
 
+                    use_responses_api = (provider == "agentrouter" and is_gpt_sol)
                     while True:
                         try:
-                            if provider == "agentrouter" and is_gpt_sol:
+                            if use_responses_api:
                                 import requests as _req
                                 ar_base = PROVIDER_BASE_URLS.get("agentrouter", "https://agentrouter.org/v1").rstrip("/")
                                 ar_headers = {
@@ -1762,7 +1797,7 @@ def generate_text(prompt, status_context=None, timeout=None):
                                             "content": content_items
                                         }
                                     ]
-                                ar_effort = "medium" if thinking_level == "MEDIUM" else "high"
+                                ar_effort = "high"
                                 ar_payload = {
                                     "model": model_name,
                                     "input": ar_input,
@@ -1833,6 +1868,7 @@ def generate_text(prompt, status_context=None, timeout=None):
                                         if "content-blocked" in ar_resp.text.lower():
                                             raise RuntimeError(f"AgentRouter content-blocked: {ar_resp.text[:300]}")
                                         if "not support" not in ar_resp.text.lower():
+                                            use_responses_api = False
                                             response = client.chat.completions.create(**create_kwargs)
                                             break
                                         raise RuntimeError(f"AgentRouter error {ar_resp.status_code}: {ar_resp.text[:300]}")
@@ -1864,6 +1900,10 @@ def generate_text(prompt, status_context=None, timeout=None):
                                 continue
                             if "temperature" in err_str and "temperature" in create_kwargs:
                                 create_kwargs.pop("temperature", None)
+                                continue
+                            if provider == "agentrouter" and "max_tokens" in err_str and "max_tokens" in create_kwargs:
+                                logger.warning("AgentRouter %s rejected max_tokens=%s (%s); retrying without max_tokens limit", model_name, create_kwargs.get("max_tokens"), err_str[:120])
+                                create_kwargs.pop("max_tokens", None)
                                 continue
                             if any(kw in err_str for kw in ("image_url", "image input", "not support image", "unsupported content", "did not match any variant", "expected a string")):
                                 logger.warning("Model %s rejected multimodal payload (%s); retrying with text only", model_name, err_str[:120])
@@ -2484,14 +2524,7 @@ async def transcribe_audio_gemini_multimodal(
                             break
                         elif resp.status_code == 429:
                             err_body = getattr(resp, "text", "") or ""
-                            if _is_model_scoped_quota_error("gemini", err_body, model_name=model_name):
-                                note_key_failure("gemini", gkey, f"429 {err_body[:300]}", model_name=model_name)
-                            else:
-                                logger.info(
-                                    "Gemini multimodal STT: 429 key=...%s model=%s. Placing key on %ds cooldown.",
-                                    gkey[-4:], model_name, KEY_COOLDOWN_SECONDS,
-                                )
-                                set_key_cooldown("gemini", gkey, KEY_COOLDOWN_SECONDS)
+                            note_key_failure("gemini", gkey, f"429 {err_body[:300]}", model_name=model_name)
                             last_error = f"429 on {model_name}"
                             # Обязательная пауза >= 2.5с перед следующим ключом (Iron Rule)
                             await _asyncio.sleep(2.5)
@@ -2787,12 +2820,13 @@ def generate_pm_supplement(user_question, initial_answer, timeout=160.0):
                     "model": model_name,
                     "messages": supp_messages,
                     "temperature": 0.5,
-                    "max_tokens": 800 if provider == "groq" else (4096 if provider == "agentrouter" else 2048),
                 }
+                if provider != "agentrouter":
+                    supp_kwargs["max_tokens"] = 800 if provider == "groq" else 2048
                 if provider == "gemini" and "lite" not in model_name:
                     supp_kwargs["reasoning_effort"] = "high"
                 elif provider == "agentrouter":
-                    supp_kwargs["reasoning_effort"] = "low"
+                    supp_kwargs["reasoning_effort"] = "high"
                 try:
                     if provider == "agentrouter" and is_gpt_sol:
                         import requests as _req

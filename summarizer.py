@@ -137,44 +137,55 @@ def _get_bot_deep_link():
     return f'<a href="https://t.me/{username}?start=consult">@{username}</a>'
 
 
-def build_clinical_assistant_cta(format_type: str = "telegraph") -> str:
+def build_clinical_assistant_cta(format_type: str = "telegraph", summary_text: str = "") -> str:
     """
-    Генерирует продающий клинический призыв к действию (CTA) с подробным описанием
-    возможностей бота в личных сообщениях:
-    - Мульти-анализ снимков и фото (Vision, серии/альбомы, КЛКТ);
-    - Точный расчет дозировок анестезии и антибиотиков по весу и соматике (ASA);
-    - Каталог клинических протоколов (/protocols);
-    - Клиническая память доктора (/profile);
-    - Симулятор клинических кейсов.
+    Генерирует живую, тематически адаптированную приписку со ссылкой на бота в ЛС
+    без перегруженного перечисления слэш-команд и без лишних кнопок.
     """
     username = _get_bot_username()
     is_endo = _is_endo_repo()
+    link = f'<a href="https://t.me/{username}?start=consult">@{username}</a>'
+    low = (summary_text or "").lower()
+
+    is_imaging = any(w in low for w in ("снимок", "снимк", "рентген", "клкт", "оптг", "фото", "канал"))
+    is_pharma = any(w in low for w in ("анестези", "антибиотик", "дозиров", "беремен", "ребён", "ребен", "соматик"))
 
     if format_type == "telegraph":
-        if is_endo:
-            return (
-                "<hr/>\n"
-                f"<p>🤖 <b>Эндодонтический ассистент <a href=\"https://t.me/{username}?start=consult\">@{username}</a> в Telegram:</b> "
-                f"анализ прицельных снимков и КЛКТ (Vision), разбор сложной анатомии каналов, "
-                f"расчет анестезии и антибиотиков по весу и соматике (ASA), "
-                f"доказательные протоколы (/protocols) и клиническая память врача (/profile).</p>\n"
-                f"<p>👉 <b><a href=\"https://t.me/{username}?start=consult\">Открыть ассистента в ЛС (@{username})</a></b> "
-                f"— мгновенный разбор сложного эндодонтического случая или снимка прямо на приеме у микроскопа.</p>"
+        if is_imaging:
+            lead = (
+                f"Если нужно приватно разобрать собственный снимок, срез КЛКТ или фото канала — "
+                f"перешлите материалы напрямую в ЛС {link} (принимает фото и файлы без сжатия)."
             )
-        return (
-            "<hr/>\n"
-            f"<p>🤖 <b>Клинический ассистент <a href=\"https://t.me/{username}?start=consult\">@{username}</a> в Telegram:</b> "
-            f"анализ снимков и КЛКТ (Vision), расчет анестезии и антибиотиков по весу и соматике (ASA), "
-            f"доказательные протоколы (/protocols) и клиническая память врача (/profile).</p>\n"
-            f"<p>👉 <b><a href=\"https://t.me/{username}?start=consult\">Открыть ассистента в ЛС (@{username})</a></b> "
-            f"— мгновенный разбор кейса или снимка прямо на приеме.</p>"
-        )
+        elif is_pharma:
+            lead = (
+                f"Для быстрой проверки дозировок, расчёта карпул анестетика и совместимости препаратов "
+                f"по весу и соматике можно написать текстом или надиктовать голосом в ЛС {link}."
+            )
+        else:
+            lead = (
+                f"Ассистент в ЛС {link} разбирает снимки и КЛКТ, понимает голосовые и видео-кружки, "
+                f"считает дозировки и подтягивает свежие статьи PubMed, не засоряя общий чат."
+            )
+        title = "Эндодонтический ассистент" if is_endo else "Ассистент у кресла"
+        return f"<hr/>\n<p>💬 <b>{title} ({link}):</b> {lead}</p>"
+
     elif format_type == "telegram":
-        assistant_type = "Эндодонтический" if is_endo else "Клинический"
-        return (
-            f"💬 <b>{assistant_type} ассистент в ЛС:</b> <a href=\"https://t.me/{username}?start=consult\">@{username}</a>\n"
-            f"<i>(Анализ снимков/КЛКТ, расчет анестезии по весу и соматике, клинические протоколы /protocols, память врача /profile)</i>"
+        if is_imaging:
+            return (
+                f"💬 <i>Есть свой снимок, срез КЛКТ или фото канала? Перешлите в ЛС {link} — "
+                f"разберём детали приватно без выноса в общий чат.</i>"
+            )
+        if is_pharma:
+            return (
+                f"💬 <i>Нужен точный расчёт карпул, дозировок или проверка совместимости по весу и соматике? "
+                f"Напишите текстом или голосом в ЛС {link}.</i>"
+            )
+        hooks = (
+            f"💬 <i>Появился кейс у кресла? В ЛС {link} можно прислать фото, рентген, голосовое или видео-кружок — ответ и статьи PubMed будут приватно у вас.</i>",
+            f"💬 <i>Кстати, в ЛС {link} удобно переслать снимок или надиктовать случай голосом, чтобы не выносить детали в общий чат.</i>",
+            f"💬 <i>Если хочется перепроверить тактику или подтянуть источники PubMed по своему пациенту — пишите или шлите фото в ЛС {link}.</i>",
         )
+        return random.choice(hooks)
     return ""
 
 
@@ -1777,8 +1788,6 @@ async def process_summary_batch(messages, client, chat_id, topic_id=None, msg_co
     """
 
     try:
-        final_html = ""
-
         # Генерация в отдельном потоке (не блокирует бота)
         logger.info(f"summary gemini start chat={chat_id} prompt_chars={len(prompt)}")
         response = await _generate_text_singleflight(
@@ -1804,7 +1813,7 @@ async def process_summary_batch(messages, client, chat_id, topic_id=None, msg_co
         full_html = embed_media_into_summary_html(cleaned_html, media_map, media_captions, max_images=4, media_authors=media_authors)
         full_html = _collapse_nested_emphasis(full_html)
 
-        cta_telegraph = build_clinical_assistant_cta("telegraph")
+        cta_telegraph = build_clinical_assistant_cta("telegraph", summary_text=full_html)
         count_footer = f"\n\n<i>Сообщений за период — {msg_count}</i>" if msg_count > 0 and "Сообщений за период" not in full_html else ""
         telegraph_footer = f"\n\n{cta_telegraph}{count_footer}"
 
@@ -1918,14 +1927,6 @@ async def process_summary_batch(messages, client, chat_id, topic_id=None, msg_co
                     "🌶 <b>Разбор нестандартных клинических ситуаций</b>\n🧪 <b>Химия композитных материалов, бондинговых систем и цементов</b>\n🤝 <b>Медико-правовые аспекты и коммуникация с пациентом</b>"
                 ]
 
-            ctas = [
-                "👉 <b><a href='{url}'>Читать дайджест (Instant View)</a></b>",
-                "📖 <b><a href='{url}'>Открыть статью (5 минут чтения)</a></b>",
-                "⚡️ <b><a href='{url}'>Изучить подробности</a></b>",
-                "📲 <b><a href='{url}'>Смотреть</a></b>",
-                "🧐 <b><a href='{url}'>Перейти к чтению</a></b>"
-            ]
-
             sel_intro = random.choice(intros)
             dynamic_topics = _extract_digest_topics(full_html, max_t=3, include_dynamic_sections=False)
             if dynamic_topics:
@@ -1938,7 +1939,7 @@ async def process_summary_batch(messages, client, chat_id, topic_id=None, msg_co
             else:
                 sel_cta = "📄 <b>Полный иллюстрированный выпуск доступен в прикрепленном PDF-файле ниже 👇</b>"
 
-            cta_telegram = build_clinical_assistant_cta("telegram")
+            cta_telegram = build_clinical_assistant_cta("telegram", summary_text=full_html)
             msg_to_send = (
                 f"🎓 <b>{'Эндодонтический дайджест «EndoHelper чат»' if is_endo else 'Дайджест «Чат УЧИМСЯ ВМЕСТЕ»'} ({date_str})</b>\n\n"
                 f"{sel_intro}\n\n"
@@ -2266,7 +2267,7 @@ async def process_weekly_batch(messages, client, chat_id, topic_id=None, deliver
         full_html = _collapse_nested_emphasis(full_html)
 
         # Клинический CTA-подвал для Telegraph с описанием возможностей бота в ЛС
-        cta_telegraph = build_clinical_assistant_cta("telegraph")
+        cta_telegraph = build_clinical_assistant_cta("telegraph", summary_text=full_html)
         count_footer = f"\n\n<i>Сообщений за неделю — {msg_count}</i>" if msg_count > 0 and "Сообщений за неделю" not in full_html else ""
         telegraph_footer = f"\n\n{cta_telegraph}{count_footer}"
 
@@ -2359,7 +2360,7 @@ async def process_weekly_batch(messages, client, chat_id, topic_id=None, deliver
         else:
             sel_cta = "📄 <b>Полный иллюстрированный выпуск доступен в прикрепленном PDF-файле ниже 👇</b>"
 
-        cta_telegram = build_clinical_assistant_cta("telegram")
+        cta_telegram = build_clinical_assistant_cta("telegram", summary_text=full_html)
         msg_to_send = (
             f"{sel_teaser}\n\n"
             f"{sel_cta}\n\n"

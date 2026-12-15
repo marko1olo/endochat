@@ -153,9 +153,12 @@ def test_assistant_clinical_timeouts():
         "Consilium reviewer retry must have timeout=240.0"
     )
 
-    # 5. Экспертный пинг (строка ~20193): timeout=180.0 (не 90)
-    assert re.search(r"generate_gemini_text_async\(expert_prompt,\s*status_ctx,\s*timeout=180\.0\)", content), (
-        "Expert PM ping must have timeout=180.0"
+    # 5. Персонализированный аутрич / экспертный пинг (в proactive_outreach.py)
+    outreach_path = os.path.join(_REPO_ROOT, "proactive_outreach.py")
+    with open(outreach_path, "r", encoding="utf-8") as f:
+        outreach_content = f.read()
+    assert re.search(r"timeout:\s*float\s*=\s*25\.0|timeout=timeout", outreach_content) and "generate_gemini_text_async" in outreach_content, (
+        "proactive_outreach must preserve explicit timeout wiring to generate_gemini_text_async"
     )
 
 

@@ -6,12 +6,8 @@
 
 Запуск: python -m unittest tests/test_superpowers_ux.py
 """
-import asyncio
-import io
 import os
-import re
 import sys
-import tempfile
 import unittest
 
 for _stream in (sys.stdout, sys.stderr):
@@ -24,9 +20,9 @@ _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
-import assistant
-import html_safe
-from telethon.extensions import html as th_html
+import assistant  # noqa: E402
+import html_safe  # noqa: E402
+from telethon.extensions import html as th_html  # noqa: E402
 
 
 class DummyEvent:
@@ -215,7 +211,7 @@ class TestSuperpowersUX(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(len(client.edited_messages) >= 1, "Сообщение не было отредактировано")
             final_msg = client.edited_messages[-1]["text"]
 
-            self.assertIn("💡 <i>(Клинический архив StomChat — режим оффлайн-кэша)</i>", final_msg)
+            self.assertIn("💡 <i>(Клинический архив EndoChat — режим оффлайн-кэша)</i>", final_msg)
             self.assertIn("Глубокий кариес с лечебным лайнером Biodentine", final_msg,
                           "Контекст варианта v_deep_caries был утерян!")
             self.assertIn("<code>", final_msg)

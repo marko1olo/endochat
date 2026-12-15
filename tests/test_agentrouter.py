@@ -122,7 +122,15 @@ check("Генерация завершилась успешно", res is not Non
 check(f"Запрос был отправлен к {ar_model}", len(CAPTURED_CHAT_CALLS) > 0 and CAPTURED_CHAT_CALLS[0]["payload"].get("model") == ar_model)
 check("Заголовок User-Agent opencode/1.18.25 передан в клиент", len(CAPTURED_CHAT_CALLS) > 0 and CAPTURED_CHAT_CALLS[0]["init_kwargs"].get("default_headers", {}).get("User-Agent") == "opencode/1.18.25")
 check("Таймаут запроса соответствует архитектурному запасу (>= 180с)", len(CAPTURED_CHAT_CALLS) > 0 and (CAPTURED_CHAT_CALLS[0].get("timeout") or 0) >= 180.0)
-check("AgentRouter DeepSeek передает reasoning_effort=high и max_tokens >= 8192", len(CAPTURED_CHAT_CALLS) > 0 and CAPTURED_CHAT_CALLS[0]["payload"].get("reasoning_effort") == "high" and (CAPTURED_CHAT_CALLS[0]["payload"].get("max_tokens") or 0) >= 8192)
+check("AgentRouter DeepSeek передает reasoning_effort=high без ограничения max_tokens", len(CAPTURED_CHAT_CALLS) > 0 and CAPTURED_CHAT_CALLS[0]["payload"].get("reasoning_effort") == "high" and "max_tokens" not in CAPTURED_CHAT_CALLS[0]["payload"])
+
+CAPTURED_CHAT_CALLS.clear()
+gc.get_openai_client = _fake_ar_openai_client
+try:
+    gc.generate_text("Быстрый разбор у кресла", status_context={"kind": "pm_chat", "thinking_level": "MEDIUM", "max_tokens": 4096}, timeout=25.0)
+finally:
+    gc.get_openai_client = _orig_get_openai_client
+check("AgentRouter DeepSeek держит reasoning_effort=high и игнорирует max_tokens даже на MEDIUM/25с", len(CAPTURED_CHAT_CALLS) > 0 and CAPTURED_CHAT_CALLS[0]["payload"].get("reasoning_effort") == "high" and "max_tokens" not in CAPTURED_CHAT_CALLS[0]["payload"])
 
 print("\n[5] AgentRouter (deepseek-v4.1-flash): Мультимодальность с image_urls (/chat/completions)")
 CAPTURED_CHAT_CALLS.clear()

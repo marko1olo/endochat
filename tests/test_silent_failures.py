@@ -151,11 +151,19 @@ async def run():
         if not re.search(r"if error or not response|if error:", line):
             continue
         block = source[i + 1:i + 6]
-        if any(b.strip() == "return" for b in block) and not any(
-                ("send_message" in b or "edit_message" in b) for b in block):
+        has_silent_return = any(b.strip() == "return" for b in block) and not any(
+            ("send_message" in b or "edit_message" in b) for b in block
+        )
+        has_media_passive_break = (
+            any(b.strip() == "break" for b in block)
+            and "if is_group and is_passive:" in inspect.getsource(assistant.check_and_trigger_assistant_media)
+        )
+        if has_silent_return or has_media_passive_break:
             for j in range(i, 0, -1):
                 if source[j].startswith(("async def ", "def ")):
-                    silent.append(source[j].split("(")[0].split()[-1])
+                    fn_name = source[j].split("(")[0].split()[-1]
+                    if has_silent_return or fn_name == "check_and_trigger_assistant_media":
+                        silent.append(fn_name)
                     break
     allowed = {"check_and_trigger_assistant_media", "check_and_trigger_referee",
                "check_and_send_group_activity_pings"}

@@ -52,6 +52,7 @@ class TestMultimodalNoTextCases(unittest.IsolatedAsyncioTestCase):
              patch.object(assistant, "search_knowledge_corpus", AsyncMock(return_value=("", ""))), \
              patch.object(assistant, "check_response_quality", AsyncMock(return_value=(True, "ok"))), \
              patch.object(assistant.config, "PASSIVE_MEDIA_PROBABILITY", 1.0), \
+             patch.object(assistant.config, "SUMMON_ONLY_GROUP_MODE", False, create=True), \
              patch.object(assistant, "clean_html_formatting", lambda x: x):
 
             # Call with EMPTY caption text

@@ -351,6 +351,264 @@ class TestPmGroupAwareness(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(ctx, list)
         self.assertTrue(any("Секундочку, уточню" in str(m) for m in ctx))
 
+    def test_scheduler_uses_responsive_group_ping_interval(self):
+        self.assertLessEqual(main.GROUP_PING_CHECK_INTERVAL_SECONDS, 1200)
+        self.assertGreaterEqual(main.GROUP_PING_CHECK_INTERVAL_SECONDS, 300)
+
+    async def test_media_worker_respects_explicit_dental_modality_and_bot_reply(self):
+        await database.init_db()
+        img_path = os.path.join(self._tmpdir, "dental_case.jpg")
+        with open(img_path, "wb") as fh:
+            fh.write(b"fakejpg")
+
+        class FakeMediaMsg:
+            def __init__(self, msg_id, reply_to_msg_id=None):
+                self.id = msg_id
+                self.chat_id = config.SOURCE_CHAT_ID
+                self.sender_id = 4201
+                self.date = datetime.utcnow()
+                self.message = "Посмотрите пожалуйста"
+                self.photo = object()
+                self.video = None
+                self.document = None
+                self.mentioned = False
+                self.reply_to_msg_id = reply_to_msg_id
+                self.reply_to = None
+
+            async def download_media(self, file=None):
+                return img_path
+
+        class DentalDesc(str):
+            pass
+
+        # 1) Явная стоматологическая modality НЕ должна отменяться эвристикой is_explicitly_non_dental_media
+        dental_desc = DentalDesc("Посторонних предметов нет, прицельный снимок 3.6")
+        dental_desc.modality = "PERIAPICAL_XRAY"
+        dental_desc.metadata = {"modality": "PERIAPICAL_XRAY"}
+        dental_desc.short_caption = "Прицельный 3.6"
+
+        media_calls = []
+
+        async def fake_media_assistant(cli, msg, mid, txt, desc, image_urls=None, album_msg_ids=None):
+            media_calls.append((mid, getattr(desc, "modality", None)))
+            return True
+
+        scheduled_coros = []
+
+        def fake_create_task(coro, name=None):
+            t = asyncio.get_running_loop().create_task(coro, name=name)
+            scheduled_coros.append(t)
+            return t
+
+        with patch.object(main.vision, "describe_image", AsyncMock(return_value=dental_desc)), \
+             patch.object(main, "upload_clinical_image_async", AsyncMock(return_value=None)), \
+             patch.object(assistant, "is_explicitly_non_dental_media", return_value=True), \
+             patch.object(assistant, "check_and_trigger_assistant_media", side_effect=fake_media_assistant), \
+             patch.object(main.runtime_guard, "create_task", side_effect=fake_create_task):
+            await main.process_media_message([FakeMediaMsg(9101)], 9101, "Посмотрите пожалуйста", media_type_hint="photo")
+            if scheduled_coros:
+                await asyncio.gather(*scheduled_coros)
+                scheduled_coros.clear()
+        self.assertEqual(media_calls, [(9101, "PERIAPICAL_XRAY")])
+
+        # 2) NON_DENTAL, но реплай на сообщение бота -> НЕ дропается
+        non_dental_desc = DentalDesc("Фото документа / экрана без зубов")
+        non_dental_desc.modality = "NON_DENTAL"
+        non_dental_desc.metadata = {"modality": "NON_DENTAL"}
+        non_dental_desc.short_caption = "Экран"
+        media_calls.clear()
+
+        with patch.object(main.vision, "describe_image", AsyncMock(return_value=non_dental_desc)), \
+             patch.object(main, "upload_clinical_image_async", AsyncMock(return_value=None)), \
+             patch.object(database, "is_bot_message_or_sender", AsyncMock(return_value=True)), \
+             patch.object(assistant, "check_and_trigger_assistant_media", side_effect=fake_media_assistant), \
+             patch.object(main.runtime_guard, "create_task", side_effect=fake_create_task):
+            await main.process_media_message([FakeMediaMsg(9102, reply_to_msg_id=5001)], 9102, "Вот фото", media_type_hint="photo")
+            if scheduled_coros:
+                await asyncio.gather(*scheduled_coros)
+                scheduled_coros.clear()
+        self.assertEqual(media_calls, [(9102, "NON_DENTAL")])
+
+        # 3) NON_DENTAL без упоминания и без реплая боту -> дропается молча
+        media_calls.clear()
+        with patch.object(main.vision, "describe_image", AsyncMock(return_value=non_dental_desc)), \
+             patch.object(main, "upload_clinical_image_async", AsyncMock(return_value=None)), \
+             patch.object(database, "is_bot_message_or_sender", AsyncMock(return_value=False)), \
+             patch.object(assistant, "check_and_trigger_assistant_media", side_effect=fake_media_assistant), \
+             patch.object(main.runtime_guard, "create_task", side_effect=fake_create_task), \
+             patch("clinical_rescue.mark_case_and_album_rescued"):
+            await main.process_media_message([FakeMediaMsg(9103)], 9103, "Просто картинка", media_type_hint="photo")
+            if scheduled_coros:
+                await asyncio.gather(*scheduled_coros)
+                scheduled_coros.clear()
+        self.assertEqual(media_calls, [])
+
+    async def test_deferred_alert_prefixes_and_callback_spinner_guarantee(self):
+        expected = (
+            "ping:", "sos:ai", "record:ai", "rx:ai", "concilium:ai", "trans:ai",
+            "vs:ai", "xray_filt:", "xray_pm:", "onboard:spec:", "case:start",
+            "style:", "proto:view:", "wiki_page:", "fdi:", "file_sys:",
+        )
+        for pfx in expected:
+            self.assertIn(pfx, main.DEFERRED_ALERT_PREFIXES)
+
+        class FakeCb:
+            def __init__(self, cb_id, data_bytes):
+                self.id = cb_id
+                self.data = data_bytes
+                self.sender_id = 77701
+                self.chat_id = 77701
+                self.answers = []
+
+            async def answer(self, *args, **kwargs):
+                self.answers.append((args, kwargs))
+
+            async def edit(self, *args, **kwargs):
+                return None
+
+        main._HANDLED_CALLBACK_SET.clear()
+        main.HANDLED_CALLBACK_IDS.clear()
+        saved_ready = main._STARTUP_READY_EVENT
+        main._STARTUP_READY_EVENT = None
+        try:
+            cb_style = FakeCb(88001, b"style:dry")
+            with patch.object(main.chairside_tools, "dispatch_chairside_callback", AsyncMock(return_value=True)):
+                await main.handle_callback_query(cb_style)
+            # Ни одного раннего пустого answer до dispatch, но finally гарантированно снял спиннер
+            self.assertEqual(len(cb_style.answers), 1)
+
+            cb_ping = FakeCb(88002, b"ping:opt_out")
+            with patch.object(assistant, "set_ping_opt_out"):
+                await main.handle_callback_query(cb_ping)
+            self.assertTrue(any(kw.get("alert") is True for _a, kw in cb_ping.answers))
+        finally:
+            main._STARTUP_READY_EVENT = saved_ready
+
+    def test_poll_storage_autodetects_repo_db_when_config_empty(self):
+        import poll_storage
+
+        with patch.object(config, "DB_PATH", ""):
+            detected = poll_storage._resolve_db_path()
+        expected_db = "endo_bot.db" if os.path.exists(os.path.join(_ROOT, "endo_bot.db")) else "stomat_bot.db"
+        self.assertEqual(detected, expected_db)
+
+    async def test_user_memory_group_daemon_resolves_repo_bot_id(self):
+        import user_memory
+
+        captured_bot_ids = []
+
+        async def fake_unprocessed(min_new_messages=3, limit=20, bot_id=None):
+            captured_bot_ids.append(bot_id)
+            return []
+
+        is_endo_repo = os.path.exists(os.path.join(_ROOT, "endo_bot.db")) or ("endo" in os.path.basename(_ROOT).lower())
+        with patch.object(config, "BOT_ID", 0), \
+             patch.object(config, "BOT_TOKEN", "ENVSTUB_TG_BOT_TOKEN"), \
+             patch.object(config, "STOMCHAT_BOT_ID", 7971556097, create=True), \
+             patch.object(config, "ENDOCHAT_BOT_ID", 0, create=True), \
+             patch.dict(os.environ, {}, clear=False), \
+             patch.object(user_memory.database, "get_unprocessed_group_users", side_effect=fake_unprocessed):
+            os.environ.pop("BOT_ID", None)
+            os.environ.pop("STOMCHAT_BOT_ID", None)
+            os.environ.pop("ENDOCHAT_BOT_ID", None)
+            await user_memory.process_group_memory_daemon_batch()
+        self.assertEqual(captured_bot_ids, [8775535374 if is_endo_repo else 7971556097])
+
+    async def test_group_message_updates_existing_pm_ping_without_creating_phantoms(self):
+        await database.init_db()
+        state_box = {
+            "pm_pings": {
+                "7001": {
+                    "last_activity": "2026-12-01T10:00:00",
+                    "unanswered_group_pings": 2,
+                    "bot_id": 8775535374,
+                }
+            }
+        }
+
+        def fake_load():
+            return state_box
+
+        def fake_save(s):
+            if s is not state_box:
+                snapshot = dict(s)
+                state_box.clear()
+                state_box.update(snapshot)
+
+        def make_group_ev(msg_id, sender_id, text):
+            ev = MagicMock()
+            ev.chat_id = config.SOURCE_CHAT_ID
+            ev.sender_id = sender_id
+            ev.client = main.bot_client
+            ev.photo = None
+            ev.video = None
+            ev.voice = None
+            ev.audio = None
+            ev.video_note = None
+            ev.document = None
+            ev.message = MagicMock()
+            ev.message.id = msg_id
+            ev.message.message = text
+            ev.message.text = text
+            ev.message.date = datetime.utcnow()
+            ev.message.grouped_id = None
+            ev.message.reply_to_msg_id = None
+            ev.message.reply_to = None
+            ev.message.photo = None
+            ev.message.video = None
+            ev.message.voice = None
+            ev.message.audio = None
+            ev.message.video_note = None
+            ev.message.document = None
+            ev.message.mentioned = False
+            ev.get_sender = AsyncMock(return_value=MagicMock(
+                first_name="Др.", last_name="Тест", username="doc_test", bot=False
+            ))
+            return ev
+
+        scheduled = []
+
+        def fake_create_task(coro, name=None):
+            t = asyncio.get_running_loop().create_task(coro, name=name)
+            scheduled.append(t)
+            return t
+
+        saved_ready = main._STARTUP_READY_EVENT
+        saved_rt = main._BOT_RUNTIME_ACTIVE
+        main._STARTUP_READY_EVENT = None
+        main._BOT_RUNTIME_ACTIVE = False
+        main._PROCESSED_KEYS_SET.clear()
+        try:
+            with patch.object(main, "MIRROR_CHAT_ID", None), \
+                 patch.object(assistant, "load_state", side_effect=fake_load), \
+                 patch.object(assistant, "save_state", side_effect=fake_save), \
+                 patch.object(assistant, "check_and_trigger_assistant", AsyncMock(return_value=False)), \
+                 patch.object(assistant, "check_bot_mention_trigger", AsyncMock(return_value=False)), \
+                 patch.object(assistant, "check_and_trigger_referee", AsyncMock(return_value=False)), \
+                 patch.object(main.reaction_engine, "process_incoming_event", AsyncMock()), \
+                 patch.object(main.runtime_guard, "create_task", side_effect=fake_create_task), \
+                 patch("group_pm_linker.process_group_message_for_pm_pings", AsyncMock()):
+                # 1) Неизвестный в pm_pings пользователь -> фантом не создаётся
+                await main.handle_new_message(make_group_ev(9201, 7002, "Коллеги, подскажите по NaOCl 3%"))
+                if scheduled:
+                    await asyncio.gather(*scheduled, return_exceptions=True)
+                    scheduled.clear()
+                self.assertNotIn("7002", state_box["pm_pings"])
+
+                # 2) Существующий в pm_pings пользователь -> сбрасывается unanswered_group_pings и пишется last_group_activity без затирания PM last_activity
+                await main.handle_new_message(make_group_ev(9202, 7001, "Работаю с гипохлоритом 3%"))
+                if scheduled:
+                    await asyncio.gather(*scheduled, return_exceptions=True)
+                    scheduled.clear()
+                entry = state_box["pm_pings"]["7001"]
+                self.assertEqual(entry["unanswered_group_pings"], 0)
+                self.assertEqual(entry["last_activity"], "2026-12-01T10:00:00")
+                self.assertIn("last_group_activity", entry)
+                self.assertEqual(entry["bot_id"], 8775535374)
+        finally:
+            main._STARTUP_READY_EVENT = saved_ready
+            main._BOT_RUNTIME_ACTIVE = saved_rt
+
     def test_master_and_runtime_prompts_codify_positive_and_negative_group_pulse_rules(self):
         import clinical_cognitive_core
 

@@ -162,7 +162,7 @@ class TestAudit20hDeepRepair(unittest.IsolatedAsyncioTestCase):
             asst_text = f.read()
 
         self.assertNotIn("✅ Отлично, коллега!", asst_text)
-        self.assertIn("✅ <b>Специализация зафиксирована</b>", asst_text)
+        self.assertIn("✅ <b>Специализация зафиксирована", asst_text)
         self.assertIn("sender_first_name or 'Доктор'", asst_text)
 
         with open("main.py", "r", encoding="utf-8") as f:
@@ -189,8 +189,9 @@ class TestAudit20hDeepRepair(unittest.IsolatedAsyncioTestCase):
         with open("gemini_client.py", "r", encoding="utf-8") as f:
             gemini_code = f.read()
 
-        # Check for proactive skip of gpt-oss-120b when prompt > 24000 chars
-        self.assertIn('provider == "groq" and model_name == "openai/gpt-oss-120b" and len(prompt) > 24000', gemini_code)
+        # Check for proactive skip of gpt-oss-120b using Cyrillic-aware token guard (~8k TPM)
+        self.assertIn('provider == "groq" and model_name == "openai/gpt-oss-120b"', gemini_code)
+        self.assertIn("est_gpt_oss_tok > 7200", gemini_code)
 
     def test_pm_supplement_timeout_capped(self):
         """Verify generate_pm_supplement provides generous thinking time for gpt-6.2-sol without choking."""

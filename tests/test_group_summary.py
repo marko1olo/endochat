@@ -77,6 +77,7 @@ assistant.generate_gemini_text_async = fake_llm
 def reset():
     SENT.clear(); EDITED.clear(); PROMPTS.clear()
     assistant.USER_COOLDOWNS.clear()
+    assistant.REPLIED_MSG_IDS.clear()
 
 
 async def seed():

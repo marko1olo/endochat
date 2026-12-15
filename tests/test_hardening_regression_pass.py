@@ -20,6 +20,12 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 
+@pytest.fixture(autouse=True)
+def _isolate_summary_status_path(tmp_path, monkeypatch):
+    import runtime_guard
+    monkeypatch.setattr(runtime_guard, "SUMMARY_STATUS_PATH", str(tmp_path / "bot_summary_status.json"))
+
+
 def test_gemini_client_chat_kinds_and_temp_and_steering():
     import gemini_client
 
@@ -375,14 +381,21 @@ async def test_pm_missing_photo_guard_and_dedup():
         ),
     )
     llm_mock = AsyncMock()
-    with patch.object(assistant, "generate_gemini_text_async", llm_mock), \
-         patch.object(assistant.database, "save_pm_message", AsyncMock()), \
-         patch.object(assistant.database, "get_last_pm_messages", AsyncMock(return_value=[])), \
-         patch.object(assistant.database, "get_user_profile", AsyncMock(return_value={"selected_style": "colleague_friendly"})), \
-         patch.object(assistant.database, "get_user_interactive_state", AsyncMock(return_value=None)), \
-         patch.object(assistant.user_memory, "get_clinician_memory", AsyncMock(return_value={})), \
-         patch.object(assistant.user_memory, "format_clinician_memory_prompt", return_value=""):
-        await assistant.handle_private_message(FakeBot(), fake_ev)
+    with tempfile.TemporaryDirectory() as tmp_state_dir:
+        tmp_state_path = os.path.join(tmp_state_dir, "assistant_state.json")
+        with open(tmp_state_path, "w", encoding="utf-8") as sf:
+            json.dump({"pm_pings": {}}, sf)
+        with patch.object(assistant, "STATE_PATH", tmp_state_path), \
+             patch.object(assistant, "STATE_TMP_PATH", tmp_state_path + ".tmp"), \
+             patch.object(assistant, "STATE_BAK_PATH", tmp_state_path + ".bak"), \
+             patch.object(assistant, "generate_gemini_text_async", llm_mock), \
+             patch.object(assistant.database, "save_pm_message", AsyncMock()), \
+             patch.object(assistant.database, "get_last_pm_messages", AsyncMock(return_value=[])), \
+             patch.object(assistant.database, "get_user_profile", AsyncMock(return_value={"selected_style": "colleague_friendly"})), \
+             patch.object(assistant.database, "get_user_interactive_state", AsyncMock(return_value=None)), \
+             patch.object(assistant.user_memory, "get_clinician_memory", AsyncMock(return_value={})), \
+             patch.object(assistant.user_memory, "format_clinician_memory_prompt", return_value=""):
+            await assistant.handle_private_message(FakeBot(), fake_ev)
     llm_mock.assert_not_awaited()
     assert any("не прикрепился" in m for m in sent_msgs)
 
@@ -399,17 +412,42 @@ async def test_group_pm_linker_translit_and_recent_pm_exclusion():
         "302": {"last_activity": (now_msk - timedelta(days=3)).isoformat()},
     }
 
+    async def fake_last_pm(uid, limit=10):
+        if uid == 302:
+            return [{"sender_name": "User", "text": "Кейс по эндодонтии 3.6", "date": (now_msk - timedelta(days=3)).strftime("%Y-%m-%d %H:%M:%S")}]
+        return []
+
     with patch.object(group_pm_linker.database, "get_active_pm_users", AsyncMock(return_value=[301, 302])), \
          patch.object(group_pm_linker, "_check_recipient_eligible", AsyncMock(return_value=True)), \
          patch.object(group_pm_linker.database, "get_user_interactive_state", AsyncMock(return_value=None)), \
-         patch.object(group_pm_linker.database, "get_last_pm_messages", AsyncMock(return_value=[])), \
+         patch.object(group_pm_linker.database, "get_last_pm_messages", side_effect=fake_last_pm), \
          patch.object(group_pm_linker, "_precheck_tg_entity_reachable", AsyncMock(return_value=True)), \
-         patch.object(group_pm_linker.database, "get_users_memory_batch", AsyncMock(return_value={302: {}})):
+         patch.object(group_pm_linker.database, "get_users_memory_batch", AsyncMock(return_value={302: {"clinical_summary": "Кейс по эндодонтии 3.6"}})):
         selected = await group_pm_linker._select_highlight_peers(
             MagicMock(), pings, exclude_ids=set(), discussion_tags=["эндодонтия"], now_msk=now_msk, max_recipients=5
         )
     assert 301 not in selected
     assert 302 in selected
+
+
+@pytest.mark.asyncio
+async def test_question_lifeline_registers_with_runtime_guard():
+    import question_lifeline
+    import runtime_guard
+
+    mgr = question_lifeline.QuestionLifelineManager(delay_seconds=60)
+    with patch.object(runtime_guard, "create_task", wraps=runtime_guard.create_task) as spy_create:
+        pq = mgr.track_question(
+            msg_id=44401,
+            chat_id=-1001617420995,
+            sender_id=12345,
+            sender_name="Доктор",
+            text="Коллеги, какой протокол при перфорации 4.6?",
+        )
+        assert pq is not None
+        spy_create.assert_called_once()
+        mgr.cancel_question(44401, reason="test_cleanup")
+        await asyncio.sleep(0)
 
 
 def test_proactive_outreach_stale_case_cutoff_and_last_assistant():

@@ -238,7 +238,10 @@ database.get_last_n_messages = _fake_last_n
 database.get_user_profile = _fake_profile
 A.SHADOW_TESTING = False
 _ORIG_PASSIVE_PROB = getattr(A.config, "PASSIVE_TEXT_PROBABILITY", 0.66)
+_ORIG_SUMMON_ONLY = getattr(A.config, "SUMMON_ONLY_GROUP_MODE", False)
 A.config.PASSIVE_TEXT_PROBABILITY = 1.0
+A.config.SUMMON_ONLY_GROUP_MODE = False
+asyncio.run(database.init_db())
 
 
 def reset_world(state=None):
@@ -659,6 +662,11 @@ check("ловушка на возврат обрезки до 100 сработа
       "del threads[:-100]" in "            if len(threads) > 100:\n                del threads[:-100]")
 
 A.config.PASSIVE_TEXT_PROBABILITY = _ORIG_PASSIVE_PROB
+A.config.SUMMON_ONLY_GROUP_MODE = _ORIG_SUMMON_ONLY
+try:
+    database._DB_EXECUTOR.shutdown(wait=True)
+except Exception:
+    pass
 _alog.handlers = [h for h in _alog.handlers if not isinstance(h, _LogCatcher)]
 shutil.rmtree(_TMPDIR, ignore_errors=True)
 

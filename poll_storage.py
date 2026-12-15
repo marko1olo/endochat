@@ -114,14 +114,21 @@ def calculate_quiz_streaks(
 
 
 def _resolve_db_path(db_path: Optional[str] = None) -> str:
-    """Возвращает актуальный путь к БД SQLite (из параметра или config.DB_PATH)."""
+    """Возвращает актуальный путь к БД SQLite (из параметра, config.DB_PATH или автодетекта)."""
     if db_path is not None and db_path.strip():
         return db_path.strip()
     try:
         import config
-        return getattr(config, "DB_PATH", "stomat_bot.db")
+        cfg_db = getattr(config, "DB_PATH", None)
+        if cfg_db and str(cfg_db).strip():
+            return str(cfg_db).strip()
     except Exception:
-        return "stomat_bot.db"
+        pass
+    from pathlib import Path
+    root = Path(__file__).resolve().parent
+    if (root / "endo_bot.db").exists():
+        return "endo_bot.db"
+    return "stomat_bot.db"
 
 
 _WAL_INITIALIZED = set()

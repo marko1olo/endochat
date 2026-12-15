@@ -15,6 +15,7 @@ chairside_tools.py — Клинические chairside-инструменты �
 from dataclasses import dataclass
 import html
 import logging
+import re
 from typing import Any, Dict, List, Optional, Tuple
 
 from telethon import Button
@@ -2081,6 +2082,26 @@ def build_pharma_quick_markup():
     ]
 
 
+def _sanitize_aae_tooth_str(raw: str, max_bytes: int = 24) -> str:
+    """Нормализует tooth_str для AAE callback_data, гарантируя <= 64 байт UTF-8."""
+    cleaned = " ".join(str(raw or "").replace(":", " ").split())
+    if not cleaned:
+        return "Кейс"
+    if len(cleaned.encode("utf-8")) <= max_bytes:
+        return cleaned
+    fdi_match = re.search(r"(?<!\d)([1-4][1-8])(?!\d)", cleaned)
+    if fdi_match:
+        return f"Зуб {fdi_match.group(1)}"
+    encoded = cleaned.encode("utf-8")[:max_bytes]
+    while encoded:
+        try:
+            short = encoded.decode("utf-8").strip()
+            return short or "Кейс"
+        except UnicodeDecodeError:
+            encoded = encoded[:-1]
+    return "Кейс"
+
+
 def build_aae_step_markup(step: int, prev_scores: tuple = (), tooth_num: str = "Зуб"):
     """Кнопки интерактивного мастера AAE (паритет с EndoChat)."""
     s1 = prev_scores[0] if len(prev_scores) > 0 else 0
@@ -2090,11 +2111,12 @@ def build_aae_step_markup(step: int, prev_scores: tuple = (), tooth_num: str = "
 
 def build_aae_markup(step: int, s1: int = 0, s2: int = 0, tooth_str: str = "Зуб"):
     """Строит инлайн-кнопки для 3-шагового калькулятора сложности AAE."""
+    safe_tooth = _sanitize_aae_tooth_str(tooth_str, max_bytes=36)
     if step == 1:
         return [
-            [Button.inline("🟢 A. Прямой канал (<10°), закрытый апекс", data=f"aae:s1:1:{tooth_str}")],
-            [Button.inline("🟡 B. Умеренный изгиб (10°-30°)", data=f"aae:s1:2:{tooth_str}")],
-            [Button.inline("🔴 C. Изгиб >30°, S-изгиб, C-shape, несформирован", data=f"aae:s1:3:{tooth_str}")],
+            [Button.inline("🟢 A. Прямой канал (<10°), закрытый апекс", data=f"aae:s1:1:{safe_tooth}")],
+            [Button.inline("🟡 B. Умеренный изгиб (10°-30°)", data=f"aae:s1:2:{safe_tooth}")],
+            [Button.inline("🔴 C. Изгиб >30°, S-изгиб, C-shape, несформирован", data=f"aae:s1:3:{safe_tooth}")],
             [
                 Button.inline("⬅️ В Chairside меню", data="chairside:hub"),
                 Button.inline("🏠 Главное меню", data="nav:main")
@@ -2102,21 +2124,21 @@ def build_aae_markup(step: int, s1: int = 0, s2: int = 0, tooth_str: str = "Зу
         ]
     elif step == 2:
         return [
-            [Button.inline("🟢 A. Открывание >40 мм, наклон <10°", data=f"aae:s2:{s1}:1:{tooth_str}")],
-            [Button.inline("🟡 B. Открывание 25-35 мм, наклон 15°-25°", data=f"aae:s2:{s1}:2:{tooth_str}")],
-            [Button.inline("🔴 C. Тризм (<25 мм), наклон >30°, глубокий поддесневой дефект", data=f"aae:s2:{s1}:3:{tooth_str}")],
+            [Button.inline("🟢 A. Открывание >40 мм, наклон <10°", data=f"aae:s2:{s1}:1:{safe_tooth}")],
+            [Button.inline("🟡 B. Открывание 25-35 мм, наклон 15°-25°", data=f"aae:s2:{s1}:2:{safe_tooth}")],
+            [Button.inline("🔴 C. Тризм (<25 мм), наклон >30°, глубокий поддесневой дефект", data=f"aae:s2:{s1}:3:{safe_tooth}")],
             [
-                Button.inline("⬅️ Назад (Шаг 1)", data=f"aae:start:{tooth_str}"),
+                Button.inline("⬅️ Назад (Шаг 1)", data=f"aae:start:{safe_tooth}"),
                 Button.inline("🏠 Chairside Hub", data="chairside:hub")
             ]
         ]
     elif step == 3:
         return [
-            [Button.inline("🟢 A. Первичное эндо (интактные каналы)", data=f"aae:s3:{s1}:{s2}:1:{tooth_str}")],
-            [Button.inline("🟡 B. Повторное эндо: гуттаперча/AH Plus без ступенек", data=f"aae:s3:{s1}:{s2}:2:{tooth_str}")],
-            [Button.inline("🔴 C. Осложнения: отломок, ступенька, резорцин, перфорация", data=f"aae:s3:{s1}:{s2}:3:{tooth_str}")],
+            [Button.inline("🟢 A. Первичное эндо (интактные каналы)", data=f"aae:s3:{s1}:{s2}:1:{safe_tooth}")],
+            [Button.inline("🟡 B. Повторное эндо: гуттаперча/AH Plus без ступенек", data=f"aae:s3:{s1}:{s2}:2:{safe_tooth}")],
+            [Button.inline("🔴 C. Осложнения: отломок, ступенька, резорцин, перфорация", data=f"aae:s3:{s1}:{s2}:3:{safe_tooth}")],
             [
-                Button.inline("⬅️ Назад (Шаг 2)", data=f"aae:s1:{s1}:{tooth_str}"),
+                Button.inline("⬅️ Назад (Шаг 2)", data=f"aae:s1:{s1}:{safe_tooth}"),
                 Button.inline("🏠 Chairside Hub", data="chairside:hub")
             ]
         ]
@@ -2556,7 +2578,7 @@ async def dispatch_chairside_callback(bot_client, event, data_str: str) -> bool:
         text = (
             f"🛠 <b>Клинические Chairside-инструменты {community_title}</b>\n"
             "━━━━━━━━━━━━━━━━━━━━━\n"
-            "Мгновенный справочник (<5 мс) рабочих протоколов прямо у кресла:\n"
+            "Быстрый справочник рабочих протоколов прямо у кресла:\n"
             "• Зубная формула FDI (11–48): каналы, MB2, Radix и зоны риска\n"
             "• Настройки эндомотора: торк, RPM и углы реципрока\n"
             "• Экстренная анестезия: сода 8.4%, Гоу-Гейтс, Акинози, расчёт карпул\n"
@@ -3175,9 +3197,9 @@ async def dispatch_chairside_callback(bot_client, event, data_str: str) -> bool:
         sub = parts[1] if len(parts) > 1 else "start"
 
         if sub in ("start", "menu"):
-            tooth_str = parts[2] if len(parts) > 2 else "Зуб"
+            tooth_str = _sanitize_aae_tooth_str(parts[2] if len(parts) > 2 else "Зуб", max_bytes=36)
             text = (
-                f"📊 <b>Калькулятор эндодонтической сложности AAE ({tooth_str})</b>\n"
+                f"📊 <b>Калькулятор эндодонтической сложности AAE ({html.escape(tooth_str)})</b>\n"
                 "━━━━━━━━━━━━━━━━━━━━━\n"
                 "3-шаговый экспресс-триаж риска осложнений по стандартам American Association of Endodontists.\n\n"
                 "<b>ШАГ 1/3: Анатомия каналов и верхушки</b>\n"
@@ -3192,9 +3214,9 @@ async def dispatch_chairside_callback(bot_client, event, data_str: str) -> bool:
                 s1_val = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 1
             except Exception:
                 s1_val = 1
-            tooth_str = parts[3] if len(parts) > 3 else "Зуб"
+            tooth_str = _sanitize_aae_tooth_str(parts[3] if len(parts) > 3 else "Зуб", max_bytes=36)
             text = (
-                f"📊 <b>Калькулятор сложности AAE ({tooth_str})</b>\n"
+                f"📊 <b>Калькулятор сложности AAE ({html.escape(tooth_str)})</b>\n"
                 "━━━━━━━━━━━━━━━━━━━━━\n"
                 "<b>ШАГ 2/3: Условия доступа и изоляции</b>\n"
                 "Оцените открывание рта, наклон зуба и условия наложения коффердама:"
@@ -3209,9 +3231,9 @@ async def dispatch_chairside_callback(bot_client, event, data_str: str) -> bool:
                 s2_val = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 1
             except Exception:
                 s1_val, s2_val = 1, 1
-            tooth_str = parts[4] if len(parts) > 4 else "Зуб"
+            tooth_str = _sanitize_aae_tooth_str(parts[4] if len(parts) > 4 else "Зуб", max_bytes=36)
             text = (
-                f"📊 <b>Калькулятор сложности AAE ({tooth_str})</b>\n"
+                f"📊 <b>Калькулятор сложности AAE ({html.escape(tooth_str)})</b>\n"
                 "━━━━━━━━━━━━━━━━━━━━━\n"
                 "<b>ШАГ 3/3: Предшествующее лечение и ятрогении</b>\n"
                 "Что происходило с этим зубом до сегодняшнего дня?"
@@ -3227,7 +3249,7 @@ async def dispatch_chairside_callback(bot_client, event, data_str: str) -> bool:
                 s3_val = int(parts[4]) if len(parts) > 4 and parts[4].isdigit() else 1
             except Exception:
                 s1_val, s2_val, s3_val = 1, 1, 1
-            tooth_str = parts[5] if len(parts) > 5 else "Зуб"
+            tooth_str = _sanitize_aae_tooth_str(parts[5] if len(parts) > 5 else "Зуб", max_bytes=36)
             res = AAEDifficultyCalculator.evaluate_case((s1_val, s2_val, s3_val), tooth_num=tooth_str)
             buttons = [
                 [
@@ -3634,7 +3656,7 @@ async def handle_chairside_command(bot_client, event, arg: str = ""):
     text = (
         "🛠 <b>Клинические Chairside-инструменты прямого действия</b>\n"
         "━━━━━━━━━━━━━━━━━━━━━\n"
-        "Выберите раздел для моментального доступа (<5 мс, 0% воды):\n\n"
+        "Выберите раздел для быстрого доступа к рабочим протоколам:\n\n"
         "• 🦷 <b>Зубная формула FDI:</b> анатомия, MB2, зоны риска перфорации (/fdi)\n"
         "• ⚙️ <b>Файлы и торк:</b> точные обороты, крутящий момент и реципрок (/torque)\n"
         "• ⚡ <b>Экстренная анестезия:</b> буферизация 8.4% содой, Gow-Gates, Akinosi (/anes)\n"
@@ -4029,9 +4051,10 @@ async def handle_fdi_command(bot_client, event, arg: str = ""):
 async def handle_aae_command(bot_client, event, arg: str = ""):
     """Команда /aae [номер зуба]: калькулятор сложности AAE."""
     clean_arg = arg.strip()
-    tooth_str = f"Зуб {clean_arg}" if clean_arg else "Кейс"
+    raw_tooth = f"Зуб {clean_arg}" if clean_arg else "Кейс"
+    tooth_str = _sanitize_aae_tooth_str(raw_tooth, max_bytes=24)
     text = (
-        f"📊 <b>Калькулятор эндодонтической сложности AAE ({tooth_str})</b>\n"
+        f"📊 <b>Калькулятор эндодонтической сложности AAE ({html.escape(tooth_str)})</b>\n"
         "━━━━━━━━━━━━━━━━━━━━━\n"
         "3-шаговый экспресс-триаж риска осложнений по стандартам American Association of Endodontists.\n\n"
         "<b>ШАГ 1/3: Анатомия каналов и верхушки</b>\n"
@@ -4108,7 +4131,7 @@ async def handle_if_chairside_command(bot_client, event, cmd: str) -> bool:
     elif cmd_name in ("/oac", "/пазуха", "/соустье", "/sinus"):
         await handle_sinus_command(bot_client, event, arg)
         return True
-    elif cmd_name in ("/composite_repair", "/починка", "/скол"):
+    elif cmd_name in ("/composite_repair", "/repair", "/починка", "/скол"):
         await handle_composite_repair_command(bot_client, event, arg)
         return True
     elif cmd_name in ("/preserve", "/феррул", "/сохранение"):
@@ -4134,7 +4157,41 @@ async def handle_if_chairside_command(bot_client, event, cmd: str) -> bool:
         return True
     return False
 
+
+CHAIRSIDE_COMMANDS = frozenset({
+    "/chairside",
+    "/torque", "/торк",
+    "/anes", "/анестезия",
+    "/fdi", "/зуб",
+    "/aae",
+    "/обломок", "/sos",
+    "/pharma", "/антибиотики", "/нпвп",
+    "/irrigation", "/ирригация", "/дезинфекция",
+    "/phonetics", "/фонетика", "/внол", "/vdo",
+    "/emphysema", "/эмфизема",
+    "/oac", "/пазуха", "/соустье", "/sinus",
+    "/composite_repair", "/repair", "/починка", "/скол",
+    "/preserve", "/феррул", "/сохранение",
+    "/cement", "/фиксация", "/emax", "/е.макс", "/zirconia", "/цирконий",
+    "/prep", "/препарирование", "/vertiprep", "/вертипреп", "/bopt", "/бопт", "/chamfer", "/уступ",
+    "/implant_torque", "/торк_импланта", "/абатмент", "/мультиюнит",
+    "/crown_eval", "/оценка_коронки", "/излишки_цемента", "/краевое_прилегание",
+    "/transfer_sos", "/трансфер", "/профилер", "/не_садится", "/костный_профилер",
+    "/crown_removal", "/снятие_коронки", "/распил_коронки", "/снять_коронку",
+})
+
+
 # Backwards-compatible aliases
 dispatch_chairside_group_command = handle_if_chairside_command
 dispatch_chairside_pm_command = handle_if_chairside_command
-is_chairside_command = lambda text: bool(text and text.strip().startswith(("/chairside", "/torque", "/торк", "/anes", "/анестезия", "/fdi", "/зуб", "/aae", "/sos", "/обломок", "/pharma", "/антибиотики", "/нпвп", "/preserve", "/феррул", "/сохранение", "/irrigation", "/ирригация", "/дезинфекция", "/phonetics", "/фонетика", "/внол", "/vdo", "/emphysema", "/эмфизема", "/oac", "/пазуха", "/соустье", "/sinus", "/composite_repair", "/починка", "/скол", "/repair", "/cement", "/фиксация", "/emax", "/zirconia", "/цирконий", "/prep", "/препарирование", "/vertiprep", "/bopt", "/chamfer", "/уступ", "/implant_torque", "/торк_импланта", "/абатмент", "/мультиюнит", "/crown_eval", "/оценка_коронки", "/излишки_цемента", "/transfer_sos", "/трансфер", "/профилер", "/не_садится", "/crown_removal", "/снятие_коронки", "/распил_коронки")))
+
+
+def is_chairside_command(text: str) -> bool:
+    """Проверяет, является ли текст одной из команд chairside-инструментов."""
+    if not text:
+        return False
+    clean = text.strip()
+    if not clean.startswith("/"):
+        return False
+    cmd_name = clean.split(maxsplit=1)[0].lower().split("@")[0]
+    return cmd_name in CHAIRSIDE_COMMANDS

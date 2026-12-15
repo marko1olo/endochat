@@ -24,6 +24,8 @@ import json
 
 import logging
 
+import os
+
 import re
 
 from typing import Optional, Tuple
@@ -34,6 +36,18 @@ import blocking_tools
 
 import database
 
+
+
+def _is_endo_repo() -> bool:
+    try:
+        import config
+        db_path = str(getattr(config, "DB_PATH", "") or "").lower()
+        if "endo" in db_path:
+            return True
+    except Exception:
+        pass
+    dirname = os.path.basename(os.path.dirname(os.path.abspath(__file__))).lower()
+    return "endo" in dirname
 
 
 logger = logging.getLogger(__name__)
@@ -994,7 +1008,8 @@ def format_protocol_view(proto: dict) -> Tuple[str, list]:
 
 
 
-    out.append("🏛 <i>Сообщество доказательной стоматологии «Docendo Discimus»</i>")
+    community_label = "Эндодонтическое сообщество «EndoHelper чат»" if _is_endo_repo() else "Сообщество доказательной стоматологии «Docendo Discimus»"
+    out.append(f"🏛 <i>{community_label}</i>")
 
 
 

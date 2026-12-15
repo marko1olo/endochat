@@ -592,7 +592,7 @@ class TestPMProdRegressionFixes(unittest.IsolatedAsyncioTestCase):
         mock_gen_pdf.assert_called_once()
         html_body = mock_gen_pdf.call_args.kwargs["html_content"]
         self.assertIn("Врач-стоматолог:", html_body)
-        self.assertIn("Консилиум StomChat:", html_body)
+        self.assertIn("Консилиум EndoChat:", html_body)
 
     async def test_quiz_callback_routes_new_chairside_prefixes(self):
         """Новые префиксы chairside_tools маршрутизируются и не проваливаются в CLINICAL_SOS_CARDS."""

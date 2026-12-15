@@ -115,6 +115,7 @@ NOTIFY_COOLDOWN_SECONDS = 60.0
 DISPUTE_LOOKBACK_HOURS: float = 2.5          # Свежие сообщения группы (~2 часа)
 DISPUTE_PING_COOLDOWN_HOURS: float = 24.0    # Отдельный кулдаун для комментария по спору (Механика А)
 HIGHLIGHT_PING_COOLDOWN_HOURS: float = 48.0  # Кулдаун для тизера «годноты» (Механика Б)
+HIGHLIGHT_WAVE_COOLDOWN_HOURS: float = 8.0   # Чат-уровневый кулдаун между волнами Механики Б
 HIGHLIGHT_ROOT_DEDUP_HOURS: float = 24.0     # Дедупликация по root_msg_id
 HIGHLIGHT_TOPIC_DEDUP_HOURS: float = 18.0    # Дедупликация похожей темы (12-24ч)
 HIGHLIGHT_HISTORY_TTL_DAYS: int = 7          # Хранение notified_group_highlights в assistant_state.json
@@ -500,9 +501,9 @@ async def is_eligible_recipient(user_id: int, bot_client: Any = None) -> bool:
             if str(uid) in pings and (not _is_real_telegram_client(bot_client) or entry_bot_id is not None):
                 return True
             return False
-    except Exception:
-        # При сбое проверки базы не блокируем доставку (bot_id для реального клиента уже проверен выше)
-        pass
+    except Exception as db_err:
+        logger.warning("is_eligible_recipient: is_known_pm_user(%s) failed: %s", uid, db_err)
+        return False
 
     return True
 
@@ -526,7 +527,7 @@ def format_reply_notification(
     escaped_sender = html.escape(sender_name or "Коллега")
     clean_reply = clean_snippet(reply_text, limit=200)
 
-    msg = f"💬 <b>Ответ на ваше сообщение в группе</b>\n\n"
+    msg = "💬 <b>Ответ на ваше сообщение в группе</b>\n\n"
     if parent_snippet:
         msg += f"<i>На ваше:</i> «{clean_snippet(parent_snippet, limit=100)}»\n\n"
     msg += f"👤 <b>{escaped_sender}</b> ответил(а):\n«{clean_reply}»\n\n"
@@ -548,7 +549,7 @@ def format_mention_notification(
     escaped_sender = html.escape(sender_name or "Коллега")
     clean_mention = clean_snippet(mention_text, limit=200)
 
-    msg = f"🏷️ <b>Вас упомянули в группе</b>\n\n"
+    msg = "🏷️ <b>Вас упомянули в группе</b>\n\n"
     msg += f"👤 <b>{escaped_sender}</b> обратился(лась) к вам:\n«{clean_mention}»\n\n"
     msg += f"🔗 <a href='{group_link}'>Перейти к сообщению в группе</a>"
 
@@ -868,9 +869,15 @@ _CYR_TO_LAT_MAP = str.maketrans({
 
 
 _TOPIC_STOPWORDS_LAT = frozenset({
-    "obsuzhdenie", "opyt", "raboty", "rabota", "vopros", "mnenie", "mneniya",
-    "tema", "sluchay", "razbor", "taktika", "protokol", "vybor", "kakoy",
+    "obsuzhdenie", "obsuzhdeniya", "opyt", "raboty", "rabota", "vopros", "voprosy",
+    "mnenie", "mneniya", "tema", "temy", "sluchay", "sluchai", "razbor", "razbory",
+    "taktika", "taktiki", "protokol", "protokoly", "protokolov", "vybor", "kakoy",
     "luchshe", "dlya", "pri", "pro", "ili", "chto", "kak", "kto",
+    "lechenie", "lecheniya", "zub", "zuba", "zubov", "klinicheskiy",
+    "klinicheskoy", "klinicheskih", "klinicheskogo", "sposob", "metod",
+    "metody", "pravila", "tehnika", "primenenie", "ispolzovanie", "otsenka",
+    "analiz", "oslozhneniya", "problemy", "reshenie", "podhod",
+    "stoimost", "rashodniki", "rashodnikov",
 })
 
 
@@ -899,8 +906,13 @@ def _topics_similar(topic_a: str, topic_b: str) -> bool:
     union = sa | sb
     if not inter:
         return False
+    if len(inter) >= 3:
+        return True
+    overlap_min = len(inter) / min(len(sa), len(sb))
     jaccard = len(inter) / len(union)
-    return jaccard >= 0.55 and (len(inter) >= 2 or len(union) <= 2)
+    if len(inter) >= 2 and (jaccard >= 0.35 or overlap_min >= 0.40):
+        return True
+    return jaccard >= 0.55 and len(union) <= 2
 
 
 def _prune_highlight_history(highlights: Dict[str, Any], now_msk: datetime) -> Dict[str, Any]:
@@ -988,6 +1000,8 @@ def _record_thread_seen(
             "highlight_sent": int(highlight_sent),
         }
         state["notified_group_highlights"] = highlights
+        if int(highlight_sent) > 0:
+            state["last_highlight_wave_ts"] = now_msk.isoformat()
         assistant.save_state(state)
     except Exception as exc:
         logger.debug("Failed to persist notified_group_highlights: %s", exc)
@@ -1457,6 +1471,117 @@ async def _send_and_persist_pm(
     return "failed"
 
 
+def _pm_age_seconds(date_raw: Any, now_msk: datetime) -> Optional[float]:
+    """
+    Вычисляет возраст сообщения в pm_messages относительно now_msk (MSK, UTC+3).
+    Учитывает, что SQLite `pm_messages.date` хранит наивный UTC (`CURRENT_TIMESTAMP`),
+    тогда как тестовые фикстуры могут передавать как UTC, так и наивный MSK или aware ISO.
+    """
+    if not date_raw:
+        return None
+    now_utc = now_msk - timedelta(hours=3)
+    if isinstance(date_raw, datetime):
+        if date_raw.tzinfo is not None:
+            dt_utc = date_raw.astimezone(timezone.utc).replace(tzinfo=None)
+            return (now_utc - dt_utc).total_seconds()
+        dt_naive = date_raw
+    else:
+        raw = str(date_raw).strip()
+        if not raw:
+            return None
+        parsed_aware: Optional[datetime] = None
+        try:
+            cand = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            if cand.tzinfo is not None:
+                parsed_aware = cand
+        except Exception:
+            parsed_aware = None
+        if parsed_aware is not None:
+            dt_utc = parsed_aware.astimezone(timezone.utc).replace(tzinfo=None)
+            return (now_utc - dt_utc).total_seconds()
+        dt_naive = _safe_parse_dt(raw)
+        if dt_naive is None:
+            return None
+
+    if dt_naive <= now_utc + timedelta(minutes=10):
+        return (now_utc - dt_naive).total_seconds()
+    if dt_naive <= now_msk + timedelta(minutes=10):
+        return (now_msk - dt_naive).total_seconds()
+    return None
+
+
+def _is_meaningful_pm_history(recent_pm: Optional[List[dict]]) -> bool:
+    """True если среди недавних ЛС есть хотя бы одно осмысленное сообщение врача (не /start и не бот)."""
+    for msg in recent_pm or []:
+        if not isinstance(msg, dict):
+            continue
+        sender = str(msg.get("sender_name") or msg.get("role") or "").strip().lower()
+        if sender in ("assistant", "bot", "stomchat", "endochat") or sender.endswith("_bot"):
+            continue
+        text = str(msg.get("text") or "").strip()
+        if not text or text.startswith("/"):
+            continue
+        try:
+            if user_memory.is_trivial_message(text):
+                continue
+        except Exception:
+            pass
+        return True
+    return False
+
+
+def _has_real_memory_anchor(mem: Optional[Dict[str, Any]]) -> bool:
+    """True если в user_memories есть реальный клинический след, а не только голая /start-заглушка."""
+    if not isinstance(mem, dict) or not mem:
+        return False
+    spec = str(mem.get("specialty") or "").strip()
+    raw_sum = str(mem.get("clinical_summary") or "").strip()
+    grp_sum = str(mem.get("group_summary") or "").strip()
+    if grp_sum:
+        return True
+    meaningful_sum = raw_sum
+    try:
+        import proactive_outreach
+        meaningful_sum = proactive_outreach._extract_meaningful_summary(raw_sum, specialty=spec)
+    except Exception:
+        pass
+    if meaningful_sum:
+        return True
+    facts_raw = mem.get("facts_json") or "[]"
+    try:
+        parsed = json.loads(facts_raw) if isinstance(facts_raw, str) else list(facts_raw)
+        if isinstance(parsed, list) and any(str(f).strip() for f in parsed):
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _is_highlight_wave_cooldown_active(state: Dict[str, Any], highlights: Dict[str, Any], now_msk: datetime) -> bool:
+    """Проверяет чат-уровневый кулдаун Механики Б (не чаще 1 волны highlight_teaser в 8 часов)."""
+    wave_timestamps: List[datetime] = []
+    top_ts = _safe_parse_dt(state.get("last_highlight_wave_ts"))
+    if top_ts is not None:
+        wave_timestamps.append(top_ts)
+    if isinstance(highlights, dict):
+        for rec in highlights.values():
+            if not isinstance(rec, dict):
+                continue
+            try:
+                if int(rec.get("highlight_sent") or 0) <= 0:
+                    continue
+            except (ValueError, TypeError):
+                continue
+            rec_ts = _safe_parse_dt(rec.get("ts"))
+            if rec_ts is not None:
+                wave_timestamps.append(rec_ts)
+    if not wave_timestamps:
+        return False
+    latest_wave = max(wave_timestamps)
+    age_hours = (now_msk - latest_wave).total_seconds() / 3600.0
+    return 0.0 <= age_hours < HIGHLIGHT_WAVE_COOLDOWN_HOURS
+
+
 async def _select_highlight_peers(
     bot_client: Any,
     pings: Dict[str, Any],
@@ -1491,6 +1616,7 @@ async def _select_highlight_peers(
         pass
 
     eligible_ids: List[int] = []
+    pm_history_flags: Dict[int, bool] = {}
     precheck_count = 0
     precheck_deadline = time.monotonic() + 45.0
     for uid in sorted(candidate_pool):
@@ -1524,28 +1650,29 @@ async def _select_highlight_peers(
             if 0.0 <= act_age_sec < 12.0 * 3600.0:
                 continue
 
+        has_real_pm = False
         try:
-            recent_pm = await database.get_last_pm_messages(uid, limit=1)
+            recent_pm = await database.get_last_pm_messages(uid, limit=10)
             if recent_pm and isinstance(recent_pm, list):
-                pm_dt = _safe_parse_dt(recent_pm[-1].get("date"))
-                if pm_dt is not None:
-                    pm_age_sec = (now_msk - pm_dt).total_seconds()
-                    if 0.0 <= pm_age_sec < 12.0 * 3600.0:
-                        continue
-        except Exception:
-            pass
+                pm_age_sec = _pm_age_seconds(recent_pm[-1].get("date"), now_msk)
+                if pm_age_sec is not None and 0.0 <= pm_age_sec < 12.0 * 3600.0:
+                    continue
+                has_real_pm = _is_meaningful_pm_history(recent_pm)
+        except Exception as pm_err:
+            logger.debug("highlight selector get_last_pm_messages(%s) failed: %s", uid, pm_err)
 
         try:
             ist = await database.get_user_interactive_state(uid)
             if ist and ist.get("state_type") in ("case", "quiz", "rx", "calc"):
                 continue
-        except Exception:
-            pass
+        except Exception as ist_err:
+            logger.debug("highlight selector get_user_interactive_state(%s) failed: %s", uid, ist_err)
 
         precheck_count += 1
         if not await _precheck_tg_entity_reachable(bot_client, uid):
             continue
 
+        pm_history_flags[uid] = has_real_pm
         eligible_ids.append(uid)
 
     if not eligible_ids:
@@ -1562,6 +1689,8 @@ async def _select_highlight_peers(
 
     for uid in eligible_ids:
         mem = memories.get(uid) or {}
+        if not pm_history_flags.get(uid) and not _has_real_memory_anchor(mem):
+            continue
         spec_corpus = " ".join(
             str(mem.get(k) or "")
             for k in ("specialty", "clinical_summary", "group_summary")
@@ -1737,15 +1866,19 @@ async def evaluate_and_send_dispute_and_highlight_pings(
                             break
 
         # ── Механика Б: тизер профильным коллегам при споре / «годноте» ─────
-        exclude_ids = set(triage["participant_ids"]) | set(triage["all_thread_sender_ids"])
-        highlight_peers = await _select_highlight_peers(
-            bot_client=bot_client,
-            pings=pings,
-            exclude_ids=exclude_ids,
-            discussion_tags=triage["specialty_tags"],
-            now_msk=now_msk,
-            max_recipients=max_highlight_recipients,
-        )
+        if _is_highlight_wave_cooldown_active(state, highlights, now_msk):
+            logger.debug("Highlight wave skipped: chat-level %.0fh cooldown active.", HIGHLIGHT_WAVE_COOLDOWN_HOURS)
+            highlight_peers: List[int] = []
+        else:
+            exclude_ids = set(triage["participant_ids"]) | set(triage["all_thread_sender_ids"])
+            highlight_peers = await _select_highlight_peers(
+                bot_client=bot_client,
+                pings=pings,
+                exclude_ids=exclude_ids,
+                discussion_tags=triage["specialty_tags"],
+                now_msk=now_msk,
+                max_recipients=max_highlight_recipients,
+            )
         if highlight_peers:
             teaser_text = await _generate_highlight_teaser(
                 llm_fn,

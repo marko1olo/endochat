@@ -154,8 +154,8 @@ class TestPromptUniversalPrinciples(unittest.TestCase):
             code = f.read()
 
         # Немедицинские изображения
-        self.assertIn("НЕМЕДИЦИНСКИЕ ИЗОБРАЖЕНИЯ", code)
-        self.assertIn("КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО выдумывать зубы", code)
+        self.assertIn("НЕМЕДИЦИНСКИЕ", code)
+        self.assertIn("не выдумывай зубы", code)
 
         # Иерархия Macro + Micro
         self.assertIn("Macro + Micro", code)

@@ -725,7 +725,7 @@ ANSWER_MIN_TIMEOUT_SECONDS = 80.0
 # время из нашего бюджета, и не учтённое оно съедало бы конец генерации.
 LLM_PACE_SLACK_SECONDS = 5.0
 
-# Полная цена прохода для вызывающего: 110 + 100 + 5 = 215 с.
+# Полная цена прохода для вызывающего: SEARCH_TOTAL_COST_SECONDS (440) + ANSWER_COST_SECONDS (400) + LLM_PACE_SLACK_SECONDS (5) = 845 с.
 LOOKUP_TOTAL_COST_SECONDS = (
     SEARCH_TOTAL_COST_SECONDS + ANSWER_COST_SECONDS + LLM_PACE_SLACK_SECONDS
 )

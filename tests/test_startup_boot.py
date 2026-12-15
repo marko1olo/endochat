@@ -126,9 +126,10 @@ async def boot(bot_start_error=None):
     if bot_start_error:
         main.bot_client.start = AsyncMock(side_effect=bot_start_error)
 
-    def traced(coro, label):
-        started.append(label)
-        return real_create(coro, label)
+    def traced(coro, label=None, *, name=None):
+        task_name = label or name or getattr(coro, "__name__", "task")
+        started.append(task_name)
+        return real_create(coro, task_name)
 
     runtime_guard.create_task = traced
     try:

@@ -1508,19 +1508,35 @@ async def process_group_memory_daemon_batch(min_new_messages: int = 3, limit: in
     Если новых сообщений не было — запросы к нейросети не производятся.
     """
     try:
+        is_endo = (
+            "endo" in os.path.basename(os.path.dirname(os.path.abspath(__file__))).lower()
+            or os.path.exists(os.path.join(os.path.dirname(os.path.abspath(__file__)), "endo_bot.db"))
+        )
         bot_id = None
         try:
             import config
-            bot_id = getattr(config, "BOT_ID", None) or getattr(config, "STOMCHAT_BOT_ID", None)
+            is_endo = is_endo or (
+                "endo" in str(getattr(config, "DB_PATH", "") or "").lower()
+                or "endo" in str(getattr(config, "BOT_DISPLAY_NAME", "") or "").lower()
+            )
+            bot_id = getattr(config, "BOT_ID", None) or (
+                getattr(config, "ENDOCHAT_BOT_ID", None)
+                if is_endo
+                else getattr(config, "STOMCHAT_BOT_ID", None)
+            )
             if not bot_id and getattr(config, "BOT_TOKEN", None):
-                bot_id = int(config.BOT_TOKEN.split(":", 1)[0])
+                token_prefix = str(config.BOT_TOKEN).split(":", 1)[0]
+                if token_prefix.isdigit():
+                    bot_id = int(token_prefix)
         except Exception as exc:
             logger.debug("Failed to extract bot_id in daemon_update_group_memory_step: %s", exc)
         if not bot_id:
-            env_id = os.getenv("BOT_ID") or os.getenv("STOMCHAT_BOT_ID")
+            env_id = os.getenv("BOT_ID") or (
+                os.getenv("ENDOCHAT_BOT_ID") if is_endo else os.getenv("STOMCHAT_BOT_ID")
+            )
             if env_id and env_id.isdigit():
                 bot_id = int(env_id)
-        bot_id = bot_id or 7971556097
+        bot_id = bot_id or (8775535374 if is_endo else 7971556097)
 
         users_to_process = await asyncio.wait_for(
             database.get_unprocessed_group_users(
@@ -1808,7 +1824,7 @@ def format_user_profile_card(memory: dict, display_name: str, quiz_stats: Option
             only_summary = pm_summary or group_summary
             lines.append(f"\n📝 <b>Клинический опыт и контекст:</b>\n{html.escape(only_summary)}")
         else:
-            lines.append(f"\n📝 <b>Клинический опыт и контекст:</b>\n" + "\n\n".join(summary_parts))
+            lines.append("\n📝 <b>Клинический опыт и контекст:</b>\n" + "\n\n".join(summary_parts))
     else:
         lines.append("\n<i>Клинический портрет доктора формируется в фоновом режиме по мере активности в чате.</i>")
 

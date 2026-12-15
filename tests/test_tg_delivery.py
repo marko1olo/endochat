@@ -203,6 +203,7 @@ async def fastest(coro_factory, runs=3, limit=HANG_LIMIT):
     any_finished = False
     for _ in range(runs):
         tg_safety.reset_cooldowns()
+        assistant.REPLIED_MSG_IDS.clear()
         done, elapsed = await timed(coro_factory, limit=limit)
         any_finished = any_finished or done
         if done:
@@ -299,6 +300,7 @@ async def run():
         print("\n[2] Д1: в обычный день сводка по-прежнему доходит")
         good = WorkingBot()
         CAP.clear()
+        assistant.REPLIED_MSG_IDS.clear()
         assistant.SUMMARY_DELIVERY_TIMEOUT_SECONDS = real_budget
         done, _ = await timed(
             lambda: assistant.handle_group_summary(good, Event(), None))
@@ -315,6 +317,7 @@ async def run():
         assistant.generate_gemini_text_async = fake_llm_fails
         good2 = WorkingBot()
         CAP.clear()
+        assistant.REPLIED_MSG_IDS.clear()
         done, _ = await timed(
             lambda: assistant.handle_group_summary(good2, Event(), None))
         check("обработчик завершился", done)
@@ -325,6 +328,7 @@ async def run():
         assistant.SUMMARY_DELIVERY_TIMEOUT_SECONDS = TEST_BUDGET
         hang2 = HangingBot()
         CAP.clear()
+        assistant.REPLIED_MSG_IDS.clear()
         done, elapsed = await timed(
             lambda: assistant.handle_group_summary(hang2, Event(), None))
         check("зависание на СЛУЖЕБНОМ сообщении тоже ограничено", done,

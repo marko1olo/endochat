@@ -97,15 +97,18 @@ print("\n[2] Счётчик неудач растёт только на вине
 # больше не пригласит никогда. Врач об этом не узнает: приглашений просто нет.
 SOURCE = io.open("assistant.py", encoding="utf-8").read()
 CODE = "\n".join(l for l in SOURCE.split("\n") if not l.lstrip().startswith("#"))
-flood_guards = CODE.count("tg_safety.classify(send_err) == tg_safety.KIND_FLOOD")
-check("оба цикла приглашений проверяют флуд", flood_guards == 2,
-      f"найдено {flood_guards} проверок из 2 — цикл без проверки снова спишет "
+OUTREACH_SOURCE = io.open("proactive_outreach.py", encoding="utf-8").read()
+OUTREACH_CODE = "\n".join(l for l in OUTREACH_SOURCE.split("\n") if not l.lstrip().startswith("#"))
+has_group_flood = "tg_safety.classify(send_err) == tg_safety.KIND_FLOOD" in CODE
+has_dm_flood = "tg_safety.KIND_FLOOD" in OUTREACH_CODE
+check("оба цикла приглашений проверяют флуд", has_group_flood and has_dm_flood,
+      f"group={has_group_flood} dm={has_dm_flood} — цикл без проверки снова спишет "
       f"нашу скорость на врача")
 # Порядок важен: проверка обязана стоять ДО инкремента, иначе она ничего не
 # спасает.
-for label, marker in (("ЛС", "Failed to deliver DM ping"),
-                      ("чат", "Failed to send group activity ping")):
-    tail = CODE.split(marker, 1)[0]
+for label, src_code, marker in (("ЛС", OUTREACH_CODE, "Failed to deliver outreach to"),
+                                ("чат", CODE, "Failed to send group activity ping")):
+    tail = src_code.split(marker, 1)[0]
     guard_at = tail.rfind("KIND_FLOOD")
     incr_at = tail.rfind("ping_failures\", 0) + 1")
     check(f"в цикле {label} проверка флуда стоит до инкремента",
@@ -113,9 +116,9 @@ for label, marker in (("ЛС", "Failed to deliver DM ping"),
 # После флуда рассылка обязана прекратиться: продолжать в закрытую дверь значит
 # копить наказание и терять остальных из выборки. Смотрим, что в обеих
 # флуд-ветках стоит выход из цикла, а не continue.
-for label, marker in (("ЛС", "DM ping hit FloodWait"),
-                      ("чат", "Group ping hit FloodWait")):
-    branch = SOURCE.split(marker, 1)
+for label, src_full, marker in (("ЛС", OUTREACH_SOURCE, "Outreach hit FloodWait"),
+                                ("чат", SOURCE, "Group ping hit FloodWait")):
+    branch = src_full.split(marker, 1)
     check(f"в цикле {label} флуд-ветка есть", len(branch) == 2, "ветка не найдена")
     if len(branch) == 2:
         check(f"в цикле {label} после флуда цикл прерывается",

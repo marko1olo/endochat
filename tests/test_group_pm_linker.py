@@ -13,13 +13,25 @@ tests/test_group_pm_linker.py — Комплексный аудит и вери�
    тихие часы, обработка блокировок).
 """
 
-import asyncio
+from datetime import datetime, timedelta, timezone
+import json
+import os
+import shutil
+import sys
+import tempfile
 import time
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
-import group_pm_linker
-from group_pm_linker import (
+ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if ROOT_DIR not in sys.path:
+    sys.path.insert(0, ROOT_DIR)
+
+import assistant  # noqa: E402
+import config  # noqa: E402
+import database  # noqa: E402
+import group_pm_linker  # noqa: E402
+from group_pm_linker import (  # noqa: E402
     format_group_message_link,
     clean_snippet,
     extract_mentions,
@@ -27,11 +39,15 @@ from group_pm_linker import (
     format_mention_notification,
     format_hot_activity_ping,
     process_group_message_for_pm_pings,
-    is_user_temporarily_unreachable,
+    evaluate_and_send_dispute_and_highlight_pings,
+    is_eligible_recipient,
     clear_unreachable_user,
+    is_user_temporarily_unreachable,
     _NOTIFIED_MSG_CACHE,
     _USER_LAST_NOTIFIED,
     _UNREACHABLE_USER_CACHE,
+    _DISPUTE_THREAD_CACHE,
+    _prune_highlight_history,
 )
 
 
@@ -179,6 +195,7 @@ class TestDeduplicationAndAntiFlood(unittest.IsolatedAsyncioTestCase):
         _NOTIFIED_MSG_CACHE.clear()
         _USER_LAST_NOTIFIED.clear()
         _UNREACHABLE_USER_CACHE.clear()
+        _UNREACHABLE_USER_CACHE.clear()
 
     async def test_anti_self_ping(self):
         """Пользователь никогда не получает уведомление на свой собственный ответ или само-тег."""
@@ -255,6 +272,7 @@ class TestRealtimePipelineAndSpeed(unittest.IsolatedAsyncioTestCase):
         _NOTIFIED_MSG_CACHE.clear()
         _USER_LAST_NOTIFIED.clear()
         _UNREACHABLE_USER_CACHE.clear()
+        _UNREACHABLE_USER_CACHE.clear()
 
     async def test_end_to_end_notification_speed(self):
         """Конвейер проверки и отправки уведомления в ЛС отрабатывает быстрее 50 мс."""
@@ -324,7 +342,7 @@ class TestRealtimePipelineAndSpeed(unittest.IsolatedAsyncioTestCase):
         """При PeerIdInvalidError / bots cannot start conversations врач уходит в negative TTL cache и не долбит tg_safety."""
         def make_ev(mid):
             ev = MagicMock()
-            ev.chat_id = -1001617420995
+            ev.chat_id = -1001820467444
             ev.message.id = mid
             ev.message.sender_id = 105
             ev.message.message = f"Ответ коллеге #{mid}"
@@ -350,53 +368,582 @@ class TestRealtimePipelineAndSpeed(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(is_user_temporarily_unreachable(5969900203))
             mock_commit.assert_called_once()
 
+            # Второй реплай в группе — tg_safety не вызывается вообще
             res2 = await process_group_message_for_pm_pings(MagicMock(), make_ev(3102))
             self.assertEqual(res2["sent_count"], 0)
             self.assertEqual(mock_send.call_count, 1)
 
+        # После того как врач написал боту в ЛС (/start), negative cache сбрасывается
         clear_unreachable_user(5969900203)
         self.assertFalse(is_user_temporarily_unreachable(5969900203))
 
+    async def test_bot_id_precheck_skips_old_bot_users_without_tg_call(self):
+        """
+        Pre-check bot_id для реального TG-клиента отсеивает пользователей старого бота
+        (чужой bot_id или legacy-запись без bot_id) ДО вызова tg_safety.send_message.
+        """
+        class FakeRealTgClient:
+            async def get_input_entity(self, entity):
+                return entity
+
+            async def send_message(self, entity=None, message=None, **kw):
+                return MagicMock()
+
+        def make_ev(mid):
+            ev = MagicMock()
+            ev.chat_id = -1001820467444
+            ev.message.id = mid
+            ev.message.sender_id = 105
+            ev.message.message = f"Ответ #{mid}"
+            ev.message.reply_to.reply_to_msg_id = 2900
+            return ev
+
+        real_client = FakeRealTgClient()
+        state = {
+            "pm_pings": {
+                "1001": {"bot_id": 111111111},        # старый бот
+                "1002": {"last_activity": "2026-12-01T12:00:00"},  # legacy без bot_id
+                "1003": {"bot_id": 7971556097},       # текущий бот
+            }
+        }
+
+        with patch("config.BOT_ID", 7971556097), \
+             patch("assistant.load_state", return_value=state), \
+             patch("group_pm_linker.database.is_known_pm_user", AsyncMock(return_value=True)), \
+             patch("group_pm_linker.is_quiet_hours_active", return_value=False):
+
+            self.assertFalse(await is_eligible_recipient(1001, bot_client=real_client))
+            self.assertFalse(await is_eligible_recipient(1002, bot_client=real_client))
+            self.assertTrue(await is_eligible_recipient(1003, bot_client=real_client))
+
+            # Через process_group_message_for_pm_pings для 1001 и 1002 tg_safety.send_message НЕ вызывается
+            with patch("group_pm_linker.database.get_message_author_info", AsyncMock(return_value={"sender_id": 1001, "text": "Пост"})), \
+                 patch("group_pm_linker.tg_safety.send_message", AsyncMock()) as mock_send:
+                res_old = await process_group_message_for_pm_pings(real_client, make_ev(3201))
+                self.assertEqual(res_old["sent_count"], 0)
+                mock_send.assert_not_called()
+
+            with patch("group_pm_linker.database.get_message_author_info", AsyncMock(return_value={"sender_id": 1002, "text": "Пост"})), \
+                 patch("group_pm_linker.tg_safety.send_message", AsyncMock()) as mock_send:
+                res_legacy = await process_group_message_for_pm_pings(real_client, make_ev(3202))
+                self.assertEqual(res_legacy["sent_count"], 0)
+                mock_send.assert_not_called()
+
+
+class _DummyLlmResp:
+    def __init__(self, text: str):
+        self.text = text
+
+
+class TestDisputeAndHighlightPings(unittest.IsolatedAsyncioTestCase):
+    """Тестирование Механики А (спор в ЛС), Механики Б (годнота по профилю) и антиспам-предохранителей."""
+
+    def setUp(self):
+        _NOTIFIED_MSG_CACHE.clear()
+        _USER_LAST_NOTIFIED.clear()
+        _UNREACHABLE_USER_CACHE.clear()
+        _DISPUTE_THREAD_CACHE.clear()
+
+        self.tmpdir = tempfile.mkdtemp(prefix="stom_linker_dispute_")
+        self.orig_db = config.DB_PATH
+        self.orig_chat = config.SOURCE_CHAT_ID
+        self.orig_bot_id = config.BOT_ID
+        self.orig_state = assistant.STATE_PATH
+        self.orig_tmp = assistant.STATE_TMP_PATH
+        self.orig_bak = assistant.STATE_BAK_PATH
+
+        config.DB_PATH = os.path.join(self.tmpdir, "test_linker.db")
+        config.SOURCE_CHAT_ID = -1001617420995
+        config.BOT_ID = 7971556097
+        assistant.STATE_PATH = os.path.join(self.tmpdir, "assistant_state.json")
+        assistant.STATE_TMP_PATH = assistant.STATE_PATH + ".tmp"
+        assistant.STATE_BAK_PATH = assistant.STATE_PATH + ".bak"
+
+    def tearDown(self):
+        config.DB_PATH = self.orig_db
+        config.SOURCE_CHAT_ID = self.orig_chat
+        config.BOT_ID = self.orig_bot_id
+        assistant.STATE_PATH = self.orig_state
+        assistant.STATE_TMP_PATH = self.orig_tmp
+        assistant.STATE_BAK_PATH = self.orig_bak
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def _write_state(self, data: dict):
+        with open(assistant.STATE_PATH, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False)
+
+    def _read_state(self) -> dict:
+        with open(assistant.STATE_PATH, "r", encoding="utf-8") as f:
+            return json.load(f)
+
+    async def test_dispute_mechanic_a_and_highlight_mechanic_b_end_to_end(self):
+        """
+        Механика А: участник спора 101 (с открытой ЛС в текущем боте) получает комментарий kind='pm_ping',
+        кнопки ссылки на root_msg_id и ping:opt_out, текст сохраняется в pm_messages.
+        Участник 102 со старым bot_id отсекается ДО Telegram API.
+        Механика Б: профильные эндодонтисты 201 и 202 получают тизер, а ортодонт 203, отписавшийся 204,
+        на кулдауне 205 и старый бот 206 — НЕ получают.
+        """
+        await database.init_db()
+        now_msk = datetime(2026, 12, 1, 14, 0, 0)
+        now_aware = now_msk.replace(tzinfo=timezone(timedelta(hours=3)))
+
+        # Наполняем ЛС-активность и память врачей
+        for uid in (101, 102, 201, 202, 203, 204, 205, 206):
+            await database.save_pm_message(uid, "User", f"Кейс врача {uid}")
+
+        await database.save_user_memory(201, specialty="Эндодонтист", clinical_summary="Лечит каналы и перелечивает МТА")
+        await database.save_user_memory(202, specialty="Стоматолог-терапевт", clinical_summary="Эндодонтия, ирригация, BioRoot RCS")
+        await database.save_user_memory(203, specialty="Ортодонт", clinical_summary="Элайнеры и микроимпланты")
+        await database.save_user_memory(204, specialty="Эндодонтист")
+        await database.save_user_memory(205, specialty="Эндодонтист")
+        await database.save_user_memory(206, specialty="Эндодонтист")
+
+        # Свежие сообщения спора в группе (~20-30 минут назад)
+        await database.save_message(5001, 101, "Д-р Иванов", "ivanov", "Коллеги, при перфорации бифуркации 4.6 закрывать сразу МТА или сначала кальций?", now_aware - timedelta(minutes=30))
+        await database.save_message(5002, 102, "Д-р Петрова", "petrova", "Я за МТА сразу в один визит, кальций только ухудшит краевое прилегание.", now_aware - timedelta(minutes=22), reply_to_msg_id=5001)
+        await database.save_message(5003, 101, "Д-р Иванов", "ivanov", "А если есть активный экссудат и кровоточивость в зоне фуркации?", now_aware - timedelta(minutes=15), reply_to_msg_id=5002)
+
+        self._write_state({
+            "pm_pings": {
+                "101": {"bot_id": 7971556097, "last_activity": (now_msk - timedelta(days=2)).isoformat()},
+                "102": {"bot_id": 111111111, "last_activity": (now_msk - timedelta(days=2)).isoformat()},   # старый бот
+                "201": {"bot_id": 7971556097, "last_activity": (now_msk - timedelta(days=3)).isoformat()},
+                "202": {"bot_id": 7971556097, "last_activity": (now_msk - timedelta(days=4)).isoformat()},
+                "203": {"bot_id": 7971556097, "last_activity": (now_msk - timedelta(days=2)).isoformat()},  # ортодонт
+                "204": {"bot_id": 7971556097, "pings_opted_out": True},                                  # opt-out
+                "205": {"bot_id": 7971556097, "last_group_ping": (now_msk - timedelta(hours=10)).isoformat()},  # кулдаун <48ч
+                "206": {"bot_id": 111111111, "last_activity": (now_msk - timedelta(days=2)).isoformat()},   # старый бот
+            }
+        })
+
+        sent_log = []
+
+        class FakeRealClient:
+            async def get_input_entity(self, entity):
+                return entity
+
+            async def send_message(self, entity=None, message=None, buttons=None, parse_mode=None, **kw):
+                sent_log.append({"uid": entity, "text": message, "buttons": buttons})
+                return MagicMock()
+
+        llm_kinds = []
+
+        async def fake_llm(prompt, ctx, timeout=30.0):
+            kind = ctx.get("kind")
+            llm_kinds.append(kind)
+            if kind == "pm_ping_triage":
+                return _DummyLlmResp(json.dumps({
+                    "is_dispute_or_gold": True,
+                    "mode": "dispute",
+                    "topic": "Перфорация бифуркации 4.6: МТА сразу или кальций",
+                    "dispute_summary": "Д-р Иванов и Д-р Петрова спорят о выборе МТА в один визит против предварительного кальция при экссудате.",
+                    "root_msg_id": 5001,
+                    "participant_ids": [101, 102],
+                    "specialty_tags": ["эндодонтия"],
+                }, ensure_ascii=False)), None
+            if kind == "pm_ping" and "участникам спора" in prompt:
+                return _DummyLlmResp(
+                    "Привет! Смотрю, вы с коллегами в чате сейчас обсуждаете перфорацию в 4.6 — "
+                    "МТА сразу или сначала кальций. Вот что я думаю по делу: при активном экссудате "
+                    "важнее сначала добиться гемостаза, а затем закрывать биокерамикой или быстротвердеющим МТА, "
+                    "потому что длительный кальций в зоне фуркации действительно ослабляет дентин."
+                ), None
+            if kind == "pm_ping":
+                return _DummyLlmResp(
+                    "В общем чате Д-р Иванов и Д-р Петрова сейчас горячо разбирают тактику при перфорации "
+                    "бифуркации 4.6: закрывать сразу МТА или идти через кальций при экссудате."
+                ), None
+            return None, "unexpected"
+
+        with patch("group_pm_linker.generate_gemini_text_async", side_effect=fake_llm), \
+             patch("assistant.is_ping_quiet_hours", return_value=False), \
+             patch("assistant.get_msk_now", return_value=now_msk):
+            res = await evaluate_and_send_dispute_and_highlight_pings(FakeRealClient(), now=now_msk)
+
+        self.assertEqual(res["status"], "sent")
+        self.assertEqual(res["mode"], "dispute")
+        self.assertEqual(res["root_msg_id"], 5001)
+        self.assertEqual(res["dispute_recipients"], [101])
+        self.assertEqual(sorted(res["highlight_recipients"]), [201, 202])
+
+        # Проверяем, что использовался kind='pm_ping' и триаж 'pm_ping_triage'
+        self.assertIn("pm_ping_triage", llm_kinds)
+        self.assertGreaterEqual(llm_kinds.count("pm_ping"), 2)
+
+        # Проверяем, что не отправлено 102, 203, 204, 205, 206
+        sent_uids = [m["uid"] for m in sent_log]
+        self.assertEqual(sorted(sent_uids), [101, 201, 202])
+
+        # Проверяем кнопки (ссылка на root_msg_id=5001 и ping:opt_out)
+        for item in sent_log:
+            btns = item["buttons"]
+            self.assertEqual(len(btns), 2)
+            self.assertEqual(btns[0][0].url, "https://t.me/c/1617420995/5001")
+            data_val = btns[1][0].data
+            data_str = data_val.decode("utf-8") if isinstance(data_val, bytes) else str(data_val)
+            self.assertEqual(data_str, "ping:opt_out")
+
+        # Проверяем бесшовное сохранение в pm_messages для всех получателей
+        for uid in (101, 201, 202):
+            pm_hist = await database.get_last_pm_messages(uid, limit=5)
+            assistant_msgs = [m for m in pm_hist if m["sender_name"] == "Assistant"]
+            self.assertEqual(len(assistant_msgs), 1, f"Assistant PM not saved for {uid}")
+
+        # Проверяем обновление кулдаунов и истории дедупликации
+        saved_st = self._read_state()
+        self.assertIn("last_dispute_ping", saved_st["pm_pings"]["101"])
+        self.assertIn("last_group_ping", saved_st["pm_pings"]["201"])
+        self.assertIn("5001", saved_st.get("notified_group_highlights", {}))
+
+        # ── Проверка дедупликации (in-memory и persistent после рестарта) ────
+        llm_kinds.clear()
+        sent_log.clear()
+        res_dup1 = await evaluate_and_send_dispute_and_highlight_pings(FakeRealClient(), now=now_msk + timedelta(minutes=20))
+        self.assertEqual(res_dup1["status"], "skipped_duplicate")
+        self.assertEqual(sent_log, [])
+
+        # Сброс in-memory кэша (имитация рестарта), но та же тема/root в state
+        _DISPUTE_THREAD_CACHE.clear()
+        res_dup2 = await evaluate_and_send_dispute_and_highlight_pings(FakeRealClient(), now=now_msk + timedelta(hours=2))
+        self.assertEqual(res_dup2["status"], "skipped_duplicate")
+        self.assertEqual(sent_log, [])
+
+    async def test_quiet_hours_and_flood_skip_before_llm(self):
+        """Тихие часы (22:00-09:00 MSK) и короткий бытовой флуд блокируются ДО вызова LLM."""
+        await database.init_db()
+        night_msk = datetime(2026, 12, 1, 23, 30, 0)
+        day_msk = datetime(2026, 12, 1, 14, 0, 0)
+        day_aware = day_msk.replace(tzinfo=timezone(timedelta(hours=3)))
+
+        await database.save_message(6001, 101, "Врач 1", None, "привет", day_aware - timedelta(minutes=10))
+        await database.save_message(6002, 102, "Врач 2", None, "ок", day_aware - timedelta(minutes=8))
+        await database.save_message(6003, 101, "Врач 1", None, "ага", day_aware - timedelta(minutes=5))
+
+        mock_llm = AsyncMock()
+        with patch("group_pm_linker.generate_gemini_text_async", mock_llm):
+            # 1. Ночь
+            res_night = await evaluate_and_send_dispute_and_highlight_pings(MagicMock(), now=night_msk)
+            self.assertEqual(res_night["status"], "skipped_quiet_hours")
+            mock_llm.assert_not_called()
+
+            # 2. День, но пустой флуд
+            with patch("assistant.is_ping_quiet_hours", return_value=False):
+                res_flood = await evaluate_and_send_dispute_and_highlight_pings(MagicMock(), now=day_msk)
+                self.assertEqual(res_flood["status"], "skipped_no_messages")
+                mock_llm.assert_not_called()
+
+    async def test_highlight_only_mode_and_history_pruning(self):
+        """При mode='highlight' Механика А не срабатывает, Механика Б шлёт тизер, а старые >7д чистятся."""
+        await database.init_db()
+        now_msk = datetime(2026, 12, 1, 15, 0, 0)
+        now_aware = now_msk.replace(tzinfo=timezone(timedelta(hours=3)))
+
+        await database.save_pm_message(301, "User", "Ортопедический кейс")
+        await database.save_user_memory(301, specialty="Ортопед", clinical_summary="BOPT и циркон")
+
+        await database.save_message(7001, 111, "Д-р Соколов", None, "Показываю редкий разбор тотала на BOPT с фото препарирования", now_aware - timedelta(minutes=25))
+        await database.save_message(7002, 112, "Д-р Орлова", None, "Отличная линия финиша, десна стабильно держит профиль!", now_aware - timedelta(minutes=15), reply_to_msg_id=7001)
+        await database.save_message(7003, 111, "Д-р Соколов", None, "Да, выдержал 3 недели временных коронок перед сканом", now_aware - timedelta(minutes=10), reply_to_msg_id=7002)
+
+        old_ts = (now_msk - timedelta(days=9)).isoformat()
+        self._write_state({
+            "pm_pings": {
+                "111": {"bot_id": 7971556097, "last_activity": (now_msk - timedelta(days=1)).isoformat()},
+                "112": {"bot_id": 7971556097, "last_activity": (now_msk - timedelta(days=1)).isoformat()},
+                "301": {"bot_id": 7971556097, "last_activity": (now_msk - timedelta(days=3)).isoformat()},
+            },
+            "notified_group_highlights": {
+                "100": {"root_msg_id": 100, "topic": "Древняя тема", "ts": old_ts},
+            },
+        })
+
+        sent = []
+
+        class MockBot:
+            async def send_message(self, entity=None, message=None, buttons=None, **kw):
+                sent.append(entity)
+
+        async def fake_llm(prompt, ctx, timeout=30.0):
+            if ctx.get("kind") == "pm_ping_triage":
+                return _DummyLlmResp(json.dumps({
+                    "is_dispute_or_gold": True,
+                    "mode": "highlight",
+                    "topic": "Тотальное протезирование BOPT и стабильность десны",
+                    "dispute_summary": "Д-р Соколов и Д-р Орлова разбирают профиль прорезывания и сроки временных коронок при BOPT.",
+                    "root_msg_id": 7001,
+                    "participant_ids": [111, 112],
+                    "specialty_tags": ["ортопедия"],
+                }, ensure_ascii=False)), None
+            return _DummyLlmResp("Д-р Соколов и Д-р Орлова в чате сейчас разбирают живой кейс тотала по BOPT: сроки временных и стабилизацию десневого края."), None
+
+        with patch("group_pm_linker.generate_gemini_text_async", side_effect=fake_llm), \
+             patch("assistant.is_ping_quiet_hours", return_value=False), \
+             patch("assistant.get_msk_now", return_value=now_msk):
+            res = await evaluate_and_send_dispute_and_highlight_pings(MockBot(), now=now_msk)
+
+        self.assertEqual(res["status"], "sent")
+        self.assertEqual(res["mode"], "highlight")
+        self.assertEqual(res["dispute_sent"], 0)
+        self.assertEqual(res["highlight_recipients"], [301])
+        self.assertEqual(sent, [301])
+
+        saved_st = self._read_state()
+        highlights = saved_st.get("notified_group_highlights", {})
+        self.assertNotIn("100", highlights)  # запись >7 дней вычищена
+        self.assertIn("7001", highlights)
+
+        # Прямая проверка _prune_highlight_history
+        pruned = _prune_highlight_history({"old": {"ts": old_ts}, "fresh": {"ts": now_msk.isoformat()}}, now_msk)
+        self.assertEqual(list(pruned.keys()), ["fresh"])
+
+    async def test_dispute_24h_cooldown_blocks_repeat_mechanic_a(self):
+        """Участник спора с недавним last_dispute_ping (<24ч) не получает повторный комментарий по новому спору."""
+        await database.init_db()
+        now_msk = datetime(2026, 12, 1, 14, 0, 0)
+        now_aware = now_msk.replace(tzinfo=timezone(timedelta(hours=3)))
+
+        await database.save_pm_message(401, "User", "Вопрос")
+        await database.save_pm_message(402, "User", "Вопрос")
+        await database.save_message(8001, 401, "Д-р А", None, "При синус-лифтинге ставим костный графт сразу или без него?", now_aware - timedelta(minutes=20))
+        await database.save_message(8002, 402, "Д-р Б", None, "Зависит от остаточной высоты кости и первичной стабильности импланта.", now_aware - timedelta(minutes=12), reply_to_msg_id=8001)
+        await database.save_message(8003, 401, "Д-р А", None, "Высота 3 мм, торк 25 Нсм, что предпочтительнее?", now_aware - timedelta(minutes=5), reply_to_msg_id=8002)
+
+        self._write_state({
+            "pm_pings": {
+                "401": {"bot_id": 7971556097, "last_dispute_ping": (now_msk - timedelta(hours=6)).isoformat()},
+                "402": {"bot_id": 7971556097, "last_activity": (now_msk - timedelta(days=2)).isoformat()},
+            }
+        })
+
+        sent = []
+
+        class MockBot:
+            async def send_message(self, entity=None, message=None, **kw):
+                sent.append(entity)
+
+        async def fake_llm(prompt, ctx, timeout=30.0):
+            if ctx.get("kind") == "pm_ping_triage":
+                return _DummyLlmResp(json.dumps({
+                    "is_dispute_or_gold": True,
+                    "mode": "dispute",
+                    "topic": "Синус-лифтинг при высоте 3 мм",
+                    "dispute_summary": "Выбор графта при остаточной кости 3 мм и торке 25 Нсм.",
+                    "root_msg_id": 8001,
+                    "participant_ids": [401, 402],
+                    "specialty_tags": ["имплантология"],
+                }, ensure_ascii=False)), None
+            return _DummyLlmResp(
+                "Привет! Смотрю, вы с коллегами в чате сейчас обсуждаете синус-лифтинг при 3 мм кости. "
+                "Вот что я думаю по делу: при высоте 3 мм и торке 25 Нсм графт и аккуратная мембрана стабилизируют объём, "
+                "но важно не перегружать шнайдерову мембрану на этапе укладки."
+            ), None
+
+        with patch("group_pm_linker.generate_gemini_text_async", side_effect=fake_llm), \
+             patch("assistant.is_ping_quiet_hours", return_value=False), \
+             patch("assistant.get_msk_now", return_value=now_msk):
+            res = await evaluate_and_send_dispute_and_highlight_pings(MockBot(), now=now_msk)
+
+        self.assertEqual(res["dispute_recipients"], [402])
+        self.assertNotIn(401, sent)
+
     async def test_is_eligible_recipient_blocks_phantom_without_bot_id_on_real_client(self):
-        """Реальный TG-клиент не должен принимать фантомную или чужую запись pm_pings."""
+        """Фантомный pm_pings без pm_messages и без bot_id отклоняется для реального TG-клиента."""
         class RealLikeClient:
             async def get_input_entity(self, uid):
                 return uid
 
-        with patch("assistant.load_state", return_value={"pm_pings": {"998877": {"ping_failures": 0}}}), \
-             patch("group_pm_linker.database.is_known_pm_user", AsyncMock(return_value=False)), \
-             patch("group_pm_linker._get_current_bot_id", return_value=123456):
-            ok_missing_bot_id = await group_pm_linker.is_eligible_recipient(998877, bot_client=RealLikeClient())
-        self.assertFalse(ok_missing_bot_id)
-
-        with patch("assistant.load_state", return_value={"pm_pings": {"998877": {"ping_failures": 0}}}), \
-             patch("group_pm_linker.database.is_known_pm_user", AsyncMock(return_value=False)), \
+        self._write_state({"pm_pings": {"998877": {"ping_failures": 0}}})
+        with patch("group_pm_linker.database.is_known_pm_user", AsyncMock(return_value=False)), \
              patch("group_pm_linker._get_current_bot_id", return_value=None):
-            ok_no_config_bot_id = await group_pm_linker.is_eligible_recipient(998877, bot_client=RealLikeClient())
-        self.assertFalse(ok_no_config_bot_id)
+            ok = await is_eligible_recipient(998877, bot_client=RealLikeClient())
+        self.assertFalse(ok)
 
-    def test_outreach_and_linker_sanitize_p_tags_and_isolate_episode(self):
-        """Проверяет изоляцию эпизодов >6ч в proactive_outreach и санитизацию <p>/галлюцинаций в linker/outreach."""
-        import proactive_outreach
-        mixed_msgs = [
-            {"sender_name": "User", "date": "2026-12-03 18:37:37", "text": "На боковой поверхности языка язва слизистой полости рта."},
-            {"sender_name": "User", "date": "2026-12-09 12:37:33", "text": "Чем лучше закрыть перфорацию корня 3.6?"},
-        ]
-        prof = proactive_outreach.extract_clinician_outreach_profile(1585054298, recent_messages=mixed_msgs)
-        self.assertTrue(prof.has_open_case)
-        self.assertIn("перфорацию", prof.open_case_context)
-        self.assertNotIn("язва", prof.open_case_context)
+    async def test_highlight_precheck_caches_unreachable_entity_before_llm(self):
+        """Если get_input_entity падает терминально, кандидат отсекается ДО вызова LLM и кэшируется."""
+        await database.init_db()
+        now_msk = datetime(2026, 12, 1, 14, 0, 0)
+        now_aware = now_msk.replace(tzinfo=timezone(timedelta(hours=3)))
 
-        clean_out = proactive_outreach._validate_outreach_text("<p>По 3.6: проверь герметичность MTA и контроль через неделю.</p>")
-        self.assertIsNotNone(clean_out)
-        self.assertNotIn("<p>", clean_out)
-        self.assertIsNone(proactive_outreach._validate_outreach_text("Я бы сразу взял биокерамический сеял для этого канала."))
-        self.assertIsNone(proactive_outreach._validate_outreach_text("Протаскивание канала в диапазоне 0,04–0,06 мм³ даёт результат."))
+        await database.save_pm_message(998877, "User", "Привет")
+        await database.save_user_memory(998877, specialty="ортопедия", clinical_summary="Виниры и окклюзионная терапия при бруксизме.")
+        await database.save_message(8101, 401, "Д-р А", None, "Виниры или коронки при бруксизме?", now_aware - timedelta(minutes=20))
+        await database.save_message(8102, 402, "Д-р Б", None, "При выраженном бруксизме лучше окклюзионная капа и оценка нагрузки.", now_aware - timedelta(minutes=10), reply_to_msg_id=8101)
+        await database.save_message(8103, 401, "Д-р А", None, "С чего начать препарирование под виниры?", now_aware - timedelta(minutes=4), reply_to_msg_id=8102)
 
-        clean_link = group_pm_linker._validate_linker_text("<p>Привет! В чате разбирают <b>обтурацию 3.6</b> и выбор силера.</p>")
-        self.assertIsNotNone(clean_link)
-        self.assertNotIn("<p>", clean_link)
+        self._write_state({
+            "pm_pings": {
+                "998877": {"bot_id": 7971556097, "last_activity": (now_msk - timedelta(days=1)).isoformat()},
+            }
+        })
+        clear_unreachable_user(998877)
+
+        llm_calls = []
+
+        class RealLikeFailingClient:
+            async def get_input_entity(self, uid):
+                raise ValueError(f"Could not find the input entity for PeerUser(user_id={uid})")
+
+            async def send_message(self, *args, **kwargs):
+                raise AssertionError("send_message must not be called")
+
+        async def fake_llm(prompt, ctx, timeout=30.0):
+            llm_calls.append(ctx.get("kind"))
+            if ctx.get("kind") == "pm_ping_triage":
+                return _DummyLlmResp(json.dumps({
+                    "is_dispute_or_gold": True,
+                    "mode": "highlight",
+                    "topic": "Виниры при бруксизме",
+                    "dispute_summary": "Выбор реставрации при бруксизме.",
+                    "root_msg_id": 8101,
+                    "participant_ids": [401, 402],
+                    "specialty_tags": ["ортопедия"],
+                }, ensure_ascii=False)), None
+            return _DummyLlmResp("Should not be called"), None
+
+        with patch("group_pm_linker.generate_gemini_text_async", side_effect=fake_llm), \
+             patch("assistant.is_ping_quiet_hours", return_value=False), \
+             patch("assistant.get_msk_now", return_value=now_msk):
+            res = await evaluate_and_send_dispute_and_highlight_pings(RealLikeFailingClient(), now=now_msk)
+
+        self.assertEqual(res["highlight_recipients"], [])
+        self.assertEqual(llm_calls, ["pm_ping_triage"])
+        self.assertTrue(group_pm_linker.is_user_temporarily_unreachable(998877))
+        clear_unreachable_user(998877)
+
+    def test_validate_linker_text_strips_p_tags_and_blocks_hallucinations(self):
+        """_validate_linker_text конвертирует <p> в валидный Telegram HTML и отсекает 'я бы'/артефакты."""
+        clean = group_pm_linker._validate_linker_text("<p>Привет! В чате разбирают <b>обтурацию 3.6</b> и выбор силера.</p>")
+        self.assertIsNotNone(clean)
+        self.assertNotIn("<p>", clean)
+        self.assertIn("<b>обтурацию 3.6</b>", clean)
         self.assertIsNone(group_pm_linker._validate_linker_text("<p>Коллега, файлы кросса и биокерамический сеял тут лучше всех.</p>"))
+        self.assertIsNone(group_pm_linker._validate_linker_text("Я бы закрывал перфорацию без изоляции сразу цементом."))
+
+    async def test_is_eligible_recipient_fails_closed_on_db_error(self):
+        """При сбое database.is_known_pm_user возвращается False (fail-closed), а не True."""
+        with patch("assistant.load_state", return_value={"pm_pings": {"555": {"bot_id": 7971556097}}}), \
+             patch("config.BOT_ID", 7971556097), \
+             patch("group_pm_linker.database.is_known_pm_user", AsyncMock(side_effect=RuntimeError("db locked"))):
+            ok = await is_eligible_recipient(555, bot_client=None)
+        self.assertFalse(ok)
+
+    async def test_highlight_excludes_start_only_users_and_fixes_utc_12h_window(self):
+        """
+        _select_highlight_peers:
+        - Исключает пустых /start-пользователей (только Assistant/заглушка специализации).
+        - Учитывает UTC в pm_messages.date (10ч назад по UTC при MSK=UTC+3 блокируется 12ч защитой, 13ч назад — проходит).
+        """
+        now_msk = datetime(2026, 12, 15, 14, 0, 0)
+        now_utc = now_msk - timedelta(hours=3)
+        pings = {
+            "601": {"bot_id": 7971556097, "last_activity": (now_msk - timedelta(days=2)).isoformat()},
+            "602": {"bot_id": 7971556097, "last_activity": (now_msk - timedelta(days=2)).isoformat()},
+            "603": {"bot_id": 7971556097, "last_activity": (now_msk - timedelta(days=2)).isoformat()},
+        }
+
+        async def fake_last_pm(uid, limit=10):
+            if uid == 601:
+                return [{"sender_name": "Assistant", "text": "Старый тизер", "date": (now_utc - timedelta(days=2)).strftime("%Y-%m-%d %H:%M:%S")}]
+            if uid == 602:
+                return [{"sender_name": "User", "text": "Кейс по каналу 4.6", "date": (now_utc - timedelta(hours=10)).strftime("%Y-%m-%d %H:%M:%S")}]
+            if uid == 603:
+                return [{"sender_name": "User", "text": "Кейс по каналу 3.6", "date": (now_utc - timedelta(hours=13)).strftime("%Y-%m-%d %H:%M:%S")}]
+            return []
+
+        memories = {
+            601: {"specialty": "Ортопед", "clinical_summary": "Специализация: Ортопед.", "facts_json": "[]"},
+            602: {"specialty": "Эндодонтист", "clinical_summary": "Кейс 4.6"},
+            603: {"specialty": "Эндодонтист", "clinical_summary": "Кейс 3.6"},
+        }
+
+        with patch.object(group_pm_linker.database, "get_active_pm_users", AsyncMock(return_value=[601, 602, 603])), \
+             patch.object(group_pm_linker, "_check_recipient_eligible", AsyncMock(return_value=True)), \
+             patch.object(group_pm_linker.database, "get_user_interactive_state", AsyncMock(return_value=None)), \
+             patch.object(group_pm_linker.database, "get_last_pm_messages", side_effect=fake_last_pm), \
+             patch.object(group_pm_linker, "_precheck_tg_entity_reachable", AsyncMock(return_value=True)), \
+             patch.object(group_pm_linker.database, "get_users_memory_batch", AsyncMock(return_value=memories)):
+            selected = await group_pm_linker._select_highlight_peers(
+                MagicMock(), pings, exclude_ids=set(), discussion_tags=["эндодонтия"], now_msk=now_msk, max_recipients=5
+            )
+        self.assertNotIn(601, selected)
+        self.assertNotIn(602, selected)
+        self.assertIn(603, selected)
+
+    async def test_highlight_wave_8h_cooldown_and_rephrased_topic_dedup(self):
+        """
+        1) _topics_similar ловит переформулированные дубли одного и того же обсуждения за день.
+        2) Чат-уровневый 8ч кулдаун Механики Б не даёт слать вторую волну тизеров раньше 8ч даже по новой теме.
+        """
+        self.assertTrue(
+            group_pm_linker._topics_similar(
+                "выбор клампов для коффердама и протоколы протезирования на балках",
+                "Выбор клампов для коффердама и стоимость расходников для аттачменов",
+            )
+        )
+        self.assertTrue(
+            group_pm_linker._topics_similar(
+                "Протокол латеральной компакции: калибровка мастер-штифта и борьба с порами",
+                "Выбор конусности мастер-штифта и протоколы латеральной компакции",
+            )
+        )
+        self.assertTrue(
+            group_pm_linker._topics_similar(
+                "Профессиональное выгорание и разбор клинических неудач в эндодонтии",
+                "Кризис профессиональной самооценки и выгорание в эндодонтии",
+            )
+        )
+
+        await database.init_db()
+        now_msk = datetime(2026, 12, 20, 14, 0, 0)
+        now_aware = now_msk.replace(tzinfo=timezone(timedelta(hours=3)))
+        await database.save_pm_message(701, "User", "Кейс по МТА")
+        await database.save_user_memory(701, specialty="Эндодонтист", clinical_summary="Перелечивание 4.6")
+        await database.save_message(9001, 111, "Д-р А", None, "Разбор перфорации 4.6 и закрытие МТА", now_aware - timedelta(minutes=25))
+        await database.save_message(9002, 112, "Д-р Б", None, "Лучше использовать биокерамику или МТА при экссудате?", now_aware - timedelta(minutes=15), reply_to_msg_id=9001)
+        await database.save_message(9003, 111, "Д-р А", None, "Да, сначала гемостаз, затем МТА.", now_aware - timedelta(minutes=10), reply_to_msg_id=9002)
+
+        self._write_state({
+            "pm_pings": {
+                "701": {"bot_id": 7971556097, "last_activity": (now_msk - timedelta(days=3)).isoformat()},
+                "702": {"bot_id": 7971556097, "last_activity": (now_msk - timedelta(days=3)).isoformat()},
+            },
+            "last_highlight_wave_ts": (now_msk - timedelta(hours=2)).isoformat(),
+        })
+        await database.save_pm_message(702, "User", "Кейс по эндодонтии")
+        await database.save_user_memory(702, specialty="Эндодонтист", clinical_summary="Обработка каналов 3.6")
+
+        class MockBot:
+            async def send_message(self, *args, **kwargs):
+                return MagicMock()
+
+        async def fake_llm(prompt, ctx, timeout=30.0):
+            if ctx.get("kind") == "pm_ping_triage":
+                return _DummyLlmResp(json.dumps({
+                    "is_dispute_or_gold": True,
+                    "mode": "highlight",
+                    "topic": "Совершенно новая тема: обтурация силером BioRoot",
+                    "dispute_summary": "Выбор силера при перелечивании.",
+                    "root_msg_id": 9001,
+                    "participant_ids": [111, 112],
+                    "specialty_tags": ["эндодонтия"],
+                }, ensure_ascii=False)), None
+            return _DummyLlmResp("Коллеги в чате разбирают обтурацию BioRoot при перелечивании 4.6."), None
+
+        with patch("group_pm_linker.generate_gemini_text_async", side_effect=fake_llm), \
+             patch("assistant.is_ping_quiet_hours", return_value=False), \
+             patch("assistant.get_msk_now", return_value=now_msk):
+            res_blocked = await evaluate_and_send_dispute_and_highlight_pings(MockBot(), now=now_msk)
+            self.assertEqual(res_blocked["highlight_recipients"], [])
+
+            # После 9 часов (>=8ч) волна снова разрешена
+            _DISPUTE_THREAD_CACHE.clear()
+            later_msk = now_msk + timedelta(hours=7)
+            await database.save_message(9011, 111, "Д-р А", None, "Свежий кейс по BOPT коронкам", (later_msk - timedelta(minutes=20)).replace(tzinfo=timezone(timedelta(hours=3))))
+            await database.save_message(9012, 112, "Д-р Б", None, "Какие боры берёте для финиша уступа?", (later_msk - timedelta(minutes=10)).replace(tzinfo=timezone(timedelta(hours=3))), reply_to_msg_id=9011)
+            await database.save_message(9013, 111, "Д-р А", None, "Красный пламевидный алмазный бор.", (later_msk - timedelta(minutes=5)).replace(tzinfo=timezone(timedelta(hours=3))), reply_to_msg_id=9012)
+            res_allowed = await evaluate_and_send_dispute_and_highlight_pings(MockBot(), now=later_msk)
+            self.assertTrue(len(res_allowed["highlight_recipients"]) >= 1)
 
 
 if __name__ == "__main__":

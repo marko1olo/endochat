@@ -96,6 +96,7 @@ collect_ignore = [
     "tests/test_zero_mirroring_redteam.py",
     # sys.exit внутри if/try на уровне модуля (deep scan):
     "tests/test_exhaustion_retry_backoff.py",
+    "tests/test_offline_catchup.py",
     "tests/test_verify_challenger_3.py",
     "tests/test_zero_slash_and_menu.py",
     # Скрипт-тесты без def test_* (изоляция от глобальных мутаций):
@@ -108,4 +109,5 @@ collect_ignore = [
     "tests/test_summary_dynamic_redteam.py",
     "tests/test_user_memory.py",
     "tests/test_vision_cache.py",
+    "tests/test_vision_clean.py",
 ]

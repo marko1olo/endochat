@@ -43,7 +43,8 @@ GOOGLE_KEYS = [f"gk-{i:02d}-secretpart" for i in range(6)]
 GROQ_KEYS = [f"qk-{i:02d}-secretpart" for i in range(4)]
 config.GOOGLE_KEYS = GOOGLE_KEYS
 config.GROQ_KEYS = GROQ_KEYS
-for var in ("GOOGLE_API_KEYS", "GOOGLE_KEYS", "GROQ_API_KEYS", "GROQ_KEYS"):
+config.AGENTROUTER_KEYS = []
+for var in ("GOOGLE_API_KEYS", "GOOGLE_KEYS", "GROQ_API_KEYS", "GROQ_KEYS", "AGENTROUTER_API_KEYS", "AGENTROUTER_KEYS"):
     os.environ.pop(var, None)
 
 PASS, FAIL = [], []
@@ -201,10 +202,14 @@ async def run():
     check("каскад дошёл до всех моделей", len(per_model) == len(ALL_VISION_MODELS),
           f"got {per_model}")
 
-    print("\n[10] 413 прекращает попытки, а не перебирает ключи впустую")
+    print("\n[10] 413 переключает модель, а не перебирает ключи впустую")
     reset(for_all(lambda: Exception("413 Payload Too Large")))
     result = await vision.describe_image(["/tmp/fake.jpg"])
-    check("остановились на первом же отказе", len(REQUESTS) == 1, f"got {REQUESTS}")
+    per_model_413 = {}
+    for model, _ in REQUESTS:
+        per_model_413[model] = per_model_413.get(model, 0) + 1
+    check("каждая модель опрошена ровно 1 раз без перебора ключей",
+          per_model_413 and all(count == 1 for count in per_model_413.values()), f"got {REQUESTS}")
     check("вернулся None", result is None, f"got {result!r}")
 
     print("\n[11] Троттлинг выдерживает интервал при конкурентных вызовах")

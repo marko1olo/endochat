@@ -13,7 +13,7 @@ def main():
     print("=== ПОСЛЕДНИЕ 20 СООБЩЕНИЙ В ОСНОВНОЙ ГРУППЕ ===")
     cur.execute("SELECT msg_id, sender_id, sender_name, text, date FROM messages ORDER BY id DESC LIMIT 20")
     for r in cur.fetchall():
-        print(f"[{r[4]}] msg_id={r[0]} sender={r[2]} ({r[1]}): {str(r[3])[:100].replace('\n', ' ')}")
+        print(f"[{r[4]}] msg_id={r[0]} sender={r[2]} ({r[1]}): {str(r[3])[:100].replace(chr(10), ' ')}")
 
     print("\n=== ПОСЛЕДНИЕ СООБЩЕНИЯ БОТА (ИЛИ ОТВЕТЫ С ТРИГГЕРОМ) ===")
     cur.execute("SELECT msg_id, chat_id FROM bot_sent_messages ORDER BY id DESC LIMIT 10")

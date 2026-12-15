@@ -28,9 +28,9 @@ ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
-import config
-import database
-import assistant
+import config  # noqa: E402
+import database  # noqa: E402
+import assistant  # noqa: E402
 
 PASS, FAIL = [], []
 
@@ -204,6 +204,59 @@ async def run():
     check("LLM спрошен", len(LLM_CALLS) == 1, f"got {LLM_CALLS}")
     check("но никому не написано", SENT == [], f"got {SENT}")
 
+    print("\n[10] Отсев пользователей старого бота (bot_id != config.BOT_ID) и штамповка актуального bot_id")
+    reset()
+    old_bot_id = getattr(config, "BOT_ID", 8775535374)
+    config.BOT_ID = 999000111
+    try:
+        write_state({
+            "111": {"last_activity": silent, "bot_id": 999000111},
+            "222": {"last_activity": silent, "bot_id": 111000222},  # старый бот -> отсеивается
+            "333": {"last_activity": silent, "bot_id": 111000222},  # старый бот -> отсеивается
+        })
+        await assistant.check_and_send_group_activity_pings(BOT)
+        pings = read_pings()
+        check("пинг ушёл только пользователю текущего бота", SENT == [111], f"got {SENT}")
+        check("bot_id текущего бота зафиксирован", pings.get("111", {}).get("bot_id") == 999000111, f"got {pings.get('111')}")
+        check("пользователи старого бота не получили пинг", 222 not in SENT and 333 not in SENT, f"got {SENT}")
+    finally:
+        config.BOT_ID = old_bot_id
+
+    print("\n[11] Безопасная связка с group_pm_linker.evaluate_and_send_dispute_and_highlight_pings")
+    import group_pm_linker
+    orig_disp = getattr(group_pm_linker, "evaluate_and_send_dispute_and_highlight_pings", None)
+    dispute_calls = []
+
+    async def fake_dispute_pings(bot_client, recent_msgs=None, topic=None, **kw):
+        dispute_calls.append((bot_client, len(recent_msgs or []), topic))
+
+    try:
+        # Даже если нет молчащих 3 дня кандидатов, таргетированная связка вызывается при is_hot=True
+        reset()
+        write_state({str(u): {"last_activity": assistant.get_msk_now().isoformat()} for u in users})
+        group_pm_linker.evaluate_and_send_dispute_and_highlight_pings = fake_dispute_pings
+        await assistant.check_and_send_group_activity_pings(BOT)
+        check("dispute/highlight связка вызвана без молчащих кандидатов", len(dispute_calls) == 1, f"got {dispute_calls}")
+        check("переданы recent_msgs и topic", dispute_calls[0][1] >= 5 and dispute_calls[0][2] == "границы уступа", f"got {dispute_calls[0]}")
+
+        # Если функция падает — горячий тизер всё равно доставляется молчащим
+        reset()
+        write_state({
+            "111": {"last_activity": silent},
+            "222": {"last_activity": silent, "pings_opted_out": True},
+            "333": {"last_activity": silent, "pings_opted_out": True},
+        })
+        async def failing_dispute(*a, **kw):
+            raise RuntimeError("boom")
+        group_pm_linker.evaluate_and_send_dispute_and_highlight_pings = failing_dispute
+        await assistant.check_and_send_group_activity_pings(BOT)
+        check("ошибка dispute-связки не ломает отправку тизера", SENT == [111], f"got {SENT}")
+    finally:
+        if orig_disp is None and hasattr(group_pm_linker, "evaluate_and_send_dispute_and_highlight_pings"):
+            delattr(group_pm_linker, "evaluate_and_send_dispute_and_highlight_pings")
+        else:
+            group_pm_linker.evaluate_and_send_dispute_and_highlight_pings = orig_disp
+
     print("\n[12] Устаревшие сообщения (>12ч) не сжигают квоту LLM на group_ping_hot_check")
     reset()
     stale_dt = assistant.get_msk_now() - timedelta(days=2)
@@ -235,6 +288,11 @@ def run_all(shutdown_executor: bool = False) -> bool:
     PASS.clear()
     FAIL.clear()
     reset()
+    import group_pm_linker
+    had_disp = hasattr(group_pm_linker, "evaluate_and_send_dispute_and_highlight_pings")
+    orig_disp = getattr(group_pm_linker, "evaluate_and_send_dispute_and_highlight_pings", None)
+    if had_disp:
+        group_pm_linker.evaluate_and_send_dispute_and_highlight_pings = None
     tmpdir = tempfile.mkdtemp(prefix="stomchat_gping_")
     old_db = config.DB_PATH
     old_chat = config.SOURCE_CHAT_ID
@@ -253,6 +311,10 @@ def run_all(shutdown_executor: bool = False) -> bool:
     try:
         asyncio.run(run())
     finally:
+        if had_disp:
+            group_pm_linker.evaluate_and_send_dispute_and_highlight_pings = orig_disp
+        elif hasattr(group_pm_linker, "evaluate_and_send_dispute_and_highlight_pings"):
+            delattr(group_pm_linker, "evaluate_and_send_dispute_and_highlight_pings")
         config.DB_PATH = old_db
         config.SOURCE_CHAT_ID = old_chat
         assistant.STATE_PATH = old_state

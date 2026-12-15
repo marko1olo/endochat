@@ -1,0 +1,959 @@
+"""
+Тесты для Personalized Proactive Outreach & Clinician Memory Intelligence.
+
+Проверяет:
+1. Интеллектуальное извлечение профиля врача:
+   - классификация специализации строго по репликам врача (игнор сообщений Assistant);
+   - извлечение зубов по FDI и материалов/протоколов;
+   - запрет пинга пользователей, которые только нажали /start и выбрали специализацию;
+   - разделение открытого клинического кейса (Режим А), закрытого диалога («спасибо/понял»)
+     и чисто теоретического вопроса.
+2. Честные режимы проактивности (Режим А и Режим Б) и нулевой шаблонный спам:
+   - наличие инлайн-кнопки отказа «🔕 Не присылать напоминания» (ping:opt_out);
+   - отказ от отправки (возврат None, без кликбейт-заглушек) при NO_PING или сбое LLM;
+   - блокировка фейковых кликбейтов, спам-клише и экзаменующих вопросов.
+3. Pre-check до вызова Telegram API и LLM:
+   - отсев записей чужого bot_id;
+   - отсев legacy-записей без bot_id и без свежих ЛС при работе реального TG-клиента.
+4. Все 6 жестких предохранителей антиспама (кулдаун, тихие часы, рабочее окно,
+   активный диалог, интерактивная сессия, однократный пинг, opt-out, dormant).
+5. Полная сквозная эмуляция цикла рассылки.
+
+Запуск: python tests/test_personalized_proactive_outreach.py
+"""
+
+from datetime import datetime, timedelta
+import json
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+from unittest.mock import AsyncMock, patch
+
+ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if ROOT_DIR not in sys.path:
+    sys.path.insert(0, ROOT_DIR)
+
+import assistant  # noqa: E402
+import proactive_outreach  # noqa: E402
+from proactive_outreach import (  # noqa: E402
+    ClinicianOutreachProfile,
+    can_send_proactive_outreach,
+    extract_clinician_outreach_profile,
+    generate_personalized_outreach_message,
+    check_and_send_personalized_outreach,
+)
+
+
+class _DummyResp:
+    def __init__(self, text: str):
+        self.text = text
+
+
+class TestPersonalizedProactiveOutreach(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix="stom_outreach_test_")
+        self.orig_state_path = assistant.STATE_PATH
+        self.orig_state_tmp = assistant.STATE_TMP_PATH
+        self.orig_state_bak = assistant.STATE_BAK_PATH
+
+        assistant.STATE_PATH = os.path.join(self.tmpdir, "assistant_state.json")
+        assistant.STATE_TMP_PATH = assistant.STATE_PATH + ".tmp"
+        assistant.STATE_BAK_PATH = assistant.STATE_PATH + ".bak"
+
+        with open(assistant.STATE_PATH, "w", encoding="utf-8") as f:
+            json.dump({"pm_pings": {}}, f)
+
+        # По умолчанию отключаем реальные сетевые вызовы к Gemini
+        self.patch_llm1 = patch("proactive_outreach.generate_gemini_text_async", None)
+        self.patch_llm2 = patch("assistant.generate_gemini_text_async", None)
+        self.patch_llm3 = patch("blocking_tools.generate_gemini_text_async", None)
+        self.patch_llm1.start()
+        self.patch_llm2.start()
+        self.patch_llm3.start()
+
+    def tearDown(self):
+        self.patch_llm1.stop()
+        self.patch_llm2.stop()
+        self.patch_llm3.stop()
+        assistant.STATE_PATH = self.orig_state_path
+        assistant.STATE_TMP_PATH = self.orig_state_tmp
+        assistant.STATE_BAK_PATH = self.orig_state_bak
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    # =========================================================================
+    # 1. КЛИНИЧЕСКИЙ ПРОФИЛЬ, ИГНОР ASSISTANT И ЗАПРЕТ ПУСТОГО /start
+    # =========================================================================
+
+    def test_specialty_classification_endodontics(self):
+        """Проверка классификации специализации: Эндодонтия."""
+        memory = {
+            "specialty": "Стоматолог-терапевт",
+            "clinical_summary": "Специализация:\n• Эндодонтическое лечение корневых каналов, перелечивание MB2.\nАрсенал:\n• Силер BioRoot RCS, эндомотор VDW Silver.",
+            "facts_json": json.dumps(["Пломбирует каналы биокерамикой BioRoot RCS"]),
+        }
+        prof = extract_clinician_outreach_profile(101, memory=memory)
+        self.assertEqual(prof.specialty_category, "эндодонтия")
+        self.assertIn("BioRoot RCS", prof.materials)
+        self.assertTrue(prof.has_rich_profile)
+
+    def test_specialty_classification_orthopedics(self):
+        """Проверка классификации специализации: Ортопедия."""
+        memory = {
+            "specialty": "Врач стоматолог-ортопед",
+            "clinical_summary": "Специализация:\n• Тотальное протезирование, виниры, коронки.\nКлинические протоколы:\n• Вертикальное препарирование BOPT.",
+            "facts_json": json.dumps(["Применяет протокол BOPT"]),
+        }
+        prof = extract_clinician_outreach_profile(102, memory=memory)
+        self.assertEqual(prof.specialty_category, "ортопедия")
+        self.assertIn("BOPT", prof.protocols)
+        self.assertTrue(prof.has_rich_profile)
+
+    def test_specialty_classification_implantology(self):
+        """Проверка классификации специализации: Хирургия и имплантология."""
+        memory = {
+            "specialty": "Хирург-имплантолог",
+            "clinical_summary": "Арсенал:\n• Имплантационная система Straumann BLX.\nКейсы:\n• Одномоментная имплантация, синус-лифтинг.",
+            "facts_json": json.dumps(["Устанавливает имплантаты Straumann BLX"]),
+        }
+        prof = extract_clinician_outreach_profile(103, memory=memory)
+        self.assertEqual(prof.specialty_category, "имплантология")
+        self.assertIn("Straumann BLX", prof.materials)
+
+    def test_specialty_classification_orthodontics(self):
+        """Проверка классификации специализации: Ортодонтия."""
+        memory = {
+            "specialty": "Ортодонт",
+            "clinical_summary": "Лечение дистального прикуса на элайнерах со скелетной опорой на микроимплантах.",
+        }
+        prof = extract_clinician_outreach_profile(104, memory=memory)
+        self.assertEqual(prof.specialty_category, "ортодонтия")
+
+    def test_specialty_classification_pediatric(self):
+        """Проверка классификации специализации: Детская стоматология."""
+        memory = {
+            "specialty": "Детский стоматолог",
+            "clinical_summary": "Лечение кариеса и пульпита молочных зубов, биокерамическая пульпотомия временных моляров.",
+        }
+        prof = extract_clinician_outreach_profile(105, memory=memory)
+        self.assertEqual(prof.specialty_category, "детская стоматология")
+
+    def test_fdi_teeth_and_materials_extraction(self):
+        """Проверка извлечения зубов по FDI и материалов/систем из истории кейсов."""
+        memory = {
+            "clinical_summary": "Кейсы:\n• Зуб 4.6: периодонтит, обтурация BioRoot RCS.\n• Зуб 3.7: препарирование под BOPT коронку.",
+            "facts_json": json.dumps([
+                "Работает под микроскопом Leica M320",
+                "Использует никель-титановые файлы WaveOne Gold"
+            ]),
+        }
+        recent_msgs = [
+            {"sender_name": "User", "text": "Вчера закончил ревизию в зубе 2.1, зафиксировал на Variolink Esthetic"}
+        ]
+        prof = extract_clinician_outreach_profile(106, memory=memory, recent_messages=recent_msgs)
+
+        self.assertIn("4.6", prof.tracked_teeth)
+        self.assertIn("3.7", prof.tracked_teeth)
+        self.assertIn("2.1", prof.tracked_teeth)
+        self.assertIn("BioRoot RCS", prof.materials)
+        self.assertIn("WaveOne Gold", prof.materials)
+        self.assertIn("Leica M320", prof.materials)
+        self.assertIn("BOPT", prof.protocols)
+
+    def test_ignores_assistant_messages_for_specialty(self):
+        """
+        Боевой регресс (врач 8721416291): слова Assistant вроде «несъёмная ортодонтическая аппаратура»
+        не должны присваивать врачу специализацию «ортодонтия».
+        """
+        memory = {
+            "specialty": "",
+            "clinical_summary": "Интересующие темы и клинические вопросы:\n• Интересуется этиологией и факторами риска развития кариеса",
+            "facts_json": json.dumps(["Интересуется этиологией и факторами риска развития кариеса"]),
+        }
+        recent_msgs = [
+            {"sender_name": "User", "text": "привет"},
+            {"sender_name": "Assistant", "text": "Здравствуйте, доктор! Чем могу помочь?"},
+            {"sender_name": "User", "text": "Причины кариеса накидай топ10"},
+            {
+                "sender_name": "Assistant",
+                "text": "Кариес развивается из-за биоплёнки, а также риски повышает несъёмная ортодонтическая аппаратура, брекеты и элайнеры. На зубе 1.6 часто страдает фиссура.",
+            },
+        ]
+        prof = extract_clinician_outreach_profile(8721416291, memory=memory, recent_messages=recent_msgs)
+        self.assertEqual(prof.specialty_category, "стоматология")
+        self.assertNotEqual(prof.specialty_category, "ортодонтия")
+        self.assertNotIn("1.6", prof.tracked_teeth)
+        self.assertFalse(prof.has_open_case)
+        self.assertFalse(prof.has_concrete_clinical_anchor)
+
+    def test_start_only_with_specialty_button_has_no_real_history(self):
+        """
+        Боевой регресс (врач 1890028643): пользователь нажал /start и выбрал кнопку
+        специализации «Терапевт, эндодонтист», не задав ни одного вопроса в ЛС.
+        """
+        memory = {
+            "specialty": "Терапевт, эндодонтист",
+            "clinical_summary": "Специализация: Терапевт, эндодонтист.",
+            "group_summary": "",
+            "facts_json": "[]",
+            "pm_message_count": 1,
+        }
+        profile = {"profile_portrait": "Терапевт, эндодонтист"}
+        recent_msgs = [
+            {"sender_name": "User", "text": "/start"},
+            {"sender_name": "User", "text": "/help"},
+            {"sender_name": "User", "text": "привет"},
+        ]
+
+        prof = extract_clinician_outreach_profile(
+            1890028643, memory=memory, profile=profile, recent_messages=recent_msgs
+        )
+        self.assertEqual(prof.specialty_category, "эндодонтия")
+        self.assertFalse(prof.has_rich_profile)
+        self.assertFalse(prof.has_open_case)
+        self.assertFalse(prof.has_concrete_clinical_anchor)
+
+    def test_open_case_vs_closed_case_detection(self):
+        """Режим А срабатывает на открытый клинический кейс, но НЕ на закрытый «спасибо/понял»."""
+        open_msgs = [
+            {
+                "sender_name": "User",
+                "text": "Пациент с болью на накусывание в 4.6, на снимке очаг у медиального корня. Прошёл 3 канала, не могу найти MB2.",
+            },
+            {"sender_name": "Assistant", "text": "Проверьте перешеек и ориентир по дну полости..."},
+        ]
+        prof_open = extract_clinician_outreach_profile(201, recent_messages=open_msgs)
+        self.assertTrue(prof_open.has_open_case)
+        self.assertIn("4.6", prof_open.tracked_teeth)
+
+        closed_msgs = open_msgs + [{"sender_name": "User", "text": "Спасибо, всё понял!"}]
+        prof_closed = extract_clinician_outreach_profile(201, recent_messages=closed_msgs)
+        self.assertFalse(prof_closed.has_open_case)
+
+    # =========================================================================
+    # 2. ГЕНЕРАЦИЯ РЕЖИМОВ А И Б, КНОПКА ОТКАЗА И ЗАПРЕТ ФОЛЛБЭКА
+    # =========================================================================
+
+    async def test_no_fallback_when_llm_unavailable_or_fails(self):
+        """При отсутствии/сбое LLM возвращается None, без шаблонного спама."""
+        prof = ClinicianOutreachProfile(
+            user_id=204,
+            specialty_category="эндодонтия",
+            specialty_display="эндодонтия",
+            tracked_teeth=["4.6"],
+            materials=["BioRoot RCS"],
+            has_rich_profile=True,
+            has_concrete_clinical_anchor=True,
+        )
+        # 1. LLM отключен (None)
+        res_none = await generate_personalized_outreach_message(204, prof)
+        self.assertIsNone(res_none)
+
+        # 2. LLM упал с исключением
+        failing_llm = AsyncMock(side_effect=RuntimeError("API quota exhausted"))
+        with patch("proactive_outreach.generate_gemini_text_async", failing_llm):
+            res_err = await generate_personalized_outreach_message(204, prof)
+        self.assertIsNone(res_err)
+
+    async def test_no_ping_response_cancels_outreach(self):
+        """Если LLM возвращает NO_PING, сообщение не формируется и не отправляется."""
+        prof = ClinicianOutreachProfile(
+            user_id=205,
+            specialty_category="эндодонтия",
+            specialty_display="эндодонтия",
+            tracked_teeth=["4.6"],
+            has_rich_profile=True,
+            has_concrete_clinical_anchor=True,
+        )
+        mock_llm = AsyncMock(return_value=(_DummyResp("NO_PING"), None))
+        with patch("proactive_outreach.generate_gemini_text_async", mock_llm):
+            res = await generate_personalized_outreach_message(205, prof)
+        self.assertIsNone(res)
+
+    async def test_validator_rejects_clickbait_cliches_and_quiz(self):
+        """Валидатор жёстко режет старый кликбейт, клише и допросы даже от LLM."""
+        prof = ClinicianOutreachProfile(
+            user_id=206,
+            specialty_category="эндодонтия",
+            specialty_display="эндодонтия",
+            tracked_teeth=["4.6"],
+            has_rich_profile=True,
+            has_concrete_clinical_anchor=True,
+        )
+        bad_outputs = [
+            "Привет, коллега! По твоей теме (эндодонтия) есть интересное клиническое наблюдение по гидродинамической активации гипохлорита.",
+            "Куда пропал, коллега? Давно не общались, как дела в клинике?",
+            "Коллега, что ты выберешь при обработке зуба 4.6 — вариант А или Б?",
+        ]
+        for bad in bad_outputs:
+            mock_llm = AsyncMock(return_value=(_DummyResp(bad), None))
+            with patch("proactive_outreach.generate_gemini_text_async", mock_llm):
+                res = await generate_personalized_outreach_message(206, prof)
+            self.assertIsNone(res, f"Should reject output: {bad}")
+
+    async def test_mode_a_open_case_prompt_and_opt_out_button(self):
+        """Режим А: опирается на реальный открытый кейс и прикрепляет кнопку ping:opt_out."""
+        prof = extract_clinician_outreach_profile(
+            207,
+            memory={"specialty": "Терапевт, эндодонтист"},
+            recent_messages=[
+                {
+                    "sender_name": "User",
+                    "text": "Пациент с болью в 4.6 после распломбировки, заложил кальций, на снимке расширение периодонтальной щели.",
+                }
+            ],
+        )
+        self.assertTrue(prof.has_open_case)
+
+        captured_prompts = []
+
+        async def fake_llm(prompt, ctx, timeout=25.0):
+            captured_prompts.append(prompt)
+            return _DummyResp("Коллега, по случаю с зубом 4.6 и кальцием — если боль на накусывание стихла, перед постоянной обтурацией стоит проверить чистоту стенок от Ca(OH)2 ультразвуком."), None
+
+        with patch("proactive_outreach.generate_gemini_text_async", side_effect=fake_llm):
+            res = await generate_personalized_outreach_message(207, prof)
+
+        self.assertIsNotNone(res)
+        text, buttons = res
+        self.assertIn("4.6", text)
+        self.assertTrue(any("РЕЖИМ А" in p and "4.6" in p for p in captured_prompts))
+
+        btn = buttons[0][0]
+        btn_data = getattr(btn, "data", None) or (btn.get("data") if isinstance(btn, dict) else None)
+        btn_text = getattr(btn, "text", None) or (btn.get("text") if isinstance(btn, dict) else None)
+        btn_data_str = btn_data.decode("utf-8") if isinstance(btn_data, bytes) else str(btn_data)
+        self.assertEqual(btn_data_str, "ping:opt_out")
+        self.assertIn("Не присылать напоминания", btn_text)
+
+    async def test_mode_b_real_group_discussion_prompt(self):
+        """Режим Б: подхватывает реальную недавнюю дискуссию из общего чата по профилю врача."""
+        prof = extract_clinician_outreach_profile(
+            208,
+            memory={
+                "specialty": "Врач-ортопед",
+                "clinical_summary": "Препарирование под коронки по протоколу BOPT.",
+            },
+        )
+        self.assertFalse(prof.has_open_case)
+        discussions = [
+            {"sender": "Дмитрий", "text": "Коллеги, кто-нибудь сравнивал усадку ретракции при BOPT и циркониевых коронках?", "date": "2026-11-29 14:00"},
+            {"sender": "Алина", "text": "В детском приёме вчера делали пульпотомию молочного моляра с BioRoot.", "date": "2026-11-29 15:00"},
+        ]
+        relevant = proactive_outreach._select_relevant_group_discussions(prof, discussions)
+        self.assertEqual(len(relevant), 1)
+        self.assertIn("BOPT", relevant[0]["text"])
+
+        captured_prompts = []
+
+        async def fake_llm(prompt, ctx, timeout=25.0):
+            captured_prompts.append(prompt)
+            return _DummyResp("Коллега, в общем чате на днях как раз разбирали ретракцию и стабильность десны при BOPT под циркон — если тема актуальна, можем кратко разобрать нюансы."), None
+
+        with patch("proactive_outreach.generate_gemini_text_async", side_effect=fake_llm):
+            res = await generate_personalized_outreach_message(208, prof, group_discussions=relevant)
+
+        self.assertIsNotNone(res)
+        text, buttons = res
+        self.assertIn("BOPT", text)
+        self.assertTrue(any("РЕЖИМ Б" in p and "Дмитрий" in p for p in captured_prompts))
+        self.assertTrue(bool(buttons))
+
+    # =========================================================================
+    # 3. ЖЕСТКИЕ ПРЕДОХРАНИТЕЛИ ОТ СПАМА (SAFETY & RATE LIMITS)
+    # =========================================================================
+
+    def test_cooldown_strictly_enforces_5_to_7_days(self):
+        """Кулдаун: не чаще 1 раза в 5–7 дней (120 часов)."""
+        now = datetime(2026, 11, 28, 14, 0, 0)
+
+        entry_2d = {
+            "last_activity": (now - timedelta(days=4)).isoformat(),
+            "last_ping_time": (now - timedelta(days=2)).isoformat(),
+        }
+        ok, reason = can_send_proactive_outreach(301, entry_2d, now=now)
+        self.assertFalse(ok)
+        self.assertIn("cooldown_active", reason)
+
+        entry_4d = {
+            "last_activity": (now - timedelta(days=6)).isoformat(),
+            "last_ping_time": (now - timedelta(days=4, hours=22)).isoformat(),
+        }
+        ok, reason = can_send_proactive_outreach(301, entry_4d, now=now)
+        self.assertFalse(ok)
+        self.assertIn("cooldown_active", reason)
+
+        entry_5d = {
+            "last_activity": (now - timedelta(days=6)).isoformat(),
+            "last_ping_time": (now - timedelta(days=5, hours=12)).isoformat(),
+        }
+        ok, reason = can_send_proactive_outreach(301, entry_5d, now=now)
+        self.assertTrue(ok)
+        self.assertEqual(reason, "eligible")
+
+        entry_7d = {
+            "last_activity": (now - timedelta(days=8)).isoformat(),
+            "last_ping_time": (now - timedelta(days=7)).isoformat(),
+        }
+        ok, reason = can_send_proactive_outreach(301, entry_7d, now=now)
+        self.assertTrue(ok)
+        self.assertEqual(reason, "eligible")
+
+    def test_quiet_hours_blocks_22_to_09_msk(self):
+        """Тихие часы: с 22:00 до 09:00 MSK любые пинги строго запрещены."""
+        entry = {
+            "last_activity": "2026-11-20T12:00:00",
+            "last_ping_time": "2026-11-10T12:00:00",
+        }
+        for hour in (22, 23, 0, 1, 3, 5, 8):
+            dt_night = datetime(2026, 11, 28, hour, 30, 0)
+            ok, reason = can_send_proactive_outreach(302, entry, now=dt_night)
+            self.assertFalse(ok, f"Failed for hour {hour}:00 MSK")
+            self.assertIn("quiet_hours", reason)
+
+    def test_clinical_work_hours_11_to_17_msk(self):
+        """Рабочее клиническое окно: разрешено только в дневное время 11:00-17:00 MSK."""
+        entry = {
+            "last_activity": "2026-11-20T12:00:00",
+            "last_ping_time": "2026-11-10T12:00:00",
+        }
+        for hour in (9, 10, 17, 18, 20):
+            dt_off = datetime(2026, 11, 28, hour, 15, 0)
+            ok, reason = can_send_proactive_outreach(303, entry, now=dt_off)
+            self.assertFalse(ok, f"Hour {hour}:00 should be outside work hours")
+            self.assertIn("outside_work_hours", reason)
+
+        for hour in (11, 12, 14, 16):
+            dt_work = datetime(2026, 11, 28, hour, 0, 0)
+            ok, reason = can_send_proactive_outreach(303, entry, now=dt_work)
+            self.assertTrue(ok, f"Hour {hour}:00 should be eligible")
+
+    def test_active_dialogue_protection(self):
+        """Защита от спама: бот не пингует врачей, которые ведут активный диалог (<24ч)."""
+        now = datetime(2026, 11, 28, 14, 0, 0)
+
+        entry_2h = {"last_activity": (now - timedelta(hours=2)).isoformat()}
+        ok, reason = can_send_proactive_outreach(304, entry_2h, now=now)
+        self.assertFalse(ok)
+        self.assertIn("active_dialogue", reason)
+
+        entry_18h = {"last_activity": (now - timedelta(hours=18)).isoformat()}
+        ok, reason = can_send_proactive_outreach(304, entry_18h, now=now)
+        self.assertFalse(ok)
+        self.assertIn("active_dialogue", reason)
+
+        entry_48h = {"last_activity": (now - timedelta(hours=48)).isoformat()}
+        ok, reason = can_send_proactive_outreach(304, entry_48h, now=now)
+        self.assertTrue(ok)
+        self.assertEqual(reason, "eligible")
+
+    def test_interactive_session_protection(self):
+        """Защита: не пинговать врача во время активного квиза, симулятора кейса или расчета."""
+        now = datetime(2026, 11, 28, 14, 0, 0)
+        entry = {"last_activity": (now - timedelta(days=3)).isoformat()}
+
+        ok, reason = can_send_proactive_outreach(
+            305, entry, now=now, interactive_state={"state_type": "case"}
+        )
+        self.assertFalse(ok)
+        self.assertIn("interactive_session_active", reason)
+
+        ok, reason = can_send_proactive_outreach(
+            305, entry, now=now, interactive_state={"state_type": "quiz"}
+        )
+        self.assertFalse(ok)
+        self.assertIn("interactive_session_active", reason)
+
+    def test_opt_out_safeguard(self):
+        """Врач отказался от пингов (pings_opted_out = True) -> пожизненная блокировка."""
+        now = datetime(2026, 11, 28, 14, 0, 0)
+        entry = {
+            "pings_opted_out": True,
+            "last_activity": (now - timedelta(days=5)).isoformat(),
+        }
+        ok, reason = can_send_proactive_outreach(306, entry, now=now)
+        self.assertFalse(ok)
+        self.assertEqual(reason, "opted_out")
+
+    def test_single_missed_outreach_rule(self):
+        """Single Missed Ping Rule: если врач не ответил на 1 пинг — не спамить повторно."""
+        now = datetime(2026, 11, 28, 14, 0, 0)
+        entry_unanswered = {
+            "unanswered_pings": 1,
+            "last_activity": (now - timedelta(days=5)).isoformat(),
+        }
+        ok, reason = can_send_proactive_outreach(307, entry_unanswered, now=now)
+        self.assertFalse(ok)
+        self.assertIn("unanswered_ping_exists", reason)
+
+        entry_sent = {
+            "ping_sent": True,
+            "last_activity": (now - timedelta(days=5)).isoformat(),
+        }
+        ok, reason = can_send_proactive_outreach(307, entry_sent, now=now)
+        self.assertFalse(ok)
+        self.assertIn("unanswered_ping_exists", reason)
+
+    def test_dormant_account_protection(self):
+        """Защита: не спамить древние аккаунты, молчащие больше 30 дней."""
+        now = datetime(2026, 11, 28, 14, 0, 0)
+        entry_dormant = {
+            "last_activity": (now - timedelta(days=45)).isoformat(),
+        }
+        ok, reason = can_send_proactive_outreach(308, entry_dormant, now=now)
+        self.assertFalse(ok)
+        self.assertIn("dormant_user", reason)
+
+    # =========================================================================
+    # 4. ДЕТЕКТОР ОТПИСКИ (ТЕКСТОВЫЕ КОМАНДЫ И ОБРАБОТЧИК КНОПКИ)
+    # =========================================================================
+
+    def test_opt_out_text_recognition_phrases(self):
+        """Проверка распознавания всех вариантов отписки в ЛС."""
+        opt_phrases = [
+            "не присылать напоминания",
+            "не присылай напоминания",
+            "не присылайте напоминания",
+            "отключить пинги",
+            "отключи пинги",
+            "отключите пинги",
+            "выключить пинги",
+            "отключить напоминания",
+            "хватит напоминаний",
+            "без напоминаний",
+            "стоп",
+            "stop",
+            "хватит",
+            "не пиши",
+            "не пиши мне",
+            "хватит писать",
+            "хватит спамить",
+        ]
+        for phrase in opt_phrases:
+            self.assertTrue(
+                assistant.is_ping_opt_out_request(phrase),
+                f"Фраза '{phrase}' должна быть распознана как отписка"
+            )
+
+        clinical_phrases = [
+            "какой протокол ирригации?",
+            "коронка на 46 зуб",
+            "хватит ли 2% раствора гипохлорита для растворения некротизированной пульпы?",
+            "спасибо за ответ",
+            "надо удалить зуб мудрости",
+        ]
+        for phrase in clinical_phrases:
+            self.assertFalse(
+                assistant.is_ping_opt_out_request(phrase),
+                f"Клиническая фраза '{phrase}' НЕ должна считаться отпиской"
+            )
+
+    def test_opt_out_button_callback_sets_state(self):
+        """Проверка выставления флага pings_opted_out при нажатии кнопки или вызове set_ping_opt_out."""
+        assistant.set_ping_opt_out(401, "button_click:opt_out")
+        st = assistant.load_state()
+        entry = st.get("pm_pings", {}).get("401", {})
+
+        self.assertTrue(entry.get("pings_opted_out"))
+        self.assertIn("opt_out", entry.get("opt_out_reason", ""))
+
+    # =========================================================================
+    # 5. PRE-CHECK BOT_ID И СКВОЗНОЙ ПРОГОН РАССЫЛКИ (END-TO-END)
+    # =========================================================================
+
+    async def test_bot_id_and_legacy_precheck_skips_before_llm(self):
+        """
+        Боевой регресс (bot.log 13:48-13:49):
+        - Юзер старого бота (bot_id != config.BOT_ID) отсекается ДО get_input_entity и ДО LLM.
+        - Старая запись без bot_id и без свежих ЛС на реальном TG-клиенте отсекается ДО get_input_entity и ДО LLM.
+        - Свежий юзер текущего bot_id с реальной историей проходит до LLM и отправки.
+        """
+        now = datetime(2026, 12, 1, 14, 0, 0)
+        state = {
+            "pm_pings": {
+                # 1. Чужой bot_id (старый забаненный бот)
+                "1920790836": {
+                    "last_activity": (now - timedelta(days=3)).isoformat(),
+                    "bot_id": 111111111,
+                },
+                # 2. Legacy запись без bot_id и без свежих ЛС (из group_pm_linker)
+                "1321858586": {
+                    "last_activity": (now - timedelta(days=3)).isoformat(),
+                },
+                # 3. Пользователь только с /start и кнопкой специализации
+                "1890028643": {
+                    "last_activity": (now - timedelta(days=2)).isoformat(),
+                    "bot_id": 7971556097,
+                },
+                # 4. Валидный пользователь текущего бота с реальным открытым кейсом
+                "777001": {
+                    "last_activity": (now - timedelta(days=2)).isoformat(),
+                    "bot_id": 7971556097,
+                },
+            }
+        }
+
+        sent_messages = []
+        entity_lookups = []
+        llm_called_for = []
+
+        class FakeTelegramClient:
+            async def get_input_entity(self, chat_id):
+                entity_lookups.append(chat_id)
+                return chat_id
+
+            async def send_message(self, entity, message, parse_mode=None, buttons=None):
+                sent_messages.append({"chat_id": entity, "text": message, "buttons": buttons})
+
+        fake_tg = FakeTelegramClient()
+
+        async def fake_get_memory(uid):
+            if uid == 1890028643:
+                return {
+                    "specialty": "Терапевт, эндодонтист",
+                    "clinical_summary": "Специализация: Терапевт, эндодонтист.",
+                    "facts_json": "[]",
+                }
+            if uid == 777001:
+                return {
+                    "specialty": "Терапевт, эндодонтист",
+                    "clinical_summary": "Кейс по зубу 4.6, обтурация BioRoot RCS.",
+                    "facts_json": json.dumps(["Использует BioRoot RCS"]),
+                }
+            return {
+                "specialty": "Ортопед",
+                "group_summary": "Обсуждает виниры и циркон в группе.",
+            }
+
+        async def fake_get_last_pm(uid, limit=10):
+            if uid == 777001:
+                return [
+                    {
+                        "sender_name": "User",
+                        "text": "Пациент с болью в зубе 4.6, на снимке очаг у верхушки, оставил кальций.",
+                        "date": (now - timedelta(days=2)).strftime("%Y-%m-%d %H:%M:%S"),
+                    }
+                ]
+            if uid == 1890028643:
+                return [{"sender_name": "User", "text": "/start"}]
+            return []
+
+        async def fake_llm(prompt, ctx, timeout=25.0):
+            llm_called_for.append(ctx.get("chat_id"))
+            return _DummyResp("Коллега, по зубу 4.6 с временным кальцием — если перкуссия успокоилась, перед постоянным пломбированием BioRoot RCS удобно отмыть канал с ЭДТА и ультразвуком."), None
+
+        with patch("assistant.load_state", return_value=state), \
+             patch("assistant.get_msk_now", return_value=now), \
+             patch("assistant.is_ping_quiet_hours", return_value=False), \
+             patch("assistant.is_pm_ping_work_hours", return_value=True), \
+             patch("config.ENABLE_PM_PROACTIVE_PINGS", True), \
+             patch("config.BOT_ID", 7971556097), \
+             patch("proactive_outreach.generate_gemini_text_async", side_effect=fake_llm), \
+             patch("user_memory.get_clinician_memory", side_effect=fake_get_memory), \
+             patch("database.get_user_profile", AsyncMock(return_value={})), \
+             patch("database.get_last_pm_messages", side_effect=fake_get_last_pm), \
+             patch("database.get_messages_for_period", AsyncMock(return_value=[])), \
+             patch("database.get_messages_for_summary", AsyncMock(return_value=[])), \
+             patch("database.save_pm_message", AsyncMock()), \
+             patch("database.get_user_interactive_state", AsyncMock(return_value=None)):
+
+            sent_count = await check_and_send_personalized_outreach(fake_tg)
+
+        self.assertEqual(sent_count, 1)
+        self.assertEqual(llm_called_for, [777001])
+        self.assertEqual(entity_lookups, [777001])
+        self.assertEqual([m["chat_id"] for m in sent_messages], [777001])
+
+    async def test_full_proactive_outreach_cycle(self):
+        """
+        Сквозной тест рассылки check_and_send_personalized_outreach:
+        - Врач-эндодонтист с открытым кейсом 4.6 (Режим А) -> получает персонализированный пинг с кнопкой.
+        - Врач-ортопед с реальной темой из чата BOPT (Режим Б) -> получает персонализированный пинг с кнопкой.
+        - Врач, у которого LLM вернул NO_PING -> не получает сообщение.
+        - Врач только с /start и выбором специализации -> отсекается до LLM.
+        - Врач с активным диалогом (<24ч), на кулдауне (<5д), отписавшийся, пропустивший пинг -> НЕ получают пинг.
+        """
+        now = datetime(2026, 11, 28, 14, 0, 0)
+
+        state = {
+            "pm_pings": {
+                # 1. Эндодонтист с открытым кейсом: кандидат на Режим А
+                "501": {
+                    "last_activity": (now - timedelta(days=4)).isoformat(),
+                    "unanswered_pings": 0,
+                    "ping_sent": False,
+                },
+                # 2. Ортопед без открытого кейса, но с реальным профилем BOPT и чатом: Режим Б
+                "502": {
+                    "last_activity": (now - timedelta(days=5)).isoformat(),
+                    "unanswered_pings": 0,
+                    "ping_sent": False,
+                },
+                # 3. Активный врач: писал 3 часа назад (<24ч)
+                "503": {
+                    "last_activity": (now - timedelta(hours=3)).isoformat(),
+                    "unanswered_pings": 0,
+                    "ping_sent": False,
+                },
+                # 4. На кулдауне: пинг был 2 дня назад (<5дн)
+                "504": {
+                    "last_activity": (now - timedelta(days=6)).isoformat(),
+                    "last_ping_time": (now - timedelta(days=2)).isoformat(),
+                    "unanswered_pings": 0,
+                    "ping_sent": False,
+                },
+                # 5. Отписавшийся врач
+                "505": {
+                    "last_activity": (now - timedelta(days=10)).isoformat(),
+                    "pings_opted_out": True,
+                },
+                # 6. Врач, пропустивший предыдущий пинг
+                "506": {
+                    "last_activity": (now - timedelta(days=7)).isoformat(),
+                    "unanswered_pings": 1,
+                    "ping_sent": True,
+                },
+                # 7. Только /start и выбор специализации (без реальных сообщений/фактов)
+                "507": {
+                    "last_activity": (now - timedelta(days=3)).isoformat(),
+                    "unanswered_pings": 0,
+                    "ping_sent": False,
+                },
+                # 8. Реальный профиль, но LLM возвращает NO_PING
+                "508": {
+                    "last_activity": (now - timedelta(days=4)).isoformat(),
+                    "unanswered_pings": 0,
+                    "ping_sent": False,
+                },
+            }
+        }
+
+        sent_messages = []
+        llm_called_for = []
+
+        class MockBotClient:
+            async def send_message(self, entity, message, parse_mode=None, buttons=None):
+                sent_messages.append({"chat_id": entity, "text": message, "buttons": buttons})
+
+        fake_bot = MockBotClient()
+
+        async def fake_get_memory(uid):
+            if uid == 501:
+                return {
+                    "specialty": "Стоматолог-терапевт, эндодонтист",
+                    "clinical_summary": "Лечение корневых каналов зуба 4.6, обтурация BioRoot RCS.",
+                    "facts_json": json.dumps(["Обтурирует каналы биокерамикой BioRoot RCS"]),
+                }
+            if uid == 502:
+                return {
+                    "specialty": "Врач-ортопед",
+                    "clinical_summary": "Вертикальное препарирование BOPT под циркониевые коронки.",
+                    "facts_json": json.dumps(["Применяет концепцию BOPT"]),
+                }
+            if uid == 507:
+                return {
+                    "specialty": "Терапевт, эндодонтист",
+                    "clinical_summary": "Специализация: Терапевт, эндодонтист.",
+                    "facts_json": "[]",
+                }
+            if uid == 508:
+                return {
+                    "specialty": "Хирург-имплантолог",
+                    "clinical_summary": "Устанавливает имплантаты Straumann BLX.",
+                    "facts_json": json.dumps(["Использует Straumann BLX"]),
+                }
+            return {}
+
+        async def fake_get_last_pm(uid, limit=10):
+            if uid == 501:
+                return [
+                    {
+                        "sender_name": "User",
+                        "text": "Пациент с болью в зубе 4.6, на рентгене расширение у апекса, пока положил кальций.",
+                    }
+                ]
+            if uid == 507:
+                return [{"sender_name": "User", "text": "/start"}]
+            return []
+
+        group_rows = [
+            ("Дмитрий", "В группе сегодня разбирали вертикальное препарирование BOPT и стабильность десны под цирконом.", "", "2026-11-26 12:00:00"),
+            ("Assistant", "Поддерживаю, BOPT требует аккуратной ретракции.", "", "2026-11-26 12:01:00"),
+        ]
+
+        async def fake_llm(prompt, ctx, timeout=25.0):
+            uid = ctx.get("chat_id")
+            llm_called_for.append(uid)
+            if uid == 501:
+                return _DummyResp("Коллега, по случаю с зубом 4.6 и кальцием — если боли при накусывании ушли, при обтурации BioRoot RCS важно хорошо отмыть Ca(OH)2."), None
+            if uid == 502:
+                return _DummyResp("Коллега, в общем чате недавно обсуждали вертикальное препарирование BOPT и стабильность края десны под цирконом — можем разобрать нюансы ретракции."), None
+            if uid == 508:
+                return _DummyResp("NO_PING"), None
+            return None, "unexpected"
+
+        with patch("assistant.load_state", return_value=state), \
+             patch("assistant.get_msk_now", return_value=now), \
+             patch("assistant.is_ping_quiet_hours", return_value=False), \
+             patch("assistant.is_pm_ping_work_hours", return_value=True), \
+             patch("config.ENABLE_PM_PROACTIVE_PINGS", True), \
+             patch("proactive_outreach.generate_gemini_text_async", side_effect=fake_llm), \
+             patch("user_memory.get_clinician_memory", side_effect=fake_get_memory), \
+             patch("database.get_user_profile", AsyncMock(return_value={})), \
+             patch("database.get_last_pm_messages", side_effect=fake_get_last_pm), \
+             patch("database.get_messages_for_period", AsyncMock(return_value=group_rows)), \
+             patch("database.save_pm_message", AsyncMock()), \
+             patch("database.get_user_interactive_state", AsyncMock(return_value=None)):
+
+            sent_count = await check_and_send_personalized_outreach(fake_bot)
+
+        self.assertEqual(sent_count, 2)
+        sent_uids = [m["chat_id"] for m in sent_messages]
+        self.assertIn(501, sent_uids)
+        self.assertIn(502, sent_uids)
+        self.assertNotIn(503, sent_uids)
+        self.assertNotIn(504, sent_uids)
+        self.assertNotIn(505, sent_uids)
+        self.assertNotIn(506, sent_uids)
+        self.assertNotIn(507, sent_uids)
+        self.assertNotIn(508, sent_uids)
+
+        # 507 (/start only) даже не дошел до LLM
+        self.assertNotIn(507, llm_called_for)
+
+        msg_501 = next(m for m in sent_messages if m["chat_id"] == 501)
+        self.assertIn("BioRoot RCS", msg_501["text"])
+        self.assertIn("4.6", msg_501["text"])
+        self.assertTrue(bool(msg_501["buttons"]))
+
+        msg_502 = next(m for m in sent_messages if m["chat_id"] == 502)
+        self.assertIn("BOPT", msg_502["text"])
+        self.assertTrue(bool(msg_502["buttons"]))
+
+    def test_classify_specialty_tags_and_cross_cooldown(self):
+        """Проверка classify_specialty_tags и разделения кулдаунов: dispute (48ч) блокирует, highlight (last_group_ping) не душит."""
+        tags = proactive_outreach.classify_specialty_tags("Перелечивание 4.6 с МТА и BOPT коронкой")
+        self.assertIn("эндодонтия", tags)
+        self.assertIn("ортопедия", tags)
+        self.assertEqual(proactive_outreach.classify_specialty_tags("Привет коллеги"), ["стоматология"])
+
+        now = datetime(2026, 12, 1, 14, 0, 0)
+        entry_dispute = {
+            "last_activity": (now - timedelta(days=4)).isoformat(),
+            "last_dispute_ping": (now - timedelta(hours=12)).isoformat(),
+        }
+        ok, reason = can_send_proactive_outreach(901, entry_dispute, now=now)
+        self.assertFalse(ok)
+        self.assertIn("recent_last_dispute_ping", reason)
+
+        entry_group = {
+            "last_activity": (now - timedelta(days=4)).isoformat(),
+            "last_group_ping": (now - timedelta(hours=20)).isoformat(),
+        }
+        ok2, reason2 = can_send_proactive_outreach(902, entry_group, now=now)
+        self.assertTrue(ok2)
+        self.assertEqual(reason2, "eligible")
+
+    async def test_flood_wait_uses_tg_safety_and_does_not_penalize_ping_failures(self):
+        """FloodWaitError через tg_safety.send_message НЕ увеличивает ping_failures и прерывает цикл."""
+        import tg_safety
+
+        now = datetime(2026, 12, 1, 14, 0, 0)
+        uid = 99101
+        state = {
+            "pm_pings": {
+                str(uid): {
+                    "last_activity": (now - timedelta(days=3)).isoformat(),
+                    "bot_id": 7971556097,
+                    "ping_failures": 0,
+                }
+            }
+        }
+
+        class FloodWaitError(Exception):
+            def __init__(self, seconds=60):
+                self.seconds = seconds
+                super().__init__(f"A wait of {seconds} seconds is required")
+
+        class FloodBotClient:
+            async def get_input_entity(self, chat_id):
+                return chat_id
+
+            async def send_message(self, entity=None, message=None, **kw):
+                raise FloodWaitError(seconds=60)
+
+        async def fake_get_memory(_uid):
+            return {
+                "specialty": "Эндодонтист",
+                "clinical_summary": "Кейс по зубу 3.6 с BioRoot RCS.",
+                "facts_json": json.dumps(["Использует BioRoot RCS"]),
+            }
+
+        async def fake_get_last_pm(_uid, limit=10):
+            return [{
+                "sender_name": "User",
+                "text": "Пациент с болью в зубе 3.6, оставил кальций.",
+                "date": (now - timedelta(days=2)).strftime("%Y-%m-%d %H:%M:%S"),
+            }]
+
+        async def fake_llm(prompt, ctx, timeout=25.0):
+            return _DummyResp("По 3.6 с кальцием — если перкуссия спокойна, перед постоянной обтурацией стоит тщательно отмыть канал с ЭДТА."), None
+
+        commit_calls = []
+
+        def track_commit(cid, **kwargs):
+            commit_calls.append((cid, kwargs))
+
+        try:
+            with patch("assistant.load_state", return_value=state), \
+                 patch("assistant.commit_pm_ping", side_effect=track_commit), \
+                 patch("assistant.get_msk_now", return_value=now), \
+                 patch("assistant.is_ping_quiet_hours", return_value=False), \
+                 patch("assistant.is_pm_ping_work_hours", return_value=True), \
+                 patch("config.ENABLE_PM_PROACTIVE_PINGS", True), \
+                 patch("config.BOT_ID", 7971556097), \
+                 patch("proactive_outreach.generate_gemini_text_async", side_effect=fake_llm), \
+                 patch("user_memory.get_clinician_memory", side_effect=fake_get_memory), \
+                 patch("database.get_user_profile", AsyncMock(return_value={})), \
+                 patch("database.get_last_pm_messages", side_effect=fake_get_last_pm), \
+                 patch("database.get_messages_for_period", AsyncMock(return_value=[])), \
+                 patch("database.save_pm_message", AsyncMock()), \
+                 patch("database.get_user_interactive_state", AsyncMock(return_value=None)):
+                sent_count = await check_and_send_personalized_outreach(FloodBotClient())
+        finally:
+            tg_safety._DEFAULT_COOLDOWN._until.pop(uid, None)
+
+        self.assertEqual(sent_count, 0)
+        self.assertFalse(any("ping_failures" in kw for _, kw in commit_calls))
+
+    def test_episode_gap_prevents_old_ulcer_mixing_with_new_xray_and_validates_html_style(self):
+        """Пауза >6ч изолирует старый кейс от нового снимка; _validate_outreach_text чистит <p> и режет 'я бы'/чушь."""
+        mixed_msgs = [
+            {
+                "sender_name": "User",
+                "date": "2026-12-03 18:37:37",
+                "text": "На боковой поверхности языка язва слизистой полости рта.",
+            },
+            {
+                "sender_name": "User",
+                "date": "2026-12-09 12:37:33",
+                "text": "Чем лучше закрыть перфорацию корня 3.6?",
+            },
+        ]
+        prof = extract_clinician_outreach_profile(1585054298, recent_messages=mixed_msgs)
+        self.assertTrue(prof.has_open_case)
+        self.assertIn("перфорацию", prof.open_case_context)
+        self.assertNotIn("язва", prof.open_case_context)
+
+        sanitized = proactive_outreach._validate_outreach_text("<p>По 3.6: проверь герметичность MTA и контроль через неделю.</p>")
+        self.assertIsNotNone(sanitized)
+        self.assertNotIn("<p>", sanitized)
+        self.assertNotIn("</p>", sanitized)
+        self.assertIsNone(proactive_outreach._validate_outreach_text("Я бы сразу взял биокерамический сеял для этого канала."))
+        self.assertIsNone(proactive_outreach._validate_outreach_text("Протаскивание канала в диапазоне 0,04–0,06 мм³ даёт результат."))
+        self.assertIsNone(proactive_outreach._validate_outreach_text("Уточни профиль прорезинения мягких тканей перед коронкой."))
+
+
+if __name__ == "__main__":
+    unittest.main()

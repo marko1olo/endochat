@@ -53,8 +53,8 @@ class TestLLMLoadBalanceInquisitor(unittest.TestCase):
         составляет 120с при HIGH (для глубокого рассуждения) и 45с при MEDIUM.
         """
         src = inspect.getsource(gemini_client.generate_text)
-        self.assertIn("chat_max = 120.0 if thinking_level == \"HIGH\" else 45.0", src)
-        self.assertIn("chat_ceiling = 120.0 if thinking_level == \"HIGH\" else 45.0", src)
+        self.assertIn("is_reasoning_cascade", src)
+        self.assertIn("chat_ceiling = 150.0 if thinking_level == \"HIGH\" else 90.0", src)
         self.assertNotIn("chat_max = 240.0", src)
         self.assertNotIn("chat_ceiling = 240.0", src)
 
@@ -66,9 +66,9 @@ class TestLLMLoadBalanceInquisitor(unittest.TestCase):
         self.assertIn("rate_sleep = 2.5", src)
         whisper_src = inspect.getsource(gemini_client.transcribe_audio_bytes_or_file)
         self.assertIn("rate_delay = 2.5", whisper_src)
-        # Multimodal STT cooldown & sleep check
+        # Multimodal STT cooldown & sleep check (unified via note_key_failure)
         stt_src = inspect.getsource(gemini_client.transcribe_audio_gemini_multimodal)
-        self.assertIn("set_key_cooldown(\"gemini\", gkey", stt_src)
+        self.assertIn("note_key_failure(\"gemini\", gkey", stt_src)
         self.assertIn("await _asyncio.sleep(2.5)", stt_src)
 
     def test_key_cooldown_registry_clearing_and_setting(self):

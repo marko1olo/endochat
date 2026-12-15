@@ -101,10 +101,15 @@ for name in TESTS:
     # Достаточно чтения справочных функций — записи не делают только те,
     # кто не вызывает init_db/save_*.
     writes = re.search(r"database\.(init_db|save_\w+|set_\w+|delete_\w+|mark_\w+|update_\w+)\s*\(", code)
-    if writes and "config.DB_PATH" not in code:
+    has_isolated_db = (
+        "config.DB_PATH" in code
+        or 'setattr(config, "DB_PATH"' in code
+        or "setattr(config, 'DB_PATH'" in code
+    )
+    if writes and not has_isolated_db:
         db_offenders.append(name)
     if writes:
-        check(f"{name} изолирует базу", "config.DB_PATH" in code,
+        check(f"{name} изолирует базу", has_isolated_db,
               "пишет в боевую stomat_bot.db / endo_bot.db")
 check("нарушителей по базе нет", not db_offenders, f"got {db_offenders}")
 

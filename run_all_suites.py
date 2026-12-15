@@ -109,6 +109,7 @@ EXTENDED = [
     "tests/test_media_stderr.py",
     "tests/test_message_splitting.py",
     "tests/test_observability.py",
+    "tests/test_offline_catchup.py",
     "tests/test_passive_gate.py",
     "tests/test_pm_experience.py",
     "tests/test_prompt_context.py",
@@ -150,6 +151,7 @@ EXTENDED = [
     "tests/test_summary_dynamic_redteam.py",
     "tests/test_user_memory.py",
     "tests/test_vision_cache.py",
+    "tests/test_vision_clean.py",
 ]
 
 def main():

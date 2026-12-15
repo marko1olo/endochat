@@ -797,10 +797,21 @@ def dump_active_tasks(dump_file):
         dump_file.write(f"--- DUMP ACTIVE TASKS ERROR: {exc} ---\n")
 
 
+def _runtime_brand_tag() -> str:
+    try:
+        import config
+        if "endo" in str(getattr(config, "DB_PATH", "") or "").lower():
+            return "ENDOCHAT"
+    except Exception:
+        pass
+    dirname = os.path.basename(os.path.dirname(os.path.abspath(__file__))).lower()
+    return "ENDOCHAT" if "endo" in dirname else "STOMCHAT"
+
+
 def dump_runtime_state(reason):
     try:
         with open(WATCHDOG_DUMP_PATH, "a", encoding="utf-8") as dump_file:
-            dump_file.write("\n=== STOMCHAT RUNTIME DUMP ===\n")
+            dump_file.write(f"\n=== {_runtime_brand_tag()} RUNTIME DUMP ===\n")
             dump_file.write(f"utc={utc_now_text()} pid={os.getpid()} reason={reason}\n")
             faulthandler.dump_traceback(file=dump_file, all_threads=True)
             dump_active_tasks(dump_file)
@@ -972,7 +983,7 @@ def _watchdog_loop():
                 dump_error = None
                 try:
                     with open(WATCHDOG_DUMP_PATH, "a", encoding="utf-8") as dump_file:
-                        dump_file.write("\n=== STOMCHAT WATCHDOG EXIT ===\n")
+                        dump_file.write(f"\n=== {_runtime_brand_tag()} WATCHDOG EXIT ===\n")
                         dump_file.write(
                             f"utc={utc_now_text()} pid={os.getpid()} reason=event_loop_heartbeat_stale_{age:.1f}s\n"
                         )
@@ -1007,14 +1018,14 @@ def start_watchdog():
     if not (_maintenance_thread and _maintenance_thread.is_alive()):
         _maintenance_thread = threading.Thread(
             target=_maintenance_loop,
-            name="stomchat-maintenance",
+            name=f"{_runtime_brand_tag().lower()}-maintenance",
             daemon=True,
         )
         _maintenance_thread.start()
     if not (_watchdog_thread and _watchdog_thread.is_alive()):
         _watchdog_thread = threading.Thread(
             target=_watchdog_loop,
-            name="stomchat-watchdog",
+            name=f"{_runtime_brand_tag().lower()}-watchdog",
             daemon=True,
         )
         _watchdog_thread.start()

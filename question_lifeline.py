@@ -21,10 +21,11 @@ import re
 from dataclasses import dataclass
 from typing import Callable, Dict, List, Optional
 
+from dental_vocab import has_dental_term
+
 logger = logging.getLogger(__name__)
 
 # По умолчанию задержка 20 минут (1200 сек). В тестах можно переопределять.
-from dental_vocab import has_dental_term
 
 DEFAULT_LIFELINE_DELAY_SECONDS = 1200
 DEFAULT_MAX_LIFELINES_PER_DAY = 5
@@ -262,10 +263,18 @@ class QuestionLifelineManager:
             media_description=media_description
         )
 
-        task = asyncio.create_task(
-            self._timer_worker(pq),
-            name=f"lifeline_{chat_id}_{msg_id}"
-        )
+        try:
+            import runtime_guard
+            task = runtime_guard.create_task(
+                self._timer_worker(pq),
+                name=f"lifeline_{chat_id}_{msg_id}",
+            )
+        except Exception as rt_err:
+            logger.debug("runtime_guard.create_task unavailable in lifeline (%s), falling back to asyncio.create_task", rt_err)
+            task = asyncio.create_task(
+                self._timer_worker(pq),
+                name=f"lifeline_{chat_id}_{msg_id}",
+            )
         pq.timer_task = task
         self.pending_questions[msg_id] = pq
 
@@ -385,8 +394,8 @@ class QuestionLifelineManager:
                 import clinical_rescue
                 import config
                 clinical_rescue.mark_case_and_album_rescued(config.DB_PATH, pq.msg_id, pq.chat_id, sender_id=pq.sender_id)
-            except Exception:
-                pass
+            except Exception as rescue_err:
+                logger.debug("Failed to mark non-dental lifeline msg_id=%s rescued: %s", pq.msg_id, rescue_err)
             return
 
         logger.info("🚨 Срабатывание Lifeline («Первый ответ») для вопроса msg_id=%s от %s", pq.msg_id, pq.sender_name)
@@ -431,8 +440,8 @@ class QuestionLifelineManager:
                 import clinical_rescue
                 import config
                 clinical_rescue.mark_case_and_album_rescued(config.DB_PATH, pq.msg_id, pq.chat_id, sender_id=pq.sender_id)
-            except Exception:
-                pass
+            except Exception as rescue_err:
+                logger.debug("Failed to mark empty lifeline msg_id=%s rescued: %s", pq.msg_id, rescue_err)
             return
 
         # Запоминаем отправку
