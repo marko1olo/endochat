@@ -3480,7 +3480,8 @@ def generate_google_grounding(prompt_or_query, timeout=160.0):
                 )
                 exc_low = str(exc).lower()
                 if "429" in exc_low or "resource_exhausted" in exc_low or "quota" in exc_low:
-                    note_key_failure("gemini", api_key, str(exc), model_name=model_name)
+                    # Do NOT call note_key_failure here: Google Search Grounding has a separate
+                    # zero/tiny quota on free-tier keys and must NOT poison healthy text/vision keys!
                     with _GROUNDING_LOCK:
                         _GROUNDING_KEY_COOLDOWNS[(model_name, api_key)] = time.monotonic() + _GROUNDING_429_COOLDOWN
                     last_err = f"429 quota_exhausted ({type(exc).__name__}): {str(exc)[:180]}"

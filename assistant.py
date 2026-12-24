@@ -4418,12 +4418,23 @@ async def _safe_search_knowledge_corpus(keywords, query_text="", context_type="d
     return await fn(keywords)
 
 
+def _is_keenable_primary() -> bool:
+    prov = str(getattr(config, "SEARCH_PROVIDER", "") or "").strip().lower()
+    keys = getattr(config, "KEENABLE_API_KEYS", None) or ()
+    return prov == "keenable" and bool(keys)
+
+
 _DYNAMIC_WEB_TRIGGER_RE = re.compile(
     r"(?:совместим\w*|взаимозаменяем\w*|подойд[её]т\s+ли|подходит\s+ли|сочета[ею]тся\s+ли|стыку[ею]тся|вста[её]т\s+ли|можно\s+ли\s+снять\s+оттиск|"
     r"трансфер\w*|абатмент\w*|аналог\w*|скан[- ]?боди|scan[- ]?body|мультиюнит\w*|multi[- ]?unit|титанов\w*\s+основан\w*|ti[- ]?base|"
     r"шахт\w*\s+винта|шаг\s+резьб\w*|усили[ея]\s+затяжк\w*|крутящ\w*\s+момент|торк\w*|размер\w*\s+платформ\w*|диаметр\s+платформ\w*|"
     r"библиотек\w*\s+exocad|артикул\w*|каталог\w*|инструкци\w*\s+по\s+применению|спецификац\w*|"
-    r"максимальн\w*\s+доз\w*|предельн\w*\s+доз\w*|дозировк\w*|карпул\w*|мг/кг)",
+    r"максимальн\w*\s+доз\w*|предельн\w*\s+доз\w*|дозировк\w*|карпул\w*|мг/кг|"
+    r"исследован\w*|рандомизирован\w*|мета[- ]?анализ\w*|pubmed|cochrane|гайд\w*|настанов\w*|досліджен\w*|"
+    r"рекомендац\w*\s+(?:ese|aae|ada|минздрав|европейск|американск)|"
+    r"сертифиц\w*|сертифік\w*|регистрационн\w*\s+удостоверен\w*|в\s+продаже|кто\s+прода[её]т|производител\w*|виробник\w*|"
+    r"тв[её]рдост\w*\s+по\s+шору|твердіст\w*|усадка|анализатор\w*\s+[а-яёa-z]+|"
+    r"что\s+за\s+(?:бренд|инструмент|материал|файл|система|покрыти)|мартенсит\w*|\bdlc\b|сумісн\w*|дозуванн\w*|інструкці\w*)",
     re.IGNORECASE
 )
 
@@ -4451,8 +4462,9 @@ async def fetch_dynamic_web_snippets_async(query_text: str, timeout: float = 12.
         if err or not results:
             return ""
 
+        ranked, _rep = web_lookup.rank_sources(results)
         snippets = []
-        for r in results[:3]:
+        for r in (ranked or results)[:3]:
             txt = (r.get("text") or "").strip()
             url = (r.get("url") or "").strip()
             if url:
@@ -4464,9 +4476,9 @@ async def fetch_dynamic_web_snippets_async(query_text: str, timeout: float = 12.
                         url = ""
             txt = web_lookup.sanitize_excerpt(txt)
             if txt:
-                if len(txt) > 280:
-                    txt = txt[:280].rsplit(" ", 1)[0] + "..."
-                snippets.append(f"• {txt} ({url})" if url else f"• {txt}")
+                if len(txt) > 1400:
+                    txt = txt[:1400].rsplit(" ", 1)[0] + "..."
+                snippets.append(f"• {txt}\n  ({url})" if url else f"• {txt}")
 
         return "\n".join(snippets)
     except Exception as exc:
@@ -16077,7 +16089,7 @@ async def handle_private_message(bot_client, event):
             import inspect
             lookup_kwargs = {}
             sig = inspect.signature(web_lookup.run_lookup)
-            if "grounding_call" in sig.parameters or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+            if not _is_keenable_primary() and ("grounding_call" in sig.parameters or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())):
                 lookup_kwargs["grounding_call"] = _web_grounding_call
 
             async with _safe_typing_action(bot_client, chat_id):
@@ -16653,11 +16665,11 @@ async def handle_private_message(bot_client, event):
                 is_pm_web_search, clean_pm_web_q, _ = _pm_wl.detect_web_search_intent(current_text)
                 if is_pm_web_search and current_text:
                     clean_pm_web_q = clean_pm_web_q or _pm_wl.clean_query(current_text) or current_text[:120]
-                    w_results, w_err = await _pm_bt.web_search_async(clean_pm_web_q, max_results=5, timeout=15.0)
+                    w_results, w_err = await _pm_bt.web_search_async(clean_pm_web_q, max_results=5, timeout=18.0)
                     if not w_err and w_results:
                         ranked_pm, _rep_pm = _pm_wl.rank_sources(w_results)
                         lines_pm = []
-                        for r in (ranked_pm or [])[:4]:
+                        for r in (ranked_pm or [])[:3]:
                             url = (r.get("url") or "").strip()
                             txt = _pm_wl.sanitize_excerpt((r.get("text") or "").strip())
                             if url and not url.lower().startswith(("http://", "https://")):
@@ -16665,20 +16677,26 @@ async def handle_private_message(bot_client, event):
                             if url and _pm_wl._is_ssrf_host(_pm_wl._host_of(url)):
                                 url = ""
                             if txt and url:
-                                if len(txt) > 320:
-                                    txt = txt[:320].rsplit(" ", 1)[0] + "..."
-                                lines_pm.append(f"• {txt} ({url})")
+                                if len(txt) > 1800:
+                                    txt = txt[:1800].rsplit(" ", 1)[0] + "..."
+                                lines_pm.append(f"• {txt}\n  ({url})")
                         if lines_pm:
                             web_grounding_pm = (
                                 "\n<web_grounding>\n"
                                 + "\n".join(lines_pm)
                                 + "\n</web_grounding>\n"
-                                + "Опирайся на эти проверенные источники и при необходимости приводи их URL."
+                                + "Ниже выдержки из прочитанных страниц источников. Синтезируй из них конкретную пользу для врача "
+                                "(цифры, протоколы, выводы исследований, RR/CI, сроки, характеристики, год/DOI) прямо в ответе. "
+                                "Не засоряй текст URL-адресами — если источники уместны, дай максимум 1–2 чистые ссылки в самом конце строкой «Источники:»."
                             )
                 elif _DYNAMIC_WEB_TRIGGER_RE.search(current_clinical_str):
-                    dyn_snippets = await fetch_dynamic_web_snippets_async(current_clinical_str, timeout=12.0)
+                    dyn_snippets = await fetch_dynamic_web_snippets_async(current_clinical_str, timeout=16.0)
                     if dyn_snippets:
-                        web_grounding_pm = f"\n<web_grounding>\n{dyn_snippets}\n</web_grounding>\n"
+                        web_grounding_pm = (
+                            f"\n<web_grounding>\n{dyn_snippets}\n</web_grounding>\n"
+                            "Используй факты, цифры и спецификации из прочитанных страниц выше для точного ответа врачу; "
+                            "не спамь ссылками внутри текста (при необходимости 1–2 чистые ссылки в конце)."
+                        )
             except Exception as pm_web_err:
                 logger.debug("PM web grounding skipped: %s", pm_web_err)
 
@@ -20280,7 +20298,7 @@ async def handle_nba_callback(bot_client, event, data_str):
 
             lookup_kwargs = {}
             sig = inspect.signature(web_lookup.run_lookup)
-            if "grounding_call" in sig.parameters or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+            if not _is_keenable_primary() and ("grounding_call" in sig.parameters or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())):
                 async def _nba_grounding(query, timeout):
                     return await blocking_tools.google_grounding_async(query, timeout=timeout)
                 lookup_kwargs["grounding_call"] = _nba_grounding
@@ -23051,7 +23069,7 @@ async def handle_group_web_search(bot_client, event, query: str = ""):
     lookup_kwargs = {}
     try:
         sig = inspect.signature(web_lookup.run_lookup)
-        if "grounding_call" in sig.parameters or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+        if not _is_keenable_primary() and ("grounding_call" in sig.parameters or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())):
             async def _grp_grounding(q, timeout):
                 return await blocking_tools.google_grounding_async(q, timeout=timeout)
             lookup_kwargs["grounding_call"] = _grp_grounding

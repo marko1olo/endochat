@@ -419,7 +419,8 @@ def test_gc_google_grounding_429_calls_note_key_failure_and_labels_error(isolate
 
     assert res is None
     assert "429" in err and "quota_exhausted" in err
-    assert noted and noted[0][0] == "gemini"
+    # Grounding 429 must stay isolated inside _GROUNDING_KEY_COOLDOWNS without poisoning text/vision keys!
+    assert noted == []
 
 
 @pytest.mark.asyncio

@@ -209,8 +209,7 @@ def test_grounding_429_isolated_and_cached():
          patch.object(gemini_client, "note_success"):
         res1, err1 = gemini_client.generate_google_grounding("fail_first BOPT protocol", timeout=20.0)
         assert err1 is None and res1 is not None
-        assert len(main_note_failures) == 1
-        assert "429" in str(main_note_failures[0])
+        assert main_note_failures == []
         assert any(opt is not None for _k, opt in client_inits)
 
         prev_cnt = len(client_inits)

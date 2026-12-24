@@ -48,9 +48,26 @@ def test_keenable_primary_parses_results_and_rotates_on_429():
         def __exit__(self, *exc):
             return False
 
-        def post(self, url, headers=None, json=None):
+        def post(self, url, headers=None, json=None, timeout=None):
+            if url == "https://api.keenable.ai/v1/fetch":
+                assert json["urls"] == ["https://pubmed.ncbi.nlm.nih.gov/41290279"]
+                assert json["content"]["max_chars"] == 2000
+                assert "clinical findings" in json["content"].get("prompt", "")
+                return FakeResp(
+                    200,
+                    {
+                        "results": [
+                            {
+                                "url": "https://pubmed.ncbi.nlm.nih.gov/41290279",
+                                "title": "Biodentine vs MTA pulpotomy",
+                                "content": "Systematic Review. J Evid Based Dent Pract. 2025; doi:10.1016/j.jebdp.2025.102191. Full abstract confirms comparable 12-month clinical and radiographic success rates across included RCTs.",
+                            }
+                        ]
+                    },
+                )
             assert url == "https://api.keenable.ai/v1/search"
             assert json["mode"] == "pro"
+            assert "PubMed" in json.get("objective", "")
             seen_keys.append(headers["X-API-Key"])
             if len(seen_keys) == 1:
                 return FakeResp(429, {"error": "rate_limit"})
@@ -76,7 +93,7 @@ def test_keenable_primary_parses_results_and_rotates_on_429():
     assert len(results) == 1
     assert results[0]["url"] == "https://pubmed.ncbi.nlm.nih.gov/41290279"
     assert "Biodentine vs MTA pulpotomy" in results[0]["text"]
-    assert "Meta-analysis shows comparable success rates." in results[0]["text"]
+    assert "10.1016/j.jebdp.2025.102191" in results[0]["text"]
 
 
 def test_keenable_falls_back_to_tavily_then_ddgs():

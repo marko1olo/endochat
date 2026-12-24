@@ -419,6 +419,74 @@ def _web_search_sync(query, max_results):
     prefer_keenable = search_provider == "keenable"
     prefer_tavily = search_provider == "tavily"
 
+    _KEENABLE_FETCH_HOSTS = (
+        "pubmed.ncbi.nlm.nih.gov", "ncbi.nlm.nih.gov", "pmc.ncbi.nlm.nih.gov",
+        "cochranelibrary.com", "aae.org", "esendo.org", "ada.org",
+        "sciencedirect.com", "onlinelibrary.wiley.com", "springer.com", "nature.com",
+        "ivoclar.com", "dentsplysirona.com", "kerrdental.com", "3m.com",
+        "straumann.com", "nobelbiocare.com", "voco.dental", "coltene.com",
+        "zhermack.com", "gc-dental.com", "geistlich.com", "septodont.com", "fkg.ch",
+    )
+
+    _KEENABLE_SKIP_HOSTS = (
+        "2gis.", "zoon.", "prodoctorov.", "napopravku.", "yandex.", "vk.com",
+        "t.me", "youtube.com", "rutube.ru", "instagram.com", "facebook.com",
+        "avito.ru", "ozon.ru", "wildberries.ru", "market.yandex.",
+    )
+
+    def _enrich_keenable_top_pages(client, api_key, items):
+        priority_urls = []
+        fallback_urls = []
+        for it in items:
+            u = str(it.get("url") or "")
+            if len(it.get("text") or "") >= 1500:
+                continue
+            ul = u.lower()
+            if any(bad in ul for bad in _KEENABLE_SKIP_HOSTS):
+                continue
+            if any(h in ul for h in _KEENABLE_FETCH_HOSTS):
+                priority_urls.append(u)
+            else:
+                fallback_urls.append(u)
+        fetch_urls = (priority_urls + fallback_urls)[:3]
+        if not fetch_urls:
+            return items
+        extract_prompt = (
+            f"Query context: {query[:200]}. "
+            "Extract exact clinical findings, step-by-step protocol parameters, concentrations, dosages, "
+            "compatibility/torque/specs, success rates (RR/CI/%), sample sizes, follow-up duration, "
+            "contraindications, and journal/DOI/year. Skip author affiliations, menus, cookie banners, and ads."
+        )
+        try:
+            fresp = client.post(
+                "https://api.keenable.ai/v1/fetch",
+                headers={"X-API-Key": api_key, "Content-Type": "application/json"},
+                json={
+                    "urls": fetch_urls,
+                    "content": {"max_chars": 2000, "prompt": extract_prompt},
+                },
+                timeout=8.0,
+            )
+            if fresp.status_code != 200:
+                return items
+            fdata = fresp.json()
+            by_url = {}
+            for fr in (fdata.get("results") or []):
+                if not isinstance(fr, dict):
+                    continue
+                fu = str(fr.get("url") or "").strip()
+                ft = str(fr.get("content") or "").strip()
+                ftitle = str(fr.get("title") or "").strip()
+                if fu and len(ft) >= 120:
+                    by_url[fu] = f"{ftitle}\n{ft[:1850]}" if (ftitle and ftitle not in ft[:200]) else ft[:1950]
+            if by_url:
+                for it in items:
+                    if it.get("url") in by_url and len(by_url[it["url"]]) > len(it.get("text") or ""):
+                        it["text"] = by_url[it["url"]]
+        except Exception as fetch_exc:
+            logger.debug("web search: keenable fetch enrichment skipped: %s", _describe_exception(fetch_exc))
+        return items
+
     def _try_keenable(record_error=True):
         out = []
         if not keenable_keys:
@@ -430,6 +498,11 @@ def _web_search_sync(query, max_results):
         random.shuffle(rotated_keys)
         payload = {
             "query": query,
+            "objective": (
+                "Peer-reviewed dental/medical evidence (PubMed, Cochrane, ESE, AAE), official manufacturer "
+                "instructions for use, technical specs, compatibility tables, and clinical protocols. "
+                "Avoid dental clinic advertisements and SEO landing pages."
+            ),
             "max_results": max(1, min(int(max_results or 5), 20)),
             "mode": keenable_mode,
         }
@@ -445,30 +518,30 @@ def _web_search_sync(query, max_results):
                         },
                         json=payload,
                     )
-                if resp.status_code != 200:
-                    last_err = f"HTTP {resp.status_code}: {_redact(resp.text)[:160]}"
-                    if resp.status_code in (401, 402, 403, 429) or resp.status_code >= 500:
-                        logger.warning(
-                            "web search: keenable key #%d/%d returned HTTP %s; rotating.",
-                            idx + 1, len(rotated_keys), resp.status_code,
-                        )
-                        continue
+                    if resp.status_code != 200:
+                        last_err = f"HTTP {resp.status_code}: {_redact(resp.text)[:160]}"
+                        if resp.status_code in (401, 402, 403, 429) or resp.status_code >= 500:
+                            logger.warning(
+                                "web search: keenable key #%d/%d returned HTTP %s; rotating.",
+                                idx + 1, len(rotated_keys), resp.status_code,
+                            )
+                            continue
+                        break
+                    data = resp.json()
+                    for item in (data.get("results") or []):
+                        if not isinstance(item, dict):
+                            continue
+                        url = item.get("url")
+                        title = str(item.get("title") or "").strip()
+                        snippet = str(item.get("snippet") or item.get("content") or item.get("body") or "").strip()
+                        if not url or not _is_valid_http_url(url) or not (snippet or title):
+                            continue
+                        text = f"{title}\n{snippet}" if (title and snippet and title not in snippet) else (snippet or title)
+                        out.append({"text": text, "url": url})
+                    if out:
+                        return _enrich_keenable_top_pages(client, api_key, out)
+                    last_err = None
                     break
-                data = resp.json()
-                for item in (data.get("results") or []):
-                    if not isinstance(item, dict):
-                        continue
-                    url = item.get("url")
-                    title = str(item.get("title") or "").strip()
-                    snippet = str(item.get("snippet") or item.get("content") or item.get("body") or "").strip()
-                    if not url or not _is_valid_http_url(url) or not (snippet or title):
-                        continue
-                    text = f"{title}\n{snippet}" if (title and snippet and title not in snippet) else (snippet or title)
-                    out.append({"text": text, "url": url})
-                if out:
-                    return out
-                last_err = None
-                break
             except Exception as exc:
                 last_err = f"{type(exc).__name__}: {_redact(str(exc))[:200]}"
                 logger.warning("web search: провайдер keenable отказал: %s", _describe_exception(exc))

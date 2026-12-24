@@ -212,7 +212,7 @@ print("\n[6] Бюджет режет по предложению и не мол�
 # Выдержки уходят в тот же промпт, что корпус знаний. Провайдер иногда отдаёт
 # полстраницы, и одна такая выдержка съела бы блок целиком.
 long_entry = {"host": "pubmed.ncbi.nlm.nih.gov", "url": "https://pubmed.ncbi.nlm.nih.gov/1/",
-              "tier": 1, "text": ("Первое предложение обзора. " * 40) + "Обрывок без точки"}
+              "tier": 1, "text": ("Первое предложение обзора. " * 120) + "Обрывок без точки"}
 fitted, dropped = W.fit_budget([long_entry])
 check("длинная выдержка обрезана", len(fitted[0]["text"]) <= W.WEB_ENTRY_MAX_CHARS,
       f"got {len(fitted[0]['text'])}")
