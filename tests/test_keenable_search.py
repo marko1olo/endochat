@@ -190,3 +190,71 @@ def test_keenable_empty_results_falls_through_to_ddgs():
     assert errors == []
     assert len(results) == 1
     assert results[0]["url"] == "https://pubmed.ncbi.nlm.nih.gov/99999999"
+
+
+def test_keenable_ru_query_merges_en_variant_and_reads_pages_with_www_and_noinfo_filter():
+    search_queries = []
+    fetch_calls = []
+
+    class FakeResp:
+        status_code = 200
+
+        def __init__(self, payload):
+            self._payload = payload
+            self.text = str(payload)
+
+        def json(self):
+            return self._payload
+
+    class FakeClient:
+        def __init__(self, *a, **kw):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def post(self, url, headers=None, json=None, timeout=None):
+            if url == "https://api.keenable.ai/v1/search":
+                search_queries.append(json["query"])
+                if len(search_queries) == 1:
+                    # RU-запрос: только маркетинговая страница производителя.
+                    return FakeResp({"results": [{
+                        "title": "Variolink Esthetic",
+                        "url": "https://ivoclar.com/en_nz/variolink-esthetic",
+                        "snippet": "Impressive versatility. Inspiring aesthetics.",
+                    }]})
+                # EN-вариант: eIFU (канонический адрес у fetch отличается: www.) и ещё одна страница.
+                return FakeResp({"results": [
+                    {"title": "eIFU", "url": "https://ivoclar.com/en_us/eifu/download/67313", "snippet": "Instructions for Use."},
+                    {"title": "Overview", "url": "https://pubmed.ncbi.nlm.nih.gov/111", "snippet": "Short abstract."},
+                ]})
+            assert url == "https://api.keenable.ai/v1/fetch"
+            fetch_calls.append(list(json["urls"]))
+            assert "NO_RELEVANT_INFO" in json["content"]["prompt"]
+            return FakeResp({"results": [
+                {"url": "https://www.ivoclar.com/en_us",
+                 "content": "Lithium disilicate: etch with 5% hydrofluoric acid for 20 s; Monobond Plus reaction time 60 s; "
+                            "Variolink Esthetic DC intraoral working time about 2 min, curing about 4 min."},
+                {"url": "https://pubmed.ncbi.nlm.nih.gov/111", "content": "NO_RELEVANT_INFO"},
+                {"url": "https://www.ivoclar.com/en_nz/variolink-esthetic",
+                 "content": "The provided page content does not contain the specific cementation protocol steps. " * 3},
+            ]})
+
+    fake_cfg = _fake_config()
+    with patch.dict("sys.modules", {"config": fake_cfg}), patch.object(httpx, "Client", FakeClient):
+        results, errors = bt._web_search_sync("Variolink Esthetic протокол цементирования e.max", 5)
+
+    assert errors == []
+    assert len(search_queries) == 2
+    assert not any(ord(ch) > 0x400 for ch in search_queries[1]), search_queries[1]
+    assert len(fetch_calls) == 1 and len(fetch_calls[0]) == 3
+    by_url = {r["url"]: r["text"] for r in results}
+    # eIFU: адреса не совпали (www + редирект), но число страниц равно числу запросов -> берём по порядку.
+    assert "hydrofluoric" not in by_url["https://ivoclar.com/en_nz/variolink-esthetic"]
+    assert "does not contain" not in by_url["https://ivoclar.com/en_nz/variolink-esthetic"]
+    assert "hydrofluoric" in by_url["https://ivoclar.com/en_us/eifu/download/67313"]
+    # PubMed без релевантного содержимого остаётся со своим исходным текстом.
+    assert by_url["https://pubmed.ncbi.nlm.nih.gov/111"].endswith("Short abstract.")

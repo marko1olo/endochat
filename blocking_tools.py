@@ -434,12 +434,21 @@ def _web_search_sync(query, max_results):
         "avito.ru", "ozon.ru", "wildberries.ru", "market.yandex.",
     )
 
+    def _wl_norm(u):
+        u = re.sub(r"^https?://(?:www\.)?", "", str(u or "").strip().lower())
+        return u.split("#", 1)[0].rstrip("/")
+
     def _enrich_keenable_top_pages(client, api_key, items):
+        _no_info_re = re.compile(
+            r"NO_RELEVANT_INFO|does not (?:contain|include|provide|mention)|do(?:es)? not specif|"
+            r"no (?:relevant|specific) (?:information|content)|not (?:found|available) in the (?:provided|page)",
+            re.IGNORECASE,
+        )
         priority_urls = []
         fallback_urls = []
         for it in items:
             u = str(it.get("url") or "")
-            if len(it.get("text") or "") >= 1500:
+            if _no_info_re.search(it.get("text") or "") and len(it.get("text") or "") < 200:
                 continue
             ul = u.lower()
             if any(bad in ul for bad in _KEENABLE_SKIP_HOSTS):
@@ -448,15 +457,25 @@ def _web_search_sync(query, max_results):
                 priority_urls.append(u)
             else:
                 fallback_urls.append(u)
-        fetch_urls = (priority_urls + fallback_urls)[:3]
+        # Инструкции (eIFU/PDF) и рецензируемые источники — первыми; сортировка стабильная.
+        _best_re = re.compile(r"eifu|/ifu|instructions?[-_ ]for[-_ ]use|\.pdf|pubmed|/pmc|cochrane", re.IGNORECASE)
+        priority_urls.sort(key=lambda x: 0 if _best_re.search(x) else 1)
+        fetch_urls = (priority_urls + fallback_urls)[:4]
         if not fetch_urls:
             return items
         extract_prompt = (
-            f"Query context: {query[:200]}. "
-            "Extract exact clinical findings, step-by-step protocol parameters, concentrations, dosages, "
-            "compatibility/torque/specs, success rates (RR/CI/%), sample sizes, follow-up duration, "
-            "contraindications, and journal/DOI/year. Skip author affiliations, menus, cookie banners, and ads."
+            f"User question: {query[:240]}. "
+            "From this page extract ONLY facts that answer the question: exact clinical findings, step-by-step "
+            "protocol parameters, concentrations, dosages, times, compatibility/torque/specs, success rates "
+            "(RR/CI/%), sample sizes, follow-up, contraindications, and journal/DOI/year. Keep numbers verbatim. "
+            "Skip affiliations, menus, cookie banners and ads. "
+            "If the page has nothing relevant, reply with exactly: NO_RELEVANT_INFO"
         )
+
+        def _norm_url(u):
+            u = re.sub(r"^https?://(?:www\.)?", "", str(u or "").strip().lower())
+            return u.split("#", 1)[0].rstrip("/")
+
         try:
             fresp = client.post(
                 "https://api.keenable.ai/v1/fetch",
@@ -465,24 +484,37 @@ def _web_search_sync(query, max_results):
                     "urls": fetch_urls,
                     "content": {"max_chars": 2000, "prompt": extract_prompt},
                 },
-                timeout=8.0,
+                timeout=12.0,
             )
             if fresp.status_code != 200:
                 return items
             fdata = fresp.json()
-            by_url = {}
+            fetched = []
             for fr in (fdata.get("results") or []):
                 if not isinstance(fr, dict):
                     continue
                 fu = str(fr.get("url") or "").strip()
                 ft = str(fr.get("content") or "").strip()
                 ftitle = str(fr.get("title") or "").strip()
-                if fu and len(ft) >= 120:
-                    by_url[fu] = f"{ftitle}\n{ft[:1850]}" if (ftitle and ftitle not in ft[:200]) else ft[:1950]
-            if by_url:
-                for it in items:
-                    if it.get("url") in by_url and len(by_url[it["url"]]) > len(it.get("text") or ""):
-                        it["text"] = by_url[it["url"]]
+                if not fu or len(ft) < 120 or _no_info_re.search(ft[:400]):
+                    continue
+                fetched.append((fu, f"{ftitle}\n{ft[:1850]}" if (ftitle and ftitle not in ft[:200]) else ft[:1950]))
+            by_url = {_norm_url(fu): ftxt for fu, ftxt in fetched}
+            # Keenable отдаёт канонический/редиректнутый адрес (www., eifu-download -> страница
+            # продукта), поэтому точное совпадение URL теряет лучшие страницы. Если адреса не
+            # совпали, а число прочитанных страниц равно числу запрошенных — берём по порядку.
+            by_index = {}
+            raw_results = [r for r in (fdata.get("results") or []) if isinstance(r, dict)]
+            if len(raw_results) == len(fetch_urls):
+                for req_url, fr in zip(fetch_urls, raw_results):
+                    ft = str(fr.get("content") or "").strip()
+                    if len(ft) >= 120 and not _no_info_re.search(ft[:400]):
+                        by_index[_norm_url(req_url)] = ft[:1950]
+            for it in items:
+                key = _norm_url(it.get("url"))
+                new_text = by_url.get(key) or by_index.get(key)
+                if new_text and (len(new_text) > len(it.get("text") or "") or len(it.get("text") or "") >= 1500):
+                    it["text"] = new_text
         except Exception as fetch_exc:
             logger.debug("web search: keenable fetch enrichment skipped: %s", _describe_exception(fetch_exc))
         return items
@@ -528,16 +560,45 @@ def _web_search_sync(query, max_results):
                             continue
                         break
                     data = resp.json()
-                    for item in (data.get("results") or []):
-                        if not isinstance(item, dict):
-                            continue
-                        url = item.get("url")
-                        title = str(item.get("title") or "").strip()
-                        snippet = str(item.get("snippet") or item.get("content") or item.get("body") or "").strip()
-                        if not url or not _is_valid_http_url(url) or not (snippet or title):
-                            continue
-                        text = f"{title}\n{snippet}" if (title and snippet and title not in snippet) else (snippet or title)
-                        out.append({"text": text, "url": url})
+
+                    def _parse_keenable_items(payload_data):
+                        parsed_items = []
+                        for item in (payload_data.get("results") or []):
+                            if not isinstance(item, dict):
+                                continue
+                            url = item.get("url")
+                            title = str(item.get("title") or "").strip()
+                            snippet = str(item.get("snippet") or item.get("content") or item.get("body") or "").strip()
+                            if not url or not _is_valid_http_url(url) or not (snippet or title):
+                                continue
+                            text = f"{title}\n{snippet}" if (title and snippet and title not in snippet) else (snippet or title)
+                            parsed_items.append({"text": text, "url": url})
+                        return parsed_items
+
+                    out.extend(_parse_keenable_items(data))
+                    # Русский запрос пропадает в рекламные лендинги производителей; английский вариант
+                    # вытаскивает eIFU, PubMed и руководства. Поисков у Keenable хватает, сливаем оба.
+                    if out and re.search(r"[а-яёА-ЯЁ]", query):
+                        try:
+                            import web_lookup as _wl
+                            en_query = (_wl.build_scientific_query(query) or "").strip()
+                        except Exception:
+                            en_query = ""
+                        if en_query and en_query.lower() != query.lower() and not re.search(r"[а-яёА-ЯЁ]", en_query):
+                            try:
+                                resp2 = client.post(
+                                    "https://api.keenable.ai/v1/search",
+                                    headers={"X-API-Key": api_key, "Content-Type": "application/json"},
+                                    json=dict(payload, query=en_query),
+                                )
+                                if resp2.status_code == 200:
+                                    seen_urls = {_wl_norm(o["url"]) for o in out}
+                                    for extra in _parse_keenable_items(resp2.json()):
+                                        if _wl_norm(extra["url"]) not in seen_urls:
+                                            seen_urls.add(_wl_norm(extra["url"]))
+                                            out.append(extra)
+                            except Exception as en_exc:
+                                logger.debug("web search: keenable EN variant skipped: %s", _describe_exception(en_exc))
                     if out:
                         return _enrich_keenable_top_pages(client, api_key, out)
                     last_err = None
