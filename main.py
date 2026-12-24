@@ -162,7 +162,7 @@ FALLBACK_BOT_ID = int(
     getattr(config, "BOT_ID", None)
     or _env_int("BOT_ID", 0)
     or (_env_int("ENDOCHAT_BOT_ID", 0) if _IS_ENDO_BOT else _env_int("STOMCHAT_BOT_ID", 0))
-    or (8775535374 if _IS_ENDO_BOT else 7971556097)
+    or (8775535374 if _IS_ENDO_BOT else 9143871669)
 )
 
 # Имя, по которому бота зовут в группе, пока assistant.BOT_USERNAME не
@@ -1044,6 +1044,62 @@ def _clear_summary_failure(kind: str, current_dt: datetime):
 
 UNREACHABLE_REPORT_TARGET_TTL_SECONDS = 12 * 3600  # 12 часов: без спама каждые 10 мин, но восстановится при добавлении бота
 _UNREACHABLE_REPORT_TARGETS = {}  # chat_id -> {"reason": str, "ts": float}
+_DEAD_BACKUP_TARGETS = set()  # {(chat_id, reason)} — постоянно недоступные получатели бекапа до перезапуска
+
+_PERMANENT_DEAD_BACKUP_ERROR_NAMES = frozenset({
+    "InputUserDeactivatedError",
+    "UserDeactivatedError",
+    "PeerIdInvalidError",
+})
+
+
+def _is_dead_backup_error(exc: BaseException) -> bool:
+    """True для навсегда недействительного получателя бекапа (аккаунт удалён / peer не существует)."""
+    if exc is None:
+        return False
+    mro_names = {cls.__name__ for cls in type(exc).__mro__}
+    if mro_names & _PERMANENT_DEAD_BACKUP_ERROR_NAMES:
+        return True
+    err_low = str(exc).lower()
+    return any(marker in err_low for marker in (
+        "could not find the input entity",
+        "user is deactivated",
+    ))
+
+
+def _is_dead_backup_target(chat_id) -> bool:
+    try:
+        cid = int(chat_id)
+    except (TypeError, ValueError):
+        cid = chat_id
+    return any(entry_cid == cid for entry_cid, _ in _DEAD_BACKUP_TARGETS)
+
+
+def _record_dead_backup_target(chat_id, exc: BaseException, context_label: str = "daily_backup") -> None:
+    try:
+        cid = int(chat_id)
+    except (TypeError, ValueError):
+        cid = chat_id
+    if _is_dead_backup_target(cid):
+        return
+    reason = f"{type(exc).__name__}: {exc}"[:160]
+    _DEAD_BACKUP_TARGETS.add((cid, reason))
+    logger.warning(
+        "🗄️ Получатель бекапа БД chat_id=%s постоянно недоступен (%s) — "
+        "исключён из повторных автопопыток до перезапуска (%s).",
+        cid,
+        reason,
+        context_label,
+    )
+
+
+def _are_daily_polls_enabled() -> bool:
+    """True только когда ежедневные опросы явно разрешены и summon-only режим выключен."""
+    return (
+        bool(getattr(config, "ENABLE_DAILY_POLLS", True))
+        and bool(getattr(config, "POLL_PROD_ENABLED", False))
+        and not bool(getattr(config, "SUMMON_ONLY_GROUP_MODE", False))
+    )
 
 _PERMANENT_TARGET_ERROR_NAMES = frozenset({
     "ChannelPrivateError",
@@ -1091,6 +1147,13 @@ def _is_report_target_temporarily_unreachable(chat_id, now_ts: float = None) -> 
 
 
 def _mark_report_target_unreachable(chat_id, exc: BaseException, context_label: str = "scheduler") -> None:
+    if "backup" in str(context_label).lower() and _is_dead_backup_error(exc):
+        _record_dead_backup_target(chat_id, exc, context_label=context_label)
+        _UNREACHABLE_REPORT_TARGETS[chat_id] = {
+            "reason": f"{type(exc).__name__}: {exc}"[:200],
+            "ts": time.time(),
+        }
+        return
     already = _is_report_target_temporarily_unreachable(chat_id)
     err_summary = f"{type(exc).__name__}: {exc}"
     _UNREACHABLE_REPORT_TARGETS[chat_id] = {
@@ -1419,7 +1482,15 @@ async def scheduler_task(bot_client):
             cutoff_hour = getattr(config, "DAILY_POLL_CUTOFF_HOUR", 16)
             is_after_start = (now_msk.hour > poll_hour) or (now_msk.hour == poll_hour and now_msk.minute >= poll_minute)
             is_before_cutoff = now_msk.hour < cutoff_hour
-            is_poll_time = is_after_start and is_before_cutoff and getattr(config, "ENABLE_DAILY_POLLS", True)
+            polls_enabled = _are_daily_polls_enabled()
+            is_poll_time = is_after_start and is_before_cutoff and polls_enabled
+            if is_after_start and is_before_cutoff and not polls_enabled:
+                logger.debug(
+                    "Ежедневный опрос пропущен (ENABLE_DAILY_POLLS=%s, POLL_PROD_ENABLED=%s, SUMMON_ONLY_GROUP_MODE=%s).",
+                    getattr(config, "ENABLE_DAILY_POLLS", True),
+                    getattr(config, "POLL_PROD_ENABLED", False),
+                    getattr(config, "SUMMON_ONLY_GROUP_MODE", False),
+                )
 
             if is_poll_time:
                 # Сброс кэша опроса при наступлении новых суток по МСК
@@ -1604,7 +1675,7 @@ async def scheduler_task(bot_client):
             # 4. ВЕЧЕРНИЙ КЛИНИЧЕСКИЙ РАЗБОР И ЗАКРЫТИЕ ОПРОСА (21:00 - 22:00 MSK)
             resolution_hour = getattr(config, "DAILY_POLL_RESOLUTION_HOUR", 21)
             resolution_cutoff_hour = getattr(config, "DAILY_POLL_RESOLUTION_CUTOFF_HOUR", 22)
-            is_resolution_time = (resolution_hour <= now_msk.hour < resolution_cutoff_hour) and getattr(config, "ENABLE_DAILY_POLLS", True)
+            is_resolution_time = (resolution_hour <= now_msk.hour < resolution_cutoff_hour) and polls_enabled
 
             if is_resolution_time:
                 for target in targets:
@@ -1793,7 +1864,7 @@ async def send_db_backup_to_recipients(
             key = str(uid)
             if not force and key in sent_targets:
                 continue
-            if not force and _is_report_target_temporarily_unreachable(uid):
+            if not force and (_is_dead_backup_target(uid) or _is_report_target_temporarily_unreachable(uid)):
                 permanent_failed.append(uid)
                 continue
             pending.append(uid)
@@ -1856,7 +1927,14 @@ async def send_db_backup_to_recipients(
                         )
                     logger.info("🗄️ Бекап БД (%s) отправлен в ЛС user_id=%s", source_label, uid)
                 except Exception as exc:
-                    if is_permanent_report_target_error(exc):
+                    if _is_dead_backup_error(exc):
+                        _record_dead_backup_target(uid, exc, context_label=source_label)
+                        _UNREACHABLE_REPORT_TARGETS[uid] = {
+                            "reason": f"{type(exc).__name__}: {exc}"[:200],
+                            "ts": time.time(),
+                        }
+                        permanent_failed.append(uid)
+                    elif is_permanent_report_target_error(exc):
                         _mark_report_target_unreachable(uid, exc, context_label=source_label)
                         permanent_failed.append(uid)
                         logger.warning(
@@ -2065,7 +2143,7 @@ async def outbox_worker_task(bot_client):
 
 
 async def pm_ping_scheduler_task(bot_client):
-    """Задача периодической проверки неактивности пользователей в ЛС и отправки им пинга."""
+    """Задача периодической проверки пингов в ЛС и живых групповых споров/годноты."""
     logger.info("📅 Планировщик пингов в ЛС и групповых дискуссий активен (цикл %ss).", GROUP_PING_CHECK_INTERVAL_SECONDS)
     while True:
         try:
@@ -2100,7 +2178,7 @@ async def pm_ping_scheduler_task(bot_client):
         except Exception as loop_err:
             logger.error(f"Global error in pm_ping_scheduler_task loop: {loop_err}")
 
-        await asyncio.sleep(GROUP_PING_CHECK_INTERVAL_SECONDS)
+        await asyncio.sleep(GROUP_PING_CHECK_INTERVAL_SECONDS)  # Проверка каждые 15 минут (PM-пинги держат свой 4ч pacing)
 
 # Порог, после которого telethon перестаёт спать на FloodWait и поднимает
 # исключение. По умолчанию он равен 60 с и НЕ задавался, а при request_retries=10
@@ -2590,7 +2668,8 @@ def bot_mention_names():
         clean_cfg = str(cfg_uname).lstrip("@").lower()
         if clean_cfg and clean_cfg not in names:
             names.append(clean_cfg)
-    for env_key in ("BOT_USERNAME", "STOMCHAT_BOT_USERNAME", "ENDOCHAT_BOT_USERNAME"):
+    own_env_key = "ENDOCHAT_BOT_USERNAME" if _IS_ENDO_BOT else "STOMCHAT_BOT_USERNAME"
+    for env_key in ("BOT_USERNAME", own_env_key):
         val = (os.getenv(env_key) or "").lstrip("@").lower()
         if val and val not in names:
             names.append(val)
@@ -4595,7 +4674,7 @@ async def handle_private_message(event):
                             await tg_safety.send_message(
                                 bot_client,
                                 chat_id,
-                                "⏱ <i>Клинический анализ требует углубленных вычислений из-за пиковой нагрузки. Ответ генерируется в фоновом режиме и будет доставлен сразу по готовности.</i>",
+                                "⏱ <i>Не удалось уложиться в отведённое время из-за пиковой нагрузки — запрос остановлен. Повторите сообщение, пожалуйста, и я разберу его заново.</i>",
                                 parse_mode="html",
                                 timeout=min(25.0, TELEGRAM_REQUEST_TIMEOUT_SECONDS),
                                 op="send_message:pm_timeout_notice",

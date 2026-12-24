@@ -122,7 +122,7 @@ check("Генерация завершилась успешно", res is not Non
 check(f"Запрос был отправлен к {ar_model}", len(CAPTURED_CHAT_CALLS) > 0 and CAPTURED_CHAT_CALLS[0]["payload"].get("model") == ar_model)
 check("Заголовок User-Agent opencode/1.18.25 передан в клиент", len(CAPTURED_CHAT_CALLS) > 0 and CAPTURED_CHAT_CALLS[0]["init_kwargs"].get("default_headers", {}).get("User-Agent") == "opencode/1.18.25")
 check("Таймаут запроса соответствует архитектурному запасу (>= 180с)", len(CAPTURED_CHAT_CALLS) > 0 and (CAPTURED_CHAT_CALLS[0].get("timeout") or 0) >= 180.0)
-check("AgentRouter DeepSeek передает reasoning_effort=high без ограничения max_tokens", len(CAPTURED_CHAT_CALLS) > 0 and CAPTURED_CHAT_CALLS[0]["payload"].get("reasoning_effort") == "high" and "max_tokens" not in CAPTURED_CHAT_CALLS[0]["payload"])
+check("AgentRouter DeepSeek передает reasoning_effort=high и явный max_tokens>=100000", len(CAPTURED_CHAT_CALLS) > 0 and CAPTURED_CHAT_CALLS[0]["payload"].get("reasoning_effort") == "high" and (CAPTURED_CHAT_CALLS[0]["payload"].get("max_tokens") or 0) >= 100000)
 
 CAPTURED_CHAT_CALLS.clear()
 gc.get_openai_client = _fake_ar_openai_client
@@ -130,7 +130,38 @@ try:
     gc.generate_text("Быстрый разбор у кресла", status_context={"kind": "pm_chat", "thinking_level": "MEDIUM", "max_tokens": 4096}, timeout=25.0)
 finally:
     gc.get_openai_client = _orig_get_openai_client
-check("AgentRouter DeepSeek держит reasoning_effort=high и игнорирует max_tokens даже на MEDIUM/25с", len(CAPTURED_CHAT_CALLS) > 0 and CAPTURED_CHAT_CALLS[0]["payload"].get("reasoning_effort") == "high" and "max_tokens" not in CAPTURED_CHAT_CALLS[0]["payload"])
+check("AgentRouter DeepSeek держит reasoning_effort=high и max_tokens>=100000 даже на MEDIUM/25с", len(CAPTURED_CHAT_CALLS) > 0 and CAPTURED_CHAT_CALLS[0]["payload"].get("reasoning_effort") == "high" and (CAPTURED_CHAT_CALLS[0]["payload"].get("max_tokens") or 0) >= 100000)
+
+CAPTURED_CHAT_CALLS.clear()
+
+
+def _fake_ar_max_tokens_retry_client(api_key, base_url, timeout=650.0, **kwargs):
+    def _create(**create_kwargs):
+        CAPTURED_CHAT_CALLS.append(dict(create_kwargs))
+        if "max_tokens" in create_kwargs:
+            raise RuntimeError("Error code: 400 - max_tokens 100000 exceeds maximum context length")
+        return type("Resp", (), {
+            "choices": [type("Choice", (), {
+                "message": type("Msg", (), {"content": "Ответ после снятия max_tokens"})(),
+                "finish_reason": "stop",
+            })()]
+        })()
+    return type("Client", (), {"chat": type("Chat", (), {"completions": type("Comp", (), {"create": staticmethod(_create)})()})()})()
+
+
+gc.get_openai_client = _fake_ar_max_tokens_retry_client
+try:
+    res_retry_mt = gc.generate_text("Проверка context-length retry", status_context={"kind": "assistant"})
+finally:
+    gc.get_openai_client = _orig_get_openai_client
+check(
+    "При ошибке context length с max_tokens AgentRouter повторяет без max_tokens",
+    res_retry_mt is not None
+    and res_retry_mt.text == "Ответ после снятия max_tokens"
+    and len(CAPTURED_CHAT_CALLS) == 2
+    and CAPTURED_CHAT_CALLS[0].get("max_tokens") == 100000
+    and "max_tokens" not in CAPTURED_CHAT_CALLS[1],
+)
 
 print("\n[5] AgentRouter (deepseek-v4.1-flash): Мультимодальность с image_urls (/chat/completions)")
 CAPTURED_CHAT_CALLS.clear()
@@ -187,6 +218,28 @@ check("Стриминговый запрос завершился без уте�
 stream_payload = CAPTURED_REQUESTS[0].get("json", {}) if CAPTURED_REQUESTS else {}
 check("AgentRouter payload передает stream=True", stream_payload.get("stream") is True)
 check("requests.post вызывается с stream=True", CAPTURED_REQUESTS[0].get("kwargs", {}).get("stream") is True)
+
+print("\n[7] AgentRouter: точечная замена ложного триггера 'ключевое' без искажения медтерминов")
+san_sample = "Ключевое: при NaOCl 5.25% ключевое — не усадка. КЛЮЧЕВОЕ. ключевой/ключевая/неключевое"
+san_out = gc._sanitize_agentrouter_text(san_sample)
+check(
+    "Сохраняется регистр и заменяется только точное слово 'ключевое'",
+    san_out == "Главное: при NaOCl 5.25% главное — не усадка. ГЛАВНОЕ. ключевой/ключевая/неключевое",
+    san_out,
+)
+CAPTURED_CHAT_CALLS.clear()
+gc.get_openai_client = _fake_ar_openai_client
+try:
+    res_san = gc.generate_text("Ключевое — NaOCl 3% и ключевое условие", status_context={"kind": "pm_chat"})
+finally:
+    gc.get_openai_client = _orig_get_openai_client
+sent_ar_msgs = CAPTURED_CHAT_CALLS[0]["payload"]["messages"] if CAPTURED_CHAT_CALLS else []
+sent_user_text = next((m.get("content", "") for m in sent_ar_msgs if m.get("role") == "user"), "")
+check(
+    "Outbound AgentRouter payload не содержит 'ключевое', но сохраняет NaOCl 3%",
+    res_san is not None and "ключевое" not in sent_user_text.lower() and "Главное — NaOCl 3%" in sent_user_text,
+    repr(sent_user_text),
+)
 
 def test_agentrouter_all_passed():
     assert len(FAIL) == 0, f"FAILED: {FAIL}"

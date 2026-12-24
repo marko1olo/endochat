@@ -202,6 +202,43 @@ class TestLlmCascadeBudgetAudit(unittest.TestCase):
                 f"Сумма таймаутов {total_timeouts:.2f}с превысила бюджет {b}с!"
             )
 
+    def test_05_agentrouter_hang_capped_leaves_headroom_for_gemini_fallback(self):
+        """
+        При бюджете 635с и наличии резервных моделей в каскаде зависшие вызовы
+        AgentRouter ограничены min(180с, usable * 0.40) суммарно на модель,
+        чтобы Gemini гарантированно получил запас времени и ответил.
+        """
+        config.AGENTROUTER_KEYS = ["ar-test-1-keypart", "ar-test-2-keypart"]
+        self.requests_log.clear()
+        self.clock.t = 0.0
+        self.spend_full_timeout = True
+        self.model_outcomes = {
+            "deepseek-v4.1-flash": Exception("Request timed out."),
+            "openai/gpt-oss-120b": Exception("503 overloaded"),
+            "gemini-3.6-flash": "Ответ Gemini после зависания DeepSeek.",
+        }
+
+        res = gc.generate_text("сложный клинический кейс", {"kind": "pm_chat", "thinking_level": "HIGH"}, timeout=635.0)
+        self.assertIsNotNone(res)
+        self.assertIn("Gemini", res.text)
+        ar_calls = [(m, k, t) for m, k, t in self.requests_log if m == "deepseek-v4.1-flash"]
+        self.assertGreaterEqual(len(ar_calls), 1)
+        self.assertLessEqual(sum(t for _, _, t in ar_calls), 180.05)
+        called_models = [m for m, _, _ in self.requests_log]
+        self.assertIn("gemini-3.6-flash", called_models)
+
+        # Проверка потолка AgentRouter в generate_pm_supplement (<= 60с при наличии резерва)
+        self.requests_log.clear()
+        self.clock.t = 0.0
+        self.model_outcomes = {
+            "deepseek-v4.1-flash": Exception("Request timed out."),
+            "gemini-3.8-flash": "NONE",
+        }
+        supp = gc.generate_pm_supplement("вопрос", "ответ", timeout=160.0)
+        self.assertIsNotNone(supp)
+        ar_supp_calls = [t for m, _, t in self.requests_log if m == "deepseek-v4.1-flash"]
+        self.assertTrue(ar_supp_calls and all(t <= 60.01 for t in ar_supp_calls), f"AR supplement timeouts exceeded 60s: {ar_supp_calls}")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -435,6 +435,7 @@ def _has_replied_pm_persistent(chat_id, msg_id, text: Optional[str], msg_or_even
             entry = replied.get(key)
             if isinstance(entry, dict):
                 if entry.get("msg_date") == expected_date and entry.get("text_hash") == expected_hash:
+                    logger.info("PM dedup (msg_id): chat_id=%s msg_id=%s", chat_id, msg_id)
                     return True
         clean_t = (text or "").strip()
         if expected_hash and len(clean_t) >= 30 and not clean_t.startswith("/"):
@@ -445,15 +446,22 @@ def _has_replied_pm_persistent(chat_id, msg_id, text: Optional[str], msg_or_even
                     try:
                         h_dt = datetime.fromisoformat(str(h_ts_raw).replace("Z", "+00:00")).replace(tzinfo=None)
                         if abs((msg_dt - h_dt).total_seconds()) <= 1200.0:
+                            logger.info("PM dedup (text_hash within 20m): chat_id=%s msg_id=%s", chat_id, msg_id)
                             return True
-                    except Exception:
-                        pass
+                    except Exception as ts_err:
+                        logger.debug("Invalid PM dedup hash timestamp for %s: %s", key, ts_err)
     except Exception as err:
         logger.debug("PM persistent dedup read failed for %s: %s", key, err)
     return False
 
 
-def _mark_replied_pm_persistent(chat_id, msg_id, text: Optional[str], msg_or_event) -> None:
+def _mark_replied_pm_persistent(
+    chat_id,
+    msg_id,
+    text: Optional[str],
+    msg_or_event,
+    record_hash: bool = True,
+) -> None:
     """Сохраняет факт успешной доставки ответа в ЛС для защиты от дублей при catch_up."""
     if not chat_id or not isinstance(msg_id, int) or msg_id <= 0:
         return
@@ -474,7 +482,7 @@ def _mark_replied_pm_persistent(chat_id, msg_id, text: Optional[str], msg_or_eve
             "text_hash": text_hash,
         }
         clean_t = (text or "").strip()
-        if text_hash and len(clean_t) >= 30 and not clean_t.startswith("/"):
+        if record_hash and text_hash and len(clean_t) >= 30 and not clean_t.startswith("/"):
             replied_hashes = state.setdefault("replied_pm_hashes", {})
             if not isinstance(replied_hashes, dict):
                 replied_hashes = {}
@@ -4405,6 +4413,33 @@ def clean_vertex_redirect_urls(text: str) -> str:
     return res
 
 
+_KNOWN_HTML_TAG_RE = re.compile(
+    r'</?(?:b|i|u|s|code|pre|a|em|strong|p|br|li|ul|ol|span|div|mark|blockquote|tg-spoiler)\b[^>]*>',
+    re.IGNORECASE,
+)
+
+
+def _escape_html_text(raw: str) -> str:
+    return raw.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def _format_stashed_code(pre_open: str, inner: str, pre_close: str) -> str:
+    # Telegram API категорически запрещает вложенные <b>/<i> внутри <code>
+    clean_inner = re.sub(r'</?[bi]>', '', inner)
+    escaped_inner = _escape_html_text(clean_inner)
+    if pre_open:
+        return f"{pre_open}<code>{escaped_inner}</code>{pre_close}"
+    inner_lower = clean_inner.lower()
+    is_legit_code = (
+        len(clean_inner) < 40
+        or any(k in inner_lower for k in ("043", "мис", "ident", "инфодент", "rp:", "rp.", "диагноз:", "ds:", "жалобы:", "анамнез:", "назначено:"))
+        or clean_inner.strip().startswith("/")
+    )
+    if is_legit_code:
+        return f"<code>{escaped_inner}</code>"
+    return escaped_inner
+
+
 def clean_html_formatting(text, allow_long: bool = False):
     if not text:
         return ""
@@ -4420,7 +4455,7 @@ def clean_html_formatting(text, allow_long: bool = False):
     # Strip database codes/fact indexes (e.g. [2.1.1], [1.3])
     text = re.sub(r'\s*\[\d{1,2}(?:\.\d{1,2}){1,3}\]', '', text)
 
-    plain = re.sub(r'<[^>]+>', '', text)
+    plain = _KNOWN_HTML_TAG_RE.sub('', text)
     if not allow_long:
         if len(plain) > _ARTICLE_PLAIN_MAX_CHARS:
             # Обрезка с потерей — только когда врачу физически не отдать всё.
@@ -4432,7 +4467,7 @@ def clean_html_formatting(text, allow_long: bool = False):
             shown, hidden = html_safe.clip_at_sentence(plain, _ARTICLE_SHOWN_MAX_CHARS)
             notice = (f"\n\n[Показано {len(shown)} символов из {len(plain)}; "
                       f"ещё {hidden} не поместились в одно сообщение]")
-            body = shown.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+            body = _escape_html_text(shown)
             return body + notice
 
         if len(text) > _TELEGRAM_HARD_LIMIT:
@@ -4441,16 +4476,47 @@ def clean_html_formatting(text, allow_long: bool = False):
             # протокол без концовки ради сохранённого <b> — не обмен, а потеря.
             # Ниже жёсткого предела разметку не трогаем: отправка длинного ответа
             # идёт через html_safe.split_html, и там каждая часть валидна сама.
-            return plain.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+            return _escape_html_text(plain)
 
-    # 1. Convert Markdown code blocks ``` ... ``` to <pre><code> ... </code></pre>
-    def _convert_code_block(m):
-        code_content = m.group(1).strip()
-        return f"<pre><code>{code_content}</code></pre>"
-    text = re.sub(r'```(?:[a-zA-Z0-9_-]+)?\n([\s\S]*?)```', _convert_code_block, text)
+    # 1. Convert Markdown code blocks ``` ... ``` and stash ALL <pre>/<code> blocks
+    #    BEFORE Markdown headers/bold/italic/list/<p>/<li> mutations so code is never corrupted.
+    code_stash = {}
 
-    # 2. Convert Markdown inline code `code` to <code>code</code>
-    text = re.sub(r'`([^`\n]+)`', r'<code>\1</code>', text)
+    def _stash_code(rendered_html: str) -> str:
+        key = f"\x00CODESTASH{len(code_stash)}\x00"
+        code_stash[key] = rendered_html
+        return key
+
+    text = re.sub(
+        r'```(?:[a-zA-Z0-9_-]+)?\n([\s\S]*?)```',
+        lambda m: _stash_code(_format_stashed_code("<pre>", m.group(1).strip(), "</pre>")),
+        text,
+    )
+    text = re.sub(
+        r'<pre(?:\s[^>]*)?>\s*<code\b[^>]*>([\s\S]*?)</code>\s*</pre\s*>',
+        lambda m: _stash_code(_format_stashed_code("<pre>", m.group(1), "</pre>")),
+        text,
+        flags=re.IGNORECASE,
+    )
+    text = re.sub(
+        r'<pre\b[^>]*>([\s\S]*?)</pre\s*>',
+        lambda m: _stash_code(f"<pre>{_escape_html_text(m.group(1))}</pre>"),
+        text,
+        flags=re.IGNORECASE,
+    )
+    text = re.sub(
+        r'<code\b[^>]*>([\s\S]*?)</code>',
+        lambda m: _stash_code(_format_stashed_code("", m.group(1), "")),
+        text,
+        flags=re.IGNORECASE,
+    )
+
+    # 2. Convert Markdown inline code `code` to stashed <code>code</code>
+    text = re.sub(
+        r'`([^`\n]+)`',
+        lambda m: _stash_code(_format_stashed_code("", m.group(1), "")),
+        text,
+    )
 
     # 3. Convert Markdown headers #{1,6} Header to <b>Header</b> at line start
     def _convert_header(m):
@@ -4489,17 +4555,17 @@ def clean_html_formatting(text, allow_long: bool = False):
         text = re.sub(rf'<{t}\b[^>]*>', f'__{t.upper()}_OPEN__', text, flags=re.IGNORECASE)
         text = re.sub(rf'</{t}\s*>', f'__{t.upper()}_CLOSE__', text, flags=re.IGNORECASE)
 
-    # Preserve link tags <a href="...">
+    # Preserve link tags <a href="..."> and <a href='...'>
     link_map = {}
     def _save_link(m):
         key = f"__LINK_{len(link_map)}__"
         link_map[key] = m.group(0)
         return key
-    text = re.sub(r'<a\s+href="[^"]+">', _save_link, text, flags=re.IGNORECASE)
+    text = re.sub(r'''<a\s+href=(?:"[^"]+"|'[^']+')\s*>''', _save_link, text, flags=re.IGNORECASE)
     text = re.sub(r'</a\s*>', '__A_CLOSE__', text, flags=re.IGNORECASE)
 
     # Escape raw HTML syntax characters to prevent Telegram parse errors
-    text = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    text = _escape_html_text(text)
 
     # Restore valid tags
     for t in valid_simple_tags:
@@ -4508,26 +4574,8 @@ def clean_html_formatting(text, allow_long: bool = False):
     for k, v in link_map.items():
         text = text.replace(k, v)
     text = text.replace('__A_CLOSE__', '</a>')
-
-    # Очистка и санитизация <code> тегов: тег <code> зарезервирован строго под записи 043/у, рецепты Rp. и блоки <pre><code>
-    def _clean_code_tags(m):
-        pre_prefix = m.group(1) or ""
-        inner = m.group(2)
-        # Telegram API категорически запрещает вложенные <b>/<i> внутри <code>
-        clean_inner = re.sub(r'</?[bi]>', '', inner)
-        if pre_prefix:
-            return f"{pre_prefix}<code>{clean_inner}</code>"
-        inner_lower = clean_inner.lower()
-        is_legit_code = (
-            len(clean_inner) < 40
-            or any(k in inner_lower for k in ("043", "мис", "ident", "инфодент", "rp:", "rp.", "диагноз:", "ds:", "жалобы:", "анамнез:", "назначено:"))
-            or clean_inner.strip().startswith("/")
-        )
-        if is_legit_code:
-            return f"<code>{clean_inner}</code>"
-        return clean_inner
-
-    text = re.sub(r'(<pre(?:\s[^>]*)?>\s*)?<code>([\s\S]*?)</code>', _clean_code_tags, text)
+    for k, v in code_stash.items():
+        text = text.replace(k, v)
 
     # Разворачивание чрезмерно длинного жирного заголовка в начале (>45 символов)
     text = _unwrap_oversized_opening_bold(text)
@@ -13630,6 +13678,72 @@ TEXT_MENU_COMMAND_MAP = {
 }
 
 
+_SUPPORT_SLASH_CMDS = frozenset({
+    "/support", "/feedback", "/contacts", "/contact", "/developer", "/поддержка", "/связь",
+})
+_BOOKING_SLASH_CMDS = frozenset({"/booking"})
+_SUPPORT_PHRASE_RE = re.compile(
+    r"(?i)\b(?:"
+    r"связаться\s+с\s+(?:тех\s*)?поддержк\w*"
+    r"|тех\s*поддержк\w*"
+    r"|служб\w*\s+поддержк\w*"
+    r"|написать\s+в\s+(?:тех\s*)?поддержк\w*"
+    r"|(?:позов[иь]\w*|позвать)\s+админ\w*"
+    r"|связь\s+с\s+админ\w*"
+    r"|написать\s+админ\w*"
+    r"|сообщить\s+об?\s+(?:ошибк\w*|баг\w*)"
+    r"|баг[- ]?репорт\w*"
+    r"|бот\s+(?:сломался|завис\w*)"
+    r"|контакт\w*\s+(?:разработчик\w*|администратор\w*|куратор\w*)"
+    r"|связаться\s+с\s+(?:разработчик\w*|куратор\w*)"
+    r"|связь\s+с\s+разработчик\w*"
+    r"|написать\s+(?:разработчик\w*|куратор\w*)"
+    r")\b"
+)
+_BOOKING_PHRASE_RE = re.compile(
+    r"(?i)\b(?:"
+    r"записаться\s+на\s+(?:консультац\w*|прием\w*|очн\w*)"
+    r"|запись\s+на\s+(?:консультац\w*|прием\w*)"
+    r"|очн(?:ая|ой|ую)\s+консультац\w*"
+    r"|очн(?:ый|ого|ому)\s+разбор\w*"
+    r"|хочу\s+на\s+консультац\w*"
+    r"|как\s+(?:записаться|попасть\s+на\s+(?:прием\w*|консультац\w*))"
+    r"|связаться\s+с\s+администратор\w*"
+    r"|администратор\w*\s+чата"
+    r")\b"
+)
+_SUPPORT_BARE_WORDS = frozenset({"поддержка", "контакты", "разработчик", "разработчики"})
+_BOOKING_BARE_WORDS = frozenset({"куратор"})
+
+
+def classify_pm_support_or_booking(text: str) -> Optional[str]:
+    """
+    Классифицирует явное намерение обратиться в техподдержку/к разработчику или на запись.
+    Защищает клинические запросы со словом «контактный (пункт)», «в контакте», «поддержка кости»,
+    «куратор в ординатуре» от ложного перехвата карточкой техподдержки.
+    """
+    stripped = (text or "").strip()
+    if not stripped:
+        return None
+    norm = stripped.lower().replace("ё", "е")
+    first_tok = norm.split()[0]
+    if first_tok in _SUPPORT_SLASH_CMDS:
+        return "support"
+    if first_tok in _BOOKING_SLASH_CMDS:
+        return "booking"
+    if _SUPPORT_PHRASE_RE.search(norm):
+        return "support"
+    if _BOOKING_PHRASE_RE.search(norm):
+        return "booking"
+    words = re.findall(r"[a-zа-я0-9]+", norm)
+    if 1 <= len(words) <= 3 and not has_dental_term(stripped):
+        if any(w in _SUPPORT_BARE_WORDS for w in words):
+            return "support"
+        if any(w in _BOOKING_BARE_WORDS for w in words):
+            return "booking"
+    return None
+
+
 async def _send_support_card(bot_client, chat_id, booking: bool = False):
     """Отправляет карточку техподдержки с единственным контактом разработчика (@matveyihinib)."""
     community_title = _get_community_title()
@@ -13668,6 +13782,7 @@ async def handle_private_message(bot_client, event):
     """Глубокий обработчик входящих личных сообщений (ЛС) бота с RAG, зрением и памятью."""
     _pm_dedup_skipped = False
     _pm_delivery_failed = False
+    _pm_record_hash_dedup = False
     chat_id = None
     _pm_msg_id = None
     _pm_orig_text = ""
@@ -14617,8 +14732,15 @@ async def handle_private_message(bot_client, event):
             await bot_client.send_message(entity=chat_id, message=settings_text, buttons=settings_buttons, parse_mode='html')
             return
 
-        if text.lower() in ("/support", "/feedback", "/contacts"):
-            await _send_support_card(bot_client, chat_id, booking=False)
+        if text.lower().split()[0] in (_SUPPORT_SLASH_CMDS | _BOOKING_SLASH_CMDS) if text else False:
+            support_kind = classify_pm_support_or_booking(text) or "support"
+            logger.info("PM support/booking intent matched chat_id=%s kind=%s", chat_id, support_kind)
+            await _send_support_card(bot_client, chat_id, booking=(support_kind == "booking"))
+            support_note = "[Отправлена карточка записи]" if support_kind == "booking" else "[Отправлена карточка техподдержки]"
+            try:
+                await database.save_pm_message(chat_id, "Assistant", support_note)
+            except Exception as pm_sup_err:
+                logger.warning("Failed to save PM support card note for chat_id=%s: %s", chat_id, pm_sup_err)
             return
 
         if text.lower() == "/help":
@@ -15639,6 +15761,7 @@ async def handle_private_message(bot_client, event):
                 chat_id, "Assistant",
                 answer_text
             )
+            _pm_record_hash_dedup = True
             return
 
         if text.lower() == "/case":
@@ -15986,32 +16109,18 @@ async def handle_private_message(bot_client, event):
             except Exception as pm_save_err:
                 logger.error(f"Failed to enrich PM media user message for chat_id={chat_id}: {pm_save_err}")
 
-        # Проверка намерения записи на консультацию / связи с куратором / техподдержки
-        text_lower = (text or "").lower()
-        booking_keywords = (
-            "куратор",
-            "записаться на консультацию", "запись на консультацию",
-            "записаться на прием", "запись на приём", "записаться на очный",
-            "очная консультация", "очный разбор", "хочу на консультацию",
-            "как записаться", "как попасть на прием", "как попасть на консультацию",
-            "связаться с администратором", "контакты администратора", "администратор чата"
-        )
-        support_keywords = (
-            "поддержка", "техподдержка", "служба поддержки", "тех поддержка",
-            "связаться с поддержкой", "связаться с техподдержкой", "написать в поддержку",
-            "позови админа", "позвать админа", "связь с админом", "написать админу",
-            "сообщить об ошибке", "сообщить о баге", "баг-репорт", "бот сломался", "бот завис",
-            "контакты", "контакт", "контакты разработчика", "контакты разработчиков",
-            "связаться с разработчиком", "связь с разработчиком", "написать разработчику",
-            "написать разработчикам", "разработчик", "разработчики",
-            "/support", "/feedback", "/contacts", "/contact", "/developer", "/поддержка", "/связь"
-        )
-
-        is_booking_request = any(k in text_lower for k in booking_keywords)
-        is_support_request = any(k in text_lower for k in support_keywords)
-
-        if (is_booking_request or is_support_request) and not has_media:
-            await _send_support_card(bot_client, chat_id, booking=not is_support_request)
+        # Проверка явного намерения записи / связи с разработчиком / техподдержки
+        support_kind = classify_pm_support_or_booking(text) if not has_media else None
+        if support_kind:
+            logger.info("PM support/booking intent matched chat_id=%s kind=%s", chat_id, support_kind)
+            await _send_support_card(bot_client, chat_id, booking=(support_kind == "booking"))
+            support_note = "[Отправлена карточка записи]" if support_kind == "booking" else "[Отправлена карточка техподдержки]"
+            try:
+                await database.save_pm_message(chat_id, "Assistant", support_note)
+            except Exception as pm_sup_err:
+                logger.warning("Failed to save PM support card note for chat_id=%s: %s", chat_id, pm_sup_err)
+            # Не пишем в replied_pm_hashes: карточка техподдержки не является клиническим ответом
+            _pm_record_hash_dedup = False
             return
 
         # Получаем стиль и долговременную клиническую память пользователя из БД (до 64 КБ)
@@ -16310,11 +16419,11 @@ async def handle_private_message(bot_client, event):
                         "- На точечный тактический/материальный/фармакологический вопрос (выбор цемента, адгезива, бора, торк, разовая доза) "
                         "отвечай плотно и по делу (500–1100 знаков): точные бренды, концентрации, секунды экспозиции, торк в Нсм и критические ограничения — "
                         "НЕ раздувай ответ ненужными блоками про домашний режим или феррул, если кейс не об этом.\n"
-                        "- На комплексный клинический случай, осложнение, травму или сочетанную патологию давай исчерпывающий разбор (1300–2800 знаков): "
-                        "1) диагноз / дифдиагноз и биомеханические границы (феррул ≥1.5–2 мм, биологическая ширина); "
-                        "2) пошаговый протокол у кресла с конкретными инструментами, борами, концентрациями, экспозицией и торком; "
+                        "- На комплексный клинический случай, осложнение, травму, сочетанную патологию или вопрос по технике/переделке («как исправить», «как восстановить», «почему не получается») давай исчерпывающий разбор (1300–2800 знаков): "
+                        "1) диагностическая развилка / причина дефекта и биомеханические границы (феррул ≥1.5–2 мм, биологическая ширина, состояние соседа); "
+                        "2) пошаговый протокол у кресла с конкретными инструментами, матрицами/борами, концентрациями, экспозицией и торком; "
                         "3) дозировки фармакотерапии, кратность и длительность — когда показана; "
-                        "4) профилактика осложнений, границы безопасности (чего делать нельзя) и контроль.\n"
+                        "4) профилактика осложнений, границы безопасности (чего делать нельзя) и объективный контроль результата.\n"
                         "В тег <code>...</code> оборачивай ТОЛЬКО готовый блок записи в карту 043/у или формальный рецепт Rp., а не обычный текст протокола и не отдельные числа! "
                         "Категорически запрещено выдавать обрезанные ответы-тизеры, вынуждающие врача дополнительно вытягивать шаги протокола."
                     )
@@ -16610,7 +16719,11 @@ async def handle_private_message(bot_client, event):
             last_pm_candidate = ""
             pm_start_time = time.time()
             PM_MAX_TOTAL_BUDGET = 650.0
-            validator_context_msgs = list(current_context_msgs[-3:] if (has_media and not recent_session_history and len(current_context_msgs) > 3) else current_context_msgs)
+            validator_context_msgs = list(
+                current_context_msgs[-3:]
+                if (has_media and not recent_session_history and len(current_context_msgs) > 3)
+                else current_context_msgs
+            )
             if is_group_chat_ref and live_group_pulse_str:
                 validator_context_msgs.append(live_group_pulse_str)
             validator_context_msgs.append(f"Врач (сейчас): {text or '[прикреплены медиа/снимки]'}")
@@ -16818,8 +16931,6 @@ async def handle_private_message(bot_client, event):
                     reply_text=reply_text,
                     search_keywords=locals().get("search_keywords"),
                 )
-                tooth_match_pm = re.search(r'(?<!\d)([1-4][1-8])(?!\d)', f"{text or ''} {reply_text}")
-                detected_tooth = int(tooth_match_pm.group(1)) if tooth_match_pm else None
                 nba_markup = build_pm_contextual_markup(
                     topic_query=nba_tag,
                     msg_id=getattr(event.message, 'id', None) if hasattr(event, 'message') else None,
@@ -16868,6 +16979,7 @@ async def handle_private_message(bot_client, event):
                 return
             if not is_silence_or_service_output(reply_text):
                 await database.save_pm_message(chat_id, "Assistant", reply_text)
+            _pm_record_hash_dedup = True
             logger.info(f"Successfully sent deep PM response to chat_id={chat_id}")
 
             # Асинхронное динамическое обновление клинической памяти о враче в БД (до 64 КБ)
@@ -16923,9 +17035,9 @@ async def handle_private_message(bot_client, event):
                 bundle_items = getattr(event, "_pm_bundle_items", None)
                 if isinstance(bundle_items, (list, tuple)) and bundle_items:
                     for b_mid, b_txt, b_ev in bundle_items:
-                        _mark_replied_pm_persistent(chat_id, b_mid, b_txt, b_ev)
+                        _mark_replied_pm_persistent(chat_id, b_mid, b_txt, b_ev, record_hash=_pm_record_hash_dedup)
                 else:
-                    _mark_replied_pm_persistent(chat_id, _pm_msg_id, _pm_orig_text, event)
+                    _mark_replied_pm_persistent(chat_id, _pm_msg_id, _pm_orig_text, event, record_hash=_pm_record_hash_dedup)
             except Exception as pm_mark_err:
                 logger.warning("Failed to record PM persistent dedup for chat_id=%s: %s", chat_id, pm_mark_err)
         if 'ticker' in locals() and ticker:
@@ -16987,19 +17099,19 @@ async def check_bot_mention_trigger(bot_client, event, msg_id, text, sender_firs
     BOT_MENTION_SHADOW_MODE = False  # Выкачено в боевой
 
     text_lower = (text or "").lower()
-    mention_names = []
-    if BOT_USERNAME:
-        mention_names.append(BOT_USERNAME.lower().lstrip("@"))
-    for env_key in ("STOMCHAT_BOT_USERNAME", "ENDOCHAT_BOT_USERNAME"):
-        val = (os.getenv(env_key) or getattr(config, env_key, "") or "").lstrip("@").lower()
-        if val and val not in mention_names:
-            mention_names.append(val)
-    for fallback in ("docendobot", "stomchat_bot", "stomat_bot", "endohelp_bot", "endochatbot", "endo_bot"):
-        if fallback not in mention_names:
-            mention_names.append(fallback)
+    _endo_mode = _is_endo_repo()
+    mention_names = {
+        (BOT_USERNAME or "").lower().lstrip("@"),
+        get_bot_username().lower().lstrip("@"),
+        (getattr(config, "BOT_USERNAME", "") or "").lower().lstrip("@"),
+        (os.getenv("ENDOCHAT_BOT_USERNAME") or getattr(config, "ENDOCHAT_BOT_USERNAME", "") or "").lower().lstrip("@")
+        if _endo_mode
+        else (os.getenv("STOMCHAT_BOT_USERNAME") or getattr(config, "STOMCHAT_BOT_USERNAME", "") or "").lower().lstrip("@"),
+        *(("endohelp_bot", "endochatbot", "endo_bot") if _endo_mode else ("docendobot", "stomchat_bot", "stomat_bot")),
+    } - {""}
 
     is_uname_mention = any(
-        (f"@{name}" in text_lower or name in text_lower)
+        bool(re.search(rf"(?i)@{re.escape(name)}\b", text or ""))
         for name in mention_names
     )
     # Триггер: упомянули "бот" во всех возможных падежах и числах через быстрый regex
@@ -17455,7 +17567,22 @@ async def handle_group_summary(bot_client, event, reply_to_msg_id):
                 await bot_client.send_message(entity=chat_id, message=f"⚠️ Пожалуйста, подождите {cooldown} сек перед использованием команды.", reply_to=msg_id)
             return
 
-    status_msg = await bot_client.send_message(entity=chat_id, message="📝 <i>Собираю и анализирую историю обсуждения... Подождите.</i>", reply_to=msg_id, parse_mode='html')
+    status_res = await tg_safety.send_message(
+        bot_client, chat_id,
+        "📝 <i>Собираю и анализирую историю обсуждения... Подождите.</i>",
+        reply_to=msg_id,
+        timeout=SUMMARY_DELIVERY_TIMEOUT_SECONDS,
+        op="send_message:group_summary_status",
+        logger=logger,
+        parse_mode='html',
+    )
+    if not status_res.ok or not getattr(status_res.value, "id", None):
+        logger.warning(
+            "Не удалось отправить статусное сообщение для сводки chat_id=%s: %s",
+            chat_id, status_res.reason,
+        )
+        return
+    status_msg = status_res.value
     _mark_replied_group_persistent([msg_id], chat_id, event)
 
     try:
@@ -17485,18 +17612,6 @@ async def handle_group_summary(bot_client, event, reply_to_msg_id):
                 f"ℹ️ <i>В выбранной ветке недостаточно сообщений для составления клинической сводки (найдено всего {len(chat_rows)}). Сводка дискуссии имеет смысл от 3–4 реплик.</i>",
                 timeout=SUMMARY_DELIVERY_TIMEOUT_SECONDS,
                 op="edit_message:group_summary_insufficient", logger=logger,
-                parse_mode='html',
-            )
-            return
-
-        if not chat_rows:
-            # И на отказе граница нужна: без неё задача висит навсегда на
-            # попытке сказать врачу, что сводки не будет.
-            await tg_safety.edit_message(
-                bot_client, chat_id, status_msg.id,
-                "❌ <i>Не удалось найти сообщения для саммари.</i>",
-                timeout=SUMMARY_DELIVERY_TIMEOUT_SECONDS,
-                op="edit_message:group_summary_empty", logger=logger,
                 parse_mode='html',
             )
             return
@@ -17540,7 +17655,7 @@ async def handle_group_summary(bot_client, event, reply_to_msg_id):
             return
 
         summary_text = response.text.strip()
-        summary_text = clean_html_formatting(summary_text)
+        summary_text = clean_html_formatting(summary_text, allow_long=True)
 
         # [MED-05] Validate summary clinical content before delivery
         _sum_ok, _sum_reason = await check_response_quality(
@@ -17555,31 +17670,52 @@ async def handle_group_summary(bot_client, event, reply_to_msg_id):
 [ЗАМЕЧАНИЕ КЛИНИЧЕСКОГО РЕЦЕНЗЕНТА]:
 Предыдущий вариант сводки отклонён: "{_sum_reason}".
 Перепиши сводку: исключи спорные категоричные утверждения, опирайся строго на реплики врачей из чата выше, представь объективный нейтральный конспект позиций коллег."""
-            cons_resp, _ = await generate_gemini_text_async(cons_prompt, status_ctx, timeout=240.0)
-            if cons_resp and getattr(cons_resp, "text", None):
-                summary_text = clean_html_formatting(cons_resp.text.strip())
+            cons_resp, cons_err = await generate_gemini_text_async(cons_prompt, status_ctx, timeout=240.0)
+            regen_text = getattr(cons_resp, "text", None) if (cons_resp and not cons_err) else None
+            if regen_text and regen_text.strip():
+                summary_text = clean_html_formatting(regen_text.strip(), allow_long=True)
+            else:
+                logger.warning(
+                    "Summary regen failed after validator rejection chat_id=%s err=%s (reason=%s). Delivering safe fallback notice.",
+                    chat_id, cons_err, _sum_reason,
+                )
+                summary_text = (
+                    "<i>Не удалось безопасно проверить клиническую рекомендацию по этой ветке. "
+                    "Ориентируйтесь на исходные сообщения коллег выше или уточните конкретный вопрос через /ask.</i>"
+                )
 
         # Область анализа называем прямо: иначе непонятно, что именно разобрано.
         final_text = (
             f"📋 <b>Результаты клинического анализа дискуссии</b>\n"
             f"<i>Разобрано: {scope_note} ({len(chat_rows)} реплик)</i>\n\n{summary_text}"
         )
-        # Единственный путь, которым готовая сводка попадает врачу. Без границы
-        # по времени зависший Telegram означал: сводка собрана и потеряна, врач
-        # сидит перед «Собираю и анализирую... Подождите» до бесконечности, и в
-        # журнале об этом ни строки — зависание не исключение, except ниже его
-        # не ловит. tg_safety сам пишет WARNING с причиной и потраченным временем.
-        delivered = await tg_safety.edit_message(
-            bot_client, chat_id, status_msg.id, final_text,
-            timeout=SUMMARY_DELIVERY_TIMEOUT_SECONDS,
-            op="edit_message:group_summary", logger=logger, parse_mode='html',
-        )
-        if not delivered.ok:
+        # Если сводка превышает лимит одного сообщения (с учётом UTF-16 Telegram),
+        # удаляем статус и доставляем чанками вместо обрезки/отказа edit_message.
+        utf16_len = len(final_text.encode("utf-16-le")) // 2
+        if utf16_len > 3900 or len(final_text) > 3900:
+            await tg_safety.delete_messages(
+                bot_client, chat_id, [status_msg.id],
+                timeout=SUMMARY_DELIVERY_TIMEOUT_SECONDS,
+                op="delete_messages:group_summary_long", logger=logger,
+            )
+            delivered = await send_message_chunks_async(
+                bot_client, chat_id, final_text,
+                reply_to=msg_id,
+                timeout=SUMMARY_DELIVERY_TIMEOUT_SECONDS,
+                parse_mode='html',
+            )
+        else:
+            delivered = await tg_safety.edit_message(
+                bot_client, chat_id, status_msg.id, final_text,
+                timeout=SUMMARY_DELIVERY_TIMEOUT_SECONDS,
+                op="edit_message:group_summary", logger=logger, parse_mode='html',
+            )
+        if not delivered or not getattr(delivered, "ok", False):
             logger.warning(
                 "Сводка собрана (%d реплик, %d символов), но НЕ доставлена в "
                 "chat_id=%s: %s. Врач остался с сообщением «Подождите» и не "
                 "узнает, что ответа не будет",
-                len(chat_rows), len(final_text), chat_id, delivered.reason,
+                len(chat_rows), len(final_text), chat_id, getattr(delivered, "reason", "unknown"),
             )
             return
         logger.info(f"Successfully posted group summary for chat_id={chat_id}")
@@ -19490,6 +19626,39 @@ async def _is_pm_consultation_callback(event) -> bool:
     return False
 
 
+async def _should_send_fresh_pm_callback(bot_client, event, is_from_pm_answer: Optional[bool] = None) -> bool:
+    """True если в ЛС нужно отправить меню новым сообщением снизу, а не редактировать старое."""
+    if is_from_pm_answer is None:
+        is_from_pm_answer = await _is_pm_consultation_callback(event)
+    if is_from_pm_answer:
+        return True
+    chat_id = getattr(event, "chat_id", None) or getattr(event, "sender_id", None)
+    if not isinstance(chat_id, int) or isinstance(chat_id, bool) or chat_id <= 0:
+        return False
+    clicked_id = getattr(event, "message_id", None) or getattr(getattr(event, "message", None), "id", None)
+    if not isinstance(clicked_id, int) or isinstance(clicked_id, bool) or clicked_id <= 0:
+        return False
+    if bot_client is None or not hasattr(bot_client, "get_messages"):
+        return False
+    try:
+        latest = await asyncio.wait_for(bot_client.get_messages(chat_id, limit=1), timeout=1.5)
+        latest_msg = None
+        if isinstance(latest, (list, tuple)):
+            latest_msg = latest[0] if latest else None
+        elif latest is not None:
+            latest_msg = (
+                latest[0]
+                if (hasattr(latest, "__getitem__") and not hasattr(latest, "id") and len(latest) > 0)
+                else latest
+            )
+        latest_id = getattr(latest_msg, "id", None)
+        if isinstance(latest_id, int) and not isinstance(latest_id, bool) and latest_id > clicked_id:
+            return True
+    except Exception as err:
+        logger.debug("PM fresh-callback latest message check failed for chat_id=%s: %s", chat_id, err)
+    return False
+
+
 async def _generate_pm_case_derived_doc(bot_client, event, chat_id: int, mode: str):
     """Генерирует производный 1-тап документ из последнего разбора в ЛС: 043/у (mode='rec') или памятку пациенту (mode='memo')."""
     from telethon import Button
@@ -20284,13 +20453,16 @@ async def handle_quiz_callback(bot_client, event):
     if data_str.startswith("nav:") or data_str.startswith("menu:"):
         nav_target = data_str.split(":", 1)[1]
         is_from_pm_answer = await _is_pm_consultation_callback(event)
+        should_send_fresh = await _should_send_fresh_pm_callback(
+            bot_client, event, is_from_pm_answer=is_from_pm_answer
+        )
         nav_chat_id = event.chat_id or getattr(event, "sender_id", 0)
 
         async def _deliver_nav(text_payload, op_name, nav_buttons, **nav_kwargs):
-            if is_from_pm_answer and nav_target not in ("main", "home"):
+            if should_send_fresh:
                 await send_message_chunks_async(
                     bot_client, nav_chat_id, text_payload,
-                    buttons=nav_buttons, parse_mode=nav_kwargs.get("parse_mode", "html"),
+                    buttons=nav_buttons, **nav_kwargs,
                 )
             else:
                 await edit_callback_message(
@@ -20298,9 +20470,9 @@ async def handle_quiz_callback(bot_client, event):
                 )
 
         if nav_target in ("main", "home"):
-            await edit_callback_message(
-                bot_client, event, MAIN_MENU_TEXT,
-                "edit_message:main_menu", buttons=build_main_menu_markup(),
+            await _deliver_nav(
+                MAIN_MENU_TEXT,
+                "edit_message:main_menu", build_main_menu_markup(),
                 parse_mode='html', link_preview=False
             )
             await event.answer()
@@ -20399,9 +20571,7 @@ async def handle_quiz_callback(bot_client, event):
                 [Button.inline("💬 Клинический вопрос", data="nav:chat"), Button.inline("📚 Протоколы", data="proto:list")],
                 [Button.inline("🏠 Главное меню", data="nav:main")]
             ]
-            await edit_callback_message(bot_client, event, support_card,
-                                       "edit_message:nav_support", buttons=support_buttons,
-                                       parse_mode='html')
+            await _deliver_nav(support_card, "edit_message:nav_support", support_buttons, parse_mode='html')
             await event.answer()
             return
 
@@ -20427,9 +20597,7 @@ async def handle_quiz_callback(bot_client, event):
                 [Button.inline("📚 Клинические протоколы", data="proto:list"), Button.inline("⭐ Закладки", data="nav:bookmarks")],
                 [Button.inline("⬅️ Назад в меню", data="nav:main")]
             ]
-            await edit_callback_message(bot_client, event, profile_card,
-                                       "edit_message:profile", buttons=profile_buttons,
-                                       parse_mode='html')
+            await _deliver_nav(profile_card, "edit_message:profile", profile_buttons, parse_mode='html')
             await event.answer()
             return
 
@@ -20453,9 +20621,7 @@ async def handle_quiz_callback(bot_client, event):
                 [Button.inline("Ироничный циник 💀 (черный юмор)", data="style:humor_cynic")],
                 [Button.inline("⬅️ Назад в меню", data="nav:main")]
             ]
-            await edit_callback_message(bot_client, event, style_welcome,
-                                       "edit_message:nav_style", buttons=style_buttons,
-                                       parse_mode='html')
+            await _deliver_nav(style_welcome, "edit_message:nav_style", style_buttons, parse_mode='html')
             await event.answer()
             return
 
@@ -20475,9 +20641,7 @@ async def handle_quiz_callback(bot_client, event):
                 [Button.inline("🎲 Начать викторину", data="quiz:generate")],
                 [Button.inline("⬅️ Назад в меню", data="nav:main")]
             ]
-            await edit_callback_message(bot_client, event, quiz_prompt_info,
-                                       "edit_message:nav_quiz", buttons=buttons,
-                                       parse_mode='html')
+            await _deliver_nav(quiz_prompt_info, "edit_message:nav_quiz", buttons, parse_mode='html')
             await event.answer()
             return
 
@@ -20496,9 +20660,7 @@ async def handle_quiz_callback(bot_client, event):
                 [Button.inline("🚀 Начать клинический кейс", data="case:start")],
                 [Button.inline("⬅️ Назад в меню", data="nav:main")]
             ]
-            await edit_callback_message(bot_client, event, case_prompt_info,
-                                       "edit_message:nav_case", buttons=buttons,
-                                       parse_mode='html')
+            await _deliver_nav(case_prompt_info, "edit_message:nav_case", buttons, parse_mode='html')
             await event.answer()
             return
 
@@ -20512,9 +20674,7 @@ async def handle_quiz_callback(bot_client, event):
                 [Button.inline("🔄 Обновить", data="nav:stats")],
                 [Button.inline("⬅️ Назад в меню", data="nav:main")]
             ]
-            await edit_callback_message(bot_client, event, stats_text,
-                                       "edit_message:stats", buttons=buttons,
-                                       parse_mode='html')
+            await _deliver_nav(stats_text, "edit_message:stats", buttons, parse_mode='html')
             await event.answer()
             return
 
@@ -20528,9 +20688,7 @@ async def handle_quiz_callback(bot_client, event):
                 "• <b>Интерактивные разделы:</b> Используйте меню ниже для быстрого перехода."
             )
             buttons = [[Button.inline("⬅️ Назад в меню", data="nav:main")]]
-            await edit_callback_message(bot_client, event, help_text,
-                                       "edit_message:nav_help", buttons=buttons,
-                                       parse_mode='html')
+            await _deliver_nav(help_text, "edit_message:nav_help", buttons, parse_mode='html')
             await event.answer()
             return
 
@@ -20545,9 +20703,7 @@ async def handle_quiz_callback(bot_client, event):
                 "<i>Просто прикрепите файл прямо в этот диалог — никаких команд не нужно.</i>"
             )
             buttons = [[Button.inline("⬅️ Назад в меню", data="nav:main")]]
-            await edit_callback_message(bot_client, event, xray_text,
-                                       "edit_message:nav_xray", buttons=buttons,
-                                       parse_mode='html')
+            await _deliver_nav(xray_text, "edit_message:nav_xray", buttons, parse_mode='html')
             await event.answer()
             return
 
@@ -20562,9 +20718,7 @@ async def handle_quiz_callback(bot_client, event):
                 f"<i>Помню контекст последних {PM_HISTORY_LIMIT} сообщений — можно уточнять и продолжать диалог без повтора условий.</i>"
             )
             buttons = [[Button.inline("⬅️ Назад в меню", data="nav:main")]]
-            await edit_callback_message(bot_client, event, chat_text,
-                                       "edit_message:nav_chat", buttons=buttons,
-                                       parse_mode='html')
+            await _deliver_nav(chat_text, "edit_message:nav_chat", buttons, parse_mode='html')
             await event.answer()
             return
 
@@ -20594,9 +20748,7 @@ async def handle_quiz_callback(bot_client, event):
                  Button.inline("🛠 Поддержка и контакты", data="nav:support")],
                 [Button.inline("⬅️ Назад в меню", data="nav:main")]
             ]
-            await edit_callback_message(bot_client, event, settings_text,
-                                       "edit_message:nav_settings", buttons=settings_buttons,
-                                       parse_mode='html')
+            await _deliver_nav(settings_text, "edit_message:nav_settings", settings_buttons, parse_mode='html')
             await event.answer()
             return
 
@@ -22434,12 +22586,25 @@ async def handle_group_web_search(bot_client, event, query: str = ""):
             clean_q,
             _grp_search,
             _grp_answer,
-            budget=max(WEB_LOOKUP_BUDGET_SECONDS, 420.0),
+            budget=min(WEB_LOOKUP_BUDGET_SECONDS, 420.0),
             log=logger,
             **lookup_kwargs,
         )
         outcome = lookup.get("outcome") if isinstance(lookup, dict) else web_lookup.OUTCOME_SEARCH_FAILED
         raw_txt = (lookup.get("text") or "").strip() if isinstance(lookup, dict) else ""
+        sources_cnt = len(lookup.get("sources") or []) if isinstance(lookup, dict) else 0
+        attempts_cnt = lookup.get("attempts", 0) if isinstance(lookup, dict) else 0
+        elapsed_s = float(lookup.get("elapsed", 0.0) or 0.0) if isinstance(lookup, dict) else 0.0
+        if outcome == web_lookup.OUTCOME_OK:
+            logger.info(
+                "Group web lookup finished chat_id=%s outcome=%s sources=%d attempts=%d %.1fs query=%r",
+                chat_id, outcome, sources_cnt, attempts_cnt, elapsed_s, clean_q[:80],
+            )
+        else:
+            logger.warning(
+                "Group web lookup finished chat_id=%s outcome=%s sources=%d attempts=%d %.1fs query=%r",
+                chat_id, outcome, sources_cnt, attempts_cnt, elapsed_s, clean_q[:80],
+            )
 
         if outcome == web_lookup.OUTCOME_OK and raw_txt:
             final_msg = clean_html_formatting(WEB_ANSWER_HEADER + raw_txt, allow_long=False)

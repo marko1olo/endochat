@@ -92,30 +92,68 @@ def _split_into_sentences(text: str) -> List[str]:
     return [s.strip() for s in raw_sentences if s.strip()]
 
 
+def _strip_reasoning_text(text: str) -> str:
+    """Убирает блоки рассуждений (<think>/<thought>/<reasoning> и reasoning code-fences)."""
+    if not text:
+        return ""
+    try:
+        import gemini_client
+        stripper = getattr(gemini_client, "strip_reasoning", None)
+        if callable(stripper):
+            out = stripper(text)
+            if isinstance(out, str):
+                return out
+    except Exception:
+        pass
+    cleaned = re.sub(r"(?is)<(think|thought|reasoning)>.*?</\1>", "", text)
+    cleaned = re.sub(r"(?is)```(?:thought|reasoning|think).*?```", "", cleaned)
+    m_open = re.search(r"(?i)<(think|thought|reasoning)>", cleaned)
+    if m_open:
+        cleaned = cleaned[:m_open.start()]
+    m_open_code = re.search(r"(?is)```(?:thought|reasoning|think)\b", cleaned)
+    if m_open_code:
+        cleaned = cleaned[:m_open_code.start()]
+    m_close = re.search(r"(?i)</(think|thought|reasoning)>", cleaned)
+    if m_close:
+        cleaned = cleaned[m_close.end():]
+    return cleaned.strip()
+
+
 def _extract_json_object(text: str) -> Optional[dict]:
     """
     Надёжный извлекатель JSON-объекта из произвольного текста LLM.
 
     Обрабатывает:
-    1. ```json { ... } ``` — обёртка в code fence
-    2. Текст до/после JSON-объекта
-    3. Вложенные фигурные и квадратные скобки внутри JSON
-    4. Truncation Guard: корректно закрывает обрезанные строки, массивы и объекты,
-       удаляя висячие запятые/двоеточия.
+    1. Блоки рассуждений <think>...</think> (вкл. незакрытые при обрыве по лимиту)
+    2. ```json { ... } ``` — обёртка в code fence (вкл. вложенные объекты и незакрытый fence)
+    3. Текст до/после JSON-объекта
+    4. Вложенные фигурные и квадратные скобки внутри JSON
+    5. Truncation Guard: корректно закрывает обрезанные строки, массивы и объекты,
+       удаляя висячие запятые/двоеточия; никогда не возвращает пустой {} из обрезанного '{'.
     """
-    if not text:
+    if not text or not isinstance(text, str):
         return None
 
-    # Шаг 1: вырезаем ```json ... ``` или ``` ... ```
-    fence_match = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.DOTALL)
-    if fence_match:
-        candidate = fence_match.group(1)
-        try:
-            return json.loads(candidate)
-        except (json.JSONDecodeError, ValueError):
-            pass
+    cleaned_input = _strip_reasoning_text(text)
+    if not cleaned_input:
+        return None
 
-    # Шаг 2: ищем первый '{' и считаем скобки со стеком
+    # Шаг 1: проверяем содержимое ```json ... ``` (или ``` ... ```) без ломки на вложенных '}'
+    fence_match = re.search(r"```(?:json)?\s*([\s\S]*?)```", cleaned_input, re.IGNORECASE)
+    if fence_match:
+        fenced_body = fence_match.group(1).strip()
+        if fenced_body and "{" in fenced_body:
+            parsed_fenced = _extract_balanced_json_dict(fenced_body)
+            if parsed_fenced:
+                return parsed_fenced
+    elif re.match(r"^\s*```(?:json)?\s*", cleaned_input, re.IGNORECASE):
+        # Незакрытый code-fence (обрыв ответа по лимиту токенов)
+        cleaned_input = re.sub(r"^\s*```(?:json)?\s*", "", cleaned_input, count=1, flags=re.IGNORECASE)
+
+    return _extract_balanced_json_dict(cleaned_input)
+
+
+def _extract_balanced_json_dict(text: str) -> Optional[dict]:
     start = text.find("{")
     if start == -1:
         return None
@@ -145,12 +183,22 @@ def _extract_json_object(text: str) -> Optional[dict]:
             if not stack:
                 candidate = text[start : i + 1]
                 try:
-                    return json.loads(candidate)
+                    parsed = json.loads(candidate)
+                    if isinstance(parsed, dict):
+                        return parsed
                 except (json.JSONDecodeError, ValueError):
-                    next_start = text.find("{", i + 1)
-                    if next_start == -1:
-                        return None
-                    return _extract_json_object(text[next_start:])
+                    # Пробуем убрать висячую запятую перед '}' / ']'
+                    no_trailing = re.sub(r",\s*([}\]])", r"\1", candidate)
+                    try:
+                        parsed = json.loads(no_trailing)
+                        if isinstance(parsed, dict):
+                            return parsed
+                    except (json.JSONDecodeError, ValueError):
+                        pass
+                next_start = text.find("{", i + 1)
+                if next_start == -1:
+                    return None
+                return _extract_balanced_json_dict(text[next_start:])
 
     # Truncation Guard: если ответ оборвался на середине (стек не пуст)
     if stack:
@@ -159,26 +207,34 @@ def _extract_json_object(text: str) -> Optional[dict]:
             if repaired.endswith("\\"):
                 repaired = repaired[:-1]
             repaired += '"'
+        repaired = re.sub(r",\s*([}\]])", r"\1", repaired)
 
         suffix = "".join(reversed(stack))
         try:
-            return json.loads(repaired + suffix)
+            parsed = json.loads(repaired + suffix)
+            if isinstance(parsed, dict) and parsed:
+                return parsed
         except (json.JSONDecodeError, ValueError):
             pass
 
         # Если не закрылось напрямую (висячая запятая, незаконченный ключ/значение):
-        cleaned = re.sub(r',\s*$', '', repaired)
-        cleaned = re.sub(r':\s*$', '', cleaned)
-        cleaned = re.sub(r',\s*$', '', cleaned)
+        cleaned = re.sub(r",\s*$", "", repaired)
+        cleaned = re.sub(r":\s*$", "", cleaned)
+        cleaned = re.sub(r",\s*$", "", cleaned)
+        cleaned = re.sub(r",\s*([}\]])", r"\1", cleaned)
         for k in range(len(stack), 0, -1):
             sub_suffix = "".join(reversed(stack[:k]))
             try:
-                return json.loads(cleaned + sub_suffix)
+                parsed = json.loads(cleaned + sub_suffix)
+                if isinstance(parsed, dict) and parsed:
+                    return parsed
             except (json.JSONDecodeError, ValueError):
                 pass
-            alt_cleaned = re.sub(r',\s*[^,\[\{\]]+$', '', cleaned)
+            alt_cleaned = re.sub(r",\s*[^,\[\{\]]+$", "", cleaned)
             try:
-                return json.loads(alt_cleaned + sub_suffix)
+                parsed = json.loads(alt_cleaned + sub_suffix)
+                if isinstance(parsed, dict) and parsed:
+                    return parsed
             except (json.JSONDecodeError, ValueError):
                 pass
 
@@ -365,9 +421,31 @@ def is_adversarial_injection_message(text: str) -> bool:
     return bool(_JAILBREAK_RE.search(cleaned))
 
 
+def _get_known_bot_ids() -> set:
+    resolver = getattr(database, "_resolve_known_bot_ids", None)
+    if callable(resolver):
+        resolved = resolver()
+        if isinstance(resolved, (tuple, list, set, frozenset)):
+            return set(resolved)
+    ids = {7886475630, 8140417978, 7971556097, 7475073041, 8775535374, 9143871669}
+    try:
+        import config
+        for k in ("BOT_ID", "STOMCHAT_BOT_ID", "ENDOCHAT_BOT_ID"):
+            v = getattr(config, k, None)
+            if v and not isinstance(v, bool) and str(v).isdigit():
+                ids.add(int(v))
+    except Exception:
+        pass
+    for k in ("BOT_ID", "STOMCHAT_BOT_ID", "ENDOCHAT_BOT_ID"):
+        v = os.getenv(k)
+        if v and v.isdigit():
+            ids.add(int(v))
+    return ids
+
+
 def is_bot_account(user_id: int, username: str = "", first_name: str = "") -> bool:
     """Определяет, является ли аккаунт ботом (а не реальным врачом-клиницистом)."""
-    if user_id in (7971556097, 8775535374):
+    if user_id in _get_known_bot_ids():
         return True
     u_low = (username or "").strip().lower()
     f_low = (first_name or "").strip().lower()
@@ -1413,7 +1491,11 @@ async def update_clinician_memory_async(
         resp_text = response.text.strip()
         parsed = _extract_json_object(resp_text)
         if not parsed:
-            logger.error(f"Could not parse JSON from memory rewriting for user {user_id}: {resp_text[:150]}")
+            preview = re.sub(r"\s+", " ", resp_text)[:180]
+            logger.error(
+                "Could not parse JSON from memory rewriting for user %s (len=%d): %s",
+                user_id, len(resp_text), preview,
+            )
             return
 
         new_spec = parsed.get("specialty", "").strip()
@@ -1536,7 +1618,7 @@ async def process_group_memory_daemon_batch(min_new_messages: int = 3, limit: in
             )
             if env_id and env_id.isdigit():
                 bot_id = int(env_id)
-        bot_id = bot_id or (8775535374 if is_endo else 7971556097)
+        bot_id = bot_id or (8775535374 if is_endo else 9143871669)
 
         users_to_process = await asyncio.wait_for(
             database.get_unprocessed_group_users(
@@ -1668,7 +1750,11 @@ async def process_group_memory_daemon_batch(min_new_messages: int = 3, limit: in
             resp_text = response.text.strip()
             parsed = _extract_json_object(resp_text)
             if not parsed:
-                logger.warning(f"Could not parse JSON from group memory daemon for user {user_id}: {resp_text[:150]}")
+                preview = re.sub(r"\s+", " ", resp_text)[:180]
+                logger.warning(
+                    "Could not parse JSON from group memory daemon for user %s (len=%d): %s",
+                    user_id, len(resp_text), preview,
+                )
                 continue
 
             new_spec = parsed.get("specialty", "").strip()

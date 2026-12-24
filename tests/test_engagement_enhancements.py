@@ -107,7 +107,7 @@ class TestEngagementEnhancements(unittest.IsolatedAsyncioTestCase):
                  patch.object(assistant, "record_author_group_reply"):
 
                 # 2a. Прямое @упоминание -> отвечает
-                t1 = "@endohelp_bot какой силер лучше взять для латералки?"
+                t1 = f"@{assistant.get_bot_username()} какой силер лучше взять для латералки?"
                 res1 = await assistant.check_bot_mention_trigger(bot, _make_group_event(t1, msg_id=201), 201, t1, "Анна")
                 self.assertTrue(res1)
 

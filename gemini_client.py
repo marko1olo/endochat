@@ -94,7 +94,85 @@ _SERVER_ERROR_RE = re.compile(r"\b(500|502|503|504)\b")
 _RATE_LIMIT_RE = re.compile(r"\b429\b|rate ?limit|quota|resource[_ ]exhausted")
 _HTTP_402_RE = re.compile(r"\b402\b")
 _HTTP_404_RE = re.compile(r"\b404\b")
+_HTTP_413_RE = re.compile(r"\b413\b")
 _REQUEST_ID_RE = re.compile(r"(?i)\brequest[_\s-]*id\b\s*[:=]\s*['\"]?[a-z0-9._-]+['\"]?")
+_CONTENT_BLOCKED_MARKERS = (
+    "content-blocked",
+    "sensitive words detected",
+    "sensitive_words_detected",
+    "content_filter",
+    "content policy",
+)
+
+
+_AR_FALSE_POSITIVE_PATTERNS = (
+    # AgentRouter (New API) gateway returns HTTP 500 "sensitive words detected" on the innocent
+    # Russian word "ключевое" (confirmed live + 84/84 matches across stomchat/endochat Dec 13-24 logs).
+    # Replace with a clean synonym only on outbound AgentRouter requests without altering DB history
+    # or corrupting medical tokens/dosages.
+    (re.compile(r"(?<![а-яёА-ЯЁ])ключевое(?![а-яёА-ЯЁ])", re.IGNORECASE), "главное"),
+)
+
+
+def _match_case_replace(match: re.Match, replacement: str) -> str:
+    word = match.group(0)
+    if word.isupper():
+        return replacement.upper()
+    if word[0].isupper():
+        return replacement[0].upper() + replacement[1:]
+    return replacement
+
+
+def _sanitize_agentrouter_text(text):
+    if not isinstance(text, str) or not text:
+        return text
+    out = text
+    for pat, repl in _AR_FALSE_POSITIVE_PATTERNS:
+        out = pat.sub(lambda m, r=repl: _match_case_replace(m, r), out)
+    return out
+
+
+def _sanitize_agentrouter_messages(messages):
+    sanitized = []
+    for msg in messages:
+        if not isinstance(msg, dict):
+            sanitized.append(msg)
+            continue
+        content = msg.get("content")
+        if isinstance(content, str):
+            sanitized.append({**msg, "content": _sanitize_agentrouter_text(content)})
+        elif isinstance(content, list):
+            new_parts = []
+            for part in content:
+                if isinstance(part, dict) and part.get("type") in ("text", "input_text") and isinstance(part.get("text"), str):
+                    new_parts.append({**part, "text": _sanitize_agentrouter_text(part["text"])})
+                else:
+                    new_parts.append(part)
+            sanitized.append({**msg, "content": new_parts})
+        else:
+            sanitized.append(msg)
+    return sanitized
+
+
+def _strip_request_ids(text) -> str:
+    return _REQUEST_ID_RE.sub(" ", str(text or ""))
+
+
+def _is_content_blocked_error(err_text) -> bool:
+    cleaned = _strip_request_ids(err_text).lower()
+    return any(m in cleaned for m in _CONTENT_BLOCKED_MARKERS)
+
+
+def _is_payload_too_large_error(err_text, status_code=None) -> bool:
+    if _is_content_blocked_error(err_text):
+        return False
+    if status_code == 413:
+        return True
+    cleaned = _strip_request_ids(err_text).lower()
+    return bool(
+        _HTTP_413_RE.search(cleaned)
+        or any(kw in cleaned for kw in ("payload too large", "entity too large", "request too large"))
+    )
 
 
 def _is_retryable_gemini_error(error_text):
@@ -604,16 +682,10 @@ def note_key_failure(provider, api_key, error_text, model_name=None):
     того, чтобы просто сменить ключ.
     """
     err_msg = str(error_text or "").lower()
-    err_clean = _REQUEST_ID_RE.sub(" ", err_msg)
+    err_clean = _strip_request_ids(err_msg)
     # Content-blocked / sensitive-words errors are prompt-level refusals (even if gateway returns HTTP 500
-    # or request_id contains digits like 402/404): never ban the model globally.
-    if any(m in err_clean for m in (
-        "content-blocked",
-        "sensitive words detected",
-        "sensitive_words_detected",
-        "content_filter",
-        "content policy",
-    )):
+    # or request_id contains digits like 402/404/413): never ban the model globally.
+    if _is_content_blocked_error(err_clean):
         logger.warning(f"{provider.capitalize()} content-blocked for {model_name}.")
         _record_failure("content_blocked", error_text, api_key)
         return "content_blocked"
@@ -1119,25 +1191,81 @@ def is_media_task(status_context=None, prompt=None) -> bool:
     Проверяет как контекст вызова (has_media, image_urls, kind),
     так и текст промпта на ключевые клинические маркеры визуального осмотра.
     """
+    summary_kinds = getattr(runtime_guard, "SUMMARY_KINDS", frozenset({"daily", "weekly", "group_summary"})) | {"group_summary"}
     if isinstance(status_context, dict):
-        # Triage, классификаторы и валидаторы ответов (response_validator) — это ВСЕГДА
-        # чисто текстовые задачи. Они никогда не должны попадать в тяжёлый медиа-каскад,
-        # даже если в тексте проверяемого черновика или контексте цитируется снимок.
-        if status_context.get("kind") in TRIAGE_KINDS or status_context.get("kind") == "response_validator":
+        kind = status_context.get("kind")
+        # Triage, классификаторы, валидаторы ответов и сводки/дайджесты (SUMMARY_KINDS) —
+        # это ВСЕГДА текстовые задачи. Они никогда не должны попадать в медиа-каскад,
+        # даже если в тексте промпта цитируется шаблон «(На фото в MSG_12345: ...)».
+        if kind in TRIAGE_KINDS or kind == "response_validator" or kind in summary_kinds:
             return False
         if status_context.get("has_media"):
             return True
         if status_context.get("image_urls"):
             return True
-        if status_context.get("kind") in ("assistant_media", "assistant_media_pm", "media_fallback"):
+        if kind in ("assistant_media", "assistant_media_pm", "media_fallback"):
             return True
     if prompt and isinstance(prompt, str):
-        if status_context and (status_context.get("kind") in TRIAGE_KINDS or status_context.get("kind") == "response_validator"):
-            return False
         for pat in MEDIA_PROMPT_PATTERNS:
             if pat.search(prompt):
                 return True
     return False
+
+
+_COMPACT_GROQ_SAFETY_CORE = (
+    "=== КРАТКОЕ КЛИНИЧЕСКОЕ ЯДРО БЕЗОПАСНОСТИ ===\n"
+    "1. ТОН И ФОРМАТ: равный коллега у кресла, без воды/зеркалирования/«я бы»/дежурных встречных вопросов; "
+    "HTML-разметка только <b>, <i>, <code>, <pre> (без Markdown и эмодзи); <code> только для записи 043/у и рецепта Rp.\n"
+    "2. КРАСНЫЕ ФЛАГИ СМП 112 (1-я строка): анафилаксия (адреналин 1:1000 в/м бедро: взрослые 0.5 мг, дети 0.01 мг/кг макс 0.3 мг), "
+    "LAST (20% Интралипид 1.5 мл/кг), ангина Людвига, тризм/дисфагия, стридор, медиастинит, профузное кровотечение.\n"
+    "3. ТАБУ И ФАРМАКОЛОГИЯ: Солкосерил и Актовегин запрещены (замена: Асепта/Холисал/Винилин/Афтофикс); "
+    "при аварии NaOCl кислоты/ЭДТА запрещены — только 0.9% NaCl 10–20 мл, анестезия, холод, НПВП, дексаметазон 4–8 мг; "
+    "артикаин 4%: 1.7 мл = 68 мг, 1.8 мл = 72 мг (дельта 4.0 мг), дети <12 лет / <40 кг <= 5 мг/кг (округление вниз), <4 лет/<15 кг артикаин противопоказан; "
+    "антиоксидант — метабисульфит натрия.\n"
+    "4. АНАТОМИЯ FDI: ВЧ (11–28, MB2) — строго нёбно/палатально (не «лингвально»); НЧ (31–48) — язычно; "
+    "ОПТГ/КЛКТ: левая сторона кадра = правая пациента.\n"
+    "5. НЕПРЕРЫВНОСТЬ: удерживай зуб, канал и систему из <pm_dialogue_history> и <active_case_anchors>, "
+    "отвечай строго на <current_turn> и опирайся на <web_grounding> без выдуманных PMID/DOI/артикулов.\n"
+)
+_FEW_SHOT_BLOCK_RE = re.compile(
+    r"<(?:few_shot_methodology_examples|vision_few_shot_methodology)\b[^>]*>[\s\S]*?</(?:few_shot_methodology_examples|vision_few_shot_methodology)>",
+    re.IGNORECASE,
+)
+_RUNTIME_CORE_BLOCK_RE = re.compile(
+    r"=== БОЕВОЕ КЛИНИЧЕСКОЕ ЯДРО И СТАНДАРТЫ ПРИНЯТИЯ РЕШЕНИЙ ===[\s\S]*?"
+    r"(?:при запросе ссылки — прямая ссылка из chat_link_format\)\.)",
+)
+_RUNTIME_CORE_BENCHMARK_RE = re.compile(
+    r"4\. ПРОФИЛЬНАЯ МАТРИЦА ПРОТОКОЛОВ У КРЕСЛА[\s\S]*?(?=40\. ЭНДОДОНТИЧЕСКАЯ)",
+)
+
+
+def _estimate_groq_tokens(text: str, model_name: str) -> int:
+    if "qwen" in model_name.lower():
+        return max(len(text) // 2, int(len(text) / 1.7))
+    cyr_chars = sum(1 for ch in text if "\u0400" <= ch <= "\u04ff")
+    return max(
+        len(text) // 3,
+        int(cyr_chars / 1.7 + (len(text) - cyr_chars) / 3.2),
+    )
+
+
+def _compact_prompt_for_groq(prompt: str) -> str:
+    """
+    Компактифицирует промпт для резервного Groq при превышении TPM-лимита,
+    вырезая повторяющуюся прозу когнитивного ядра и few-shot примеры,
+    сохраняя <pm_dialogue_history>, <active_case_anchors>, <current_turn>,
+    <web_grounding>, критические замки безопасности и вопрос врача.
+    """
+    if not prompt:
+        return prompt
+    compacted = _FEW_SHOT_BLOCK_RE.sub("", prompt)
+    if _RUNTIME_CORE_BLOCK_RE.search(compacted):
+        compacted = _RUNTIME_CORE_BLOCK_RE.sub(_COMPACT_GROQ_SAFETY_CORE, compacted, count=1)
+    elif _RUNTIME_CORE_BENCHMARK_RE.search(compacted):
+        compacted = _RUNTIME_CORE_BENCHMARK_RE.sub("", compacted, count=1)
+    compacted = re.sub(r"\n{3,}", "\n\n", compacted)
+    return compacted.strip()
 
 
 def _adapt_prompt_for_text_model(prompt: str, status_context: dict | None = None) -> str:
@@ -1420,7 +1548,8 @@ def generate_text(prompt, status_context=None, timeout=None):
         status_context["has_media"] = True
 
     summary_kinds = getattr(runtime_guard, "SUMMARY_KINDS", frozenset({"daily", "weekly", "group_summary"}))
-    if kind in summary_kinds and (not status_context or "thinking_level" not in status_context):
+    is_summary_kind = kind in summary_kinds
+    if is_summary_kind and (not status_context or "thinking_level" not in status_context):
         thinking_level = "HIGH"
     elif status_context and "thinking_level" in status_context:
         thinking_level = status_context["thinking_level"]
@@ -1428,8 +1557,6 @@ def generate_text(prompt, status_context=None, timeout=None):
         thinking_level = "MEDIUM"
     else:
         thinking_level = status_context.get("thinking_level", "HIGH") if status_context else "HIGH"
-
-    groq_fallback = "openai/gpt-oss-120b" if thinking_level == "HIGH" else config.GROQ_MODEL
 
     # Таймаут одного запроса считается ниже, когда известен каскад: он зависит от
     # числа попыток, а число попыток — от числа моделей и живых ключей.
@@ -1458,6 +1585,8 @@ def generate_text(prompt, status_context=None, timeout=None):
     # При бюджете 90 с и 4 моделях выходит 4 запроса по 19 с вместо 12 по 30 с;
     # при 2100 с — 12 по 148 с, ротация ключей сохраняется полностью.
     deadline = None
+    usable = None
+    chat_ceiling = None
     if timeout:
         budget = float(timeout)
         # На резерв не жертвуем последней попыткой: при совсем малом бюджете
@@ -1479,11 +1608,15 @@ def generate_text(prompt, status_context=None, timeout=None):
         if is_triage or is_validator:
             req_timeout = max(7.0 if budget >= 7.0 else 2.5, min(req_timeout, 15.0))
         elif is_chatbot:
-            # Для AgentRouter и HIGH thinking потолок до 480.0с (если бюджет позволяет).
+            # Для AgentRouter ограничиваем попытку до min(180s, usable * 0.40), если в каскаде
+            # есть резервные модели и бюджет >= 120s — иначе один зависший вызов съедает весь бюджет.
             has_agentrouter_cascade = any(p == "agentrouter" for _, p in active_cascade)
             is_reasoning_cascade = (thinking_level == "HIGH") or has_agentrouter_cascade
             if has_agentrouter_cascade:
-                chat_ceiling = min(480.0, usable)
+                if len(active_cascade) > 1 and usable >= 120.0:
+                    chat_ceiling = min(180.0, usable * 0.40)
+                else:
+                    chat_ceiling = min(480.0, usable)
             elif is_reasoning_cascade:
                 chat_ceiling = 150.0 if thinking_level == "HIGH" else 90.0
             else:
@@ -1503,6 +1636,8 @@ def generate_text(prompt, status_context=None, timeout=None):
     last_provider_used = None
     last_failure_reason = None
     did_sleep_on_error = False
+    best_truncated_text = ""
+    best_truncated_meta = None
     while media_round < max_media_rounds and not out_of_budget:
         min_cooldown_seen = float('inf')
         for model_index, (model_name, provider) in enumerate(active_cascade):
@@ -1553,9 +1688,30 @@ def generate_text(prompt, status_context=None, timeout=None):
             # Бюджет попыток — это число РЕАЛЬНЫХ запросов, каждый на своём ключе.
             attempts_planned = min(max_attempts, len(available))
             is_last_model = (model_index == len(active_cascade) - 1) and (media_round + 1 >= max_media_rounds)
+            ar_model_deadline = (
+                time.monotonic() + chat_ceiling
+                if (
+                    provider == "agentrouter"
+                    and is_chatbot
+                    and timeout is not None
+                    and usable is not None
+                    and usable >= 120.0
+                    and chat_ceiling is not None
+                    and len(active_cascade) > 1
+                )
+                else None
+            )
             for attempt in range(attempts_planned):
                 api_key = available[attempt]
                 key_id = f"{provider}...{api_key[-5:]}" if api_key else f"{provider}_none"
+                if ar_model_deadline is not None:
+                    ar_rem = ar_model_deadline - time.monotonic()
+                    if ar_rem < model_min_budget_seconds(model_name, provider, is_triage=is_triage):
+                        logger.info(
+                            "AgentRouter per-model cap exhausted (%.1fs left of %.1fs); proceeding to fallback models in cascade.",
+                            max(0.0, ar_rem), chat_ceiling,
+                        )
+                        break
 
                 # Первый запрос делаем всегда: бюджет уже нарезан так, чтобы он в
                 # него влез, а ноль запросов — это гарантированное молчание бота.
@@ -1594,20 +1750,39 @@ def generate_text(prompt, status_context=None, timeout=None):
                             out_of_budget = True
                             break
 
+                call_prompt = prompt
                 if provider == "groq" and model_name == "openai/gpt-oss-120b":
-                    cyr_chars = sum(1 for ch in prompt if "\u0400" <= ch <= "\u04ff")
-                    est_gpt_oss_tok = max(
-                        len(prompt) // 3,
-                        int(cyr_chars / 1.7 + (len(prompt) - cyr_chars) / 3.2),
-                    )
+                    est_gpt_oss_tok = _estimate_groq_tokens(call_prompt, model_name)
+                    if est_gpt_oss_tok > 7200:
+                        compacted_prompt = _compact_prompt_for_groq(call_prompt)
+                        if len(compacted_prompt) < len(call_prompt):
+                            est_compacted = _estimate_groq_tokens(compacted_prompt, model_name)
+                            if est_compacted <= 7200:
+                                logger.info(
+                                    "Compacted prompt for %s on %s: %d -> %d chars (est %d -> %d input tokens)",
+                                    model_name, provider, len(call_prompt), len(compacted_prompt), est_gpt_oss_tok, est_compacted,
+                                )
+                                call_prompt = compacted_prompt
+                                est_gpt_oss_tok = est_compacted
                     if est_gpt_oss_tok > 7200:
                         logger.info(
                             "Preemptively skipping %s on %s: est %d input tokens (%d chars) exceeds ~8k TPM quota",
-                            model_name, provider, est_gpt_oss_tok, len(prompt),
+                            model_name, provider, est_gpt_oss_tok, len(call_prompt),
                         )
                         break
                 if provider == "groq" and "qwen" in model_name.lower() and not (status_context.get("image_urls") if isinstance(status_context, dict) else None):
-                    est_qwen_tok = max(len(prompt) // 2, int(len(prompt) / 1.7))
+                    est_qwen_tok = _estimate_groq_tokens(call_prompt, model_name)
+                    if est_qwen_tok > 6000:
+                        compacted_prompt = _compact_prompt_for_groq(call_prompt)
+                        if len(compacted_prompt) < len(call_prompt):
+                            est_compacted = _estimate_groq_tokens(compacted_prompt, model_name)
+                            if est_compacted <= 6000:
+                                logger.info(
+                                    "Compacted prompt for %s on %s: %d -> %d chars (est %d -> %d input tokens)",
+                                    model_name, provider, len(call_prompt), len(compacted_prompt), est_qwen_tok, est_compacted,
+                                )
+                                call_prompt = compacted_prompt
+                                est_qwen_tok = est_compacted
                     if est_qwen_tok > 6000:
                         logger.info("Preemptively skipping %s on %s: est %d input tokens exceeds ~7k ITPM quota", model_name, provider, est_qwen_tok)
                         break
@@ -1647,8 +1822,15 @@ def generate_text(prompt, status_context=None, timeout=None):
                     attempts_planned=attempts_planned,
                     is_validator=is_validator,
                 )
+                if ar_model_deadline is not None:
+                    ar_rem = max(
+                        model_min_budget_seconds(model_name, provider, is_triage=is_triage),
+                        ar_model_deadline - time.monotonic(),
+                    )
+                    call_timeout = round(min(call_timeout, chat_ceiling, ar_rem), 2)
 
                 client = None
+                adapted_prompt = None
                 try:
                     client = get_provider_client(provider, api_key, timeout=call_timeout)
                     _write_generation_status(
@@ -1665,13 +1847,13 @@ def generate_text(prompt, status_context=None, timeout=None):
                     can_vision = (provider == "gemini") or ("vision" in model_name.lower()) or (provider == "agentrouter")
 
                     if can_vision and image_urls:
-                        user_content = [{"type": "text", "text": prompt}]
+                        user_content = [{"type": "text", "text": call_prompt}]
                         max_imgs = 16 if provider == "gemini" else (6 if provider == "agentrouter" else 3)
                         for iu in image_urls[:max_imgs]:
                             user_content.append({"type": "image_url", "image_url": {"url": iu}})
                         messages_payload = [{"role": "user", "content": user_content}]
                     else:
-                        adapted_prompt = _adapt_prompt_for_text_model(prompt, status_context)
+                        adapted_prompt = _adapt_prompt_for_text_model(call_prompt, status_context)
                         messages_payload = [{"role": "user", "content": adapted_prompt}]
 
                     is_gpt_sol = ("gpt-6.2" in str(model_name).lower()) or ("gpt-6.1" in str(model_name).lower()) or ("sol" in str(model_name).lower())
@@ -1724,10 +1906,11 @@ def generate_text(prompt, status_context=None, timeout=None):
                         elif "deepseek" in model_name.lower() or "reason" in model_name.lower():
                             create_kwargs["max_tokens"] = 4096
 
-                    # Для AgentRouter (DeepSeek / рассуждающие модели) не ограничиваем max_tokens вовсе:
-                    # снимаем лимит выходных токенов, чтобы <think> (high) и ответ не резались ничем.
+                    # Для AgentRouter (DeepSeek / рассуждающие модели) передаём явный высокий max_tokens (>= 100000):
+                    # без явного max_tokens шлюз подставляет скрытый низкий дефолт и режет дайджесты/ответы на полуслове.
                     if provider == "agentrouter":
-                        create_kwargs.pop("max_tokens", None)
+                        create_kwargs["max_tokens"] = max(100000, int(ctx_max_tokens or 100000))
+                        create_kwargs["messages"] = _sanitize_agentrouter_messages(messages_payload)
 
                     # Нативный параметр размышлений для моделей:
                     # Передаем ТОЛЬКО Gemini, так как Groq API не поддерживает reasoning_effort.
@@ -1768,15 +1951,15 @@ def generate_text(prompt, status_context=None, timeout=None):
                                     "Content-Type": "application/json"
                                 }
                                 if image_urls:
-                                    content_items = [{"type": "input_text", "text": prompt}]
+                                    content_items = [{"type": "input_text", "text": _sanitize_agentrouter_text(call_prompt)}]
                                     for iu in image_urls[:16]:
                                         content_items.append({"type": "input_image", "image_url": iu})
                                 else:
-                                    raw_text = adapted_prompt if "adapted_prompt" in locals() else _adapt_prompt_for_text_model(prompt, status_context)
-                                    content_items = [{"type": "input_text", "text": str(raw_text)}]
+                                    raw_text = adapted_prompt if adapted_prompt is not None else _adapt_prompt_for_text_model(call_prompt, status_context)
+                                    content_items = [{"type": "input_text", "text": _sanitize_agentrouter_text(str(raw_text))}]
 
-                                is_gpt_sol = (provider == "agentrouter") or ("gpt-6.2" in str(model_name).lower()) or ("gpt-6.1" in str(model_name).lower()) or ("sol" in str(model_name).lower())
-                                if is_gpt_sol:
+                                use_dev_steering = is_gpt_sol
+                                if use_dev_steering:
                                     ar_input = [
                                         {
                                             "type": "message",
@@ -1808,11 +1991,13 @@ def generate_text(prompt, status_context=None, timeout=None):
                                 try:
                                     if ar_resp.status_code == 200:
                                         stream_chunks = []
+                                        sse_hit_deadline = False
                                         if hasattr(ar_resp, "iter_lines"):
                                             try:
                                                 for raw_line in ar_resp.iter_lines():
                                                     if deadline is not None and time.monotonic() >= deadline:
                                                         logger.warning("AgentRouter SSE stream hit cascade deadline; stopping read")
+                                                        sse_hit_deadline = True
                                                         break
                                                     if not raw_line:
                                                         continue
@@ -1860,17 +2045,21 @@ def generate_text(prompt, status_context=None, timeout=None):
                                         response = type("DummyResp", (), {
                                             "choices": [type("Choice", (), {
                                                 "message": type("Msg", (), {"content": extracted_txt})(),
-                                                "finish_reason": "stop"
+                                                "finish_reason": "length" if sse_hit_deadline else "stop"
                                             })()]
                                         })()
                                         break
                                     elif ar_resp.status_code in (400, 404):
-                                        if "content-blocked" in ar_resp.text.lower():
+                                        ar_err_low = ar_resp.text.lower()
+                                        if _is_content_blocked_error(ar_err_low):
                                             raise RuntimeError(f"AgentRouter content-blocked: {ar_resp.text[:300]}")
-                                        if "not support" not in ar_resp.text.lower():
+                                        if ar_resp.status_code == 404 and any(
+                                            tok in ar_err_low for tok in ("model_not_found", "does not exist", "no such model", "unknown model")
+                                        ):
+                                            raise RuntimeError(f"AgentRouter error 404: {ar_resp.text[:300]}")
+                                        if "not support" not in ar_err_low:
                                             use_responses_api = False
-                                            response = client.chat.completions.create(**create_kwargs)
-                                            break
+                                            continue
                                         raise RuntimeError(f"AgentRouter error {ar_resp.status_code}: {ar_resp.text[:300]}")
                                     else:
                                         raise RuntimeError(f"AgentRouter error {ar_resp.status_code}: {ar_resp.text[:300]}")
@@ -1901,16 +2090,21 @@ def generate_text(prompt, status_context=None, timeout=None):
                             if "temperature" in err_str and "temperature" in create_kwargs:
                                 create_kwargs.pop("temperature", None)
                                 continue
-                            if provider == "agentrouter" and "max_tokens" in err_str and "max_tokens" in create_kwargs:
+                            if (
+                                provider == "agentrouter"
+                                and "max_tokens" in err_str
+                                and "max_tokens" in create_kwargs
+                                and any(k in err_str for k in ("context", "exceed", "maximum", "invalid", "too large", "limit", "range", "greater than"))
+                            ):
                                 logger.warning("AgentRouter %s rejected max_tokens=%s (%s); retrying without max_tokens limit", model_name, create_kwargs.get("max_tokens"), err_str[:120])
                                 create_kwargs.pop("max_tokens", None)
                                 continue
                             if any(kw in err_str for kw in ("image_url", "image input", "not support image", "unsupported content", "did not match any variant", "expected a string")):
                                 logger.warning("Model %s rejected multimodal payload (%s); retrying with text only", model_name, err_str[:120])
-                                adapted_prompt = _adapt_prompt_for_text_model(prompt, status_context)
+                                adapted_prompt = _adapt_prompt_for_text_model(call_prompt, status_context)
                                 create_kwargs["messages"] = [{"role": "user", "content": adapted_prompt}]
                                 continue
-                            if any(kw in err_str for kw in ("payload too large", "413", "entity too large", "request too large")):
+                            if _is_payload_too_large_error(err_str, status_code=getattr(err, "status_code", None)):
                                 logger.warning("Model %s payload too large for provider limit (%s); falling back to next model", model_name, err_str[:120])
                                 raise
                             raise
@@ -1943,10 +2137,26 @@ def generate_text(prompt, status_context=None, timeout=None):
                         try:
                             create_kwargs["reasoning_effort"] = "none"
                             retry_resp = client.chat.completions.create(**create_kwargs)
-                            retry_txt = retry_resp.choices[0].message.content if (retry_resp.choices and len(retry_resp.choices) > 0) else None
+                            retry_choice = retry_resp.choices[0] if (retry_resp.choices and len(retry_resp.choices) > 0) else None
+                            retry_txt = retry_choice.message.content if retry_choice else None
+                            finish_reason = (getattr(retry_choice, "finish_reason", "") or "") if retry_choice else ""
                             text_result = strip_reasoning(retry_txt)
                         except Exception as nr_err:
                             logger.warning("AgentRouter no-reasoning retry failed for %s: %s", model_name, nr_err)
+
+                    if text_result and finish_reason in ("length", "max_tokens"):
+                        logger.warning(
+                            "Rejecting truncated response from %s model=%s (finish_reason=%s chars=%d); failing over to next model in cascade.",
+                            provider, model_name, finish_reason, len(text_result),
+                        )
+                        if len(text_result) > len(best_truncated_text):
+                            best_truncated_text = text_result
+                            best_truncated_meta = (provider, model_name, finish_reason)
+                        _record_failure(
+                            "truncated_response",
+                            f"{model_name}: ответ оборван по лимиту токенов (finish_reason={finish_reason}, chars={len(text_result)})",
+                        )
+                        break
 
                     if text_result:
                         # Удача тоже событие учёта, не только отказ: см. note_success.
@@ -1972,12 +2182,7 @@ def generate_text(prompt, status_context=None, timeout=None):
                     err_msg = str(exc).lower()
                     logger.warning(f"{provider.capitalize()} failed attempt={attempt + 1}/{max_attempts} key={key_id}: {exc}")
 
-                    is_413 = (
-                        getattr(exc, "status_code", None) == 413
-                        or "413" in err_msg
-                        or "request too large" in err_msg
-                        or "payload too large" in err_msg
-                    )
+                    is_413 = _is_payload_too_large_error(err_msg, status_code=getattr(exc, "status_code", None))
                     if is_413:
                         logger.warning(
                             f"{provider.capitalize()} 413 Payload Too Large for {model_name} ({err_msg[:120]}). "
@@ -1986,10 +2191,11 @@ def generate_text(prompt, status_context=None, timeout=None):
                         _record_failure("model_invalid_request", str(exc), api_key)
                         break
 
+                    err_clean_exc = _strip_request_ids(err_msg).lower()
                     is_status_400 = (
                         getattr(exc, "status_code", None) == 400
-                        or "400" in err_msg
-                        or "bad request" in err_msg
+                        or bool(re.search(r"\b400\b", err_clean_exc))
+                        or "bad request" in err_clean_exc
                     )
                     is_fatal_400 = is_status_400 and (
                         "invalid_argument" in err_msg
@@ -2115,6 +2321,19 @@ def generate_text(prompt, status_context=None, timeout=None):
                 break
         else:
             break
+
+    if best_truncated_text and not is_summary_kind and len(best_truncated_text) >= 1200:
+        t_prov, t_model, t_fr = best_truncated_meta or ("unknown", "unknown", "length")
+        logger.error(
+            "Returning best truncated draft after cascade exhaustion: provider=%s model=%s finish_reason=%s chars=%d",
+            t_prov, t_model, t_fr, len(best_truncated_text),
+        )
+        _release_generation_status(
+            status_context,
+            reason="all_exhausted_truncated",
+            extra={"failure_reason": "truncated_response", "error": f"{t_model} truncated ({t_fr})"},
+        )
+        return DummyResponse(best_truncated_text)
 
     # Причина провала уходит и в журнал, и в файл статуса. Раньше здесь была
     # одна строка «All AI attempts exhausted» на все случаи: по журналу нельзя
@@ -2782,8 +3001,9 @@ def generate_pm_supplement(user_question, initial_answer, timeout=160.0):
         tail_reserve = 5.0 if tail else 0.0
 
         if provider == "agentrouter":
-            # Снижен с 85.0s до 35.0s с быстрым безопасным фоллбеком на Gemini/Groq при лаге прокси
-            call_timeout = min(85.0, max(15.0, rem - tail_reserve)) if tail else rem
+            # Ограничиваем попытку AgentRouter до 60.0s при наличии резерва Gemini/Groq,
+            # чтобы зависший запрос не съедал весь 160s бюджет дополнения.
+            call_timeout = min(60.0, max(15.0, rem - tail_reserve)) if tail else rem
         elif provider == "gemini" and "lite" not in model_name:
             # Не душим умные Gemini с reasoning_effort="high": даем до 60 секунд!
             call_timeout = min(60.0, max(20.0, rem - tail_reserve)) if tail else rem
@@ -2821,12 +3041,14 @@ def generate_pm_supplement(user_question, initial_answer, timeout=160.0):
                     "messages": supp_messages,
                     "temperature": 0.5,
                 }
-                if provider != "agentrouter":
+                if provider == "agentrouter":
+                    supp_kwargs["max_tokens"] = 100000
+                    supp_kwargs["reasoning_effort"] = "high"
+                    supp_kwargs["messages"] = _sanitize_agentrouter_messages(supp_messages)
+                else:
                     supp_kwargs["max_tokens"] = 800 if provider == "groq" else 2048
-                if provider == "gemini" and "lite" not in model_name:
-                    supp_kwargs["reasoning_effort"] = "high"
-                elif provider == "agentrouter":
-                    supp_kwargs["reasoning_effort"] = "high"
+                    if provider == "gemini" and "lite" not in model_name:
+                        supp_kwargs["reasoning_effort"] = "high"
                 try:
                     if provider == "agentrouter" and is_gpt_sol:
                         import requests as _req
@@ -2846,11 +3068,11 @@ def generate_pm_supplement(user_question, initial_answer, timeout=160.0):
                                 {
                                     "type": "message",
                                     "role": "user",
-                                    "content": [{"type": "input_text", "text": f"{system_prompt}\n\n{user_prompt}"}]
+                                    "content": [{"type": "input_text", "text": _sanitize_agentrouter_text(f"{system_prompt}\n\n{user_prompt}")}]
                                 }
                             ]
                         else:
-                            ar_input = f"{system_prompt}\n\n{user_prompt}"
+                            ar_input = _sanitize_agentrouter_text(f"{system_prompt}\n\n{user_prompt}")
                         ar_payload = {
                             "model": model_name,
                             "input": ar_input
@@ -2877,9 +3099,10 @@ def generate_pm_supplement(user_question, initial_answer, timeout=160.0):
                                 else:
                                     raise RuntimeError(f"AgentRouter empty supplement output: {ar_data}")
                             elif ar_resp.status_code in (400, 404):
-                                if "content-blocked" in ar_resp.text.lower():
+                                ar_err_low = ar_resp.text.lower()
+                                if _is_content_blocked_error(ar_err_low):
                                     raise RuntimeError(f"AgentRouter content-blocked: {ar_resp.text[:200]}")
-                                if "not support" not in ar_resp.text.lower():
+                                if "not support" not in ar_err_low:
                                     response = client.chat.completions.create(**supp_kwargs)
                                 else:
                                     raise RuntimeError(f"AgentRouter supplement error {ar_resp.status_code}: {ar_resp.text[:200]}")
@@ -2888,8 +3111,17 @@ def generate_pm_supplement(user_question, initial_answer, timeout=160.0):
                     else:
                         response = client.chat.completions.create(**supp_kwargs)
                 except (TypeError, Exception) as err:
-                    if "reasoning_effort" in str(err).lower():
+                    err_low = str(err).lower()
+                    if "reasoning_effort" in err_low and "reasoning_effort" in supp_kwargs:
                         supp_kwargs.pop("reasoning_effort", None)
+                        response = client.chat.completions.create(**supp_kwargs)
+                    elif (
+                        provider == "agentrouter"
+                        and "max_tokens" in err_low
+                        and "max_tokens" in supp_kwargs
+                        and any(k in err_low for k in ("context", "exceed", "maximum", "invalid", "too large", "limit", "range", "greater than"))
+                    ):
+                        supp_kwargs.pop("max_tokens", None)
                         response = client.chat.completions.create(**supp_kwargs)
                     else:
                         raise

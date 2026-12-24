@@ -353,6 +353,27 @@ def safe_cut_index(text, limit):
     return max(cut, 0)
 
 
+def tg_utf16_len(text: str) -> int:
+    """Длина строки в UTF-16 code units (как считает лимиты Telegram)."""
+    return len((text or "").encode("utf-16-le")) // 2
+
+
+def _utf16_prefix_index(text: str, max_units: int, start: int = 0) -> int:
+    """Наибольший индекс end >= start, где tg_utf16_len(text[start:end]) <= max_units."""
+    if max_units <= 0 or start >= len(text):
+        return start
+    units = 0
+    idx = start
+    n = len(text)
+    while idx < n:
+        step = 2 if ord(text[idx]) > 0xFFFF else 1
+        if units + step > max_units:
+            break
+        units += step
+        idx += 1
+    return idx
+
+
 def safe_truncate_html(html_str, max_len=9500):
     html_str = html_str or ""
     suffix = (
@@ -361,7 +382,7 @@ def safe_truncate_html(html_str, max_len=9500):
         else "<br><br><b>[Отчет сокращен из-за лимитов Telegraph]</b>"
     )
 
-    if len(html_str) <= max_len:
+    if tg_utf16_len(html_str) <= max_len:
         # Разметку правим и без обрезки: незакрытые и непарные теги оставляет
         # сама модель, а Telegram отклоняет такое сообщение точно так же.
         body, unclosed = balance_html(html_str)
@@ -373,15 +394,17 @@ def safe_truncate_html(html_str, max_len=9500):
             )
         return body + tail
 
-    # Место под закрывающие теги и суффикс резервируем ЗАРАНЕЕ, иначе результат
-    # выходит за max_len — замер до правки: запрошено 3900, получено 3958.
-    budget = max_len - len(suffix)
-    reserve = sum(len(tag) + 3 for tag in unclosed_tags(html_str[:budget]))
+    # Место под закрывающие теги и суффикс резервируем ЗАРАНЕЕ в UTF-16 units,
+    # иначе результат выходит за max_len — замер до правки: запрошено 3900, получено 3958.
+    budget = max_len - tg_utf16_len(suffix)
+    init_cut = _utf16_prefix_index(html_str, max(0, budget))
+    reserve = sum(tg_utf16_len(f"</{tag}>") for tag in unclosed_tags(html_str[:init_cut]))
     budget -= reserve
     if budget <= 0:
-        return html_to_plain(html_str)[: max(0, max_len)]
+        plain = html_to_plain(html_str)
+        return plain[: _utf16_prefix_index(plain, max(0, max_len))]
 
-    truncated = html_str[: safe_cut_index(html_str, budget)]
+    truncated = html_str[: safe_cut_index(html_str, _utf16_prefix_index(html_str, budget))]
 
     # Ищем осмысленную границу обрезки (абзац, перевод строки, предложение, слово),
     # чтобы никогда не разрезать слово пополам (например, «...за детал[Отчет сокращен...]»).
@@ -421,8 +444,17 @@ def safe_truncate_html(html_str, max_len=9500):
         truncated = truncated[: safe_cut_index(truncated, cut_pos)].rstrip()
 
     body, unclosed = balance_html(truncated)
-    body += "".join(f"</{tag}>" for tag in reversed(unclosed))
-    return body + suffix
+    closers = "".join(f"</{tag}>" for tag in reversed(unclosed))
+    while tg_utf16_len(body + closers + suffix) > max_len and truncated:
+        shrink_units = max(1, tg_utf16_len(body + closers + suffix) - max_len)
+        target_units = max(0, tg_utf16_len(truncated) - shrink_units)
+        next_cut = safe_cut_index(truncated, _utf16_prefix_index(truncated, target_units))
+        if next_cut >= len(truncated):
+            next_cut = safe_cut_index(truncated, max(0, len(truncated) - 1))
+        truncated = truncated[:next_cut].rstrip()
+        body, unclosed = balance_html(truncated)
+        closers = "".join(f"</{tag}>" for tag in reversed(unclosed))
+    return body + closers + suffix
 
 
 # Запас под закрывающие теги в конце каждой части. Telegram понимает считаные
@@ -454,17 +486,18 @@ def _build_carry_prefix(tag_stack: list[tuple[str, str]], max_prefix_len: int) -
     total_len = 0
     for name, raw_open in tag_stack:
         if name == "a":
-            if "href" not in raw_open.lower() or len(raw_open) > 256:
+            if "href" not in raw_open.lower() or tg_utf16_len(raw_open) > 256:
                 continue
             tag_str = raw_open
-        elif name in ("code", "span", "blockquote") and len(raw_open) <= 128:
+        elif name in ("code", "span", "blockquote") and tg_utf16_len(raw_open) <= 128:
             tag_str = raw_open
         else:
             tag_str = f"<{name}>"
-        if total_len + len(tag_str) > max_prefix_len:
+        tag_u16 = tg_utf16_len(tag_str)
+        if total_len + tag_u16 > max_prefix_len:
             break
         parts.append(tag_str)
-        total_len += len(tag_str)
+        total_len += tag_u16
     return "".join(parts)
 
 
@@ -485,10 +518,10 @@ def split_html(text, limit=4000):
     if not text:
         return []
 
-    if len(text) <= limit:
+    if tg_utf16_len(text) <= limit:
         body, unclosed = balance_html(text)
         balanced = body + "".join(f"</{tag}>" for tag in reversed(unclosed))
-        if len(balanced) <= limit:
+        if tg_utf16_len(balanced) <= limit:
             if html_to_plain(balanced) or "<img" in balanced.lower():
                 return [balanced]
             return []
@@ -498,43 +531,62 @@ def split_html(text, limit=4000):
     position = 0
     while position < len(text):
         prefix = _build_carry_prefix(carry_tags, max(0, limit // 2))
-        closer_est = sum(len(name) + 3 for name, _ in carry_tags) + _CLOSER_RESERVE
-        budget = limit - len(prefix) - min(closer_est, max(32, limit // 4))
+        prefix_u16 = tg_utf16_len(prefix)
+        closer_est = sum(tg_utf16_len(name) + 3 for name, _ in carry_tags) + _CLOSER_RESERVE
+        budget = limit - prefix_u16 - min(closer_est, max(32, limit // 4))
         if budget <= 0:
-            budget = max(1, limit - len(prefix))
+            budget = max(1, limit - prefix_u16)
 
-        end = _preferred_cut(text, position, position + budget)
+        hard_end = _utf16_prefix_index(text, budget, start=position)
+        end = _preferred_cut(text, position, hard_end)
         if end <= position:
             # Резать безопасно негде (гигантский тег/токен) — отдаём фрагмент плоским текстом, не теряя остаток.
-            raw_step = text[position:position + max(1, limit)]
+            step_end = _utf16_prefix_index(text, max(1, limit), start=position)
+            if step_end <= position:
+                step_end = min(len(text), position + 1)
+            raw_step = text[position:step_end]
             plain_step = html_to_plain(raw_step)
-            for i in range(0, len(plain_step), limit):
-                sub = plain_step[i:i + limit].strip()
+            p_idx = 0
+            while p_idx < len(plain_step):
+                p_end = _utf16_prefix_index(plain_step, max(1, limit), start=p_idx)
+                if p_end <= p_idx:
+                    p_end = p_idx + 1
+                sub = plain_step[p_idx:p_end].strip()
                 if sub:
                     chunks.append(sub)
-            position = min(len(text), position + max(1, limit))
+                p_idx = p_end
+            position = step_end
             carry_tags = []
             continue
 
         body, unclosed = balance_html(prefix + text[position:end])
         closers = "".join(f"</{tag}>" for tag in reversed(unclosed))
         piece = body + closers
-        while len(piece) > limit and end > position + 1:
-            shrink = max(1, (len(piece) - limit) + 16)
-            next_end = safe_cut_index(text, end - shrink)
+        piece_u16 = tg_utf16_len(piece)
+        while piece_u16 > limit and end > position + 1:
+            shrink_units = max(1, (piece_u16 - limit) + 16)
+            cur_span_units = tg_utf16_len(text[position:end])
+            target_units = max(1, cur_span_units - shrink_units)
+            next_end = safe_cut_index(text, _utf16_prefix_index(text, target_units, start=position))
             if next_end <= position or next_end >= end:
                 break
             end = next_end
             body, unclosed = balance_html(prefix + text[position:end])
             closers = "".join(f"</{tag}>" for tag in reversed(unclosed))
             piece = body + closers
+            piece_u16 = tg_utf16_len(piece)
 
-        if len(piece) > limit:
+        if piece_u16 > limit:
             plain_piece = html_to_plain(piece)
-            for i in range(0, len(plain_piece), limit):
-                sub = plain_piece[i:i + limit].strip()
+            p_idx = 0
+            while p_idx < len(plain_piece):
+                p_end = _utf16_prefix_index(plain_piece, max(1, limit), start=p_idx)
+                if p_end <= p_idx:
+                    p_end = p_idx + 1
+                sub = plain_piece[p_idx:p_end].strip()
                 if sub:
                     chunks.append(sub)
+                p_idx = p_end
             carry_tags = []
             position = end
             continue

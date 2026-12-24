@@ -6,6 +6,10 @@ config.py
 id.py
 *.session
 *.session-journal
+*.session-shm
+*.session-wal
+*.session.old_banned
+bot_instance_*.lock
 
 # Runtime state and logs
 *.log
@@ -35,6 +39,8 @@ model_key_cooldowns.json
 model_key_cooldowns.json.tmp
 model_failures.json
 model_failures.json.tmp
+vision_cache.json
+vision_cache.json.tmp
 
 # Databases and backups
 *.db

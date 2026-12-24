@@ -4,7 +4,6 @@ tests/test_emergency_group_fastpath.py — Верификация экстрен
 """
 import asyncio
 import os
-import re
 import sys
 import types
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -97,11 +96,13 @@ async def test_bot_mention():
          patch("assistant.check_adversarial_input", return_value=(False, None)), \
          patch("assistant.check_user_cooldown", return_value=0), \
          patch("assistant.is_silenced", return_value=False):
+        mention = f"@{A.get_bot_username()}"
         ret = await A.check_bot_mention_trigger(
-            bot, event, 9999, "@docendobot гипохлорит за апекс раздуло щеку отек"
+            bot, event, 9999, f"{mention} гипохлорит за апекс раздуло щеку отек"
         )
         check("Bot mention вернул True на SOS фаст-пасе", ret is True)
         check("Bot mention отправил сообщение", bot.send_message.called)
+        assert ret is True and bot.send_message.called, f"Bot mention fast-path failed for {mention}"
         sent_args = bot.send_message.call_args[1]
         check("Bot mention отправил протокол гипохлоритовой аварии", "ГИПОХЛОРИТОВАЯ АВАРИЯ" in sent_args["message"])
 
@@ -119,7 +120,7 @@ async def test_passive_emergency():
          patch("assistant.check_user_cooldown", return_value=0), \
          patch("assistant.is_silenced", return_value=False):
         A.REPLIED_MSG_IDS.clear()
-        ret_webinar = await A.check_and_trigger_assistant(
+        await A.check_and_trigger_assistant(
             bot, event, 10001, "Вчера на вебинаре разбирали анафилактический шок и отек квинке", None
         )
         check("Теоретический вебинар НЕ вызвал экстренный фаст-пас", not bot.send_message.called)

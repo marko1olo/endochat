@@ -666,8 +666,8 @@ async def process_group_message_for_pm_pings(bot_client, event) -> Optional[Dict
                             "sender_id": getattr(parent_msg, "sender_id", None),
                             "text": getattr(parent_msg, "message", ""),
                         }
-                except Exception:
-                    pass
+                except Exception as parent_msg_err:
+                    logger.debug("Failed to fetch parent message %s from Telegram: %s", reply_to_msg_id, parent_msg_err)
 
             if parent_author:
                 p_uid = parent_author.get("sender_id")
@@ -1579,7 +1579,10 @@ def _is_highlight_wave_cooldown_active(state: Dict[str, Any], highlights: Dict[s
         return False
     latest_wave = max(wave_timestamps)
     age_hours = (now_msk - latest_wave).total_seconds() / 3600.0
-    return 0.0 <= age_hours < HIGHLIGHT_WAVE_COOLDOWN_HOURS
+    if age_hours < -24.0:
+        logger.warning("Ignoring corrupted future highlight wave timestamp=%s (age_hours=%.1f)", latest_wave, age_hours)
+        return False
+    return age_hours < HIGHLIGHT_WAVE_COOLDOWN_HOURS
 
 
 async def _select_highlight_peers(
@@ -1834,8 +1837,8 @@ async def evaluate_and_send_dispute_and_highlight_pings(
                     ist = await database.get_user_interactive_state(uid)
                     if ist and ist.get("state_type") in ("case", "quiz", "rx", "calc"):
                         continue
-                except Exception:
-                    pass
+                except Exception as ist_err:
+                    logger.debug("Dispute participant %s interactive state check failed: %s", uid, ist_err)
                 if not await _precheck_tg_entity_reachable(bot_client, uid):
                     continue
                 eligible_participants.append(uid)

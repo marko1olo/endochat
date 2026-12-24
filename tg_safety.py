@@ -105,11 +105,12 @@ def is_prod_chat(chat_id) -> bool:
 
 
 DEFAULT_KNOWN_BOT_IDS = frozenset({
-    7886475630,  # StomChat bot
-    8140417978,  # DocEndo bot / EndoChat
-    7971556097,  # StomChat Test bot
+    7886475630,  # StomChat bot (legacy)
+    8140417978,  # DocEndo bot / EndoChat (legacy)
+    7971556097,  # StomChat Test bot (legacy)
     7475073041,  # Additional utility bot
-    8775535374,  # Additional utility bot
+    8775535374,  # EndoChat live bot
+    9143871669,  # StomChat live bot
 })
 
 

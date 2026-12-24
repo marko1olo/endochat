@@ -461,6 +461,8 @@ def _web_search_sync(query, max_results):
             ddgs_failed = True
             exc_name = type(exc).__name__
             exc_msg = str(exc) or ""
+            # DDGS raises DDGSException("No results found.") on empty SERPs;
+            # keep error recording for actual transport/provider failures while allowing fallback.
             if not (exc_name == "DDGSException" and "no results found" in exc_msg.lower() and tavily_key):
                 errors.append(f"ddgs: {exc_name}: {_redact(exc_msg)[:200]}")
                 logger.warning("web search: провайдер ddgs отказал: %s", _describe_exception(exc))

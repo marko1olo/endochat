@@ -514,3 +514,230 @@ async def test_user_memory_persists_last_pm_analyzed_id():
         )
     assert len(saved_kwargs) == 1
     assert saved_kwargs[0]["last_pm_analyzed_id"] == 2750
+
+
+def test_is_media_task_excludes_summary_kinds():
+    import gemini_client
+
+    digest_prompt = "Сводка за день.\n(На фото в MSG_12345: прицельный снимок зуба 4.6)"
+    for kind in ("daily", "weekly", "group_summary"):
+        assert gemini_client.is_media_task({"kind": kind}, prompt=digest_prompt) is False
+        assert gemini_client.is_media_task({"kind": kind, "has_media": True}, prompt=digest_prompt) is False
+    assert gemini_client.is_media_task({"kind": "pm_chat"}, prompt=digest_prompt) is True
+
+
+def test_truncated_max_tokens_fails_over_and_checks_retry_finish_reason():
+    import gemini_client
+
+    success_calls = []
+
+    def _make_client(model_behavior):
+        class FakeClient:
+            def __init__(self):
+                self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+            def _create(self, **kwargs):
+                return model_behavior(kwargs)
+
+        return FakeClient()
+
+    # 1. Non-empty truncated draft fails over to Gemini without calling note_success on truncated model
+    def _behav_1(kwargs):
+        if kwargs["model"] == "deepseek-v4.1-flash":
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content="биомеханическая заса"), finish_reason="max_tokens")]
+            )
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content="Полный завершённый дайджест."), finish_reason="stop")]
+        )
+
+    with patch.object(gemini_client, "provider_pool", side_effect=lambda p: ["k1"] if p in ("agentrouter", "gemini") else []), \
+         patch.object(gemini_client, "available_keys", side_effect=lambda p, keys, model_name=None: (list(keys), [], 0)), \
+         patch.object(gemini_client, "get_provider_client", side_effect=lambda p, k, timeout=None: _make_client(_behav_1)), \
+         patch.object(gemini_client, "note_success", side_effect=lambda p, k, model_name=None: success_calls.append((p, model_name))), \
+         patch.object(gemini_client, "_sleep_with_status"), \
+         patch.object(gemini_client, "cascade_for_context", return_value=[("deepseek-v4.1-flash", "agentrouter"), ("gemini-3.8-flash", "gemini")]):
+        resp = gemini_client.generate_text("Дайджест", status_context={"kind": "daily"}, timeout=120.0)
+    assert resp is not None and resp.text == "Полный завершённый дайджест."
+    assert success_calls == [("gemini", "gemini-3.8-flash")]
+
+    # 2. Reasoning-only length retry whose retry_resp ALSO hits max_tokens is rejected and fails over
+    ar_calls = []
+    success_calls.clear()
+
+    def _behav_2(kwargs):
+        if kwargs["model"] == "deepseek-v4.1-flash":
+            ar_calls.append(dict(kwargs))
+            if len(ar_calls) == 1:
+                return SimpleNamespace(
+                    choices=[SimpleNamespace(message=SimpleNamespace(content="<think>long</think>"), finish_reason="length")]
+                )
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content="коронок на"), finish_reason="max_tokens")]
+            )
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content="Завершённый ответ резерва."), finish_reason="stop")]
+        )
+
+    with patch.object(gemini_client, "provider_pool", side_effect=lambda p: ["k1"] if p in ("agentrouter", "gemini") else []), \
+         patch.object(gemini_client, "available_keys", side_effect=lambda p, keys, model_name=None: (list(keys), [], 0)), \
+         patch.object(gemini_client, "get_provider_client", side_effect=lambda p, k, timeout=None: _make_client(_behav_2)), \
+         patch.object(gemini_client, "note_success", side_effect=lambda p, k, model_name=None: success_calls.append((p, model_name))), \
+         patch.object(gemini_client, "_sleep_with_status"), \
+         patch.object(gemini_client, "cascade_for_context", return_value=[("deepseek-v4.1-flash", "agentrouter"), ("gemini-3.8-flash", "gemini")]):
+        resp2 = gemini_client.generate_text("Дайджест", status_context={"kind": "pm_chat"}, timeout=120.0)
+    assert len(ar_calls) == 2 and ar_calls[1]["reasoning_effort"] == "none"
+    assert resp2 is not None and resp2.text == "Завершённый ответ резерва."
+    assert success_calls == [("gemini", "gemini-3.8-flash")]
+
+    # 3. Single-model summary_kind returning truncated draft (even >=1200 chars) returns None
+    def _behav_3(kwargs):
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content="Дайджест " * 200), finish_reason="length")]
+        )
+
+    with patch.object(gemini_client, "provider_pool", side_effect=lambda p: ["k1"] if p == "agentrouter" else []), \
+         patch.object(gemini_client, "available_keys", side_effect=lambda p, keys, model_name=None: (list(keys), [], 0)), \
+         patch.object(gemini_client, "get_provider_client", side_effect=lambda p, k, timeout=None: _make_client(_behav_3)), \
+         patch.object(gemini_client, "note_success", side_effect=lambda p, k, model_name=None: success_calls.append((p, model_name))), \
+         patch.object(gemini_client, "cascade_for_context", return_value=[("deepseek-v4.1-flash", "agentrouter")]):
+        resp3 = gemini_client.generate_text("Дайджест", status_context={"kind": "daily"}, timeout=120.0)
+    assert resp3 is None
+
+
+def test_sensitive_words_500_with_413_in_request_id_not_payload_too_large(tmp_path, caplog):
+    import gemini_client
+
+    err_text = (
+        "Error code: 500 - {'error': {'message': 'sensitive words detected "
+        "(request id: 20261221224413926481893rlkxl8iYmSSBv)', "
+        "'type': 'new_api_error', 'param': '', 'code': 'sensitive_words_detected'}}"
+    )
+    assert gemini_client._is_content_blocked_error(err_text) is True
+    assert gemini_client._is_payload_too_large_error(err_text, status_code=500) is False
+
+    class FakeErrClient:
+        def __init__(self):
+            self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+        def _create(self, **kwargs):
+            if kwargs["model"] == "deepseek-v4.1-flash":
+                raise RuntimeError(err_text)
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content="Ответ Gemini после content_blocked."), finish_reason="stop")]
+            )
+
+    with patch.object(gemini_client, "BANNED_MODELS_FILE", str(tmp_path / "banned.json")), \
+         patch.object(gemini_client, "KEY_COOLDOWN_FILE", str(tmp_path / "cooldowns.json")), \
+         patch.object(gemini_client, "MODEL_FAILURES_FILE", str(tmp_path / "failures.json")), \
+         patch.object(gemini_client, "provider_pool", side_effect=lambda p: ["k1"] if p in ("agentrouter", "gemini") else []), \
+         patch.object(gemini_client, "available_keys", side_effect=lambda p, keys, model_name=None: (list(keys), [], 0)), \
+         patch.object(gemini_client, "get_provider_client", return_value=FakeErrClient()), \
+         patch.object(gemini_client, "note_success"), \
+         patch.object(gemini_client, "_sleep_with_status"), \
+         patch.object(gemini_client, "cascade_for_context", return_value=[("deepseek-v4.1-flash", "agentrouter"), ("gemini-3.8-flash", "gemini")]):
+        with caplog.at_level("WARNING"):
+            resp = gemini_client.generate_text("Клинический вопрос", status_context={"kind": "pm_chat"}, timeout=60.0)
+
+    assert resp is not None and "Gemini" in resp.text
+    assert "413 Payload Too Large" not in caplog.text
+    assert "payload too large for provider limit" not in caplog.text.lower()
+    assert "content-blocked" in caplog.text.lower()
+
+
+def test_sse_deadline_break_marks_finish_reason_length():
+    import gemini_client
+
+    clock_t = [0.0]
+    success_calls = []
+
+    class FakeClock:
+        @staticmethod
+        def monotonic():
+            return clock_t[0]
+
+        @staticmethod
+        def time():
+            return 1731100000.0 + clock_t[0]
+
+        @staticmethod
+        def sleep(s):
+            clock_t[0] += float(s)
+
+    class FakeStreamResp:
+        status_code = 200
+        text = ""
+
+        def iter_lines(self):
+            yield b'data: {"type": "response.output_text.delta", "delta": "\xd0\xa7\xd0\xb0\xd1\x81\xd1\x82\xd0\xb8\xd1\x87\xd0\xbd\xd1\x8b\xd0\xb9 "}'
+            clock_t[0] += 999.0
+            yield b'data: {"type": "response.output_text.delta", "delta": "\xd1\x85\xd0\xb2\xd0\xbe\xd1\x81\xd1\x82"}'
+
+        def close(self):
+            return None
+
+    with patch.object(gemini_client, "time", FakeClock), \
+         patch.object(gemini_client, "provider_pool", side_effect=lambda p: ["sk-ar-1"] if p == "agentrouter" else []), \
+         patch.object(gemini_client, "available_keys", side_effect=lambda p, keys, model_name=None: (list(keys), [], 0)), \
+         patch.object(gemini_client, "get_provider_client", return_value=SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=lambda **kw: None)))), \
+         patch.object(gemini_client, "note_success", side_effect=lambda p, k, model_name=None: success_calls.append((p, model_name))), \
+         patch.object(gemini_client, "cascade_for_context", return_value=[("gpt-6.2-sol", "agentrouter")]), \
+         patch("requests.post", return_value=FakeStreamResp()):
+        resp = gemini_client.generate_text("Разбор", status_context={"kind": "pm_chat"}, timeout=60.0)
+
+    assert resp is None
+    assert success_calls == []
+    assert gemini_client.get_last_failure()["reason"] == "truncated_response"
+
+
+def test_groq_compaction_allows_fallback_preserving_clinical_context():
+    import clinical_cognitive_core
+    import assistant
+    import gemini_client
+
+    bloated_prompt = (
+        "<pm_dialogue_history>\nUser: Болит зуб 3.6 после пломбировки.\n</pm_dialogue_history>\n"
+        "<active_case_anchors>зуб 3.6</active_case_anchors>\n"
+        "<current_turn>\nКакой план при перфорации фуркации 3.6?\n</current_turn>\n"
+        "<web_grounding>\nMTA показывает высокую герметичность.\n</web_grounding>\n"
+        f"{clinical_cognitive_core.RUNTIME_COGNITIVE_CORE}\n"
+        f"{assistant.PM_RUNTIME_FEW_SHOT_EXAMPLES}\n"
+    )
+    assert len(bloated_prompt) > 25000
+
+    captured = []
+
+    class FakeGroqClient:
+        def __init__(self):
+            self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+        def _create(self, **kwargs):
+            captured.append(kwargs)
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content="Закрытие перфорации 3.6 биокерамикой MTA."), finish_reason="stop")]
+            )
+
+    with patch.object(gemini_client, "provider_pool", side_effect=lambda p: ["gsk-test"] if p == "groq" else []), \
+         patch.object(gemini_client, "available_keys", side_effect=lambda p, keys, model_name=None: (list(keys), [], 0)), \
+         patch.object(gemini_client, "get_provider_client", return_value=FakeGroqClient()), \
+         patch.object(gemini_client, "note_success"), \
+         patch.object(gemini_client, "cascade_for_context", return_value=[("openai/gpt-oss-120b", "groq")]):
+        resp = gemini_client.generate_text(bloated_prompt, status_context={"kind": "pm_chat"}, timeout=60.0)
+
+    assert resp is not None and "MTA" in resp.text
+    assert len(captured) == 1
+    sent = captured[0]["messages"][0]["content"]
+    assert len(sent) < len(bloated_prompt)
+    for required in (
+        "<pm_dialogue_history>",
+        "<active_case_anchors>зуб 3.6</active_case_anchors>",
+        "<current_turn>",
+        "Какой план при перфорации фуркации 3.6?",
+        "<web_grounding>",
+        "MTA показывает высокую герметичность.",
+        "Солкосерил",
+        "0.9% NaCl",
+        "68 мг",
+    ):
+        assert required in sent
+    assert "<few_shot_methodology_examples" not in sent

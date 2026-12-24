@@ -1977,22 +1977,23 @@ async def is_bot_sent_message(msg_id, chat_id=None):
 
 
 def _resolve_known_bot_ids() -> tuple:
-    ids = {7886475630, 8140417978, 7971556097, 7475073041, 8775535374}
+    ids = {7886475630, 8140417978, 7971556097, 7475073041, 8775535374, 9143871669}
     try:
         import config
         for k in ("BOT_ID", "STOMCHAT_BOT_ID", "ENDOCHAT_BOT_ID"):
             v = getattr(config, k, None)
-            if v and isinstance(v, int):
-                ids.add(v)
-            elif v and str(v).isdigit():
-                ids.add(int(v))
+            if v and not isinstance(v, bool):
+                if isinstance(v, int):
+                    ids.add(v)
+                elif str(v).isdigit():
+                    ids.add(int(v))
     except Exception:
         pass
     for k in ("BOT_ID", "STOMCHAT_BOT_ID", "ENDOCHAT_BOT_ID"):
         v = os.getenv(k)
         if v and v.isdigit():
             ids.add(int(v))
-    return tuple(ids)
+    return tuple(sorted(ids))
 
 
 def _resolve_known_bot_usernames() -> tuple:
@@ -2407,7 +2408,7 @@ async def set_user_style(user_id, style):
 
 
 async def set_user_portrait(user_id, portrait, last_msg_id):
-    if user_id in (7971556097, 8775535374):
+    if user_id in _resolve_known_bot_ids():
         return
     try:
         from user_memory import clean_profile_portrait
@@ -2524,7 +2525,7 @@ async def save_user_memory(
     username=None,
     first_name=None
 ):
-    if user_id in (7971556097, 8775535374):
+    if user_id in _resolve_known_bot_ids():
         logger.warning(f"save_user_memory called for known bot id {user_id}, ignoring")
         return
     # Лимит объема на одного пользователя в БД: строго до 64 КБ для ЛС и до 8 КБ для беседы
@@ -2676,15 +2677,17 @@ async def get_unprocessed_group_users(min_new_messages=3, limit=20, bot_id=None)
     Исключает самого бота (bot_id) и отрицательные sender_id (каналы/группы).
     """
     def operation():
+        known_ids = _resolve_known_bot_ids()
+        ph_ids = ",".join("?" for _ in known_ids)
         with _connection() as db:
             rows = db.execute(
-                """
+                f"""
                 SELECT m.sender_id, m.sender_name, m.sender_username,
                        COUNT(m.msg_id) as cnt, MAX(m.msg_id) as max_id
                 FROM messages m
                 LEFT JOIN user_memories um ON um.user_id = m.sender_id
                 WHERE m.sender_id IS NOT NULL AND m.sender_id > 0
-                  AND m.sender_id NOT IN (7971556097, 8775535374)
+                  AND m.sender_id NOT IN ({ph_ids})
                   AND (? IS NULL OR m.sender_id != ?)
                   AND m.text IS NOT NULL AND LENGTH(TRIM(m.text)) > 15
                   AND m.msg_id > COALESCE(um.last_group_analyzed_id, 0)
@@ -2693,7 +2696,7 @@ async def get_unprocessed_group_users(min_new_messages=3, limit=20, bot_id=None)
                 ORDER BY cnt DESC, max_id DESC
                 LIMIT ?
                 """,
-                (bot_id, bot_id, min_new_messages, limit)
+                (*known_ids, bot_id, bot_id, min_new_messages, limit)
             ).fetchall()
             return [
                 {

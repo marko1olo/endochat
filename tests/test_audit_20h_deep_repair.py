@@ -194,12 +194,39 @@ class TestAudit20hDeepRepair(unittest.IsolatedAsyncioTestCase):
         self.assertIn("est_gpt_oss_tok > 7200", gemini_code)
 
     def test_pm_supplement_timeout_capped(self):
-        """Verify generate_pm_supplement provides generous thinking time for gpt-6.2-sol without choking."""
-        with open("gemini_client.py", "r", encoding="utf-8") as f:
-            gemini_code = f.read()
+        """Verify generate_pm_supplement caps AgentRouter attempt timeout to protect fallback reserve."""
+        import gemini_client
+        from types import SimpleNamespace
 
-        self.assertIn("ar_call_timeout = call_timeout", gemini_code)
-        self.assertIn("min(85.0,", gemini_code)
+        captured_timeouts = []
+        captured_kwargs = []
+
+        class _FakeClient:
+            def __init__(self, timeout):
+                captured_timeouts.append(timeout)
+                self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+            def _create(self, **kwargs):
+                captured_kwargs.append(dict(kwargs))
+                return SimpleNamespace(
+                    choices=[SimpleNamespace(message=SimpleNamespace(content="<ul><li><b>Контроль окклюзии:</b> уберите суперконтакт по артикуляционной бумаге.</li></ul>"), finish_reason="stop")]
+                )
+
+            def close(self):
+                pass
+
+        with patch.object(gemini_client, "provider_pool", side_effect=lambda p: ["ar-key-1"] if p == "agentrouter" else (["gk-1"] if p == "gemini" else [])), \
+             patch.object(gemini_client, "available_keys", side_effect=lambda p, keys, model_name=None: (list(keys), [], 0)), \
+             patch.object(gemini_client, "get_provider_client", side_effect=lambda p, k, timeout=None: _FakeClient(timeout)), \
+             patch.object(gemini_client, "note_success"), \
+             patch.object(gemini_client, "active_models", side_effect=lambda c: list(c)):
+            res = gemini_client.generate_pm_supplement("Боль после обтурации 3.6", "Проверьте окклюзию.", timeout=160.0)
+
+        self.assertIsNotNone(res)
+        self.assertEqual(len(captured_timeouts), 1)
+        self.assertLessEqual(captured_timeouts[0], 60.0)
+        self.assertEqual(captured_kwargs[0].get("reasoning_effort"), "high")
+        self.assertGreaterEqual(captured_kwargs[0].get("max_tokens") or 0, 100000)
 
 
 if __name__ == "__main__":

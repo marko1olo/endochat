@@ -952,22 +952,45 @@ async def _describe_bytes_cascade(
                         }
                         if provider == "agentrouter":
                             chat_kwargs["reasoning_effort"] = "high"
+                            chat_kwargs["max_tokens"] = 100000
                         else:
                             chat_kwargs["max_tokens"] = 800 if provider == "groq" else 4096
                         wait_timeout = min(call_http_timeout + 10.0, max(10.0, deadline - time.monotonic() + 2.0))
-                        try:
-                            resp = await asyncio.wait_for(
-                                client.chat.completions.create(**chat_kwargs),
-                                timeout=wait_timeout,
-                            )
-                        except TypeError as kw_err:
-                            if "unexpected keyword" in str(kw_err).lower() and "reasoning_effort" in chat_kwargs:
-                                chat_kwargs.pop("reasoning_effort", None)
+                        for _kw_retry in range(3):
+                            try:
                                 resp = await asyncio.wait_for(
                                     client.chat.completions.create(**chat_kwargs),
                                     timeout=wait_timeout,
                                 )
-                            else:
+                                break
+                            except TypeError as kw_err:
+                                kw_low = str(kw_err).lower()
+                                if "unexpected keyword" in kw_low and "reasoning_effort" in chat_kwargs:
+                                    chat_kwargs.pop("reasoning_effort", None)
+                                    continue
+                                if "unexpected keyword" in kw_low and "max_tokens" in chat_kwargs:
+                                    chat_kwargs.pop("max_tokens", None)
+                                    continue
+                                raise
+                            except Exception as api_err:
+                                api_low = str(api_err).lower()
+                                is_400_kw = (
+                                    getattr(api_err, "status_code", None) == 400
+                                    or bool(re.search(r"\b400\b", api_low))
+                                    or "bad request" in api_low
+                                )
+                                if is_400_kw and "reasoning_effort" in api_low and "reasoning_effort" in chat_kwargs:
+                                    chat_kwargs.pop("reasoning_effort", None)
+                                    continue
+                                if (
+                                    provider == "agentrouter"
+                                    and is_400_kw
+                                    and "max_tokens" in api_low
+                                    and "max_tokens" in chat_kwargs
+                                    and any(k in api_low for k in ("context", "exceed", "maximum", "invalid", "too large", "limit", "range", "greater than"))
+                                ):
+                                    chat_kwargs.pop("max_tokens", None)
+                                    continue
                                 raise
                         choice = resp.choices[0] if resp.choices else None
                         finish_reason = getattr(choice, "finish_reason", None) if choice else None

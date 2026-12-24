@@ -92,11 +92,40 @@ def _is_endo_repo() -> bool:
     """Определяет, исполняется ли код в окружении EndoChat или StomChat."""
     try:
         import config
-        db_path = str(getattr(config, "DB_PATH", "")).lower()
+        db_path = str(getattr(config, "DB_PATH", "") or "").lower()
         if "endo" in db_path:
             return True
+        if "stomat" in db_path or "stomchat" in db_path:
+            return False
+        bot_name = str(
+            getattr(config, "BOT_USERNAME", "")
+            or getattr(config, "BOT_DISPLAY_NAME", "")
+            or ""
+        ).lower()
+        if "endo" in bot_name:
+            return True
+        if "stom" in bot_name:
+            return False
+        if getattr(config, "ENDOCHAT_BOT_ID", None) and not getattr(config, "STOMCHAT_BOT_ID", None):
+            return True
+        if getattr(config, "STOMCHAT_BOT_ID", None) and not getattr(config, "ENDOCHAT_BOT_ID", None):
+            return False
     except Exception:
         pass
+    env_db = str(os.getenv("DB_PATH", "") or "").lower()
+    if "endo" in env_db:
+        return True
+    if "stomat" in env_db or "stomchat" in env_db:
+        return False
+    env_bot = str(os.getenv("BOT_USERNAME", "") or os.getenv("BOT_DISPLAY_NAME", "") or "").lower()
+    if "endo" in env_bot:
+        return True
+    if "stom" in env_bot:
+        return False
+    if os.getenv("ENDOCHAT_BOT_ID") and not os.getenv("STOMCHAT_BOT_ID"):
+        return True
+    if os.getenv("STOMCHAT_BOT_ID") and not os.getenv("ENDOCHAT_BOT_ID"):
+        return False
     dirname = os.path.basename(os.path.dirname(os.path.abspath(__file__))).lower()
     return "endo" in dirname
 
@@ -113,20 +142,14 @@ def _get_bot_username() -> str:
     is_endo = _is_endo_repo()
     try:
         import config
-        u = getattr(config, "BOT_USERNAME", None)
-        if not u:
-            u = getattr(config, "ENDOCHAT_BOT_USERNAME", None) if is_endo else getattr(config, "STOMCHAT_BOT_USERNAME", None)
-        if not u:
-            u = getattr(config, "STOMCHAT_BOT_USERNAME", None) if is_endo else getattr(config, "ENDOCHAT_BOT_USERNAME", None)
+        u = getattr(config, "BOT_USERNAME", None) or (
+            getattr(config, "ENDOCHAT_BOT_USERNAME", None) if is_endo else getattr(config, "STOMCHAT_BOT_USERNAME", None)
+        )
         if u:
             return str(u).lstrip("@")
     except Exception:
         pass
-    u = os.getenv("BOT_USERNAME")
-    if not u:
-        u = os.getenv("ENDOCHAT_BOT_USERNAME") if is_endo else os.getenv("STOMCHAT_BOT_USERNAME")
-    if not u:
-        u = os.getenv("STOMCHAT_BOT_USERNAME") if is_endo else os.getenv("ENDOCHAT_BOT_USERNAME")
+    u = os.getenv("BOT_USERNAME") or os.getenv("ENDOCHAT_BOT_USERNAME" if is_endo else "STOMCHAT_BOT_USERNAME")
     if u:
         return u.lstrip("@")
     return "endohelp_bot" if is_endo else "stomchat_bot"
@@ -912,11 +935,12 @@ async def _send_message_once(client, chat_id, topic_id, text, send_params, label
     # Ни при каких сбоях бот не должен спамить в чат сырыми кусками HTML-статьи в тизере.
     is_authorized_long = any(tag in label for tag in ("fallback", "direct", "long_article"))
     max_allowed = 3900 if is_authorized_long else 1800
-    if len(text) > max_allowed and not text.startswith(("<pre>", "```")):
+    text_u16_len = html_safe.tg_utf16_len(text)
+    if text_u16_len > max_allowed and not text.startswith(("<pre>", "```")):
         logger.error(
-            "CRITICAL SAFEGUARD TRIGGERED: Attempted to send raw long text (%d chars) to chat=%s label=%s! "
+            "CRITICAL SAFEGUARD TRIGGERED: Attempted to send raw long text (%d utf16 units) to chat=%s label=%s! "
             "Truncating to emergency teaser format to protect chat from text dump.",
-            len(text), chat_id, label
+            text_u16_len, chat_id, label
         )
         text = _safe_truncate_html(text, max_len=1200) + "\n\n⚠️ <i>(Сообщение сокращено системой безопасности от переполнения чата)</i>"
 
