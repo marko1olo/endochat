@@ -177,7 +177,7 @@ class TestPMChairsideMentorToneAndContinuity(unittest.IsolatedAsyncioTestCase):
                     mock_resp.text = "Отлично, что справились с этапом! Промойте 3% NaOCl и просушите канал. Контрольный снимок уже сделали?"
                     return mock_resp, None
 
-                async def mock_validator(context_msgs, draft, invited=True, reference=""):
+                async def mock_validator(context_msgs, draft, invited=True, reference="", target_lang=None):
                     return True, "chairside_approved"
 
                 with patch("assistant.database.save_pm_message", AsyncMock(return_value=1813)), \

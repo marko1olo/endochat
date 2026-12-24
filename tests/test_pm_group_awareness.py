@@ -225,7 +225,7 @@ class TestPmGroupAwareness(unittest.IsolatedAsyncioTestCase):
             captured_prompts.append(prompt)
             return MagicMock(text="<b>Итог дискуссии в чате:</b> коллеги сошлись на необходимости феррула 1.5 мм (https://t.me/c/1820467444/102)."), None
 
-        async def fake_validator(ctx_msgs, draft, invited=False, reference=""):
+        async def fake_validator(ctx_msgs, draft, invited=False, reference="", target_lang=None):
             validator_contexts.append(list(ctx_msgs))
             return True, "ok"
 
@@ -595,13 +595,13 @@ class TestPmGroupAwareness(unittest.IsolatedAsyncioTestCase):
                     scheduled.clear()
                 self.assertNotIn("7002", state_box["pm_pings"])
 
-                # 2) Существующий в pm_pings пользователь -> сбрасывается unanswered_group_pings и пишется last_group_activity без затирания PM last_activity
+                # 2) Существующий в pm_pings пользователь -> unanswered_group_pings НЕ сбрасывается обычным постом в группе, пишется last_group_activity без затирания PM last_activity
                 await main.handle_new_message(make_group_ev(9202, 7001, "Работаю с гипохлоритом 3%"))
                 if scheduled:
                     await asyncio.gather(*scheduled, return_exceptions=True)
                     scheduled.clear()
                 entry = state_box["pm_pings"]["7001"]
-                self.assertEqual(entry["unanswered_group_pings"], 0)
+                self.assertEqual(entry["unanswered_group_pings"], 2)
                 self.assertEqual(entry["last_activity"], "2026-12-01T10:00:00")
                 self.assertIn("last_group_activity", entry)
                 self.assertEqual(entry["bot_id"], 8775535374)

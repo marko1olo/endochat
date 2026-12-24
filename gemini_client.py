@@ -21,8 +21,9 @@ from openai import OpenAI  # noqa: E402
 logger = logging.getLogger(__name__)
 
 class DummyResponse:
-    def __init__(self, text):
+    def __init__(self, text, model=None):
         self.text = text
+        self.model = model
 
 def _env_int(name, default):
     alt_name = name.replace("STOMCHAT_", "ENDOCHAT_") if name.startswith("STOMCHAT_") else name.replace("ENDOCHAT_", "STOMCHAT_")
@@ -1214,17 +1215,24 @@ def is_media_task(status_context=None, prompt=None) -> bool:
 
 _COMPACT_GROQ_SAFETY_CORE = (
     "=== КРАТКОЕ КЛИНИЧЕСКОЕ ЯДРО БЕЗОПАСНОСТИ ===\n"
-    "1. ТОН И ФОРМАТ: равный коллега у кресла, без воды/зеркалирования/«я бы»/дежурных встречных вопросов; "
+    "1. ТОН, ЯЗЫК (ПРАВИЛО 23) И ФОРМАТ: равный коллега у кресла, без воды/зеркалирования/«я бы»/дежурных встречных вопросов; "
+    "строго сохраняй язык обращения (русский или профессиональный украинский, без суржика и перевода); "
     "HTML-разметка только <b>, <i>, <code>, <pre> (без Markdown и эмодзи); <code> только для записи 043/у и рецепта Rp.\n"
     "2. КРАСНЫЕ ФЛАГИ СМП 112 (1-я строка): анафилаксия (адреналин 1:1000 в/м бедро: взрослые 0.5 мг, дети 0.01 мг/кг макс 0.3 мг), "
     "LAST (20% Интралипид 1.5 мл/кг), ангина Людвига, тризм/дисфагия, стридор, медиастинит, профузное кровотечение.\n"
     "3. ТАБУ И ФАРМАКОЛОГИЯ: Солкосерил и Актовегин запрещены (замена: Асепта/Холисал/Винилин/Афтофикс); "
     "при аварии NaOCl кислоты/ЭДТА запрещены — только 0.9% NaCl 10–20 мл, анестезия, холод, НПВП, дексаметазон 4–8 мг; "
-    "артикаин 4%: 1.7 мл = 68 мг, 1.8 мл = 72 мг (дельта 4.0 мг), дети <12 лет / <40 кг <= 5 мг/кг (округление вниз), <4 лет/<15 кг артикаин противопоказан; "
-    "антиоксидант — метабисульфит натрия.\n"
+    "артикаин 4%: 1.7 мл = 68 мг, 1.8 мл = 72 мг (дельта 4.0 мг), дети <12 лет / <40 кг <= 5 мг/кг (math.floor, округление вниз), <4 лет/<15 кг артикаин противопоказан; "
+    "эпинефрин кардио-лимит: 0.04 мг/приём (vs 0.20 мг у здоровых); антиоксидант — метабисульфит натрия; "
+    "PEDIATRIC STOPWORDS: аспирин <15 лет (синдром Рея), нимесулид <12 лет, лидокаин-гели при прорезывании (FDA Black Box), тетрациклины <8 лет.\n"
     "4. АНАТОМИЯ FDI: ВЧ (11–28, MB2) — строго нёбно/палатально (не «лингвально»); НЧ (31–48) — язычно; "
     "ОПТГ/КЛКТ: левая сторона кадра = правая пациента.\n"
-    "5. НЕПРЕРЫВНОСТЬ: удерживай зуб, канал и систему из <pm_dialogue_history> и <active_case_anchors>, "
+    "5. ПРАВИЛА 40–44: (40) апекслокатор 2.0–1.0/«20–13» = недоход в канале, 0.5–0.0 = констрикция, OVER = выход; после 30/.04+ контроль мастер-конусом/cone-fit, не K-10; "
+    "(41) фольга 8–12 мкм маркирует точечные контакты на керамике/цирконии и шимсток-тест, 40 мкм — грубая ориентировка; "
+    "(42) NaHCO3/CaCO3 на дентине нейтрализуют кислоту — перед бондингом снять слой мелким бором/Al2O3 27–50 мкм; разрешены эритритол 14 мкм/глицин; "
+    "(43) при стандартной консервации лунки у здоровых системный антибиотик не показан; при подкожной эмфиземе ЧЛО — Амоксиклав 875/125 мг 2р/сут 5–7 дн + 100% O2; "
+    "(44) внутрикостная анестезия действует за 30–60 с (длительность 15–30 мин, не ждать 7–10 мин); растворители в апекс — бумажным штифтом/микроканюлей (не микробрашем); зуб = экстракция, имплант = эксплантация.\n"
+    "6. НЕПРЕРЫВНОСТЬ: удерживай зуб, канал и систему из <pm_dialogue_history> и <active_case_anchors>, "
     "отвечай строго на <current_turn> и опирайся на <web_grounding> без выдуманных PMID/DOI/артикулов.\n"
 )
 _FEW_SHOT_BLOCK_RE = re.compile(
@@ -1240,6 +1248,28 @@ _RUNTIME_CORE_BENCHMARK_RE = re.compile(
 )
 
 
+def _trim_xml_section(text: str, tag: str, max_chars: int, keep_tail: bool = False) -> str:
+    pat = re.compile(rf"(<{tag}\b[^>]*>)([\s\S]*?)(</{tag}>)", re.IGNORECASE)
+
+    def _repl(match: re.Match) -> str:
+        open_t, body, close_t = match.group(1), match.group(2), match.group(3)
+        if len(body) <= max_chars:
+            return match.group(0)
+        if keep_tail:
+            clipped = body[-max_chars:]
+            nl = clipped.find("\n")
+            if 0 <= nl < max_chars // 3:
+                clipped = clipped[nl + 1:]
+            return f"{open_t}\n[...ранний контекст сокращён...]\n{clipped.strip()}\n{close_t}"
+        clipped = body[:max_chars]
+        nl = clipped.rfind("\n")
+        if nl >= max_chars // 2:
+            clipped = clipped[:nl]
+        return f"{open_t}\n{clipped.strip()}\n[...хвост блока сокращён...]\n{close_t}"
+
+    return pat.sub(_repl, text)
+
+
 def _estimate_groq_tokens(text: str, model_name: str) -> int:
     if "qwen" in model_name.lower():
         return max(len(text) // 2, int(len(text) / 1.7))
@@ -1250,12 +1280,12 @@ def _estimate_groq_tokens(text: str, model_name: str) -> int:
     )
 
 
-def _compact_prompt_for_groq(prompt: str) -> str:
+def _compact_prompt_for_groq(prompt: str, target_tokens: int | None = None, model_name: str = "") -> str:
     """
     Компактифицирует промпт для резервного Groq при превышении TPM-лимита,
     вырезая повторяющуюся прозу когнитивного ядра и few-shot примеры,
-    сохраняя <pm_dialogue_history>, <active_case_anchors>, <current_turn>,
-    <web_grounding>, критические замки безопасности и вопрос врача.
+    а при необходимости аккуратно подрезая объёмные блоки истории/RAG/группового фона,
+    сохраняя <active_case_anchors>, <current_turn>, критические замки безопасности и вопрос врача.
     """
     if not prompt:
         return prompt
@@ -1264,8 +1294,58 @@ def _compact_prompt_for_groq(prompt: str) -> str:
         compacted = _RUNTIME_CORE_BLOCK_RE.sub(_COMPACT_GROQ_SAFETY_CORE, compacted, count=1)
     elif _RUNTIME_CORE_BENCHMARK_RE.search(compacted):
         compacted = _RUNTIME_CORE_BENCHMARK_RE.sub("", compacted, count=1)
-    compacted = re.sub(r"\n{3,}", "\n\n", compacted)
-    return compacted.strip()
+    compacted = re.sub(r"\n{3,}", "\n\n", compacted).strip()
+
+    needs_trim = (
+        target_tokens is not None
+        and _estimate_groq_tokens(compacted, model_name) > target_tokens
+    ) or (target_tokens is None and len(compacted) > 9000)
+
+    if needs_trim:
+        trim_passes = (
+            (
+                ("recent_group_discussions", 600, True),
+                ("group_dialogue_history", 1400, True),
+                ("chat_history", 1400, True),
+                ("knowledge_base_rag", 1400, False),
+                ("rag_context", 1400, False),
+                ("wiki_context", 1200, False),
+                ("local_kb", 1200, False),
+                ("clinician_memory", 1000, False),
+                ("user_memory", 1000, False),
+                ("web_grounding", 1400, False),
+                ("pm_dialogue_history", 2000, True),
+            ),
+            (
+                ("recent_group_discussions", 0, True),
+                ("group_dialogue_history", 700, True),
+                ("chat_history", 700, True),
+                ("knowledge_base_rag", 700, False),
+                ("rag_context", 700, False),
+                ("wiki_context", 600, False),
+                ("local_kb", 600, False),
+                ("clinician_memory", 500, False),
+                ("user_memory", 500, False),
+                ("web_grounding", 800, False),
+                ("pm_dialogue_history", 1100, True),
+            ),
+        )
+        for pass_specs in trim_passes:
+            for tag, cap, keep_tail in pass_specs:
+                if cap == 0:
+                    compacted = re.sub(
+                        rf"<{tag}\b[^>]*>[\s\S]*?</{tag}>",
+                        "",
+                        compacted,
+                        flags=re.IGNORECASE,
+                    )
+                else:
+                    compacted = _trim_xml_section(compacted, tag, cap, keep_tail=keep_tail)
+            compacted = re.sub(r"\n{3,}", "\n\n", compacted).strip()
+            if target_tokens is None or _estimate_groq_tokens(compacted, model_name) <= target_tokens:
+                break
+
+    return compacted
 
 
 def _adapt_prompt_for_text_model(prompt: str, status_context: dict | None = None) -> str:
@@ -1383,11 +1463,12 @@ def cascade_for_context(status_context=None, prompt=None):
     is_clinical_review = (kind == "poll_clinical_review")
     is_poll_gen = kind in POLL_GEN_KINDS
     if kind == "daemon_memory":
-        # Фоновое обновление досье врача: используем легкие Flash-Lite и Groq
+        # Фоновое обновление досье врача: пропускаем Qwen (лимит 950 OTPM режет JSON на середине).
+        daemon_groq = groq_secondary if "qwen" in groq_primary.lower() else groq_primary
         cascade = [
             ("gemini-3.5-flash-lite", "gemini"),
             ("gemini-3.1-flash-lite", "gemini"),
-            (groq_primary, "groq"),
+            (daemon_groq, "groq"),
             ("gemini-3.6-flash", "gemini"),
         ]
         if has_agentrouter:
@@ -1524,6 +1605,75 @@ def cascade_for_context(status_context=None, prompt=None):
             (groq_secondary, "groq"),
         ])
         return cascade
+
+
+_CURRENT_TURN_RE = re.compile(r"<current_turn\b[^>]*>([\s\S]*?)</current_turn>", re.IGNORECASE)
+_NON_CLINICAL_SHORT_ACK_WORDS = frozenset({
+    "ок", "окей", "ok", "okay", "да", "нет", "так", "ні", "ага", "угу", "ну",
+    "спасибо", "благодарю", "дякую", "спс", "пожалуйста", "будь", "ласка",
+    "понял", "поняла", "понятно", "зрозумів", "зрозуміла", "зрозуміло", "ясно",
+    "хорошо", "ладно", "добре", "гаразд", "супер", "отлично", "чудово", "класс", "круто",
+    "привет", "привіт", "здравствуйте", "здравствуй", "вітаю", "добрый", "доброго", "день", "вечер", "вечора",
+    "утро", "ранку", "пока", "бувай", "коллеги", "колеги", "доктор", "лікарю",
+})
+
+
+def _resolve_agentrouter_reasoning_effort(status_context, prompt=None) -> str:
+    thinking_level = (
+        str(status_context.get("thinking_level") or "HIGH").upper()
+        if isinstance(status_context, dict)
+        else "HIGH"
+    )
+    if thinking_level == "LOW":
+        return "low"
+    if thinking_level == "MEDIUM":
+        return "medium"
+    if isinstance(prompt, str) and prompt.strip():
+        m_turn = _CURRENT_TURN_RE.search(prompt)
+        turn_text = m_turn.group(1).strip() if m_turn else (prompt.strip() if (len(prompt.strip()) <= 60 and "<" not in prompt) else "")
+        if turn_text:
+            clean_turn = re.sub(r"[!?.,;:«»\"'()\[\]{}—–\-]+", " ", turn_text).strip().lower()
+            words = [w for w in clean_turn.split() if w]
+            if (
+                1 <= len(words) <= 2
+                and all(w in _NON_CLINICAL_SHORT_ACK_WORDS for w in words)
+                and not is_media_task(status_context, prompt)
+                and not _DEEP_RE.search(turn_text)
+                and not _QUICK_RE.search(turn_text)
+                and not re.search(r"\d", turn_text)
+            ):
+                return "low"
+    return "high"
+
+
+def _is_safe_truncated_draft(text: str) -> bool:
+    """Reject truncated drafts ending mid-word/mid-sentence or with unbalanced HTML tags."""
+    if not text or not isinstance(text, str):
+        return False
+    stripped = text.strip()
+    if not stripped:
+        return False
+    if stripped[-1] not in ".!?…»\")":
+        return False
+    # Reject dangling unclosed '<tag...' fragment
+    last_lt = stripped.rfind("<")
+    if last_lt != -1 and stripped.find(">", last_lt) == -1:
+        return False
+    # Check HTML tag balance for Telegram formatting tags
+    tag_stack = []
+    allowed_tags = {"b", "i", "u", "s", "code", "pre", "a", "blockquote", "tg-spoiler"}
+    for m in re.finditer(r"<(/?)([a-zA-Z][a-zA-Z0-9\-]*)(?:\s[^>]*)?>", stripped):
+        is_close = m.group(1) == "/"
+        tag = m.group(2).lower()
+        if tag not in allowed_tags:
+            continue
+        if is_close:
+            if not tag_stack or tag_stack[-1] != tag:
+                return False
+            tag_stack.pop()
+        else:
+            tag_stack.append(tag)
+    return not tag_stack
 
 
 def generate_text(prompt, status_context=None, timeout=None):
@@ -1754,7 +1904,7 @@ def generate_text(prompt, status_context=None, timeout=None):
                 if provider == "groq" and model_name == "openai/gpt-oss-120b":
                     est_gpt_oss_tok = _estimate_groq_tokens(call_prompt, model_name)
                     if est_gpt_oss_tok > 7200:
-                        compacted_prompt = _compact_prompt_for_groq(call_prompt)
+                        compacted_prompt = _compact_prompt_for_groq(call_prompt, target_tokens=7200, model_name=model_name)
                         if len(compacted_prompt) < len(call_prompt):
                             est_compacted = _estimate_groq_tokens(compacted_prompt, model_name)
                             if est_compacted <= 7200:
@@ -1764,16 +1914,24 @@ def generate_text(prompt, status_context=None, timeout=None):
                                 )
                                 call_prompt = compacted_prompt
                                 est_gpt_oss_tok = est_compacted
+                            else:
+                                logger.info(
+                                    "Compaction still exceeds TPM for %s on %s: %d -> %d chars (est %d -> %d tokens > 7200)",
+                                    model_name, provider, len(call_prompt), len(compacted_prompt), est_gpt_oss_tok, est_compacted,
+                                )
                     if est_gpt_oss_tok > 7200:
                         logger.info(
                             "Preemptively skipping %s on %s: est %d input tokens (%d chars) exceeds ~8k TPM quota",
                             model_name, provider, est_gpt_oss_tok, len(call_prompt),
                         )
                         break
+                if provider == "groq" and "qwen" in model_name.lower() and kind == "daemon_memory":
+                    logger.info("Skipping %s for daemon_memory to avoid 950-token JSON truncation.", model_name)
+                    break
                 if provider == "groq" and "qwen" in model_name.lower() and not (status_context.get("image_urls") if isinstance(status_context, dict) else None):
                     est_qwen_tok = _estimate_groq_tokens(call_prompt, model_name)
                     if est_qwen_tok > 6000:
-                        compacted_prompt = _compact_prompt_for_groq(call_prompt)
+                        compacted_prompt = _compact_prompt_for_groq(call_prompt, target_tokens=6000, model_name=model_name)
                         if len(compacted_prompt) < len(call_prompt):
                             est_compacted = _estimate_groq_tokens(compacted_prompt, model_name)
                             if est_compacted <= 6000:
@@ -1783,6 +1941,11 @@ def generate_text(prompt, status_context=None, timeout=None):
                                 )
                                 call_prompt = compacted_prompt
                                 est_qwen_tok = est_compacted
+                            else:
+                                logger.info(
+                                    "Compaction still exceeds TPM for %s on %s: %d -> %d chars (est %d -> %d tokens > 6000)",
+                                    model_name, provider, len(call_prompt), len(compacted_prompt), est_qwen_tok, est_compacted,
+                                )
                     if est_qwen_tok > 6000:
                         logger.info("Preemptively skipping %s on %s: est %d input tokens exceeds ~7k ITPM quota", model_name, provider, est_qwen_tok)
                         break
@@ -1936,8 +2099,7 @@ def generate_text(prompt, status_context=None, timeout=None):
                         else:  # MEDIUM
                             create_kwargs["reasoning_effort"] = "medium"
                     elif provider == "agentrouter":
-                        # DeepSeek / AgentRouter: мышление всегда на максимуме (high).
-                        create_kwargs["reasoning_effort"] = "high"
+                        create_kwargs["reasoning_effort"] = _resolve_agentrouter_reasoning_effort(status_context, prompt=call_prompt)
 
                     use_responses_api = (provider == "agentrouter" and is_gpt_sol)
                     while True:
@@ -1964,7 +2126,7 @@ def generate_text(prompt, status_context=None, timeout=None):
                                         {
                                             "type": "message",
                                             "role": "developer",
-                                            "content": [{"type": "input_text", "text": CHAIRSIDE_PEER_STEERING_PAYLOAD.strip()}]
+                                            "content": [{"type": "input_text", "text": _sanitize_agentrouter_text(CHAIRSIDE_PEER_STEERING_PAYLOAD.strip())}]
                                         },
                                         {
                                             "type": "message",
@@ -1980,7 +2142,7 @@ def generate_text(prompt, status_context=None, timeout=None):
                                             "content": content_items
                                         }
                                     ]
-                                ar_effort = "high"
+                                ar_effort = _resolve_agentrouter_reasoning_effort(status_context, prompt=call_prompt)
                                 ar_payload = {
                                     "model": model_name,
                                     "input": ar_input,
@@ -2169,7 +2331,7 @@ def generate_text(prompt, status_context=None, timeout=None):
                         )
                         _release_generation_status(status_context)
                         _reset_failure()
-                        return DummyResponse(text_result)
+                        return DummyResponse(text_result, model=model_name)
 
                     logger.warning(f"{provider.capitalize()} returned empty response attempt={attempt + 1}/{max_attempts} key={key_id}")
                     _write_generation_status(
@@ -2324,16 +2486,21 @@ def generate_text(prompt, status_context=None, timeout=None):
 
     if best_truncated_text and not is_summary_kind and len(best_truncated_text) >= 1200:
         t_prov, t_model, t_fr = best_truncated_meta or ("unknown", "unknown", "length")
-        logger.error(
-            "Returning best truncated draft after cascade exhaustion: provider=%s model=%s finish_reason=%s chars=%d",
+        if _is_safe_truncated_draft(best_truncated_text):
+            logger.error(
+                "Returning best truncated draft after cascade exhaustion: provider=%s model=%s finish_reason=%s chars=%d",
+                t_prov, t_model, t_fr, len(best_truncated_text),
+            )
+            _release_generation_status(
+                status_context,
+                reason="all_exhausted_truncated",
+                extra={"failure_reason": "truncated_response", "error": f"{t_model} truncated ({t_fr})"},
+            )
+            return DummyResponse(best_truncated_text, model=t_model)
+        logger.warning(
+            "Discarding unsafe truncated draft (mid-sentence or unbalanced HTML): provider=%s model=%s finish_reason=%s chars=%d",
             t_prov, t_model, t_fr, len(best_truncated_text),
         )
-        _release_generation_status(
-            status_context,
-            reason="all_exhausted_truncated",
-            extra={"failure_reason": "truncated_response", "error": f"{t_model} truncated ({t_fr})"},
-        )
-        return DummyResponse(best_truncated_text)
 
     # Причина провала уходит и в журнал, и в файл статуса. Раньше здесь была
     # одна строка «All AI attempts exhausted» на все случаи: по журналу нельзя
@@ -2648,7 +2815,7 @@ async def transcribe_audio_gemini_multimodal(
 
     dental_prompt = (
         "Ты — медицинский транскрибатор для врача-стоматолога.\n"
-        "Расшифруй ДОСЛОВНО всю речь на языке оригинала: русский, английский или смешанный.\n"
+        "Расшифруй ДОСЛОВНО всю речь на языке оригинала: русский, украинский, английский или смешанный.\n"
         "Клинические термины: зубы, каналы, имплантаты, коронки, эндодонтия, "
         "дентальные препараты, протоколы лечения — пиши точно как произнесено.\n"
         "Если в записи тишина, шум, нечленораздельные звуки или пустота — "
@@ -3063,7 +3230,7 @@ def generate_pm_supplement(user_question, initial_answer, timeout=160.0):
                                 {
                                     "type": "message",
                                     "role": "developer",
-                                    "content": [{"type": "input_text", "text": CHAIRSIDE_PEER_STEERING_PAYLOAD.strip()}]
+                                    "content": [{"type": "input_text", "text": _sanitize_agentrouter_text(CHAIRSIDE_PEER_STEERING_PAYLOAD.strip())}]
                                 },
                                 {
                                     "type": "message",
@@ -3132,7 +3299,7 @@ def generate_pm_supplement(user_question, initial_answer, timeout=160.0):
                         continue
                     note_success(provider, api_key, model_name=model_name)
                     logger.info(f"PM supplement success model={model_name} chars={len(cleaned)}")
-                    return DummyResponse(cleaned)
+                    return DummyResponse(cleaned, model=model_name)
             except Exception as e:
                 logger.warning(f"PM supplement failed model={model_name} key={key_id}: {e}")
                 supp_fail = note_key_failure(provider, api_key, str(e), model_name=model_name)
@@ -3186,7 +3353,7 @@ def generate_google_grounding(prompt_or_query, timeout=160.0):
     random.shuffle(keys)
     available, _cooling, cooldown_wait = available_keys("gemini", keys)
     if not available:
-        return None, f"all_keys_cooling:{cooldown_wait}"
+        return None, f"429 quota_exhausted all_keys_cooling:{cooldown_wait}"
     candidates = available
 
     try:
@@ -3313,8 +3480,10 @@ def generate_google_grounding(prompt_or_query, timeout=160.0):
                 )
                 exc_low = str(exc).lower()
                 if "429" in exc_low or "resource_exhausted" in exc_low or "quota" in exc_low:
+                    note_key_failure("gemini", api_key, str(exc), model_name=model_name)
                     with _GROUNDING_LOCK:
                         _GROUNDING_KEY_COOLDOWNS[(model_name, api_key)] = time.monotonic() + _GROUNDING_429_COOLDOWN
+                    last_err = f"429 quota_exhausted ({type(exc).__name__}): {str(exc)[:180]}"
                     consecutive_429 += 1
                     if consecutive_429 >= 2:
                         break

@@ -19,12 +19,10 @@ intent_router.py — Архитектура классификации наме�
 
 import asyncio
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
-import json
 import logging
 import re
 import time
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 logger = logging.getLogger("intent_router")
 
@@ -110,7 +108,8 @@ _NON_ANESTHETIC_PHARMA = re.compile(
 
 _SOMATIC_EMERGENCY_RE = re.compile(
     r'\b(?:криз|инфаркт|стенокарди|преэклампси|эклампси|блокад|аритми|гипертензи|давлен|'
-    r'кардиостимулятор|пейсмейкер|порок|аллерги)\w*\b',
+    r'кардиостимулятор|пейсмейкер|порок|аллерги|'
+    r'беремен|лактац|гипертони|печ[её]ночн|почечн|хбп|диабет|инсульт|эпилепс)\w*\b|\bгв\b',
     re.IGNORECASE
 )
 
@@ -206,8 +205,11 @@ def detect_user_intent(text: str) -> UserIntent:
         ) or re.match(r'^(?:открой|покажи|вызови|перейди\s+в|вернуться\s+в|назад\s+в)?\s*(?:главное\s+)?меню$', norm_no_punct):
             return UserIntent(INTENT_MENU)
 
+        if norm_no_punct in ('помощь', 'хелп', 'help', 'справка', '/help'):
+            return UserIntent(INTENT_HELP)
+
         if norm_no_punct in (
-            'помощь', 'хелп', 'help', 'справка', 'памятка', 'инструкция', 'инструкция к боту', 'команды', 'список команд', '/help'
+            'памятка', 'инструкция', 'инструкция к боту', 'команды', 'список команд'
         ) or re.match(r'^(что\s+ты\s+умеешь|что\s+ты\s+можешь|что\s+умеешь|что\s+можешь|твои\s+возможности|возможности\s+бота)$', norm_no_punct) \
           or re.match(r'^(как\s+тобой\s+пользоваться|как\s+пользоваться\s+ботом|как\s+пользоваться)$', norm_no_punct) \
           or re.match(r'^(список\s+команд|какие\s+команды)$', norm_no_punct):
@@ -346,7 +348,13 @@ def detect_user_intent(text: str) -> UserIntent:
     if m_search_cmd:
         prefix_len = len(norm) - len(m_search_cmd.group(1))
         q = clean[prefix_len:].strip()
-        if not re.match(r'^(?:ошибк|патологи|причин)', q, re.IGNORECASE):
+        if norm.startswith('/') or not re.match(
+            r'^(?:ошибк|патологи|причин|mb\s*[12]|мб\s*[12]|канал\w*|усть\w*|трещин\w*|перфорац\w*|'
+            r'дополнительн\w*\s+канал|кальцифиц\w*|облитер\w*|апекс\w*|верхуш\w*|'
+            r'корн\w*\s+канал|ступеньк|инструмент|обломк|файл|перелом|свищ|очаг|дефект|контак)',
+            q,
+            re.IGNORECASE,
+        ):
             return UserIntent(INTENT_WEB_SEARCH, q)
 
     m_pub_full = re.match(r'^(?:статьи\s+на\s+pubmed|публикации\s+на\s+pubmed)(?:\s+(?:про|о|об|по|для)\b)?\s*(.*)$', norm, re.IGNORECASE)

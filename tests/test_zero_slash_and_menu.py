@@ -255,11 +255,12 @@ async def run_all_tests():
 
     inline_callbacks = [b.data.decode("utf-8") if isinstance(b.data, bytes) else str(b.data) for b in all_inline_buttons if hasattr(b, "data")]
     check("Кнопка Препаратов и доз (nav:calc) присутствует", "nav:calc" in inline_callbacks)
-    check("Кнопка Поиска в сети (nav:web) присутствует", "nav:web" in inline_callbacks)
+    check("Кнопка Инструментов (chairside:hub) присутствует", "chairside:hub" in inline_callbacks)
     check("Кнопка Разбора снимков (nav:xray) присутствует", "nav:xray" in inline_callbacks)
-    check("Кнопка Клинического вопроса (nav:chat) присутствует", "nav:chat" in inline_callbacks)
-    check("Кнопка Закладок (nav:bookmarks) присутствует", "nav:bookmarks" in inline_callbacks)
+    check("Кнопка Зубной формулы FDI (fdi:menu) присутствует", "fdi:menu" in inline_callbacks)
+    check("Кнопка SOS (nav:sos) присутствует", "nav:sos" in inline_callbacks)
     check("Кнопка Настроек (nav:settings) присутствует", "nav:settings" in inline_callbacks)
+    check("Главное меню компактное (<= 6 кнопок)", len(inline_callbacks) <= 6, f"got {len(inline_callbacks)}")
 
     reply_kb = assistant.build_reply_keyboard()
     check("build_reply_keyboard возвращает ReplyKeyboardMarkup", isinstance(reply_kb, types.ReplyKeyboardMarkup))
@@ -270,10 +271,9 @@ async def run_all_tests():
         for btn in row.buttons:
             reply_texts.append(btn.text)
 
-    check("Нижняя кнопка «💊 Препараты и дозы» есть в ReplyKeyboardMarkup", any("Препараты" in t or "Калькулятор" in t for t in reply_texts))
-    check("Нижняя кнопка «🛠 Chairside инструменты» есть в ReplyKeyboardMarkup", any("Chairside" in t or "инструменты" in t for t in reply_texts))
-    check("Нижняя кнопка «🦷 Зубная формула FDI» есть в ReplyKeyboardMarkup", any("FDI" in t or "формула" in t for t in reply_texts))
+    check("Нижняя кнопка «🛠 Инструменты» есть в ReplyKeyboardMarkup", any("Инструменты" in t or "инструменты" in t for t in reply_texts))
     check("Нижняя кнопка «⌨️ Меню» есть в ReplyKeyboardMarkup", any("меню" in t.lower() for t in reply_texts))
+    check("Нижняя клавиатура компактная (<= 2 кнопок)", len(reply_texts) <= 2, f"got {len(reply_texts)}")
 
     print("\n" + "=" * 65)
     print("ТЕСТ 3: Диспетчер колбэков nav:* (in-place навигация)")
@@ -429,7 +429,7 @@ async def run_all_tests():
     menu_btns = SENT[-1].get("buttons") or []
     flat_menu = [b for row in menu_btns for b in row]
     menu_datas = [b.data.decode("utf-8") if isinstance(b.data, bytes) else str(b.data) for b in flat_menu if hasattr(b, "data")]
-    check("Главное меню содержит кнопки квиза и симулятора", "nav:quiz" in menu_datas and "nav:case" in menu_datas)
+    check("Главное меню содержит компактный набор ключевых разделов", {"nav:xray", "nav:calc", "fdi:menu", "chairside:hub", "nav:sos", "nav:settings"}.issubset(set(menu_datas)), f"got {menu_datas}")
 
     # 4. Тап по «⭐ Закладки»
     reset()

@@ -107,7 +107,7 @@ class TestIntentClassifier(unittest.TestCase):
             # g) INTENT_MENU / INTENT_HELP -> показ главного меню
             ("меню", INTENT_MENU, ""),
             ("главное меню", INTENT_MENU, ""),
-            ("помощь", INTENT_MENU, ""),
+            ("помощь", INTENT_HELP, ""),
             ("что ты умеешь", INTENT_MENU, ""),
             ("инструкция", INTENT_MENU, ""),
         ]
@@ -393,7 +393,7 @@ class TestPrivateMessageRoutingIntegration(unittest.IsolatedAsyncioTestCase):
 
         mock_bot.send_message.assert_called()
         sent_messages = [call.kwargs.get("message", "") for call in mock_bot.send_message.call_args_list]
-        self.assertTrue(any("StomChat AI" in m or "Приветствую!" in m or "Клинический навигатор" in m for m in sent_messages))
+        self.assertTrue(any("напишите вопрос" in m.lower() or "снимок" in m.lower() or "ассистент" in m.lower() for m in sent_messages))
 
     async def test_zero_slash_help_dispatch(self):
         mock_bot = AsyncMock()

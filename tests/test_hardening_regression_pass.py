@@ -209,7 +209,8 @@ def test_grounding_429_isolated_and_cached():
          patch.object(gemini_client, "note_success"):
         res1, err1 = gemini_client.generate_google_grounding("fail_first BOPT protocol", timeout=20.0)
         assert err1 is None and res1 is not None
-        assert main_note_failures == []
+        assert len(main_note_failures) == 1
+        assert "429" in str(main_note_failures[0])
         assert any(opt is not None for _k, opt in client_inits)
 
         prev_cnt = len(client_inits)
@@ -337,11 +338,13 @@ async def test_pm_missing_photo_guard_and_dedup():
          patch.object(assistant, "save_state", side_effect=lambda s: in_mem_state.update(s)):
         now_dt = datetime.utcnow()
         ev1 = SimpleNamespace(message=SimpleNamespace(id=5001, date=now_dt))
-        ev2 = SimpleNamespace(message=SimpleNamespace(id=5005, date=now_dt + timedelta(minutes=8)))
+        ev2 = SimpleNamespace(message=SimpleNamespace(id=5005, date=now_dt + timedelta(minutes=2)))
+        ev3 = SimpleNamespace(message=SimpleNamespace(id=5007, date=now_dt + timedelta(minutes=8)))
         long_q = "Подскажите пожалуйста протокол распломбировки зуба 3.6 после резорцин-формалина?"
         assert assistant._has_replied_pm_persistent(777, 5001, long_q, ev1) is False
         assistant._mark_replied_pm_persistent(777, 5001, long_q, ev1)
         assert assistant._has_replied_pm_persistent(777, 5005, long_q, ev2) is True
+        assert assistant._has_replied_pm_persistent(777, 5007, long_q, ev3) is False
         assert assistant._has_replied_pm_persistent(777, 5006, "Другой клинический вопрос по зубу 4.6 с совершенно иным описанием.", ev2) is False
 
     captured_burst_text = []

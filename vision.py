@@ -131,12 +131,22 @@ def _has_cjk(text: str) -> bool:
     return bool(text and _CJK_RE.search(text))
 
 
+_UKRAINIAN_LETTERS_RE = re.compile(r"[іїєґІЇЄҐ]")
+
+
+def _is_ukrainian_text(text: str) -> bool:
+    return bool(text and _UKRAINIAN_LETTERS_RE.search(text))
+
+
 def _is_mostly_cyrillic(text):
     letters = [ch for ch in (text or "") if ch.isalpha()]
     if not letters:
         return False
 
-    cyrillic = sum(1 for ch in letters if "а" <= ch.lower() <= "я" or ch.lower() == "ё")
+    cyrillic = sum(
+        1 for ch in letters
+        if "а" <= ch.lower() <= "я" or ch.lower() in ("ё", "і", "ї", "є", "ґ")
+    )
     latin = sum(1 for ch in letters if "a" <= ch.lower() <= "z")
     foreign = len(letters) - cyrillic - latin
     if foreign / len(letters) > VISION_MAX_FOREIGN_SCRIPT_RATIO:
@@ -463,6 +473,48 @@ _RECENT_IMAGE_URLS: dict[str, list[str]] = {}
 
 VISION_CACHE_FILE = os.getenv("STOMCHAT_VISION_CACHE_FILE", "vision_cache.json")
 VISION_CACHE_MAX_ENTRIES = 1000
+CACHE_SCHEMA_VERSION = 2
+VISION_CACHE_TTL_SECONDS = 30 * 86400
+VISION_CACHE_MIN_LENGTH = 80
+_VISION_CACHE_PLACEHOLDERS = (
+    "(клинический разбор)",
+    "cached detailed description",
+)
+
+
+def _is_valid_vision_cache_text(text: str, short_caption: str = "") -> bool:
+    cleaned = str(text or "").strip()
+    if len(cleaned) < VISION_CACHE_MIN_LENGTH:
+        return False
+    if _has_cjk(cleaned) or _has_cjk(short_caption or ""):
+        return False
+    low = cleaned.lower()
+    if any(ph in low for ph in _VISION_CACHE_PLACEHOLDERS):
+        return False
+    return True
+
+
+def _is_valid_vision_cache_entry(entry, now_ts: float = None) -> tuple[bool, str]:
+    if not isinstance(entry, dict):
+        return False, "legacy_non_dict"
+    if entry.get("schema_version") != CACHE_SCHEMA_VERSION:
+        return False, "schema_version_mismatch"
+    ts = entry.get("ts")
+    if not isinstance(ts, (int, float)):
+        return False, "missing_timestamp"
+    cur_ts = time.time() if now_ts is None else now_ts
+    if (cur_ts - float(ts)) > VISION_CACHE_TTL_SECONDS:
+        return False, "ttl_expired"
+    text = str(entry.get("text") or "").strip()
+    short = str(entry.get("short_caption") or "")
+    if _has_cjk(text) or _has_cjk(short):
+        return False, "cjk_leak"
+    if len(text) < VISION_CACHE_MIN_LENGTH:
+        return False, "too_short"
+    low = text.lower()
+    if any(ph in low for ph in _VISION_CACHE_PLACEHOLDERS):
+        return False, "placeholder_text"
+    return True, "ok"
 
 
 def _load_vision_cache() -> dict:
@@ -729,20 +781,29 @@ async def _translate_description_to_russian(
     model_name: str = None,
     api_key: str = None,
     http_client: httpx.AsyncClient = None,
+    target_lang: str = "ru",
 ) -> str:
     """
-    Переводит англоязычное или CJK-загрязнённое описание на русский язык.
+    Переводит англоязычное или CJK-загрязнённое описание на русский или украинский язык.
     При ответе Groq (qwen) НЕ бьёт повторно в тот же rate-limited Groq/qwen клиент:
     переключается на альтернативный пул Gemini Flash-Lite с учётом note_key_failure.
     """
     if not text:
         return ""
-    translate_prompt = (
-        "Переведи клиническое стоматологическое описание на профессиональный русский язык, "
-        "сохраняя FDI и термины. Удали любые китайские/азиатские иероглифы и восстанови смысл. "
-        "Выведи ТОЛЬКО русский перевод без тегов <think>:\n\n"
-        f"{text}"
-    )
+    if target_lang == "uk":
+        translate_prompt = (
+            "Переклади клінічний стоматологічний опис професійною українською мовою, "
+            "зберігаючи FDI та терміни. Видали будь-які китайські/азійські ієрогліфи і віднови зміст. "
+            "Виведи ТІЛЬКИ український переклад без тегів <think>:\n\n"
+            f"{text}"
+        )
+    else:
+        translate_prompt = (
+            "Переведи клиническое стоматологическое описание на профессиональный русский язык, "
+            "сохраняя FDI и термины. Удали любые китайские/азиатские иероглифы и восстанови смысл. "
+            "Выведи ТОЛЬКО русский перевод без тегов <think>:\n\n"
+            f"{text}"
+        )
 
     candidates = []
     if provider == "gemini" and client is not None:
@@ -823,6 +884,7 @@ async def _describe_bytes_cascade(
     allow_split: bool = True,
     english_fallback_init: str = None,
     deadline: float = None,
+    prefer_ukrainian: bool = False,
 ):
     """Выполняет каскад моделей зрения с адаптивным сжатием и покадровым fallback при 413."""
     english_fallback = english_fallback_init
@@ -841,15 +903,14 @@ async def _describe_bytes_cascade(
     banned_map = gemini_client.get_banned_models()
     unbanned_pool = [entry for entry in models_pool if entry[0] not in banned_map]
     active_pool = unbanned_pool if unbanned_pool else models_pool
-    # Gemini-модели (3.5 и 3.1) всегда идут первыми — они нативно видят снимки и анатомию.
-    # Groq (Qwen) остаётся строго резервом на случай отказа или бана Google.
-    if is_passive and len(active_pool) > 1:
-        s_idx = random.randint(0, len(active_pool) - 1)
-        models_cascade = active_pool[s_idx:] + active_pool[:s_idx]
-    else:
-        gemini_active = [m for m in active_pool if m[1] == "gemini"]
-        fallback_active = [m for m in active_pool if m[1] != "gemini"]
-        models_cascade = gemini_active + fallback_active
+    # Gemini-модели (3.5 и 3.1) ВСЕГДА идут первыми (включая passive-режим) —
+    # они нативно видят снимки и анатомию. При is_passive балансируем только внутри Gemini.
+    gemini_active = [m for m in active_pool if m[1] == "gemini"]
+    fallback_active = [m for m in active_pool if m[1] != "gemini"]
+    if is_passive and len(gemini_active) > 1:
+        s_idx = random.randint(0, len(gemini_active) - 1)
+        gemini_active = gemini_active[s_idx:] + gemini_active[:s_idx]
+    models_cascade = gemini_active + fallback_active
     if not models_cascade:
         models_cascade = active_pool
 
@@ -942,7 +1003,12 @@ async def _describe_bytes_cascade(
                             )
                         max_images = 3 if provider == "groq" else min(len(cur_image_urls), 6)
                         batch_urls = cur_image_urls[:max_images]
-                        content_arr = [{"type": "text", "text": system_prompt}]
+                        outbound_prompt = (
+                            gemini_client._sanitize_agentrouter_text(system_prompt)
+                            if provider == "agentrouter"
+                            else system_prompt
+                        )
+                        content_arr = [{"type": "text", "text": outbound_prompt}]
                         for iu in batch_urls:
                             content_arr.append({"type": "image_url", "image_url": {"url": iu}})
 
@@ -951,8 +1017,8 @@ async def _describe_bytes_cascade(
                             "messages": [{"role": "user", "content": content_arr}],
                         }
                         if provider == "agentrouter":
-                            chat_kwargs["reasoning_effort"] = "high"
-                            chat_kwargs["max_tokens"] = 100000
+                            chat_kwargs["reasoning_effort"] = "medium"
+                            chat_kwargs["max_tokens"] = 8192
                         else:
                             chat_kwargs["max_tokens"] = 800 if provider == "groq" else 4096
                         wait_timeout = min(call_http_timeout + 10.0, max(10.0, deadline - time.monotonic() + 2.0))
@@ -1012,19 +1078,18 @@ async def _describe_bytes_cascade(
 
                                 if is_truncated:
                                     logger.warning(
-                                        f"Vision {provider} ({model_name}) returned truncated/unfinished description (finish_reason={finish_reason}, len={len(text)}): {text[:60]}... Trying next model in cascade."
+                                        f"Vision {provider} ({model_name}) returned truncated/unfinished description (finish_reason={finish_reason}, len={len(text)}): {text[:60]}... Discarding and trying next model."
                                     )
-                                    if english_fallback is None:
-                                        english_fallback = clean_vision_artifacts(text)
                                     switch_model = True
                                     break
                                 has_cjk = _has_cjk(text)
                                 russian_text = clean_vision_artifacts(text)
                                 cjk_untranslated = False
+                                target_lang = "uk" if prefer_ukrainian else "ru"
                                 if not _is_mostly_cyrillic(russian_text) or has_cjk:
                                     logger.info(
-                                        "Vision answered with non-Russian/CJK via %s (%s). Translating to Russian via alternative pool...",
-                                        provider, model_name,
+                                        "Vision answered with non-Cyrillic/CJK via %s (%s). Translating to %s via alternative pool...",
+                                        provider, model_name, target_lang,
                                     )
                                     translated = await _translate_description_to_russian(
                                         text,
@@ -1033,6 +1098,7 @@ async def _describe_bytes_cascade(
                                         model_name=model_name,
                                         api_key=api_key,
                                         http_client=http_client,
+                                        target_lang=target_lang,
                                     )
                                     if translated:
                                         russian_text = clean_vision_artifacts(translated)
@@ -1077,6 +1143,7 @@ async def _describe_bytes_cascade(
                                                 caption=caption,
                                                 allow_split=False,
                                                 deadline=deadline,
+                                                prefer_ukrainian=prefer_ukrainian,
                                             )
                                             if chunk_res:
                                                 extra_results.append((offset + 1, chunk_res))
@@ -1096,8 +1163,29 @@ async def _describe_bytes_cascade(
                         break
 
                     except Exception as e:
-                        err_str = str(e).lower()
-                        if _PAYLOAD_TOO_LARGE_RE.search(err_str):
+                        err_raw = str(e)
+                        err_clean_low = gemini_client._strip_request_ids(err_raw).lower()
+                        err_status = getattr(e, "status_code", None)
+                        if gemini_client._is_content_blocked_error(err_raw):
+                            logger.warning(
+                                "Vision %s (%s) content-blocked (prompt-level refusal); skipping without global model ban.",
+                                provider, model_name,
+                            )
+                            gemini_client.note_key_failure(provider, api_key, err_raw, model_name=model_name)
+                            switch_model = True
+                            break
+                        if gemini_client._is_payload_too_large_error(err_raw, status_code=err_status):
+                            is_groq_token_limit = (
+                                provider == "groq"
+                                and any(tok in err_clean_low for tok in ("tokens", "tpm", "request too large", "rate_limit_exceeded"))
+                            )
+                            if is_groq_token_limit:
+                                logger.warning(
+                                    "Vision %s (%s) hit Groq 413 token/TPM limit; skipping directly to next model without destructive radiograph shrinking.",
+                                    provider, model_name,
+                                )
+                                switch_model = True
+                                break
                             cur_total = sum(len(b) for b in cur_bytes_list)
                             compressed, shrank = await asyncio.to_thread(
                                 _fit_images_to_budget_sync,
@@ -1135,6 +1223,7 @@ async def _describe_bytes_cascade(
                                         caption=caption,
                                         allow_split=False,
                                         deadline=deadline,
+                                        prefer_ukrainian=prefer_ukrainian,
                                     )
                                     if single_res:
                                         frame_results.append((idx + 1, single_res))
@@ -1148,32 +1237,15 @@ async def _describe_bytes_cascade(
                             switch_model = True
                             break
 
-                        if any(s in err_str for s in ("not support image", "image input", "unsupported content")):
+                        if any(s in err_clean_low for s in ("not support image", "image input", "unsupported content")):
                             logger.warning(f"Vision provider {provider} model {model_name} does not support image input: {e}")
                             if provider == "groq" and model_name != "meta-llama/llama-4-scout-17b-16e-instruct" and ("meta-llama/llama-4-scout-17b-16e-instruct", "groq") not in models_cascade:
                                 models_cascade.insert(idx_model, ("meta-llama/llama-4-scout-17b-16e-instruct", "groq"))
                             switch_model = True
                             break
-                        if any(s in err_str for s in ("404", "not_found", "does not exist", "not found")):
-                            logger.warning(f"Vision {provider} model {model_name} not found or unsupported for vision (404). Skipping provider.")
-                            if provider == "groq" and model_name != "meta-llama/llama-4-scout-17b-16e-instruct" and ("meta-llama/llama-4-scout-17b-16e-instruct", "groq") not in models_cascade:
-                                models_cascade.insert(idx_model, ("meta-llama/llama-4-scout-17b-16e-instruct", "groq"))
-                            switch_model = True
-                            break
-                        if gemini_client._SERVER_ERROR_RE.search(err_str) or any(s in err_str for s in ("unavailable", "503", "504", "overload")):
-                            if hasattr(gemini_client, "_record_model_server_failure"):
-                                ban_duration = gemini_client._record_model_server_failure(model_name)
-                            else:
-                                ban_duration = getattr(gemini_client, "MODEL_BAN_SECONDS", 1200)
-                            gemini_client.ban_model(model_name, ban_duration)
-                            logger.warning(
-                                f"Vision {provider} server overloaded ({err_str}). "
-                                f"Banning model {model_name} for {ban_duration}s."
-                            )
-                            switch_model = True
-                            break
-                        if gemini_client._RATE_LIMIT_RE.search(err_str):
-                            gemini_client.note_key_failure(provider, api_key, str(e), model_name=model_name)
+                        # Check 429/rate-limit BEFORE 5xx so "429 ... 500 per day" never bans models globally.
+                        if gemini_client._RATE_LIMIT_RE.search(err_clean_low):
+                            gemini_client.note_key_failure(provider, api_key, err_raw, model_name=model_name)
                             logger.info(
                                 "Vision %s key rate limited (429) on %s.", provider, model_name,
                             )
@@ -1184,12 +1256,30 @@ async def _describe_bytes_cascade(
                                 )
                                 switch_model = True
                             break
-                        if any(s in err_str for s in ("timed out", "timeout")) or isinstance(e, asyncio.TimeoutError):
-                            gemini_client.note_key_failure(provider, api_key, str(e) or "Request timed out", model_name=model_name)
+                        if gemini_client._HTTP_404_RE.search(err_clean_low) or any(s in err_clean_low for s in ("not_found", "does not exist", "not found")):
+                            logger.warning(f"Vision {provider} model {model_name} not found or unsupported for vision (404). Skipping provider.")
+                            if provider == "groq" and model_name != "meta-llama/llama-4-scout-17b-16e-instruct" and ("meta-llama/llama-4-scout-17b-16e-instruct", "groq") not in models_cascade:
+                                models_cascade.insert(idx_model, ("meta-llama/llama-4-scout-17b-16e-instruct", "groq"))
+                            switch_model = True
+                            break
+                        if gemini_client._SERVER_ERROR_RE.search(err_clean_low) or any(s in err_clean_low for s in ("unavailable", "overload")):
+                            if hasattr(gemini_client, "_record_model_server_failure"):
+                                ban_duration = gemini_client._record_model_server_failure(model_name)
+                            else:
+                                ban_duration = getattr(gemini_client, "MODEL_BAN_SECONDS", 1200)
+                            gemini_client.ban_model(model_name, ban_duration)
+                            logger.warning(
+                                f"Vision {provider} server overloaded ({err_clean_low}). "
+                                f"Banning model {model_name} for {ban_duration}s."
+                            )
+                            switch_model = True
+                            break
+                        if any(s in err_clean_low for s in ("timed out", "timeout")) or isinstance(e, asyncio.TimeoutError):
+                            gemini_client.note_key_failure(provider, api_key, err_raw or "Request timed out", model_name=model_name)
                             logger.warning(f"Vision {provider} ({model_name}) request timed out; switching to next model.")
                             switch_model = True
                             break
-                        gemini_client.note_key_failure(provider, api_key, str(e), model_name=model_name)
+                        gemini_client.note_key_failure(provider, api_key, err_raw, model_name=model_name)
                         logger.warning(f"Vision {provider} key failed ({model_name}): {e}")
                         break
 
@@ -1237,20 +1327,25 @@ async def describe_image(file_paths, caption: str = None, is_passive: bool = Fal
                 cache_key = _compute_vision_cache_key(image_bytes_list, caption)
                 if cache_key in _VISION_CACHE:
                     cached_entry = _VISION_CACHE[cache_key]
-                    cached_text = cached_entry.get("text") if isinstance(cached_entry, dict) else str(cached_entry)
-                    cached_short = cached_entry.get("short_caption") if isinstance(cached_entry, dict) else None
-                    cached_meta = cached_entry.get("metadata") if isinstance(cached_entry, dict) else None
-                    if cached_text and (_has_cjk(cached_text) or _has_cjk(cached_short or "")):
-                        logger.warning("Vision cache entry invalidated due to CJK leak for key=%s", cache_key[:12])
+                    is_valid_entry, invalid_reason = _is_valid_vision_cache_entry(cached_entry)
+                    if not is_valid_entry:
+                        logger.warning(
+                            "Vision cache entry invalidated (%s) for key=%s",
+                            invalid_reason,
+                            cache_key[:12],
+                        )
                         _VISION_CACHE.pop(cache_key, None)
                         await asyncio.to_thread(_save_vision_cache, dict(_VISION_CACHE))
-                        cached_text = None
-                    if not cached_meta and cached_text:
-                        cached_meta = {"modality": classify_modality_fallback(cached_text)}
-                    if cached_text:
-                        logger.info("Vision cache hit for key=%s (%s images)", cache_key[:12], len(image_urls))
-                        _remember_recent_image_urls(cached_text, image_urls)
-                        return VisionDescription(cached_text, image_urls=image_urls, short_caption=cached_short, metadata=cached_meta)
+                    else:
+                        cached_text = cached_entry.get("text")
+                        cached_short = cached_entry.get("short_caption")
+                        cached_meta = cached_entry.get("metadata")
+                        if not cached_meta and cached_text:
+                            cached_meta = {"modality": classify_modality_fallback(cached_text)}
+                        if cached_text:
+                            logger.info("Vision cache hit for key=%s (%s images)", cache_key[:12], len(image_urls))
+                            _remember_recent_image_urls(cached_text, image_urls)
+                            return VisionDescription(cached_text, image_urls=image_urls, short_caption=cached_short, metadata=cached_meta)
 
             if sum(len(b) for b in image_bytes_list) > VISION_MAX_TOTAL_RAW_BYTES:
                 fitted_bytes, shrank = await asyncio.to_thread(
@@ -1280,6 +1375,13 @@ async def describe_image(file_paths, caption: str = None, is_passive: bool = Fal
                 album_notice = f" Серия из {len(image_urls)} кадров (клинический фотопротокол/серия RG): разбери каждый последовательно (Снимок 1, Снимок 2...) и опиши общую динамику и синтез без лимита 3-6 предложений."
             video_collage_guidance = " Коллаж '#1 T=...': раскадровка видео/КЛКТ — опиши динамику этапов/срезов."
 
+            prefer_ukrainian = _is_ukrainian_text(caption or "")
+            language_directive = (
+                "СТРОГО НА УКРАЇНСЬКІЙ МОВІ (сохраняй украинский язык автора, не переводи на русский, без суржика) БЕЗ XML-ТЕГОВ:"
+                if prefer_ukrainian
+                else "СТРОГО НА РУССКОМ БЕЗ XML-ТЕГОВ:"
+            )
+
             system_prompt = (
                 f"Стоматологическое фото.{context}{album_notice}{video_collage_guidance} "
                 f"Оцени любые кадры (фото, RG, ОПТГ, КЛКТ, сканы), не требуя других. "
@@ -1295,7 +1397,7 @@ async def describe_image(file_paths, caption: str = None, is_passive: bool = Fal
                 f"КАТЕГОРИЧЕСКИЙ ВЫКОС ДЕЖУРНЫХ РОБОТИЗИРОВАННЫХ ФРАЗ («На представленном снимке визуализируется», «Следует отметить, что», «В целом можно сказать»): дай четкую, емкую клиническую картину для доктора с модальности и FDI. "
                 f"ПРАВИЛА ДОСТОВЕРНОСТИ: Отделяй наблюдение от истолкования; НЕ ставь диагноз по одному снимку; при помехах — недоступность обзора (полноценный ответ); без фантомных чисел (миллиметры, длина, дефект), если не читаются на снимке. Для фото 3-6 фраз. "
                 f"{clinical_cognitive_core.VISION_COGNITIVE_ARCHITECTURE} "
-                f"СТРОГО НА РУССКОМ БЕЗ XML-ТЕГОВ:\n"f"[ПОДРОБНОЕ ОПИСАНИЕ]\n(клинический разбор)\n"f"[КРАТКАЯ ПОДПИСЬ]\n(без кавычек)\n"f"[МЕТАДАННЫЕ]\n"
+                f"{language_directive}\n"f"[ПОДРОБНОЕ ОПИСАНИЕ]\n(клинический разбор)\n"f"[КРАТКАЯ ПОДПИСЬ]\n(без кавычек)\n"f"[МЕТАДАННЫЕ]\n"
                 f'{{"modality":"PERIAPICAL_XRAY|CBCT|PANORAMIC_OPG|CLINICAL_PHOTO|NON_DENTAL","has_clinical_doubt":bool,"target_tooth":11-48|null,"doubt_subject":str|null,"recommended_quadrant":2|3|4|null}}'
             )
 
@@ -1306,6 +1408,7 @@ async def describe_image(file_paths, caption: str = None, is_passive: bool = Fal
                 is_passive=is_passive,
                 caption=caption,
                 allow_split=True,
+                prefer_ukrainian=prefer_ukrainian,
             )
             if result:
                 res_urls = getattr(result, "image_urls", None) or image_urls
@@ -1314,12 +1417,14 @@ async def describe_image(file_paths, caption: str = None, is_passive: bool = Fal
                 res_short = getattr(result, "short_caption", None) or ""
                 is_clean_cacheable = (
                     not getattr(result, "_is_fallback", False)
-                    and len(res_text.strip()) >= 20
-                    and not _has_cjk(res_text)
-                    and not _has_cjk(res_short)
+                    and _is_valid_vision_cache_text(res_text, res_short)
                 )
                 if not skip_cache and cache_key and is_clean_cacheable:
-                    cache_payload = {"text": res_text, "ts": time.time()}
+                    cache_payload = {
+                        "schema_version": CACHE_SCHEMA_VERSION,
+                        "text": res_text,
+                        "ts": time.time(),
+                    }
                     if res_short:
                         cache_payload["short_caption"] = res_short
                     if getattr(result, "metadata", None):

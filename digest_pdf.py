@@ -64,10 +64,10 @@ def _is_endo_environment() -> bool:
             or getattr(config, "BOT_DISPLAY_NAME", "")
             or ""
         ).lower()
+        if "stom" in bot_name or "docendo" in bot_name:
+            return False
         if "endo" in bot_name:
             return True
-        if "stom" in bot_name:
-            return False
         if getattr(config, "ENDOCHAT_BOT_ID", None) and not getattr(config, "STOMCHAT_BOT_ID", None):
             return True
         if getattr(config, "STOMCHAT_BOT_ID", None) and not getattr(config, "ENDOCHAT_BOT_ID", None):
@@ -87,10 +87,10 @@ def _is_endo_environment() -> bool:
         or os.getenv("BOT_DISPLAY_NAME", "")
         or ""
     ).lower()
+    if "stom" in env_bot or "docendo" in env_bot:
+        return False
     if "endo" in env_bot:
         return True
-    if "stom" in env_bot:
-        return False
     if os.getenv("ENDOCHAT_BOT_ID") and not os.getenv("STOMCHAT_BOT_ID"):
         return True
     if os.getenv("STOMCHAT_BOT_ID") and not os.getenv("ENDOCHAT_BOT_ID"):
@@ -211,7 +211,7 @@ def _get_bot_username() -> str:
     u = os.getenv("BOT_USERNAME") or os.getenv("ENDOCHAT_BOT_USERNAME" if is_endo else "STOMCHAT_BOT_USERNAME")
     if u:
         return u.lstrip("@")
-    return "endohelp_bot" if is_endo else "stomchat_bot"
+    return "endohelp_bot" if is_endo else "docendo_bot"
 
 
 def cleanup_old_digests(output_dir: str = PDF_OUTPUT_DIR, max_age_days: int = 3, max_files: int = 15) -> int:

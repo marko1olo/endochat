@@ -6,6 +6,7 @@ import re
 import signal
 import sys
 import time
+import weakref
 from datetime import datetime, timezone
 
 logger = logging.getLogger(__name__)
@@ -360,6 +361,15 @@ def _create_telegraph_page_sync(title, html_content):
         raise
 
 
+def _generate_gemini_text_with_model_sync(prompt, context, timeout=None):
+    import gemini_client
+
+    response = gemini_client.generate_text(prompt, context, timeout=timeout)
+    if response is None:
+        return None, None
+    return (getattr(response, "text", None) or ""), getattr(response, "model", None)
+
+
 def _generate_gemini_text_sync(prompt, context, timeout=None):
     """
     None — каскад развалился (ни одна модель не ответила), "" — модель ответила
@@ -371,12 +381,8 @@ def _generate_gemini_text_sync(prompt, context, timeout=None):
     неотличимыми (ok: False без причины), а именно по этой развилке решают,
     писать врачу «сервис недоступен» или молча переспросить.
     """
-    import gemini_client
-
-    response = gemini_client.generate_text(prompt, context, timeout=timeout)
-    if response is None:
-        return None
-    return getattr(response, "text", None) or ""
+    text, _model = _generate_gemini_text_with_model_sync(prompt, context, timeout=timeout)
+    return text
 
 
 def _is_valid_http_url(url: str) -> bool:
@@ -600,12 +606,25 @@ async def _kill_process_tree(proc):
     # ребёнка — прежний код звал proc.kill() первым и этим был защищён.
     try:
         if _IS_WINDOWS:
-            killer = await asyncio.create_subprocess_exec(
-                "taskkill", "/F", "/T", "/PID", str(proc.pid),
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.DEVNULL,
-            )
-            await asyncio.wait_for(killer.wait(), timeout=5)
+            async def _taskkill():
+                killer = await asyncio.create_subprocess_exec(
+                    "taskkill", "/F", "/T", "/PID", str(proc.pid),
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+                await asyncio.wait_for(killer.wait(), timeout=5)
+
+            killer_task = asyncio.create_task(_taskkill())
+            killer_task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
+            try:
+                await asyncio.shield(killer_task)
+            except asyncio.CancelledError:
+                # One extra shielded wait so a secondary cancel cannot leak orphaned ffmpeg grandchildren
+                try:
+                    await asyncio.wait_for(asyncio.shield(killer_task), timeout=5)
+                except (asyncio.CancelledError, asyncio.TimeoutError):
+                    pass
+                raise
         else:
             # Ребёнок запущен с start_new_session=True, то есть он лидер своей
             # группы процессов, и внуки наследуют её же.
@@ -635,6 +654,27 @@ async def _kill_process_tree(proc):
 
 _MAX_CONCURRENT_SUBPROCESSES = max(1, int(os.getenv("MAX_CONCURRENT_SUBPROCESSES", "2")))
 _SUBPROCESS_SEMAPHORE = None
+_BG_SUBPROCESS_SEMAPHORE = None
+_BG_SUBPROCESS_SEMAPHORES_BY_LOOP = weakref.WeakKeyDictionary()
+
+# Live interactive doctor calls reserve at least 1 subprocess slot so background tasks
+# can never occupy all slots simultaneously and starve an active consultation.
+_INTERACTIVE_SUBPROCESS_KINDS = frozenset({
+    "pm_chat",
+    "group_ask",
+    "bot_mention_reply",
+    "assistant_media",
+    "clinical_rescue",
+    "group_web_lookup",
+})
+_BACKGROUND_SUBPROCESS_KINDS = frozenset({
+    "daemon_memory",
+    "pm_ping_triage",
+    "group_ping_hot_check",
+    "protocol_extraction",
+    "pm_personalized_outreach",
+    "summarizer",
+})
 
 
 def _get_subprocess_semaphore():
@@ -648,21 +688,87 @@ def _get_subprocess_semaphore():
         return _SUBPROCESS_SEMAPHORE
 
 
-async def _run_json_tool(action, payload, timeout=None):
+def _get_background_subprocess_semaphore():
+    global _BG_SUBPROCESS_SEMAPHORE
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        loop = None
+    if loop is not None:
+        sem = _BG_SUBPROCESS_SEMAPHORES_BY_LOOP.get(loop)
+        if sem is None:
+            sem = asyncio.Semaphore(1)
+            _BG_SUBPROCESS_SEMAPHORES_BY_LOOP[loop] = sem
+        return sem
+    if _BG_SUBPROCESS_SEMAPHORE is None:
+        _BG_SUBPROCESS_SEMAPHORE = asyncio.Semaphore(1)
+    return _BG_SUBPROCESS_SEMAPHORE
+
+
+def _check_memory_headroom(action, stage="preflight"):
     try:
         import runtime_guard
         if not runtime_guard.enforce_memory_headroom():
             _throttled(
                 logging.WARNING,
-                f"mem_shedding:{action}",
-                "подпроцесс отклонён из-за критического давления RAM action=%s",
+                f"mem_shedding:{action}:{stage}",
+                "подпроцесс отклонён из-за критического давления RAM action=%s stage=%s",
                 action,
+                stage,
             )
-            return None, f"{action} rejected: critical host memory pressure"
+            return False
     except Exception as mem_exc:
-        logger.warning("Memory headroom check failed for action=%s: %s", action, mem_exc)
+        logger.warning("Memory headroom check failed for action=%s stage=%s: %s", action, stage, mem_exc)
+    return True
+
+
+def _is_background_subprocess_kind(kind):
+    if not kind:
+        return False
+    if kind in _INTERACTIVE_SUBPROCESS_KINDS:
+        return False
+    return kind in _BACKGROUND_SUBPROCESS_KINDS
+
+
+async def _run_json_tool(action, payload, timeout=None):
+    if not _check_memory_headroom(action, stage="preflight"):
+        return None, f"{action} rejected: critical host memory pressure"
+
+    ctx = payload.get("context") if isinstance(payload, dict) else None
+    kind = ctx.get("kind") if isinstance(ctx, dict) else None
+    is_background = _is_background_subprocess_kind(kind)
+
+    wait_start = time.monotonic()
+    if is_background:
+        async with _get_background_subprocess_semaphore():
+            async with _get_subprocess_semaphore():
+                waited = time.monotonic() - wait_start
+                if waited > 1.0:
+                    _throttled(
+                        logging.WARNING,
+                        f"sem_wait:{action}:{kind or 'bg'}",
+                        "ожидание слота подпроцесса action=%s kind=%s wait=%.2fs bg=True",
+                        action,
+                        kind or "-",
+                        waited,
+                    )
+                if not _check_memory_headroom(action, stage="post_sem"):
+                    return None, f"{action} rejected: critical host memory pressure"
+                return await _run_json_tool_guarded(action, payload, timeout=timeout)
 
     async with _get_subprocess_semaphore():
+        waited = time.monotonic() - wait_start
+        if waited > 1.0:
+            _throttled(
+                logging.WARNING,
+                f"sem_wait:{action}:{kind or 'default'}",
+                "ожидание слота подпроцесса action=%s kind=%s wait=%.2fs bg=False",
+                action,
+                kind or "-",
+                waited,
+            )
+        if not _check_memory_headroom(action, stage="post_sem"):
+            return None, f"{action} rejected: critical host memory pressure"
         return await _run_json_tool_guarded(action, payload, timeout=timeout)
 
 
@@ -798,6 +904,19 @@ async def _run_json_tool_guarded(action, payload, timeout=None):
         _relay_child_log(action, "\n".join(stderr_lines))
         _report_dropped_stderr()
 
+    async def _reap_shielded(swallow_cancel=False):
+        reap_task = asyncio.create_task(_reap())
+        reap_task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
+        try:
+            await asyncio.shield(reap_task)
+        except asyncio.CancelledError:
+            try:
+                await asyncio.wait_for(asyncio.shield(reap_task), timeout=10)
+            except (asyncio.CancelledError, asyncio.TimeoutError):
+                pass
+            if not swallow_cancel:
+                raise
+
     # Дедлайн родителя = бюджет ребёнка + запас на его запуск, см.
     # _SUBPROCESS_STARTUP_SLACK_SECONDS. timeout=None оставляем None: это
     # сознательное «ждать сколько нужно», а не забытый параметр.
@@ -805,12 +924,12 @@ async def _run_json_tool_guarded(action, payload, timeout=None):
     try:
         await asyncio.wait_for(_exchange(), timeout=deadline)
     except asyncio.TimeoutError:
-        await _reap()
+        await _reap_shielded(swallow_cancel=False)
         error = f"{action} timeout after {deadline}s (бюджет ребёнка {timeout}s)"
         _log_tool_failure(action, proc.pid, "timeout", error)
         return None, error
     except asyncio.CancelledError:
-        await _reap()
+        await _reap_shielded(swallow_cancel=True)
         raise
 
     stdout_text = b"".join(stdout_chunks).decode("utf-8", errors="replace")
@@ -859,8 +978,9 @@ async def create_telegraph_page_async(title, html_content, timeout):
 
 
 class TextResponse:
-    def __init__(self, text):
+    def __init__(self, text, model=None):
         self.text = text
+        self.model = model
 
 
 _GEMINI_MIN_INTERVAL_SECONDS = 3.0
@@ -1114,28 +1234,77 @@ def _is_exhaustion_error(error, payload=None):
     return any(kw in err_lower for kw in exhaustion_keywords)
 
 
-async def generate_gemini_text_async(prompt, context, timeout=None):
+_MIN_RETRY_ATTEMPT_SECONDS = 15.0
+_EXHAUSTION_RETRY_DISABLE_TIMEOUT_SECONDS = 180.0
+
+
+async def generate_gemini_text_async(prompt, context, timeout=None, total_budget=None, deadline_ts=None):
     await _pace_gemini_calls()
 
+    start_mono = time.monotonic()
     effective_timeout = float(timeout) if timeout else _GEMINI_DEFAULT_TIMEOUT_SECONDS
+
+    if deadline_ts is not None:
+        overall_deadline = float(deadline_ts)
+    elif total_budget is not None:
+        overall_deadline = start_mono + float(total_budget)
+    else:
+        overall_deadline = None
 
     # Снимок делается ДО запуска ребёнка: после его первой записи чужую отметку
     # от своей уже не отличить, файл одноместный.
     foreign_summary = _foreign_summary_status(context)
 
     kind = context.get("kind") if isinstance(context, dict) else None
+    explicit_retry = context.get("retry_exhausted") if isinstance(context, dict) else None
     should_retry_exhaustion = (
-        context.get("retry_exhausted") is True
-        or (kind in EXHAUSTION_RETRY_KINDS and context.get("retry_exhausted") is not False)
+        explicit_retry is True
+        or (kind in EXHAUSTION_RETRY_KINDS and explicit_retry is not False)
     ) if isinstance(context, dict) else False
 
-    backoff_delays = EXHAUSTION_BACKOFF_DELAYS if should_retry_exhaustion else ()
+    if not should_retry_exhaustion:
+        backoff_delays = ()
+    elif (
+        overall_deadline is None
+        and explicit_retry is not True
+        and effective_timeout >= _EXHAUSTION_RETRY_DISABLE_TIMEOUT_SECONDS
+    ):
+        logger.info(
+            "Skipping exhaustion retry backoff for kind=%s (effective_timeout=%.0fs >= %.0fs without explicit total_budget/deadline_ts)",
+            kind,
+            effective_timeout,
+            _EXHAUSTION_RETRY_DISABLE_TIMEOUT_SECONDS,
+        )
+        backoff_delays = ()
+    else:
+        backoff_delays = EXHAUSTION_BACKOFF_DELAYS
+        if overall_deadline is None and explicit_retry is not True:
+            # Short calls (<180s): keep retry behavior intact when fast 429s fail quickly,
+            # while bounding worst-case wall time so a slow timeout cannot multiply 4x.
+            overall_deadline = start_mono + effective_timeout + sum(backoff_delays)
 
     try:
         last_error = None
         for chance_idx in range(len(backoff_delays) + 1):
+            attempt_timeout = effective_timeout
             if chance_idx > 0:
                 delay = backoff_delays[chance_idx - 1]
+                if overall_deadline is not None:
+                    rem_before = overall_deadline - time.monotonic()
+                    min_attempt = min(_MIN_RETRY_ATTEMPT_SECONDS, effective_timeout)
+                    chance_total_time = delay + min_attempt
+                    if rem_before < chance_total_time:
+                        logger.info(
+                            "Skipping exhaustion retry chance %d/%d for kind=%s: remaining=%.1fs < required=%.1fs (delay=%.1fs + min_attempt=%.1fs)",
+                            chance_idx,
+                            len(backoff_delays),
+                            kind,
+                            max(0.0, rem_before),
+                            chance_total_time,
+                            delay,
+                            min_attempt,
+                        )
+                        break
                 logger.warning(
                     "All AI keys/models exhausted for kind=%s (error: %s). "
                     "Retry chance %d/%d: pausing for %.0fs before retrying...",
@@ -1143,11 +1312,27 @@ async def generate_gemini_text_async(prompt, context, timeout=None):
                 )
                 await asyncio.sleep(delay)
                 await _pace_gemini_calls()
+                if overall_deadline is not None:
+                    rem_after = overall_deadline - time.monotonic()
+                    if rem_after < 1.0:
+                        logger.info(
+                            "Stopping exhaustion retry for kind=%s after pause: remaining=%.1fs",
+                            kind,
+                            max(0.0, rem_after),
+                        )
+                        break
+                    attempt_timeout = min(effective_timeout, rem_after)
+            elif overall_deadline is not None:
+                rem_init = overall_deadline - time.monotonic()
+                if rem_init <= 0:
+                    last_error = "total_budget exhausted before attempt"
+                    break
+                attempt_timeout = min(effective_timeout, rem_init)
 
             payload, error = await _run_json_tool(
                 "gemini-text",
-                {"prompt": prompt, "context": context, "timeout": effective_timeout},
-                timeout=effective_timeout,
+                {"prompt": prompt, "context": context, "timeout": attempt_timeout},
+                timeout=attempt_timeout,
             )
             if not error and payload:
                 text = payload.get("text")
@@ -1157,7 +1342,7 @@ async def generate_gemini_text_async(prompt, context, timeout=None):
                             "Cascade successfully recovered on retry chance %d (after %.0fs pause) for kind=%s!",
                             chance_idx, backoff_delays[chance_idx - 1], kind
                         )
-                    return TextResponse(text), None
+                    return TextResponse(text, model=payload.get("model")), None
 
             last_error = error or (payload.get("error") if isinstance(payload, dict) else None) or "empty response"
 
@@ -1293,17 +1478,51 @@ async def web_search_async(query, max_results, timeout):
     return [entry for entry in entries if entry["text"] or entry["url"]], None
 
 
+_GROUNDING_PARENT_COOLDOWN_SECONDS = 1800.0
+_GROUNDING_COOLDOWN_UNTIL = 0.0
+_GROUNDING_COOLDOWN_LAST_LOGGED_UNTIL = 0.0
+
+
+def _is_grounding_quota_error(error_text) -> bool:
+    low = str(error_text or "").lower()
+    return any(
+        tok in low
+        for tok in ("429", "quota_exhausted", "resource_exhausted", "quota", "rate limit", "rate_limit", "all_keys_cooling")
+    )
+
+
 async def google_grounding_async(query, timeout=180.0):
     """
     Выполняет Google Search Grounding через изолированный подпроцесс.
+    При 429/quota ставит родительский circuit-breaker на 30 минут, чтобы не тратить 55с на заведомо мёртвый вызов.
     Возвращает (result_dict, error).
     """
+    global _GROUNDING_COOLDOWN_UNTIL, _GROUNDING_COOLDOWN_LAST_LOGGED_UNTIL
+    now_mono = time.monotonic()
+    if now_mono < _GROUNDING_COOLDOWN_UNTIL:
+        if _GROUNDING_COOLDOWN_LAST_LOGGED_UNTIL != _GROUNDING_COOLDOWN_UNTIL:
+            _GROUNDING_COOLDOWN_LAST_LOGGED_UNTIL = _GROUNDING_COOLDOWN_UNTIL
+            rem = int(max(1.0, _GROUNDING_COOLDOWN_UNTIL - now_mono))
+            logger.warning(
+                "Skipping google-grounding subprocess for %ds due to active parent 429/quota cooldown.",
+                rem,
+            )
+        return None, "google_grounding_cooldown_429"
+
     payload, error = await _run_json_tool(
         "google-grounding",
         {"query": query, "timeout": timeout},
         timeout=timeout,
     )
     if error:
+        if _is_grounding_quota_error(error):
+            _GROUNDING_COOLDOWN_UNTIL = time.monotonic() + _GROUNDING_PARENT_COOLDOWN_SECONDS
+            _GROUNDING_COOLDOWN_LAST_LOGGED_UNTIL = _GROUNDING_COOLDOWN_UNTIL
+            logger.warning(
+                "google-grounding hit 429/quota error; skipping subprocesses for %.0fs: %s",
+                _GROUNDING_PARENT_COOLDOWN_SECONDS,
+                _redact(str(error))[:_ERROR_TEXT_LIMIT],
+            )
         return None, error
     return payload.get("result"), None
 
@@ -1842,6 +2061,7 @@ async def correct_dental_transcription_async(raw_text, timeout=80):
    - Зубы и формулы: 'зуб 3.6' / 'зуб три точка шесть' / 'зуб сорок шесть' -> 'зуб 36' / 'зуб 46', 'зуб 5.4' / 'зуб пять точка четыре' -> 'зуб 54', 'зуб один один' -> 'зуб 11', 'один к ста тысячам' -> '1:100 000', 'два процента' -> '2%'
 2. КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО отвечать на клинический вопрос врача или комментировать лечение!
 3. Выведи ИСКЛЮЧИТЕЛЬНО исправленный текст, без каких-либо вводных слов, кавычек или пояснений. Если исправлений не требуется, выведи исходный текст без изменений.
+4. СТРОГО сохраняй язык оригинала (русский / украинский / английский), не переводи текст!
 
 Исходный распознанный текст:
 "{fast_normalized}"
@@ -1906,7 +2126,7 @@ def _main():
             _json_exit({"ok": bool(url), "url": url})
 
         if action == "gemini-text":
-            text = _generate_gemini_text_sync(
+            text, model_name = _generate_gemini_text_with_model_sync(
                 payload.get("prompt") or "",
                 payload.get("context") or {},
                 payload.get("timeout")
@@ -1925,7 +2145,7 @@ def _main():
                     "reason": "empty_text",
                     "error": "gemini model returned empty text",
                 })
-            _json_exit({"ok": True, "text": text})
+            _json_exit({"ok": True, "text": text, "model": model_name})
 
         if action == "web-search":
             results, errors = _web_search_sync(

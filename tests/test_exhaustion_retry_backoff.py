@@ -91,7 +91,7 @@ asyncio.sleep = fake_sleep
 
 sleep_calls.clear()
 call_count = 0
-resp, err = run(B.generate_gemini_text_async("вопрос", {"kind": "pm_chat"}))
+resp, err = run(B.generate_gemini_text_async("вопрос", {"kind": "pm_chat"}, timeout=60.0))
 check("успешно восстановился после двух пауз", resp is not None and resp.text == "Клинический ответ после остывания")
 check("ошибки нет", err is None)
 check("было ровно 3 вызова подпроцесса", call_count == 3)
@@ -107,7 +107,7 @@ async def mock_run_json_tool_exhaust(action, payload, timeout=None):
     return {"ok": False, "reason": "cascade_exhausted"}, "gemini cascade exhausted: ни одна модель не ответила"
 
 B._run_json_tool = mock_run_json_tool_exhaust
-resp, err = run(B.generate_gemini_text_async("вопрос", {"kind": "assistant"}))
+resp, err = run(B.generate_gemini_text_async("вопрос", {"kind": "assistant"}, timeout=60.0))
 check("после всех 3 шансов вернул отказ", resp is None)
 check("ошибка сохранена", "cascade exhausted" in err)
 check("было ровно 4 вызова (первый + 3 шанса)", call_count == 4)
@@ -128,6 +128,13 @@ check("фатальный сбой сразу выходит", resp is None)
 check("паузы не вызывались", len(sleep_calls) == 0)
 check("вызов сделан только один", call_count == 1)
 
+
+# Тест Г: Длинный запрос (>=180s) без явного total_budget не уходит в 4x ретрай-шторм
+call_count = 0
+sleep_calls.clear()
+B._run_json_tool = mock_run_json_tool_exhaust
+resp_long, err_long = run(B.generate_gemini_text_async("вопрос", {"kind": "pm_chat"}, timeout=635.0))
+check("длинный вызов 635с не повторяется 4x без total_budget", resp_long is None and call_count == 1 and len(sleep_calls) == 0)
 
 # Восстанавливаем оригинальные значения
 B.EXHAUSTION_BACKOFF_DELAYS = original_delays

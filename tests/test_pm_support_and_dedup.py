@@ -219,7 +219,7 @@ async def test_pm_support_card_saves_note_and_does_not_poison_hash_dedup(caplog)
                 ev_c2 = _make_pm_event(55501, 302, long_clinical, dt=now_dt + timedelta(minutes=7))
                 assistant._mark_replied_pm_persistent(55501, 301, long_clinical, ev_c1, record_hash=True)
                 assert assistant._has_replied_pm_persistent(55501, 302, long_clinical, ev_c2) is True
-                assert "PM dedup (text_hash within 20m)" in caplog.text
+                assert "PM dedup (text_hash within 3m)" in caplog.text
 
                 msgs = await database.get_last_pm_messages(55501, limit=10)
         finally:

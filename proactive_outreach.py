@@ -40,6 +40,7 @@
 import asyncio
 from dataclasses import dataclass, field
 from datetime import datetime
+import hashlib
 import json
 import logging
 import re
@@ -66,6 +67,9 @@ generate_gemini_text_async = getattr(blocking_tools, "generate_gemini_text_async
 
 # === КОНСТАНТЫ БЕЗОПАСНОСТИ И РЕЙТ-ЛИМИТОВ (SAFETY & RATE LIMITS) ===
 PROACTIVE_OUTREACH_COOLDOWN_DAYS: float = 5.0    # Кулдаун: не чаще 1 раза в 5-7 дней на одного врача (120 часов)
+CROSS_CHANNEL_COOLDOWN_HOURS: float = 72.0       # Единый кросс-канальный кулдаун (last_group_ping и last_ping_time)
+OUTREACH_TOPIC_DEDUP_DAYS: float = 21.0          # Окно дедупликации тем аутрича (14–30 дней)
+OUTREACH_TOPIC_HASH_CAP: int = 10                # Максимум хранимых хешей последних тем в pm_pings[uid]
 ACTIVE_DIALOGUE_THRESHOLD_HOURS: float = 24.0    # Не пинговать врачей, которые вели активный диалог менее 24 ч назад
 MAX_SILENCE_OUTREACH_DAYS: float = 30.0          # Не спамить древние аккаунты, молчащие больше месяца (30 дней)
 MAX_OUTREACH_PER_CYCLE: int = 5                  # Потолок рассылки за один цикл (не перегружать очередь)
@@ -209,6 +213,21 @@ _BANNED_STYLE_REGEXES = (
 )
 
 
+_OUTREACH_TOPIC_ANCHOR_PATTERNS: Tuple[Tuple[str, re.Pattern], ...] = (
+    ("vertiprep", re.compile(r"(?i)\b(?:vertiprep|вертипреп\w*)\b")),
+    ("low_mineral_bone", re.compile(r"(?i)низкоминерализ\w*\s+кост\w*")),
+    ("bopt", re.compile(r"(?i)\bbopt\b")),
+)
+
+_OUTREACH_STOP_WORDS = frozenset({
+    "как", "что", "или", "для", "при", "под", "над", "без", "про", "это", "этот",
+    "эта", "эти", "там", "тут", "уже", "еще", "ещё", "если", "когда", "есть",
+    "был", "была", "были", "будет", "очень", "только", "сейчас", "коллег",
+    "коллега", "коллеги", "чате", "общем", "тему", "тема", "вопрос", "обсужд",
+    "разбирал", "напиши", "подскаж", "стоит", "можно", "нужно", "свой", "твой",
+})
+
+
 @dataclass
 class ClinicianOutreachProfile:
     user_id: int
@@ -228,6 +247,7 @@ class ClinicianOutreachProfile:
     open_case_context: str = ""
     last_assistant_reply: str = ""
     has_concrete_clinical_anchor: bool = False
+    recipient_name: str = ""
 
 
 def _is_assistant_or_bot_pm_message(msg: dict) -> bool:
@@ -545,6 +565,13 @@ def extract_clinician_outreach_profile(
         or grp_summary
     )
 
+    recipient_name = str(
+        profile.get("first_name")
+        or memory.get("first_name")
+        or profile.get("full_name")
+        or ""
+    ).strip()
+
     return ClinicianOutreachProfile(
         user_id=user_id,
         specialty_raw=spec_raw,
@@ -563,7 +590,116 @@ def extract_clinician_outreach_profile(
         open_case_context=open_case_context,
         last_assistant_reply=last_assistant_reply,
         has_concrete_clinical_anchor=has_concrete_anchor,
+        recipient_name=recipient_name,
     )
+
+
+def _hash_topic_key(key: str) -> str:
+    return hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
+
+
+def _compute_outreach_topic_hashes(text: str) -> List[str]:
+    """
+    Возвращает детерминированные SHA-256 хеши тем/материалов сообщения для дедупликации
+    повторных аутричей (ловит перефразирования по OptiBond FL, vertiprep, низкоминерализованной кости).
+    """
+    if not text:
+        return []
+    plain = re.sub(r"<[^>]+>", " ", str(text))
+    plain = re.sub(r"\s+", " ", plain).strip().lower().replace("ё", "е")
+    if not plain:
+        return []
+
+    anchors: List[str] = []
+    for canonical, pat in _OUTREACH_TOPIC_ANCHOR_PATTERNS:
+        if pat.search(plain):
+            anchors.append(canonical)
+
+    matched_mats: List[str] = []
+    for item in sorted(_MATERIALS_AND_SYSTEMS, key=len, reverse=True):
+        low_item = item.lower().replace("ё", "е")
+        if re.search(r"(?i)\b" + re.escape(low_item) + r"\b", plain):
+            if not any(low_item in existing for existing in matched_mats):
+                matched_mats.append(low_item)
+                if low_item not in anchors:
+                    anchors.append(low_item)
+
+    if anchors:
+        return [_hash_topic_key(f"anchor:{a}") for a in anchors[:3]]
+
+    tokens = [
+        tok[:6]
+        for tok in re.findall(r"[a-zа-я0-9]{4,}", plain)
+        if tok not in _OUTREACH_STOP_WORDS and tok[:6] not in _OUTREACH_STOP_WORDS
+    ]
+    if not tokens:
+        return [_hash_topic_key(f"txt:{plain[:160]}")]
+    unique_stems = sorted(set(tokens))[:10]
+    return [_hash_topic_key("txt:" + " ".join(unique_stems))]
+
+
+def _prune_recent_outreach_hashes(
+    entries: Any,
+    now_dt: datetime,
+    max_age_days: float = OUTREACH_TOPIC_DEDUP_DAYS,
+    max_items: int = OUTREACH_TOPIC_HASH_CAP,
+) -> List[Dict[str, str]]:
+    """Отсеивает просроченные хеши старше max_age_days и ограничивает список последними max_items."""
+    if not isinstance(entries, list):
+        return []
+    ref_dt = _safe_parse_dt(now_dt) or datetime.now().replace(tzinfo=None)
+    cutoff_sec = max_age_days * 86400.0
+    kept: List[Dict[str, str]] = []
+    for item in entries:
+        if isinstance(item, str) and item.strip():
+            kept.append({"hash": item.strip(), "ts": ""})
+        elif isinstance(item, dict):
+            h_val = str(item.get("hash") or "").strip()
+            if not h_val:
+                continue
+            ts_raw = item.get("ts")
+            ts_dt = _safe_parse_dt(ts_raw)
+            if ts_dt is not None and (ref_dt - ts_dt).total_seconds() > cutoff_sec:
+                continue
+            kept.append({"hash": h_val, "ts": str(ts_raw or "")})
+    return kept[-max_items:]
+
+
+def _is_outreach_topic_duplicate(
+    topic_hashes: List[str],
+    state_entry: Optional[dict],
+    now_dt: datetime,
+) -> bool:
+    """True если хотя бы один из хешей темы уже отправлялся этому врачу в окне дедупликации."""
+    if not topic_hashes or not isinstance(state_entry, dict):
+        return False
+    pruned = _prune_recent_outreach_hashes(state_entry.get("recent_outreach_hashes"), now_dt)
+    seen = {rec["hash"] for rec in pruned}
+    return any(h in seen for h in topic_hashes)
+
+
+def _record_outreach_hashes(
+    state_entry: Optional[dict],
+    topic_hashes: List[str],
+    now_dt: datetime,
+    max_items: int = OUTREACH_TOPIC_HASH_CAP,
+) -> List[Dict[str, str]]:
+    """Добавляет новые хеши тем в историю (с обновлением ts), соблюдая окно и лимит max_items."""
+    ref_dt = _safe_parse_dt(now_dt) or datetime.now().replace(tzinfo=None)
+    pruned = _prune_recent_outreach_hashes(
+        (state_entry or {}).get("recent_outreach_hashes"),
+        ref_dt,
+        max_items=max_items,
+    )
+    new_set = set(topic_hashes)
+    kept = [rec for rec in pruned if rec["hash"] not in new_set]
+    now_iso = ref_dt.isoformat()
+    seen_added = set()
+    for h in topic_hashes:
+        if h and h not in seen_added:
+            seen_added.add(h)
+            kept.append({"hash": h, "ts": now_iso})
+    return kept[-max_items:]
 
 
 def _safe_parse_dt(val: Any) -> Optional[datetime]:
@@ -826,16 +962,22 @@ def can_send_proactive_outreach(
     if interactive_state and interactive_state.get("state_type") in ("case", "quiz", "rx", "calc"):
         return False, f"interactive_session_active ({interactive_state.get('state_type')})"
 
-    # 6. Кулдаун между пингами: не чаще 1 раза в 5-7 дней (120 часов)
+    # 6. Кулдаун между пингами: не чаще 1 раза в 5-7 дней (120 часов >= 72ч кросс-канального окна)
     last_ping_dt = _safe_parse_dt(entry.get("last_ping_time"))
     if last_ping_dt:
         hours_since_ping = (now_dt - last_ping_dt).total_seconds() / 3600.0
-        min_cooldown_hours = PROACTIVE_OUTREACH_COOLDOWN_DAYS * 24.0
+        min_cooldown_hours = max(PROACTIVE_OUTREACH_COOLDOWN_DAYS * 24.0, CROSS_CHANNEL_COOLDOWN_HOURS)
         if hours_since_ping < min_cooldown_hours:
             return False, f"cooldown_active ({hours_since_ping:.1f}h < {min_cooldown_hours:.0f}h)"
 
-    # 6.1. Кросс-кулдаун с точечными разборами споров в группе (не менее 48 часов).
-    # Групповые тизеры (last_group_ping) не должны блокировать персональный клинический фоллоу-ап.
+    # 6.1. Единый кросс-канальный 72ч кулдаун с групповыми тизерами (last_group_ping)
+    last_group_dt = _safe_parse_dt(entry.get("last_group_ping"))
+    if last_group_dt:
+        hours_since_group = (now_dt - last_group_dt).total_seconds() / 3600.0
+        if hours_since_group < CROSS_CHANNEL_COOLDOWN_HOURS:
+            return False, f"recent_last_group_ping ({hours_since_group:.1f}h < {CROSS_CHANNEL_COOLDOWN_HOURS:.0f}h)"
+
+    # 6.2. Кросс-кулдаун с точечными разборами споров в группе (не менее 48 часов).
     dispute_dt = _safe_parse_dt(entry.get("last_dispute_ping"))
     if dispute_dt:
         hours_since_dispute = (now_dt - dispute_dt).total_seconds() / 3600.0
@@ -951,30 +1093,42 @@ async def _generate_outreach_with_reason(
             f"- [{d.get('date', '')}] {d.get('sender', 'Коллега')}: {d.get('text', '')}"
             for d in relevant_group[:6]
         ) or "нет подходящих недавних дискуссий в общем чате"
+        recipient_label = profile.recipient_name.strip() or f"ID {chat_id}"
+        recent_pm_block = ""
+        if profile.meaningful_pm_messages:
+            pm_lines = "\n".join(f"- {m[:260]}" for m in profile.meaningful_pm_messages[-3:])
+            recent_pm_block = (
+                "\nПоследние реплики самого врача в ЛС (учитывай все поправки и уточнения — "
+                "не возвращайся к темам или ошибкам, которые врач уже исправил):\n"
+                f"{pm_lines}\n"
+            )
 
         prompt = f"""Ты — оперирующий врач-стоматолог, коллега в консилиуме «EndoHelper чат».
 Напиши короткое (1–3 предложения), честное и полезное сообщение коллеге в ЛС — ТОЛЬКО если есть реальный повод.
 
 РЕЖИМ Б — РЕАЛЬНАЯ ТЕМА ИЗ ОБЩЕГО ЧАТА ИЛИ ПРОФИЛЯ ВРАЧА:
+Получатель сообщения: {recipient_label}
 Реальный профиль врача:
 - Специализация: {spec_disp}
 - Зубы (FDI) из прошлых кейсов: {teeth_str}
 - Материалы и протоколы врача: {mat_str}
 - Клиническое досье: {summary_str}
 - Подтверждённые факты: {facts_str}
-
+{recent_pm_block}
 Реальные недавние дискуссии врачей в общем чате (за последние 3–7 дней):
 {group_lines}
 
 ПРАВИЛА:
 1. Если в общем чате на этой неделе реально обсуждали тему по профилю/материалам врача — честно сошлись на это реальное обсуждение коллег и предложи кратко обсудить практический нюанс/находку.
 2. Иначе опирайся только на конкретную прошлую тему, зуб или материал из реального профиля врача выше.
-3. СТРОГО ЗАПРЕЩЕНО выдумывать фейковые повода вроде «есть интересное клиническое наблюдение», «появились свежие выводы консилиума», которых нет в данных выше!
-4. Если подходящей реальной темы в чате нет и в профиле нет конкретного случая/материала — верни ровно одно слово: NO_PING.
-5. БЕЗ экзаменующих вопросов и школярских тестов («А как ты думаешь?», «Что ты выберешь?»).
-6. КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНЫ спам-клише («куда пропал», «как дела», «давно не общались»).
-7. Никаких токсических методик (мышьяк, резорцин-формалин, солкосерил) и никакого «я бы» / советов от первого лица («я использую», «как сам однажды»).
-8. Формат: безличный живой тон на «ты» от коллеги к коллеге, 1–3 предложения, только валидный Telegram HTML (<b> при необходимости; НИКАКИХ <p>, <br>, <ul> или Markdown)."""
+3. СТРОГО ЗАПРЕЩЕНО приписывать любой кейс, зуб или реплику из блока «Реальные недавние дискуссии врачей в общем чате» как «твой кейс», «ты писал», «у тебя был случай», если автор реплики явно не совпадает с получателем ({recipient_label})! О чужих сообщениях пиши только безлично («в общем чате разбирали», «коллега описывал случай»).
+4. Уважай последние поправки и уточнения врача из его ЛС-реплик выше: не повторяй темы, формулировки или клинические предположения, которые врач уже поправил или отверг.
+5. СТРОГО ЗАПРЕЩЕНО выдумывать фейковые повода вроде «есть интересное клиническое наблюдение», «появились свежие выводы консилиума», которых нет в данных выше!
+6. Если подходящей реальной темы в чате нет и в профиле нет конкретного случая/материала — верни ровно одно слово: NO_PING.
+7. БЕЗ экзаменующих вопросов и школярских тестов («А как ты думаешь?», «Что ты выберешь?»).
+8. КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНЫ спам-клише («куда пропал», «как дела», «давно не общались»).
+9. Никаких токсических методик (мышьяк, резорцин-формалин, солкосерил) и никакого «я бы» / советов от первого лица («я использую», «как сам однажды»).
+10. Формат: безличный живой тон на «ты» от коллеги к коллеге, 1–3 предложения, только валидный Telegram HTML (<b> при необходимости; НИКАКИХ <p>, <br>, <ul> или Markdown)."""
 
     status_ctx = {"kind": "pm_personalized_outreach", "chat_id": chat_id, "thinking_level": "LOW"}
     try:
@@ -1128,6 +1282,7 @@ async def check_and_send_personalized_outreach(bot_client: Any) -> int:
                 continue
 
             # 3. Для Режима Б подгружаем реальные дискуссии общего чата (1 раз за цикл)
+            # и исключаем темы, хеши которых уже отправлялись этому врачу за последние 21 день.
             relevant_group: List[Dict[str, str]] = []
             if not outreach_prof.has_open_case:
                 if group_discussions_cache is None:
@@ -1135,9 +1290,13 @@ async def check_and_send_personalized_outreach(bot_client: Any) -> int:
                         days=GROUP_DISCUSSION_LOOKBACK_DAYS,
                     )
                 relevant_group = _select_relevant_group_discussions(outreach_prof, group_discussions_cache)
+                relevant_group = [
+                    d for d in relevant_group
+                    if not _is_outreach_topic_duplicate(_compute_outreach_topic_hashes(d.get("text", "")), info, now)
+                ]
                 if not relevant_group and not outreach_prof.has_concrete_clinical_anchor:
                     logger.info(
-                        "Outreach pre-check: user %s has no open case, no relevant chat topic, and no concrete profile anchor, skipping before LLM.",
+                        "Outreach pre-check: user %s has no open case, no fresh relevant chat topic, and no concrete profile anchor, skipping before LLM.",
                         chat_id,
                     )
                     continue
@@ -1178,6 +1337,17 @@ async def check_and_send_personalized_outreach(bot_client: Any) -> int:
                 continue
 
             msg_text, markup = outreach_result
+            msg_topic_hashes = _compute_outreach_topic_hashes(msg_text)
+            if _is_outreach_topic_duplicate(msg_topic_hashes, info, now):
+                logger.info(
+                    "Outreach skipped for chat_id=%s (duplicate_topic_hash): topic already sent within %.0f days.",
+                    chat_id, OUTREACH_TOPIC_DEDUP_DAYS,
+                )
+                try:
+                    assistant.commit_pm_ping(chat_id_str, last_triage_evaluated=now.isoformat())
+                except Exception as commit_err:
+                    logger.debug("Failed to commit last_triage_evaluated for %s: %s", chat_id, commit_err)
+                continue
 
             # 6. Отправка в Telegram через tg_safety (с уважением FloodWait без штрафа ping_failures)
             send_outcome = await tg_safety.send_message(
@@ -1223,12 +1393,13 @@ async def check_and_send_personalized_outreach(bot_client: Any) -> int:
             # Сохранение в историю ЛС
             await database.save_pm_message(chat_id, "Assistant", msg_text)
 
-            # Точечная фиксация состояния (включая актуальный bot_id)
+            # Точечная фиксация состояния (включая актуальный bot_id и дедупликацию хешей тем)
             commit_kwargs: Dict[str, Any] = {
                 "ping_sent": True,
                 "ping_failures": 0,
                 "unanswered_pings": info.get("unanswered_pings", 0) + 1,
                 "last_ping_time": now.isoformat(),
+                "recent_outreach_hashes": _record_outreach_hashes(info, msg_topic_hashes, now),
             }
             if current_bot_id:
                 commit_kwargs["bot_id"] = current_bot_id

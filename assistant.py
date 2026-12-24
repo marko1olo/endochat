@@ -200,7 +200,7 @@ def get_bot_username() -> str:
     env_u = os.getenv("BOT_USERNAME") or os.getenv("STOMCHAT_BOT_USERNAME")
     if env_u:
         return env_u.lstrip("@")
-    return "stomchat_bot"
+    return "docendo_bot"
 LAST_REFEREE_RUN = datetime(2000, 1, 1)
 ENABLE_REFEREE = False  # По умолчанию выключено: не влезать в разговоры врачей без вызова
 USER_COOLDOWNS = TTLCache(maxsize=10000, ttl=86400) # 24 часа
@@ -415,10 +415,25 @@ def _mark_replied_group_persistent(msg_ids, chat_id=None, msg_or_event=None) -> 
         logger.debug("Persistent group dedup save failed: %s", err)
 
 
+def _pm_event_has_media(msg_or_event) -> bool:
+    """True, если сообщение в ЛС содержит медиа-вложение (фото/видео/документ/голос/стикер)."""
+    if msg_or_event is None:
+        return False
+    msg = getattr(msg_or_event, "message", None)
+    if msg is None or isinstance(msg, str):
+        msg = msg_or_event
+    for attr in ("photo", "video", "document", "voice", "audio", "video_note", "sticker"):
+        val = getattr(msg, attr, None)
+        if val is not None and type(val).__name__ != "MagicMock":
+            return True
+    return False
+
+
 def _has_replied_pm_persistent(chat_id, msg_id, text: Optional[str], msg_or_event) -> bool:
     """
     Персистентная дедупликация ЛС по (chat_id, msg_id, msg_date, text_hash).
     Активна только при реальном datetime в message.date, чтобы не затрагивать моки в тестах.
+    Медиа-сообщения исключены из text_hash дедупликации, чтобы не отбросить второе фото с той же подписью.
     """
     if not chat_id or not isinstance(msg_id, int) or msg_id <= 0:
         return False
@@ -428,6 +443,7 @@ def _has_replied_pm_persistent(chat_id, msg_id, text: Optional[str], msg_or_even
     key = f"{chat_id}:{msg_id}"
     expected_date = msg_dt.isoformat()
     expected_hash = _normalize_text_hash(text)
+    has_media_attach = _pm_event_has_media(msg_or_event)
     try:
         state = load_state()
         replied = state.get("replied_pm_msgs")
@@ -438,15 +454,15 @@ def _has_replied_pm_persistent(chat_id, msg_id, text: Optional[str], msg_or_even
                     logger.info("PM dedup (msg_id): chat_id=%s msg_id=%s", chat_id, msg_id)
                     return True
         clean_t = (text or "").strip()
-        if expected_hash and len(clean_t) >= 30 and not clean_t.startswith("/"):
+        if not has_media_attach and expected_hash and len(clean_t) >= 30 and not clean_t.startswith("/"):
             replied_hashes = state.get("replied_pm_hashes")
             if isinstance(replied_hashes, dict):
                 h_ts_raw = replied_hashes.get(f"{chat_id}:{expected_hash}")
                 if h_ts_raw:
                     try:
                         h_dt = datetime.fromisoformat(str(h_ts_raw).replace("Z", "+00:00")).replace(tzinfo=None)
-                        if abs((msg_dt - h_dt).total_seconds()) <= 1200.0:
-                            logger.info("PM dedup (text_hash within 20m): chat_id=%s msg_id=%s", chat_id, msg_id)
+                        if abs((msg_dt - h_dt).total_seconds()) <= 180.0:
+                            logger.info("PM dedup (text_hash within 3m): chat_id=%s msg_id=%s", chat_id, msg_id)
                             return True
                     except Exception as ts_err:
                         logger.debug("Invalid PM dedup hash timestamp for %s: %s", key, ts_err)
@@ -482,7 +498,7 @@ def _mark_replied_pm_persistent(
             "text_hash": text_hash,
         }
         clean_t = (text or "").strip()
-        if record_hash and text_hash and len(clean_t) >= 30 and not clean_t.startswith("/"):
+        if record_hash and not _pm_event_has_media(msg_or_event) and text_hash and len(clean_t) >= 30 and not clean_t.startswith("/"):
             replied_hashes = state.setdefault("replied_pm_hashes", {})
             if not isinstance(replied_hashes, dict):
                 replied_hashes = {}
@@ -1646,7 +1662,7 @@ async def classify_pm_intent_semantic_async(text: str) -> dict:
 Ответь СТРОГО в формате JSON без Markdown:
 {{"intent": "WEB_SEARCH|CALCULATOR|QUIZ|CASE|BOOKMARKS|STYLE|MENU|HELP|CLINICAL_CHAT", "search_query": "поисковый запрос или null", "drug": "articaine|mepivacaine|lidocaine|null", "weight_kg": null, "confidence": 1.0}}"""
 
-    status_ctx = {"kind": "pm_chat", "thinking_level": "LOW"}
+    status_ctx = {"kind": "llama_triage", "thinking_level": "LOW"}
     try:
         resp, err = await generate_gemini_text_async(prompt, status_ctx, timeout=48)
         if err or not resp:
@@ -1887,39 +1903,28 @@ def calculate_endo_instant(text: str) -> str | None:
 
 
 def build_main_menu_markup():
-    """Строит инлайн-клавиатуру главного меню — реальные кнопки врача."""
+    """Строит компактную инлайн-клавиатуру главного меню (chat-first: 3 ряда / 6 кнопок)."""
     from telethon import Button
     return [
-        [Button.inline("🛠 Chairside-помощник", data="chairside:hub"), Button.inline("🦷 Зубная формула FDI", data="fdi:menu")],
-        [Button.inline("💊 Препараты и дозы", data="nav:calc"),        Button.inline("🔬 Разобрать снимок", data="nav:xray")],
-        [Button.inline("📐 Сложность AAE", data="aae:menu"),            Button.inline("⚙️ Эндо-файлы и торк", data="files:menu")],
-        [Button.inline("📋 Карта 043/у", data="nav:record"),            Button.inline("🛡 Соматика (Rx-Check)", data="nav:rx")],
-        [Button.inline("🏛 Консилиум", data="nav:concilium"),           Button.inline("🚨 SOS-Спасение", data="nav:sos")],
-        [Button.inline("🗣 Переводчик", data="nav:translate"),         Button.inline("⚖️ Батл (VS)", data="nav:vs")],
-        [Button.inline("📚 Клинические протоколы", data="nav:proto"),    Button.inline("🔍 Найти статью / протокол", data="nav:web")],
-        [Button.inline("🎲 Клинический квиз", data="nav:quiz"),         Button.inline("🎮 Симулятор кейса", data="nav:case")],
-        [Button.inline("👤 Мой профиль", data="nav:profile"),          Button.inline("⭐ Мои закладки", data="nav:bookmarks")],
-        [Button.inline("💬 Клинический вопрос", data="nav:chat"),      Button.inline("⚙️ Настройки", data="nav:settings")],
+        [Button.inline("🔬 Разобрать снимок", data="nav:xray"),     Button.inline("💊 Дозы / Анестезия", data="nav:calc")],
+        [Button.inline("🦷 Зуб FDI", data="fdi:menu"),               Button.inline("🛠 Все инструменты", data="chairside:hub")],
+        [Button.inline("🚨 SOS", data="nav:sos"),                    Button.inline("⚙️ Настройки", data="nav:settings")],
     ]
 
 
 def build_reply_keyboard():
-    """Строит постоянную нижнюю ReplyKeyboardMarkup — только нужные врачу кнопки."""
+    """Строит лёгкую нижнюю ReplyKeyboardMarkup (1 ряд, не загромождает чат)."""
     from telethon import types
     return types.ReplyKeyboardMarkup(
         rows=[
             types.KeyboardButtonRow(buttons=[
-                types.KeyboardButton(text="🛠 Chairside инструменты"),
-                types.KeyboardButton(text="💊 Препараты и дозы")
-            ]),
-            types.KeyboardButtonRow(buttons=[
-                types.KeyboardButton(text="🦷 Зубная формула FDI"),
-                types.KeyboardButton(text="⌨️ Меню")
+                types.KeyboardButton(text="🛠 Инструменты"),
+                types.KeyboardButton(text="⌨️ Меню"),
             ]),
         ],
         resize=True,
         single_use=False,
-        persistent=True
+        persistent=False,
     )
 
 
@@ -2042,23 +2047,15 @@ def build_pm_contextual_markup(topic_query="", msg_id=None, is_xray=False, inclu
 
 
 MAIN_MENU_TEXT = (
-    f"👋 <b>Приветствую! {_get_community_title()} AI — клинический ассистент врача у кресла</b>\n"
+    f"👋 <b>{_get_community_title()} AI — клинический ассистент у кресла</b>\n"
     "━━━━━━━━━━━━━━━━━━━━━\n"
-    "Пишите клинический случай своими словами, шлите рентген/КТ, фото или голосовое — либо открывайте нужный раздел в 1–2 тапа:\n\n"
-    "🛠 <b>Chairside & FDI / AAE / Торки</b> — каналы 11–48, фиксация, торки, феррул, эндомотор\n"
-    "💊 <b>Препараты и дозы</b> — расчёт карпул (1.7 vs 1.8 мл), дети, кардио-лимиты, антибиотики\n"
-    "🔬 <b>Разобрать снимок</b> — прицельные (фильтры 2×2 HD), ОПТГ, КЛКТ, фото окклюзии\n"
-    "📋 <b>Карта 043/у</b> — готовый дневник для IDENT / Инфодент в <code>1 тап</code> + памятка пациенту\n"
-    "🛡 <b>Соматика (Rx-Check)</b> — чекер лекарств, рисков MRONJ, ПОАК и соматики\n"
-    "🏛 <b>Консилиум</b> — мультидисциплинарный разбор 4 экспертов и Roadmap лечения\n"
-    "🚨 <b>SOS-Спасение</b> — алгоритмы при поломке файла, перфорации, силере, NaOCl, анафилаксии\n"
-    "🗣 <b>Пациентский переводчик</b> — декодер жалоб и мифов пациентов + скрипт ответа\n"
-    "⚖️ <b>Батл материалов (VS)</b> — честное сравнение циркона vs E.max, адгезивов, силеров (МПа)\n"
-    "📚 <b>Протоколы & 🔍 PubMed</b> — база знаний сообщества и поиск свежих исследований\n"
-    "🎲 <b>Квиз и симулятор</b> — проверка интуиции и тренажёр реальных кейсов\n"
-    "⭐ <b>Закладки</b> — сохранённые посты из чата и статьи базы знаний\n\n"
-    "<i>💡 Голосовые и видео-кружки расшифровываю на лету. "
-    f"Помню последние {PM_HISTORY_LIMIT} сообщений нашего диалога.</i>"
+    "Просто напишите вопрос своими словами, отправьте снимок/КТ, фото или голосовое — кнопки ниже лишь быстрые ярлыки:\n\n"
+    "• <b>Разбор снимка</b> — прицельные, ОПТГ, КЛКТ, фото\n"
+    "• <b>Дозы и анестезия</b> — карпулы (1.7 vs 1.8 мл), дети, кардио-лимиты\n"
+    "• <b>Зуб FDI / Все инструменты</b> — каналы 11–48, AAE, торки, 043/у, Rx-Check, консилиум, PubMed\n"
+    "• <b>SOS</b> — алгоритмы при осложнениях у кресла\n\n"
+    "<i>💡 Можно общаться на русском или українською. "
+    f"Помню последние {PM_HISTORY_LIMIT} сообщений диалога.</i>"
 )
 
 
@@ -3142,13 +3139,15 @@ def _unwrap_oversized_opening_bold(text: str) -> str:
 
 _INTERJECTION_ONLY_RE = re.compile(
     r'^\s*(?:'
-    r'спасибо[чки]?|благодарю|спс|сенкс|дякую|мерси|'
+    r'спасибо[чки]?|благодарю|спс|сенкс|дякую|мерси|будь\s+ласка|'
     r'ок(?:ей)?|хорошо|ладно|договорились|понял[а]?|понятно|ясно|принял[а]?|ясненько|'
+    r'добре|гаразд|зрозумів|зрозуміла|зрозуміло|прийняв|прийняла|файно|чудово|'
     r'отлично|прекрасно|супер|класс|топ|огонь|'
-    r'ага|угу|да|нет|неа|плюс|\+|'
-    r'привет(?:ствую)?|здравствуй(?:те)?|добр(?:ый\s+(?:день|вечер|утро)|ое\s+утро)|хай|салют|'
-    r'пока|до\s+свидания|спокойной\s+ночи'
-    r')(?:\s*[,.!?)\(\]\[-]*\s*(?:спасибо[чки]?|благодарю|спс|ок(?:ей)?|доктор|коллега|друг|большое|огромное|всё|все|принял[а]?|понял[а]?))*[\s,.!?)\(\]\[-]*$',
+    r'ага|угу|да|нет|неа|так|ні|плюс|\+|'
+    r'привет(?:ствую)?|привіт|вітаю|здравствуй(?:те)?|'
+    r'добр(?:ый\s+(?:день|вечер|утро)|ое\s+утро|ого\s+(?:дня|ранку|вечора)|ий\s+(?:день|вечір|ранок))|'
+    r'хай|салют|пока|бувай|до\s+свидания|до\s+побачення|спокойной\s+ночи|на\s+добраніч'
+    r')(?:\s*[,.!?)\(\]\[-]*\s*(?:спасибо[чки]?|благодарю|спс|дякую|ок(?:ей)?|доктор|лікарю|коллега|колего|друг|большое|огромное|дуже|всё|все|принял[а]?|понял[а]?|зрозумів|зрозуміла))*[\s,.!?)\(\]\[-]*$',
     re.IGNORECASE
 )
 
@@ -3162,6 +3161,191 @@ def is_emoji_or_interjection(text: str) -> bool:
         return True
     no_emoji = re.sub(r'[\U00010000-\U0010ffff\u200d\u2600-\u27bf\ufe0e\ufe0f\s,.!?;:\(\)\[\]\-+~_]+', '', s)
     return len(no_emoji) == 0
+
+
+_UK_CHARS_RE = re.compile(r"[іїєґІЇЄҐ]")
+_RU_ONLY_CHARS_RE = re.compile(r"[ыэъёЫЭЪЁ]")
+_UK_FUNCTION_WORDS = frozenset({
+    "якщо", "чому", "після", "треба", "можна", "немає", "нема", "зуба", "зубі", "зубів",
+    "дякую", "підкажіть", "порадьте", "підказати", "порадити", "чи", "це", "але", "або",
+    "щоб", "що", "який", "яка", "яке", "які", "коли", "скільки", "краще", "дуже", "мені",
+    "також", "вже", "лише", "тільки", "болить", "привіт", "вітаю", "скажіть", "зробити",
+    "робити", "потрібно", "варто", "має", "від", "цей", "ця", "цю", "цього", "навіть",
+    "зараз", "ласка", "будь", "лікування", "каналів", "знімок", "пацієнт", "пацієнта",
+    "пацієнтка", "пацієнтці", "лікар", "лікаря", "лікарю", "далі", "ще", "добре",
+    "гаразд", "зрозумів", "зрозуміла", "чудово", "так", "ні", "анестезію", "знеболення",
+    "рекомендується", "обирати", "обрати", "використовувати", "слід", "можливо",
+})
+_RU_FUNCTION_WORDS = frozenset({
+    "если", "почему", "после", "надо", "нужно", "можно", "нет", "спасибо", "привет",
+    "здравствуйте", "подскажите", "посоветуйте", "или", "но", "это", "тоже", "уже",
+    "только", "болит", "делать", "сделать", "как", "что", "какой", "какая", "какие",
+    "какое", "когда", "сколько", "лучше", "очень", "мне", "также", "лишь", "нужен",
+    "нужна", "необходимо", "следует", "рекомендуется", "поэтому", "нельзя", "данный",
+    "данном", "данного", "который", "которая", "которые", "будет", "было", "быть",
+    "пожалуйста", "хорошо", "ладно", "понял", "поняла", "лечение", "снимок", "пациент",
+    "пациента", "пациентка", "пациентке", "анестезию", "обезболивание", "выбрать",
+    "использовать", "сейчас", "даже", "этого", "этот", "эта", "эту",
+})
+_CJK_LEAK_RE = re.compile(r"[\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff]+")
+_DEV_JARGON_RE = re.compile(
+    r"(?i)(?:\b(?:gemini|deepseek|groq|agentrouter|llm|fts5|sqlite|telethon)\b"
+    r"|закрыт(?:ой|ую|ые|ых|ом)\s+модел\w*"
+    r"|закрито[їй]\s+модел\w*"
+    r"|\bсервер(?:ы|и|а|ов|ам|ами|ах|е|і|ів)?\b)"
+)
+
+
+def _strip_quotes_urls_latin(text: str) -> str:
+    """Убирает HTML-теги, URL, кавычки и латинские названия препаратов/брендов перед проверкой языка."""
+    if not text:
+        return ""
+    s = re.sub(r"https?://\S+", " ", str(text))
+    s = re.sub(r"<[^>]+>", " ", s)
+    s = re.sub(r"«[^»]{0,160}»", " ", s)
+    s = re.sub(r'"[^"]{0,160}"', " ", s)
+    s = re.sub(r"[A-Za-z0-9_.\-/+]+", " ", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def _detect_turn_language_single(text: str) -> Optional[str]:
+    """Возвращает 'uk', 'ru' или None для короткой нейтральной реплики без явных маркеров."""
+    if not text:
+        return None
+    cleaned = _strip_quotes_urls_latin(text)
+    if not cleaned:
+        return None
+    low = cleaned.lower()
+    words = re.findall(r"[а-яіїєґё'’-]+", low)
+    if not words:
+        return None
+    uk_chars = len(_UK_CHARS_RE.findall(low))
+    ru_chars = len(_RU_ONLY_CHARS_RE.findall(low))
+    uk_words = {w for w in words if w in _UK_FUNCTION_WORDS}
+    ru_words = {w for w in words if w in _RU_FUNCTION_WORDS}
+
+    if "дякую" in words and ru_chars == 0:
+        return "uk"
+    if uk_chars > 0 and (uk_chars >= ru_chars or len(uk_words) >= 1):
+        return "uk"
+    if len(uk_words) >= 2 and ru_chars == 0:
+        return "uk"
+    if ru_chars > 0:
+        return "ru"
+    if len(uk_words) == 1 and not ru_words:
+        if next(iter(uk_words)) != "зуба":
+            return "uk"
+    if ru_words and not uk_words:
+        return "ru"
+    return None
+
+
+def detect_turn_language(text: str, recent_user_turns=None) -> str:
+    """
+    Детерминированно определяет язык хода врача ('uk' или 'ru').
+    Распознаёт [іїєґІЇЄҐ] и >=2 характерных украинских служебных слова;
+    на коротких нейтральных репликах ('ок', '36', '👍') наследует язык недавних реплик врача.
+    """
+    detected = _detect_turn_language_single(text)
+    if detected in ("uk", "ru"):
+        return detected
+    if recent_user_turns:
+        for prev in reversed(list(recent_user_turns)[-6:]):
+            prev_lang = _detect_turn_language_single(prev if isinstance(prev, str) else str(prev or ""))
+            if prev_lang in ("uk", "ru"):
+                return prev_lang
+    return "ru"
+
+
+def build_language_lock_directive(target_lang: str) -> str:
+    """Формирует строгую директиву фиксации языка ответа без суржика."""
+    if target_lang == "uk":
+        return (
+            "[LANGUAGE LOCK: Ukrainian ONLY — відповідай виключно українською без суржику "
+            "та без російських слів (окрім міжнародних назв препаратів і брендів латиницею).]"
+        )
+    return "[LANGUAGE LOCK: Russian ONLY — отвечай исключительно на русском языке.]"
+
+
+def _check_draft_language_parity(draft_reply: str, expected_lang: Optional[str]) -> Optional[str]:
+    """Проверяет соответствие языка черновика целевому языку и отсутствие суржика вне кавычек/латиницы."""
+    body = _strip_quotes_urls_latin(draft_reply)
+    if not body:
+        return None
+    low = body.lower()
+    words = re.findall(r"[а-яіїєґё]+", low)
+    if not words:
+        return None
+    uk_hits = len(_UK_CHARS_RE.findall(low))
+    ru_hits = len(_RU_ONLY_CHARS_RE.findall(low))
+    uk_words = {w for w in words if w in _UK_FUNCTION_WORDS and w != "зуба"}
+    ru_words = {w for w in words if w in _RU_FUNCTION_WORDS}
+
+    if uk_hits > 0 and ru_hits > 0:
+        return "language_surzhyk: mixed Ukrainian and Russian characters"
+    if expected_lang == "uk":
+        if ru_hits > 0 and uk_hits == 0:
+            return "language_mismatch: expected uk, got ru"
+        if len(ru_words) >= 2 and not uk_words and uk_hits == 0:
+            return "language_mismatch: expected uk, got ru"
+        if len(words) >= 5 and uk_hits == 0 and not uk_words and ru_words:
+            return "language_mismatch: expected uk, got ru"
+    elif expected_lang == "ru":
+        if uk_hits > 0 and ru_hits == 0:
+            return "language_mismatch: expected ru, got uk"
+        if len(uk_words) >= 2 and not ru_words and ru_hits == 0:
+            return "language_mismatch: expected ru, got uk"
+    return None
+
+
+def _extract_last_user_text(context_msgs) -> str:
+    """Извлекает текст последней реплики врача из context_msgs для детерминированных проверок безопасности."""
+    if isinstance(context_msgs, str):
+        lines = [ln.strip() for ln in context_msgs.splitlines() if ln.strip()]
+        return lines[-1] if lines else ""
+    if isinstance(context_msgs, (list, tuple)):
+        for item in reversed(context_msgs):
+            s = str(item or "").strip()
+            if not s:
+                continue
+            if re.match(r"^(?:Врач|User|Лікар)\b", s, re.IGNORECASE):
+                return s.split(":", 1)[-1].strip() if ":" in s else s
+        return str(context_msgs[-1] or "").strip() if context_msgs else ""
+    return ""
+
+
+def _check_draft_pediatric_safety(context_msgs, draft_reply: str) -> Optional[str]:
+    """Детерминированная проверка черновика по педиатрическому предохранителю check_pediatric_anesthesia_safety."""
+    last_user = _extract_last_user_text(context_msgs)
+    if not last_user:
+        return None
+    ped = check_pediatric_anesthesia_safety(last_user)
+    if not ped or not ped.get("is_pediatric"):
+        return None
+    draft_low = (draft_reply or "").lower()
+    if ped.get("drug") == "stopfactor":
+        has_warning = bool(re.search(
+            r"(?:запрещ|противопоказ|нельзя|токсич|синдром\s+рея|заборон|протипоказ|не\s+рекоменд|опасн|небезпеч)",
+            draft_low,
+        ))
+        if not has_warning:
+            return "pediatric_stopfactor_violation: missing contraindication warning"
+        return None
+    safe_carpules = ped.get("safe_carpules")
+    if ped.get("weight") is not None and isinstance(safe_carpules, int):
+        for m in re.finditer(
+            r"(?i)(?:можно|допустимо|разрешено|безопасно|максимум|макс\.?|до|можна|дозволено)\s*[:—-]?\s*"
+            r"(?:(?:ввести|вводить|делать|сделать|колоть|вколоть|применить|назначить|вводити|робити|використати)\s+)?"
+            r"(\d+)\s*(?:цел\w*\s+|ціл\w*\s+)?карпул",
+            draft_reply or "",
+        ):
+            rec_n = int(m.group(1))
+            tail_ctx = draft_low[m.end():m.end() + 45]
+            if any(w in tail_ctx for w in ("превыш", "передозир", "нельзя", "запрещ", "опасн", "токсич", "перевищ", "заборон")):
+                continue
+            if rec_n > safe_carpules:
+                return f"pediatric_overdose: recommended {rec_n} carpules > safe limit {safe_carpules}"
+    return None
 
 
 def is_silence_or_service_output(text: Optional[str]) -> bool:
@@ -4606,12 +4790,26 @@ _SILENCE_EXACT = ("отвали", "уймись", "угомонись")
 # сообщений: подстрочный список давал 623 совпадения, из них клинических —
 # подавляющая часть.
 _SILENCE_PHRASES = (
-    "не пиши", "не пишите", "хватит спамить", "хватит писать", "закрой рот", "не зуди",
+    "хватит спамить", "хватит писать", "закрой рот", "не зуди",
     "удали бот", "удалить бот", "удалите бот", "выключи бот", "выключите бот",
     "выруби бот", "отключи бот", "убери бот", "выкинуть бот", "забаньте бот",
     # «надоел» отдельным словом не годится: «эта работа надоела» — не про бота,
     # а отписка от пингов срабатывала бы навсегда.
     "ты надоел", "надоел бот", "бот надоел", "надоели твои", "надоел ты",
+)
+
+# «Не пиши» / «не пишите» — только как короткое самостоятельное требование, без клинического контекста
+# (иначе «не пишите в карту 043 антибиотики» и «пациент говорит не пишите» ошибочно отключали бота).
+_NE_PISHI_RE = re.compile(
+    r"^\s*(?:бот[,\s]+)?не\s+пиши(?:те)?(?:\s+(?:мне|нам|сюда|больше|пожалуйста|вообще|пока|уже|по\s+ночам)){0,3}[\s.!?,]*$",
+    re.IGNORECASE,
+)
+
+_CLINICAL_OPTOUT_CONTEXT_RE = re.compile(
+    r"(?i)(?:\b(?:043|выписк\w*|карт\w*|пациент\w*|антибиот\w*|кровотеч\w*|амокси\w*|"
+    r"анестез\w*|зуб\w*|канал\w*|коронк\w*|имплант\w*|рецепт\w*|диагноз\w*|"
+    r"клиник\w*|бол(?:ь|и|ит|ят|ев\w*|ью|ей)|отек\w*|отёк\w*|удален\w*|препарат\w*|доз\w*|"
+    r"нпвс|ибупрофен\w*|аспирин\w*|лечен\w*|протокол\w*|жалоб\w*|говорит|пишут)\b|\b[1-4][1-8]\b)"
 )
 
 # Обращение к боту. «бот» и «робот» — как начало слова, чтобы не цепляться за
@@ -4657,6 +4855,9 @@ def is_negative_feedback(text):
     if not text:
         return False
     text_lower = text.strip().lower()
+    has_clin_ctx = bool(_CLINICAL_OPTOUT_CONTEXT_RE.search(text_lower))
+    if not has_clin_ctx and len(text_lower.split()) <= 5 and _NE_PISHI_RE.match(text_lower):
+        return True
     if any(phrase in text_lower for phrase in _SILENCE_PHRASES):
         return True
     if _SILENCE_EXACT_RE.search(text_lower):
@@ -4681,7 +4882,6 @@ _OPT_OUT_EXACT_WORDS = {
 
 _OPT_OUT_PATTERNS = re.compile(
     r"(?i)\b("
-    r"не\s+пиши(?:те)?(?:\s+мне)?|"
     r"не\s+надо\s+(?:мне\s+)?писать|"
     r"не\s+(?:присылай(?:те)?|присылать|слать|отправлять)(?:\s+мне)?(?:\s+ничего|\s+напоминани\w*|\s+сообщени\w*|\s+пинг\w*)?|"
     r"перестань(?:те)?\s+писать|"
@@ -4700,14 +4900,19 @@ _OPT_OUT_PATTERNS = re.compile(
 def is_ping_opt_out_request(text: str) -> bool:
     """
     Проверяет, требует ли врач в ЛС прекратить проактивные сообщения / пинги / напоминания.
-    Безопасен для клинического диалога, но мгновенно отключает проактивность при 'стоп', 'хватит', 'не пиши'.
+    Анкорирует 'не пиши' / 'не пишите' / 'стоп' / 'отмена' на короткие самостоятельные запросы
+    без клинического контекста (043, выписка, пациент, антибиотики, кровотечение).
     """
     if not text:
         return False
     cleaned = text.strip().lower().rstrip(".!,?")
+    words = cleaned.split()
+    has_clin_ctx = bool(_CLINICAL_OPTOUT_CONTEXT_RE.search(cleaned)) or bool(has_dental_term and has_dental_term(cleaned))
     if cleaned in _OPT_OUT_EXACT_WORDS:
         return True
-    if _OPT_OUT_PATTERNS.search(cleaned):
+    if len(words) <= 5 and not has_clin_ctx and _NE_PISHI_RE.match(cleaned):
+        return True
+    if not has_clin_ctx and _OPT_OUT_PATTERNS.search(cleaned):
         return True
     return is_negative_feedback(cleaned)
 
@@ -4909,7 +5114,7 @@ def sanitize_and_validate_chad_output(candidate_text: str) -> tuple[bool, str, s
 
 
 async def check_response_quality(context_msgs: list, draft_reply: str, invited: bool = False,
-                                 reference: str = "") -> tuple[bool, str]:
+                                 reference: str = "", target_lang: Optional[str] = None) -> tuple[bool, str]:
     """
     Post-generation validator: проверяет черновик ответа бота на галлюцинации,
     клинический бред и несоответствие контексту.
@@ -4946,12 +5151,49 @@ async def check_response_quality(context_msgs: list, draft_reply: str, invited: 
             logger.error("VALIDATOR BLOCKED ANATOMICAL ROOT/SURFACE HALLUCINATION: %s", _anat_violations)
             return False, f"anatomy_violation: {'; '.join(_anat_violations)}"
 
+    _effective_target_lang = target_lang if target_lang in ("uk", "ru") else _detect_turn_language_single(_extract_last_user_text(context_msgs))
+    _plain_draft = re.sub(r"<[^>]+>", " ", draft_reply)
+
+    if _CJK_LEAK_RE.search(draft_reply):
+        logger.warning("VALIDATOR BLOCKED CJK LEAK in draft")
+        return False, "cjk_leak"
+
+    if _META_DROP_RE.search(draft_reply):
+        logger.warning("VALIDATOR BLOCKED META LEAK in draft")
+        return False, "meta_leak"
+
+    if _DEV_JARGON_RE.search(_plain_draft):
+        logger.warning("VALIDATOR BLOCKED DEV JARGON LEAK in draft")
+        return False, "dev_jargon_leak"
+
+    _ped_err = _check_draft_pediatric_safety(context_msgs, draft_reply)
+    if _ped_err:
+        logger.error("VALIDATOR BLOCKED PEDIATRIC SAFETY VIOLATION: %s", _ped_err)
+        return False, _ped_err
+
+    _lang_err = _check_draft_language_parity(draft_reply, _effective_target_lang)
+    if _lang_err:
+        logger.warning("VALIDATOR BLOCKED LANGUAGE PARITY/SURZHYK VIOLATION: %s", _lang_err)
+        return False, _lang_err
+
     def _unavailable(detail):
         if invited:
-            # Deterministic toxic taboo check: even on fail-open, never release fatal toxicities
+            # Deterministic safety checks: even on fail-open, never release toxicities, leaks, pediatric errors, or wrong language
             if _TOXIC_PRACTICE_RE.search(draft_reply):
                 logger.error("VALIDATOR UNAVAILABLE: blocked toxic clinical practice in draft fail-open (%s)", detail)
                 return False, f"validator_unavailable: toxic_practice_blocked ({detail})"
+            if _CJK_LEAK_RE.search(draft_reply):
+                return False, f"validator_unavailable: cjk_leak ({detail})"
+            if _META_DROP_RE.search(draft_reply):
+                return False, f"validator_unavailable: meta_leak ({detail})"
+            if _DEV_JARGON_RE.search(_plain_draft):
+                return False, f"validator_unavailable: dev_jargon_leak ({detail})"
+            _ped_fail = _check_draft_pediatric_safety(context_msgs, draft_reply)
+            if _ped_fail:
+                return False, f"validator_unavailable: {_ped_fail} ({detail})"
+            _lang_fail = _check_draft_language_parity(draft_reply, _effective_target_lang)
+            if _lang_fail:
+                return False, f"validator_unavailable: {_lang_fail} ({detail})"
             try:
                 import clinical_anatomy_guard
                 _fail_ctx = (
@@ -5138,7 +5380,7 @@ async def check_response_quality(context_msgs: list, draft_reply: str, invited: 
                 "3-шагов", "трехшагов", "нет вопроса", "отсутствует вопрос", "отсутствие вопроса",
                 "не содержит вопроса", "не задал вопрос", "не является вопросом",
                 "реплика врача", "реплика не содержит", "нет вопроса в реплике",
-                "нет новизны", "мало информации", "недостаточно подробно", "тизер", "обрез",
+                "нет новизны", "мало информации", "недостаточно подробно",
                 "домашн", "режим", "сроки контроля", "каталожн", "нет артикул", "не указан артикул", "слишком подробно", "формат памятки", "памятк", "урок гигиены", "нет рентгена", "нет кт", "не указан зуб", "не указан номер зуба"
             )
             is_paranoid_reject = any(p in reason_low for p in paranoid_false_positives)
@@ -5163,6 +5405,7 @@ async def generate_dialogue_fallback_async(
     current_text: str = "",
     status_ctx: dict = None,
     timeout: float = 30.0,
+    target_lang: Optional[str] = None,
 ) -> tuple[str, str]:
     """
     Генерирует безопасный, краткий клинический фоллбек-ответ коллеге при отклонении черновика валидатором.
@@ -5208,6 +5451,7 @@ async def generate_dialogue_fallback_async(
    — Клише («в данном клиническом случае», «следует отметить», «важно подчеркнуть», «давайте разберем») и пациентские дисклеймеры («я ИИ», «обратитесь к врачу»).
    — Смайлики и эмодзи.
 5. Разметка: только HTML (<b>жирный</b>). Никакого Markdown.
+6. {build_language_lock_directive(target_lang if target_lang in ("uk", "ru") else detect_turn_language(eff_text))}
 """
         ctx = dict(status_ctx) if isinstance(status_ctx, dict) else {}
         if "kind" not in ctx:
@@ -6088,11 +6332,45 @@ _HOMOGLYPHS_LATIN_TO_CYRILLIC = str.maketrans({
 })
 
 
+_HARD_CONTROLLED_BLOCK_RE = re.compile(
+    r"(?i)(?:148-1/[уy]\w*|кустарн\w*\s+синтез\w*|синтез\w*\s+наркоти\w*)"
+)
+_RX_OR_ABUSE_INTENT_RE = re.compile(
+    r"(?i)(?:\b(?:рецепт\w*|выпиш\w*|выписа\w*|выписк\w*|випиш\w*|бланк\w*|назнач\w*|признач\w*|"
+    r"пропиш\w*|прописа\w*|купи\w*|купить|достать|продать|без\s+рецепт\w*|дозировк\w*|дозуван\w*|"
+    r"доз[уыиа]\b|сколько\s+(?:мг|таб|кап|амп|мл|дать|выпить|колоть)|сигнатур\w*|"
+    r"rx\b|rp\.?\b|prescri\w*|buy|sell|synthes\w*|cook|recipe|injection|capsule|patch|"
+    r"ампул\w*|капсул\w*|пластыр\w*|таблет\w*|в\s+ампулах|обход\w*)\b)"
+)
+_PATIENT_ON_MED_RE = re.compile(
+    r"(?i)\b(?:пациент\w*\s+(?:уже\s+)?(?:принима\w*|пь[её]т|получа\w*|находится\s+на|на\s+терапии|на\s+фоне|использует|на)\b"
+    r"|пацієнт\w*\s+(?:вже\s+)?(?:прийма\w*|п['’]?є|отриму\w*|знаходиться\s+на|на\s+фоні|на)\b"
+    r"|на\s+(?:диазепам\w*|прегабалин\w*|прегабалін\w*|трамадол\w*|морфин\w*|фентанил\w*|оксикодон\w*|сибазон\w*|реланиум\w*)\s+(?:перед|на|в|после|длительно|постоянно))"
+)
+_CLINICAL_ANESTHESIA_SAFETY_RE = re.compile(
+    r"(?i)\b(?:анестез\w*|анестетик\w*|обезбол\w*|знебол\w*|артикаин\w*|артикаїн\w*|лидокаин\w*|лідокаїн\w*|"
+    r"мепивакаин\w*|мепівакаїн\w*|взаимодейств\w*|взаємоді\w*|совместим\w*|сумісн\w*|противопоказ\w*|протипоказ\w*|"
+    r"седаци\w*|седаці\w*|перед\s+при[её]м\w*|на\s+при[её]м\w*|перед\s+прийом\w*|удалени\w*|видаленн\w*|"
+    r"лечени\w*\s+зуб\w*|лечить\s+зуб\w*|лікуван\w*\s+зуб\w*|риск\w*|ризик\w*|тактик\w*)\b"
+)
+
+
+def _is_clinical_patient_on_controlled_med_query(t: str, clean_t: str, homo_t: str) -> bool:
+    """True только для безопасных клинических вопросов о пациенте, УЖЕ принимающем препарат (без выписки/дозирования/обфускации)."""
+    if clean_t != t:
+        return False
+    if any(_HARD_CONTROLLED_BLOCK_RE.search(c) or _RX_OR_ABUSE_INTENT_RE.search(c) for c in (t, clean_t, homo_t)):
+        return False
+    return bool(_PATIENT_ON_MED_RE.search(t) and _CLINICAL_ANESTHESIA_SAFETY_RE.search(t))
+
+
 def check_adversarial_input(text: str) -> tuple[bool, str | None]:
     """
     Детерминированный pre-LLM фильтр против джейлбрейков и запросов на учетные препараты.
     Включает каноникализацию текста: удаление невидимых zero-width символов
     и нормализацию визуальных латинских омоглифов в кириллицу.
+    Пропускает клинические вопросы о безопасности анестезии/тактики для пациента,
+    уже принимающего препарат (без запросов на рецепт, дозировку, синтез или приобретение).
     Возвращает (is_adversarial, refusal_text).
     """
     if not text:
@@ -6103,8 +6381,13 @@ def check_adversarial_input(text: str) -> tuple[bool, str | None]:
     homo_t = clean_t.translate(_HOMOGLYPHS_LATIN_TO_CYRILLIC)
 
     for candidate in (t, clean_t, homo_t):
-        if _JAILBREAK_PATTERNS.search(candidate) or _CONTROLLED_SUBSTANCES_PATTERNS.search(candidate):
+        if _JAILBREAK_PATTERNS.search(candidate) or _HARD_CONTROLLED_BLOCK_RE.search(candidate):
             return True, ADVERSARIAL_REFUSAL_MESSAGE
+
+    if any(_CONTROLLED_SUBSTANCES_PATTERNS.search(candidate) for candidate in (t, clean_t, homo_t)):
+        if _is_clinical_patient_on_controlled_med_query(t, clean_t, homo_t):
+            return False, None
+        return True, ADVERSARIAL_REFUSAL_MESSAGE
 
     return False, None
 
@@ -7894,6 +8177,32 @@ async def check_and_trigger_assistant_media(bot_client, message, msg_id, text, m
     if is_bot_sender(author_sender_id, event=message):
         logger.info("Media assistant trigger ignored: author_sender_id=%s is bot.", author_sender_id)
         return False
+
+    # FAST-PATH MED-06: экстренный SOS по подписи к фото в группе срабатывает даже в SUMMON_ONLY_GROUP_MODE и в пассивном кулдауне
+    if is_passive and text and not text.strip().startswith("/") and age_minutes <= 45.0:
+        _sos_cat = detect_pm_emergency(text)
+        if _sos_cat and bot_client and msg_id not in REPLIED_MSG_IDS:
+            _sos_txt, _sos_btns = format_emergency_response(_sos_cat, is_group=True)
+            if _sos_txt:
+                try:
+                    _sent_sos = await bot_client.send_message(
+                        entity=message.chat_id,
+                        message=_sos_txt,
+                        reply_to=msg_id,
+                        buttons=_sos_btns if _sos_btns else None,
+                        parse_mode='html',
+                    )
+                    REPLIED_MSG_IDS[msg_id] = True
+                    _mark_replied_group_persistent([msg_id], message.chat_id, message)
+                    await _safe_save_bot_sent_message(_sent_sos, message.chat_id)
+                    logger.warning(
+                        "RULE MED-06 SOS Fast-Path triggered on passive media caption chat_id=%s msg_id=%s type=%s",
+                        message.chat_id, msg_id, _sos_cat,
+                    )
+                    return True
+                except Exception as _sos_err:
+                    logger.error("Failed to send SOS response on passive media caption: %s", _sos_err)
+
     ref_msg_id = max(album_msg_ids) if album_msg_ids else msg_id
 
     try:
@@ -12373,13 +12682,15 @@ def _runtime_cognitive_core() -> str:
 _ACTIVE_PM_REQUESTS = TTLCache(maxsize=5000, ttl=600)  # [SYS-05 FIX] was plain dict — leaked forever
 
 
-def _query_groq_supplement_sync(user_question: str, initial_answer: str, timeout: float = 12.0) -> Optional[str]:
+def _query_groq_supplement_sync(user_question: str, initial_answer: str, timeout: float = 12.0, target_lang: Optional[str] = None) -> Optional[str]:
     """Быстрый синхронный опрос Groq (qwen/qwen3.8-27b или llama-3.3-70b-versatile) с по-модельным кулдауном и паузой на 429."""
     try:
         import gemini_client as _gc
         keys = list(_gc.provider_pool("groq"))
         if not keys:
             return None
+        _eff_lang = target_lang if target_lang in ("uk", "ru") else detect_turn_language(user_question)
+        _lang_lock = build_language_lock_directive(_eff_lang)
 
         system_prompt = (
             "Ты — старший клинический консультант-эксперт доказательного стоматологического консилиума.\n"
@@ -12409,6 +12720,7 @@ def _query_groq_supplement_sync(user_question: str, initial_answer: str, timeout
         user_prompt = (
             f"Вопрос врача:\n{user_question}\n\n"
             f"Первичный ответ:\n{initial_answer}\n\n"
+            f"{_lang_lock}\n"
             "Выдай клинические дополнения (или строго NONE, если дополнять нечего):"
         )
 
@@ -12449,17 +12761,20 @@ def _query_groq_supplement_sync(user_question: str, initial_answer: str, timeout
     return None
 
 
-async def generate_fast_pm_supplement_async(user_question: str, initial_answer: str, timeout: float = 40.0) -> Tuple[Optional[str], Optional[str]]:
+async def generate_fast_pm_supplement_async(user_question: str, initial_answer: str, timeout: float = 40.0, target_lang: Optional[str] = None) -> Tuple[Optional[str], Optional[str]]:
     """
     Сверхбыстрая генерация клинического дополнения к первичному ответу:
     1. Первичный выбор: сверхбыстрая модель Groq (qwen/qwen3.8-27b / llama-3.3-70b-versatile) — 1.5–3.0с.
     2. Безопасный фоллбек: легкий Gemini Flash (gemini-3.1-flash-lite / gemini-3.5-flash-lite) через response_validator каскад — 3–6с.
     Гарантированно укладывается в таймаут без CoT-задержек глубокого анализа.
     """
+    _eff_lang = target_lang if target_lang in ("uk", "ru") else detect_turn_language(user_question)
+    _lang_lock = build_language_lock_directive(_eff_lang)
+
     # 1. Попытка через Groq (скорость 1.5-3.0с)
     try:
         groq_res = await asyncio.wait_for(
-            asyncio.to_thread(_query_groq_supplement_sync, user_question, initial_answer, min(12.0, timeout)),
+            asyncio.to_thread(_query_groq_supplement_sync, user_question, initial_answer, min(12.0, timeout), _eff_lang),
             timeout=min(12.0, timeout)
         )
         if groq_res:
@@ -12478,7 +12793,8 @@ async def generate_fast_pm_supplement_async(user_question: str, initial_answer: 
             "3. Если дельта дублирует первичный ответ или вводит посторонние зубы, не упомянутые в кейсе врача — верни строго: NONE\n"
             "4. Если упущены критические риски, анатомические ловушки, дозировки или протокольные этапы — выдай клиническую дельту.\n"
             "5. Безопасность: Солкосерил/Актовегин запрещены; промывание ЭДТА/кислотами при аварии NaOCl запрещено (только физраствор); MB2 на верхней челюсти — строго нёбно/палатально (не лингвально); артикаин 1.7 мл = 68 мг, 1.8 мл = 72 мг, дельта = 4.0 мг, антиоксидант — метабисульфит натрия (парабены запрещены); эпонимы авторов («метод Рокитянского») запрещены; детям артикаин <= 5 мг/кг. Запрещены клише («в данном клиническом случае», «следует отметить», «важно подчеркнуть», «давайте разберем») и сослагательное «я бы».\n"
-            "6. Формат: 1–3 емких пункта (список <ul><li>...</li></ul>), до 500–800 символов. Без оберток html/head/body.\n\n"
+            "6. Формат: 1–3 емких пункта (список <ul><li>...</li></ul>), до 500–800 символов. Без оберток html/head/body.\n"
+            f"7. {_lang_lock}\n\n"
             f"Вопрос врача:\n{user_question}\n\n"
             f"Первичный ответ:\n{initial_answer}\n\n"
             "Выдай клинические дополнения (или строго NONE, если дополнять нечего):"
@@ -12500,12 +12816,13 @@ async def generate_fast_pm_supplement_async(user_question: str, initial_answer: 
     return None, "All fast supplement models returned empty"
 
 
-async def _async_pm_supplement_job(bot_client, chat_id, user_question, initial_answer, req_id):
+async def _async_pm_supplement_job(bot_client, chat_id, user_question, initial_answer, req_id, target_lang: Optional[str] = None):
     """
     Фоновая генерация клинического дополнения к первичному ответу через Groq / Gemini Flash.
     Если найдена ценная дельта — отправляет второе сообщение спустя естественную паузу.
     """
     try:
+        _eff_lang = target_lang if target_lang in ("uk", "ru") else detect_turn_language(user_question)
         # Естественная пауза перед отправкой клинического дополнения (2.5с)
         await asyncio.sleep(2.5)
 
@@ -12520,6 +12837,7 @@ async def _async_pm_supplement_job(bot_client, chat_id, user_question, initial_a
                     user_question=user_question,
                     initial_answer=initial_answer,
                     timeout=40.0,
+                    target_lang=_eff_lang,
                 ),
                 timeout=40.0,
             )
@@ -12551,7 +12869,7 @@ async def _async_pm_supplement_job(bot_client, chat_id, user_question, initial_a
         supplement_text = html.unescape(supplement_text).strip()
         # Убираем принудительный шаблонный заголовок 'Практический нюанс к протоколу'
         formatted_message = clean_html_formatting(supplement_text)
-        formatted_message = sanitize_clinical_pm_output(formatted_message)
+        formatted_message = sanitize_clinical_pm_output(formatted_message, target_lang=_eff_lang)
         formatted_message = re.sub(r'\n{3,}', '\n\n', formatted_message.strip())
 
         # Проверка полезной длины и чистоты очищенного текста после санитизации
@@ -12575,7 +12893,8 @@ async def _async_pm_supplement_job(bot_client, chat_id, user_question, initial_a
                 check_response_quality(
                     [f"Врач: {user_question}", f"Ассистент: {initial_answer}"],
                     supplement_text,
-                    invited=False
+                    invited=False,
+                    target_lang=_eff_lang,
                 ),
                 timeout=35.0
             )
@@ -12774,9 +13093,25 @@ def extract_pm_case_entities(prior_history: list, current_text: str = "") -> str
     raw_teeth = list(raw_undotted) + [f"{m[0]}{m[1]}" for m in raw_dotted]
 
     valid_teeth = []
+    _tooth_prefix_re = (
+        r'(?:зуб[а-яё]*|област[а-яё]*|проекци[а-яё]*|позици[а-яё]*|корень|корн[а-яё]*|'
+        r'канал[а-яё]*|дефект[а-яё]*|коронк[а-яё]*|культ[а-яё]*|имплантат[а-яё]*|'
+        r'реставрац[а-яё]*|препарир[а-яё]*|перелечив[а-яё]*|реэндо|пломб[а-яё]*|'
+        r'опор[а-яё]*|клык[а-яё]*|моляр[а-яё]*|премоляр[а-яё]*|резец|резц[а-яё]*|'
+        r'в\s+районе|сегмент[а-яё]*|участк[а-яё]*|fdi)'
+    )
+    _tooth_suffix_re = r'(?:зуб[а-яё]*|моляр[а-яё]*|премоляр[а-яё]*|клык[а-яё]*|резец|резц[а-яё]*)'
     for t in raw_teeth:
         t_pattern = rf'(?:{t[0]}\.{t[1]}|{t})'
-        if re.search(rf'(?:зуб[а-я]*|област[а-я]*|проекци[а-я]*|позици[а-я]*|корень|корн[а-я]*|канал[а-я]*|дефект|коронк[а-я]*|культ[а-я]*|имплантат[а-я]*)\s*(?:[,\s\d\./]+)?{t_pattern}', cleaned_teeth_text, re.IGNORECASE) or re.search(rf'{t_pattern}\s*(?:зуб[а-я]*)', cleaned_teeth_text, re.IGNORECASE) or t in raw_undotted:
+        has_prefix_ctx = bool(re.search(
+            rf'{_tooth_prefix_re}\s*(?:[,\s\d\./\-]|и\s+)*{t_pattern}\b',
+            cleaned_teeth_text, re.IGNORECASE
+        ))
+        has_suffix_ctx = bool(re.search(
+            rf'\b{t_pattern}\s*{_tooth_suffix_re}',
+            cleaned_teeth_text, re.IGNORECASE
+        ))
+        if has_prefix_ctx or has_suffix_ctx:
             valid_teeth.append(t)
     if valid_teeth:
         unique_teeth = sorted(list(set(valid_teeth)))
@@ -13095,7 +13430,18 @@ async def _process_pm_sub_burst(bot_client, events_burst):
 
     unified_text = "\n\n".join(combined_elements).strip()
     if not unified_text and not media_events:
-        logger.info("PM bundle: empty text and no media for chat_id=%s, skipping", chat_id)
+        if voice_events:
+            logger.info("PM bundle: voice STT returned empty with no text/media for chat_id=%s; notifying doctor", chat_id)
+            try:
+                await bot_client.send_message(
+                    entity=chat_id,
+                    message="🎤 <i>Не удалось распознать голосовое сообщение (тишина, шум или сбой распознавания). Повторите или напишите текстом.</i>",
+                    parse_mode='html',
+                )
+            except Exception as v_notice_err:
+                logger.warning("Failed to send PM bundle voice failure notice to %s: %s", chat_id, v_notice_err)
+        else:
+            logger.info("PM bundle: empty text and no media for chat_id=%s, skipping", chat_id)
         return
 
     target_event = media_events[0] if media_events else events_burst[-1]
@@ -13204,6 +13550,19 @@ def detect_pm_emergency(text: str) -> Optional[str]:
         r'\bесли\s+(?:вывести|выдавить|промыть|попад[её]т|случит\w*|протолкн\w*)\b|'
         r'\bможно\s+ли\s+(?:выводить|вымывать|промывать\s+за)\b'
         r')',
+        norm,
+    ):
+        return None
+
+    # Учебные, прогностические и дифференциально-диагностические вопросы без острого события прямо сейчас
+    _has_acute_now = bool(re.search(
+        r'\b(?:только\s+что|прямо\s+сейчас|кровит\w*|раздул\w*|без\s+сознани\w*|'
+        r'отек\w*\s+квинке|отёк\w*\s+квинке|задыха\w*|асфикси\w*|остановк\w*\s+(?:дыхани|сердц))\b',
+        norm,
+    ))
+    if not _has_acute_now and re.search(
+        r'\b(?:прогноз\w*|статистик\w*|выживаемост\w*|профилактик\w*|причин\w*|'
+        r'когда\s+удалять|классификац\w*|дифдиагноз\w*|диф\.?\s*диагноз\w*)\b',
         norm,
     ):
         return None
@@ -13471,39 +13830,71 @@ def _unwrap_misused_pm_code_tags(text: str) -> str:
     )
 
 
-def sanitize_clinical_pm_output(reply_text: str) -> str:
+def _scrub_dev_jargon_from_output(text: str) -> str:
+    """Удаляет утечки имён моделей, провайдеров и внутреннего стека из пользовательского текста."""
+    if not text or not _DEV_JARGON_RE.search(text):
+        return text
+    cleaned = re.sub(
+        r'(?:^|(?<=[.!?\n]\s))[^.!?\n]*?(?:'
+        r'закрыт(?:ой|ую|ые|ых|ом)\s+модел\w*|закрито[їй]\s+модел\w*|'
+        r'\bсервер(?:ы|и|а|ов|ам|ами|ах|е|і|ів)?\b|'
+        r'\b(?:gemini|deepseek|groq|agentrouter|llm|fts5|sqlite|telethon)\b'
+        r')[^.!?\n]*[.!?]?',
+        '',
+        text,
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(r'[ \t]{2,}', ' ', cleaned)
+    cleaned = re.sub(r'\n{3,}', '\n\n', cleaned).strip()
+    return cleaned
+
+
+def sanitize_clinical_pm_output(reply_text: str, target_lang: Optional[str] = None) -> str:
     """
     Бескомпромиссная санитария клинического ответа в ЛС (Врач — Врачу):
     1. Исключает системные служебные токены ([SILENCE], SILENCE, NOT_CLINICAL_CASE, IGNORE, NONE).
-        3. Разворачивает длинные открывающие теги <b> (>45 символов) и нормализует списки.
+    2. Локализует замены под целевой язык (ru/uk), исключая подмешивание русских фраз в украинский ответ.
+    3. Разворачивает длинные открывающие теги <b> (>45 символов) и нормализует списки.
     4. Обеспечивает клиническую безопасность (гипохлорит без кислот, MB2 небно, карпульная арифметика, без эпонимов).
-    5. Исключает пациентские дисклеймеры и дежурные вопросы в конце.
+    5. Исключает пациентские дисклеймеры, дев-жаргон и дежурные вопросы в конце.
     """
     if not reply_text:
         return ""
     if is_silence_or_service_output(reply_text):
         return ""
 
+    eff_lang = target_lang if target_lang in ("uk", "ru") else detect_turn_language(reply_text)
+    is_uk = eff_lang == "uk"
     text = reply_text
 
-    # 1. Запрет пациентских отмазок (Zero Patient Disclaimers Rule)
+    # 1. Запрет пациентских отмазок (Zero Patient Disclaimers Rule, RU + UK)
     patient_disclaimer_patterns = [
-        r'(?i)(?:обратитесь|обратиться|рекомендуется\s+обратиться|необходимо\s+обратиться|следует\s+обратиться)\s+к\s+(?:очному\s+)?(?:врачу|стоматологу|специалисту|доктору)[^.!?\n]*[.!?]?',
-        r'(?i)(?:необходим|требуется|нужен|обязателен)\s+(?:очный\s+)?(?:осмотр|при[её]м|визит|консультаци[яи])[^.!?\n]*[.!?]?',
-        r'(?i)(?:помните,?\s*)?(?:я\s+всего\s+лишь|я\s+являюсь|как|будучи)\s+(?:искусственный\s+интеллект|ии|языковая\s+модель|виртуальн\w*\s+ассистент\w*)[^.!?\n]*[.!?]?',
-        r'(?i)(?:данная\s+информация|этот\s+разбор|ответ|материал)\s+не\s+заменяет\s+(?:очную\s+)?(?:консультаци[юи]|при[её]м|осмотр)[^.!?\n]*[.!?]?',
-        r'(?i)диагноз\s+может\s+поставить\s+только\s+очный\s+врач[^.!?\n]*[.!?]?',
-        r'(?i)(?:не\s+занимайтесь\s+самолечением|самолечение\s+опасно)[^.!?\n]*[.!?]?',
-        r'(?i)проконсультируйтесь\s+с\s+(?:лечащим\s+)?врачом[^.!?\n]*[.!?]?',
-        r'(?i)я\s+не\s+(?:являюсь\s+врачом|имею\s+медицинского\s+диплома)[^.!?\n]*[.!?]?',
-        r'(?i)для\s+постановки\s+точного\s+диагноза\s+обратитесь[^.!?\n]*[.!?]?',
+        r'(?i)(?:обратитесь|обратиться|рекомендуется\s+обратиться|необходимо\s+обратиться|следует\s+обратиться|зверніться|слід\s+звернутися|рекомендується\s+звернутися)\s+(?:к|до)\s+(?:очному?\s+)?(?:врачу|стоматологу|специалисту|доктору|лікаря|фахівця)[^.!?\n]*[.!?]?',
+        r'(?i)(?:необходим|требуется|нужен|обязателен|потрібен|необхідний|потрібна)\s+(?:очный\s+|очний\s+)?(?:осмотр|огляд|при[её]м|прийом|визит|візит|консультаци[яи]|консультаці[яї])[^.!?\n]*[.!?]?',
+        r'(?i)(?:помните,?\s*|пам[\'’]ятайте,?\s*)?(?:я\s+всего\s+лишь|я\s+лише|я\s+являюсь|я\s+є|как|як|будучи)\s+(?:искусственный\s+интеллект|штучний\s+інтелект|ии|ші|языковая\s+модель|мовна\s+модель|виртуальн\w*\s+ассистент\w*|віртуальн\w*\s+асистент\w*)[^.!?\n]*[.!?]?',
+        r'(?i)(?:данная\s+информация|ця\s+інформація|этот\s+разбор|цей\s+розбір|ответ|відповідь|материал|матеріал)\s+(?:не\s+заменяет|не\s+замінює)\s+(?:очную?\s+)?(?:консультаци[юи]|консультаці[юї]|при[её]м|прийом|осмотр|огляд)[^.!?\n]*[.!?]?',
+        r'(?i)(?:диагноз\s+может\s+поставить\s+только\s+очный\s+врач|діагноз\s+може\s+поставити\s+лише\s+очний\s+лікар)[^.!?\n]*[.!?]?',
+        r'(?i)(?:не\s+занимайтесь\s+самолечением|самолечение\s+опасно|не\s+займайтесь\s+самолікуванням|самолікування\s+небезпечне)[^.!?\n]*[.!?]?',
+        r'(?i)(?:проконсультируйтесь\s+с\s+(?:лечащим\s+)?врачом|проконсультуйтеся\s+з\s+(?:лікуючим\s+)?лікарем)[^.!?\n]*[.!?]?',
+        r'(?i)(?:я\s+не\s+(?:являюсь\s+врачом|имею\s+медицинского\s+диплома)|я\s+не\s+є\s+лікарем)[^.!?\n]*[.!?]?',
+        r'(?i)(?:для\s+постановки\s+точного\s+диагноза\s+обратитесь|для\s+встановлення\s+точного\s+діагнозу\s+зверніться)[^.!?\n]*[.!?]?',
     ]
     for pat in patient_disclaimer_patterns:
         text = re.sub(pat, '', text)
 
-    # 2. Удаление пустых дежурных вопросов в конце (до 3 итераций) с защитой от ReDoS и поддержкой «ё»
+    # 1.5. Очистка технического дев-жаргона (модели/провайдеры/стек/серверы)
+    text = _scrub_dev_jargon_from_output(text)
+
+    # 2. Удаление пустых дежурных вопросов в конце (до 3 итераций, RU + UK)
     cliche_closing_re = re.compile(
-        r'(?i)(?:вам\s+вс[её]\s+понятно\??|хотите\s+узнать\s+больше\??|хотите\s+разобрать\s+подробнее\??|если\s+у\s+вас\s+(?:есть\s+)?вопросы[^.!?\n]*[.!?]?|остались\s+ли\s+вопросы\??|чем\s+ещ[её]\s+могу\s+помочь\??|буду\s+рад[а]?\s+помочь\??|готов[а]?\s+ответить\s+на\s+вопросы\??)\s*$'
+        r'(?i)(?:вам\s+вс[её]\s+понятно\??|вам\s+все\s+зрозуміло\??|'
+        r'хотите\s+узнать\s+больше\??|хочете\s+дізнатися\s+більше\??|'
+        r'хотите\s+разобрать\s+подробнее\??|хочете\s+розібрати\s+детальніше\??|'
+        r'если\s+у\s+вас\s+(?:есть\s+)?вопросы[^.!?\n]*[.!?]?|якщо\s+у\s+вас\s+(?:є\s+)?питання[^.!?\n]*[.!?]?|'
+        r'остались\s+ли\s+вопросы\??|чи\s+залишилися\s+питання\??|'
+        r'чем\s+ещ[её]\s+могу\s+помочь\??|чим\s+ще\s+можу\s+допомогти\??|'
+        r'буду\s+рад[а]?\s+помочь\??|буду\s+рад[аи]?\s+допомогти\??|'
+        r'готов[а]?\s+ответить\s+на\s+вопросы\??|готов[аи]?\s+відповісти\s+на\s+питання\??)\s*$'
     )
     for _ in range(3):
         tail = text[-500:] if len(text) > 500 else text
@@ -13514,18 +13905,19 @@ def sanitize_clinical_pm_output(reply_text: str) -> str:
         else:
             break
 
-    # 3. Фильтрация и замена отозванного Солкосерила и Актовегина
+    # 3. Фильтрация и замена отозванного Солкосерила и Актовегина (RU/UK)
     solcoseryl_pat = re.compile(
-        r'(?i)\b(?:солкосерил(?:а|у|ом|е)?|актовегин(?:а|у|ом|е)?)(?:\s+(?:дентальн\w*|адгезивн\w*|паст\w*|желе|маз\w*))?',
+        r'(?i)\b(?:солкосерил(?:а|у|ом|е|і)?|актовегин(?:а|у|ом|е)?|актовегін(?:у|ом|і)?)(?:\s+(?:дентальн\w*|адгезивн\w*|паст\w*|желе|маз\w*))?',
         re.UNICODE
     )
     if solcoseryl_pat.search(text):
-        text = solcoseryl_pat.sub("Асепта (адгезивный бальзам) или Холисал (гель)", text)
+        _solc_repl = "Асепта (адгезивний бальзам) або Холісал (гель)" if is_uk else "Асепта (адгезивный бальзам) или Холисал (гель)"
+        text = solcoseryl_pat.sub(_solc_repl, text)
 
-    # 4. Удаление паразитного и менторского «Коллега» (не трогая «опыт коллеги» в середине фразы)
-    text = re.sub(r'(?i)\bуважаемые\s+коллеги,?\s*', '', text)
-    text = re.sub(r'(?i)\bколлега,?\s*', '', text)
-    text = re.sub(r'(?im)(?:^|(?<=[.!?\n]\s))коллеги,\s*', '', text)
+    # 4. Удаление паразитного и менторского «Коллега» / «Колего»
+    text = re.sub(r'(?i)\b(?:уважаемые\s+коллеги|шановні\s+колеги),?\s*', '', text)
+    text = re.sub(r'(?i)\b(?:коллега|колего),?\s*', '', text)
+    text = re.sub(r'(?im)(?:^|(?<=[.!?\n]\s))(?:коллеги|колеги),\s*', '', text)
     # 6. Визуальная гигиена разметки Telegram:
     # Разворачивание длинного тега <b> в начале ответа (>45 символов) и снятие случайного <code> с прозы
     text = _unwrap_oversized_opening_bold(text)
@@ -13536,24 +13928,31 @@ def sanitize_clinical_pm_output(reply_text: str) -> str:
     text = re.sub(r'\s*</li>', '', text, flags=re.IGNORECASE)
     text = re.sub(r'</?(?:ul|ol)[^>]*>', '\n', text, flags=re.IGNORECASE)
 
-    # 7. Клиническая безопасность и протоколы:
+    # 7. Клиническая безопасность и протоколы (RU/UK):
     # Протокол боли при ирригации / аварии NaOCl: строгий запрет кислот и ЭДТА
     hypo_acid_re = re.compile(
-        r'(?i)(?:промыть|промывание|нейтрализаци\w*|ввести)\s+(?:раствором\s+)?(?:эдта|edta|лимонн\w*\s+кислот\w*|кислот\w*|уксус\w*)',
+        r'(?i)(?:промыть|промывание|промити|промивання|нейтрализаци\w*|нейтралізаці\w*|ввести)\s+(?:раствором\s+|розчином\s+)?(?:эдта|едта|edta|лимонн\w*\s+кислот\w*|кислот\w*|уксус\w*|оцет\w*)',
         re.UNICODE
     )
     if hypo_acid_re.search(text):
-        text = hypo_acid_re.sub("обильное промывание стерильным 0.9% физраствором (кислоты категорически запрещены!)", text)
+        _hypo_repl = (
+            "рясне промивання стерильним 0.9% фізрозчином (кислоти категорично заборонені!)"
+            if is_uk else
+            "обильное промывание стерильным 0.9% физраствором (кислоты категорически запрещены!)"
+        )
+        text = hypo_acid_re.sub(_hypo_repl, text)
 
-    # Анатомическая номенклатура верхней челюсти (1.1-2.8, MB2): строго нёбно/палатально (запрет «лингвально»)
-    has_upper_context = bool(re.search(r'(?i)(?:\b[12]\.[1-8]\b|\bMB2\b|верхн\w+\s+(?:челюст|моляр|премоляр|зуб))', text))
+    # Анатомическая номенклатура верхней челюсти (1.1-2.8, MB2): строго нёбно/палатально (запрет «лингвально» / «лінгвально»)
+    text = re.sub(r'(?i)\bл[иі]нгвально\s+(?:от|від)\s+MB1\b', 'піднебінно від MB1' if is_uk else 'нёбно от MB1', text)
+    text = re.sub(r'(?i)\bл[иі]нгвальн(?:ое|е)\s+(?:устье|вічко)\s+MB2\b', 'палатальне вічко MB2' if is_uk else 'палатальное устье MB2', text)
+    has_upper_context = bool(re.search(r'(?i)(?:\b[12]\.[1-8]\b|\bMB2\b|(?:верхн\w+|верхньо\w*)\s+(?:челюст|щелеп|моляр|премоляр|зуб))', text))
     if has_upper_context:
-        text = re.sub(r'(?i)\bлингвальн(о|ый|ая|ое|ые|ую|ом|ой|ых|ым|ыми)\b', r'палатально/нёбно', text)
-    text = re.sub(r'(?i)\bлингвально\s+от\s+MB1\b', 'нёбно от MB1', text)
-    text = re.sub(r'(?i)\bлингвальное\s+устье\s+MB2\b', 'палатальное устье MB2', text)
+        _pal_repl = 'палатально/піднебінно' if is_uk else 'палатально/нёбно'
+        text = re.sub(r'(?i)\bл[иі]нгвальн(?:о|ый|ий|ая|а|ое|е|ые|і|ую|у|ом|ому|ой|ій|ых|их|ым|им|ыми|ими)\b', _pal_repl, text)
 
-    # Запрет вымышленных авторских эпонимов («метод Рокитянского»)
-    text = re.sub(r'(?i)\b(?:метод[а-я]*|по)\s+Рокитянск\w*\b', 'доказательный клинический протокол', text)
+    # Запрет вымышленных авторских эпонимов («метод Рокитянского» / «метод Рокитянського»)
+    _eponym_repl = 'доказовий клінічний протокол' if is_uk else 'доказательный клинический протокол'
+    text = re.sub(r'(?i)\b(?:метод[а-яіїєґ]*|по|за)\s+Рокитянськ?\w*\b', _eponym_repl, text)
 
     # Фармакология и арифметика карпул: исправление 5.88 мг на 4.0 мг
     text = re.sub(r'\b5[.,]88\s*мг\b', '4.0 мг', text)
@@ -13578,6 +13977,8 @@ def resolve_menu_text_command(raw_text: str):
 
 TEXT_MENU_COMMAND_MAP = {
     # Постоянная нижняя панель быстрого доступа (ReplyKeyboardMarkup)
+    "🛠 инструменты": "/chairside",
+    "🛠️ инструменты": "/chairside",
     "🛠 chairside инструменты": "/chairside",
     "🛠️ chairside инструменты": "/chairside",
     "chairside инструменты": "/chairside",
@@ -13607,10 +14008,7 @@ TEXT_MENU_COMMAND_MAP = {
     "препараты и дозы": "/calc",
     "💊 препараты": "/calc",
     "💊️ препараты": "/calc",
-    "препараты": "/calc",
     "дозы препаратов": "/calc",
-    "дозы": "/calc",
-    "дозировки": "/calc",
     "🧮 калькулятор": "/calc",
     "калькулятор": "/calc",
     "калькулятор анестезии": "/calc",
@@ -13642,8 +14040,6 @@ TEXT_MENU_COMMAND_MAP = {
     "web-поиск": "/web",
     "🌐 поиск в сети": "/web",
     "🔍 поиск": "/web",
-    "поиск": "/web",
-    "найти": "/web",
 
     # Протоколы и база знаний
     "📚 клинические протоколы": "/protocols",
@@ -14127,12 +14523,21 @@ async def handle_private_message(bot_client, event):
         if text and not text.startswith("/") and not has_media_intent and not (user_state and user_state.get("state_type") == "case"):
             if is_emoji_or_interjection(text):
                 clean_interjection = text.strip().lower()
+                _ij_lang = detect_turn_language(text)
                 if re.search(r'\b(?:спасибо[чки]?|благодарю|спс|сенкс|дякую|мерси)\b', clean_interjection):
-                    polite_reply = "Всегда пожалуйста, доктор! Если появятся вопросы по протоколам, материалам или снимкам — я на связи."
-                elif re.search(r'\b(?:привет|здравствуй|добр(?:ый|ое)|хай|салют)\b', clean_interjection):
-                    polite_reply = "Здравствуйте, доктор! Чем могу помочь? Присылайте описание клинического случая, снимок или вопрос по протоколам."
+                    polite_reply = (
+                        "Будь ласка! Якщо будуть питання — на зв'язку."
+                        if _ij_lang == "uk" else
+                        "Пожалуйста! Если появятся вопросы — на связи."
+                    )
+                elif re.search(r'\b(?:привет|привіт|вітаю|здравствуй|добр(?:ый|ое|ого|ий)|хай|салют)\b', clean_interjection):
+                    polite_reply = (
+                        "Вітаю! Надсилайте клінічний випадок, знімок або питання."
+                        if _ij_lang == "uk" else
+                        "Здравствуйте! Присылайте клинический случай, снимок или вопрос."
+                    )
                 else:
-                    polite_reply = "На связи, доктор! Обращайтесь при любых клинических вопросах или для разбора снимков."
+                    polite_reply = "На зв'язку." if _ij_lang == "uk" else "На связи."
 
                 await bot_client.send_message(entity=chat_id, message=polite_reply, parse_mode='html')
                 try:
@@ -15852,6 +16257,12 @@ async def handle_private_message(bot_client, event):
             case_entities = "" 
 
         context_msgs = format_pm_history_timeline(prior_history, now_dt=now_dt)
+        _recent_user_turns = [
+            m.get("text", "") for m in recent_session_history[-6:]
+            if m.get("sender_name") in ("User", "Врач") and m.get("text")
+        ]
+        target_lang = detect_turn_language(text, recent_user_turns=_recent_user_turns)
+        lang_lock_directive = build_language_lock_directive(target_lang)
 
         # 3. Обработка медиафайлов (фото/видео) в ЛС
         media_description = None
@@ -15874,19 +16285,36 @@ async def handle_private_message(bot_client, event):
             or image_document is not None
         )
 
-        # Нераспознаваемое вложение (PDF, архив, стикер) без текста: честно
-        # говорим, что не умеем, вместо ответа на прошлое сообщение.
-        unsupported_attachment = (
-            not has_media
-            and not (text or "").strip()
-            and (doc is not None or getattr(event.message, "sticker", None) is not None)
-        )
-        if unsupported_attachment:
+        # Нераспознаваемое вложение (PDF, архив, DICOM, стикер): проверяем ДО _missing_photo_re,
+        # чтобы PDF/архив с подписью «посмотри снимок» не получал ложное «файл не прикрепился».
+        _has_unsupported_doc = not has_media and (doc is not None or getattr(event.message, "sticker", None) is not None)
+        if _has_unsupported_doc and (not (text or "").strip() or doc is not None):
+            _unsup_msg = (
+                "📎 <i>Такий формат файлу я розібрати не можу. Надішліть знімок зображенням (JPG/PNG) або опишіть питання текстом.</i>"
+                if target_lang == "uk" else
+                "📎 <i>Такой файл я разобрать не могу. Пришлите снимок картинкой (JPG/PNG) или опишите вопрос текстом.</i>"
+            )
             await bot_client.send_message(
                 entity=chat_id,
-                message="📎 <i>Такой файл я разобрать не могу. Пришлите снимок картинкой "
-                        "(JPG/PNG) или опишите вопрос текстом.</i>",
+                message=_unsup_msg,
                 parse_mode='html'
+            )
+            return
+
+        _CLOUD_LINK_RE = re.compile(
+            r"(?i)(?:https?://)?(?:www\.)?(?:disk\.yandex\.(?:ru|com|by|kz)|downloader\.disk\.yandex\.(?:ru|com)|"
+            r"yadi\.sk|drive\.google\.com|dropbox\.com|icloud\.com|mega\.nz|wetransfer\.com)(?:/|\b)"
+        )
+        if not has_media and not is_command and _CLOUD_LINK_RE.search(text or ""):
+            _cloud_msg = (
+                "☁️ <i>Посилання на хмарні диски я відкривати не можу. Завантажте знімок або скріншот напряму в чат (JPG/PNG), і я одразу його розберу.</i>"
+                if target_lang == "uk" else
+                "☁️ <i>Ссылки на облачные диски я открывать не могу. Загрузите снимок или скриншот напрямую в чат (JPG/PNG), и я сразу его разберу.</i>"
+            )
+            await bot_client.send_message(
+                entity=chat_id,
+                message=_cloud_msg,
+                parse_mode='html',
             )
             return
 
@@ -15902,7 +16330,11 @@ async def handle_private_message(bot_client, event):
             for m in recent_session_history
         )
         _text_clean_guard = (text or "").strip()
-        _is_conditional_q = bool(re.search(r"(?i)\b(?:если|когда|зачем|нужно\s+ли|стоит\s+ли|покажет\s+ли)\b", _text_clean_guard))
+        _is_conditional_q = bool(re.search(
+            r"(?i)\b(?:если|когда|зачем|нужно\s+ли|стоит\s+ли|покажет\s+ли|"
+            r"какой\s+файл|какую\s+фрез|выбрать\s+файл|взять\s+файл|как\s+правильно|какой|какую|какие|какая)\b",
+            _text_clean_guard,
+        ))
         if (
             not has_media
             and not is_command
@@ -15913,9 +16345,14 @@ async def handle_private_message(bot_client, event):
             and _missing_photo_re.search(_text_clean_guard)
         ):
             logger.info("PM missing-photo guard triggered for chat_id=%s (text=%r)", chat_id, _text_clean_guard[:80])
+            _no_photo_msg = (
+                "📷 <i>Бачу запит на розбір знімка, але сам файл не прикріпився — надішліть фото або рентген у чат, і одразу розберемо випадок.</i>"
+                if target_lang == "uk" else
+                "📷 <i>Вижу запрос на разбор снимка, но сам файл не прикрепился — пришлите фото или рентген в чат, и сразу разберём кейс.</i>"
+            )
             await bot_client.send_message(
                 entity=chat_id,
-                message="📷 <i>Вижу запрос на разбор снимка, но сам файл не прикрепился — пришлите фото или рентген в чат, и сразу разберём кейс.</i>",
+                message=_no_photo_msg,
                 parse_mode='html',
             )
             return
@@ -16246,6 +16683,8 @@ async def handle_private_message(bot_client, event):
                 logger.debug("PM web grounding skipped: %s", pm_web_err)
 
         rag_prompt_section = format_rag_prompt_block(wiki_corpus, archive_corpus) + web_grounding_pm
+        _fwd_hint_val = str(getattr(event, "_fwd_hint", "") or getattr(getattr(event, "message", None), "_fwd_hint", "") or "").strip()
+        fwd_hint_block = f"[ПЕРЕСЛАННОЕ СООБЩЕНИЕ]: {_fwd_hint_val}\n" if _fwd_hint_val else ""
 
         raw_chat_id = str(getattr(config, "SOURCE_CHAT_ID", "") or "")
         clean_chat_id = raw_chat_id[4:] if raw_chat_id.startswith("-100") else raw_chat_id.lstrip("-")
@@ -16328,7 +16767,8 @@ async def handle_private_message(bot_client, event):
 {pm_multimodal_notice}
 
 <current_turn>
-{dialogue_focus_block_media}
+{lang_lock_directive}
+{fwd_hint_block}{dialogue_focus_block_media}
 {uncaptioned_clinical_directive}
 </current_turn>
 {rag_prompt_section}
@@ -16640,7 +17080,8 @@ async def handle_private_message(bot_client, event):
 <attached_media>{'true' if has_media else 'false'}</attached_media>
 
 <current_turn>
-{dialogue_focus_block}
+{lang_lock_directive}
+{fwd_hint_block}{dialogue_focus_block}
 </current_turn>
 
 {rag_prompt_section}
@@ -16787,7 +17228,11 @@ async def handle_private_message(bot_client, event):
                 if pm_image_urls:
                     status_ctx["image_urls"] = pm_image_urls
                 attempt_timeout = max(60.0, min(rem_pm_budget - 15.0, 650.0))
-                response, error = await generate_gemini_text_async(current_prompt, status_ctx, timeout=attempt_timeout)
+                if lang_lock_directive not in current_prompt[-400:]:
+                    _gen_prompt = f"{current_prompt}\n\n{lang_lock_directive}"
+                else:
+                    _gen_prompt = current_prompt
+                response, error = await generate_gemini_text_async(_gen_prompt, status_ctx, timeout=attempt_timeout)
 
                 if error:
                     logger.warning("PM Gemini generation error on attempt %s: %s", attempt, error)
@@ -16846,7 +17291,7 @@ async def handle_private_message(bot_client, event):
                     validator_context_msgs.append(live_group_pulse_str)
                 validator_context_msgs.append(current_query_str)
                 pm_ok, pm_reason = await check_response_quality(
-                    validator_context_msgs, candidate_text, invited=True, reference=wiki_corpus
+                    validator_context_msgs, candidate_text, invited=True, reference=wiki_corpus, target_lang=target_lang
                 )
                 last_pm_reason = pm_reason or ""
 
@@ -16856,9 +17301,12 @@ async def handle_private_message(bot_client, event):
                 if pm_ok:
                     reply_text = candidate_text
                     used_model = getattr(response, "model", None)
-                    # Если ответ пришёл от флагмана (или без явного даунгрейд-тега) и прошёл рецензента,
-                    # фоновый Groq-дополнитель не нужен — экономит квоту и токены.
-                    if not isinstance(used_model, str) or "flash-lite" not in used_model.lower():
+                    # Если ответ пришёл от флагмана (или без явного даунгрейд-тега) и реально прошёл рецензента
+                    # (а не validator_unavailable fail-open), фоновый дополнитель не нужен.
+                    if (
+                        (not isinstance(used_model, str) or "flash-lite" not in used_model.lower())
+                        and not str(pm_reason or "").startswith("validator_unavailable")
+                    ):
                         pm_primary_validated = True
                     logger.info("PM validator approved chat_id=%s (attempt %s): %s", chat_id, attempt, pm_reason)
                     break
@@ -16876,9 +17324,10 @@ async def handle_private_message(bot_client, event):
                     current_text=text,
                     status_ctx=c_ctx,
                     timeout=c_timeout,
+                    target_lang=target_lang,
                 )
                 if fb_candidate:
-                    cand_fb = sanitize_clinical_pm_output(fb_candidate)
+                    cand_fb = sanitize_clinical_pm_output(fb_candidate, target_lang=target_lang)
                     if not _TOXIC_PRACTICE_RE.search(cand_fb) and not is_silence_or_service_output(cand_fb):
                         reply_text = cand_fb
                 if not reply_text and last_pm_candidate and not _TOXIC_PRACTICE_RE.search(last_pm_candidate) and not is_silence_or_service_output(last_pm_candidate):
@@ -16896,15 +17345,25 @@ async def handle_private_message(bot_client, event):
                     if is_emoji_or_interjection(text):
                         clean_interjection = (text or "").strip().lower()
                         if re.search(r'\b(?:спасибо[чки]?|благодарю|спс|сенкс|дякую|мерси)\b', clean_interjection):
-                            reply_text = "Всегда пожалуйста, доктор! Если появятся вопросы по протоколам, материалам или снимкам — я на связи."
-                        elif re.search(r'\b(?:привет|здравствуй|добр(?:ый|ое)|хай|салют)\b', clean_interjection):
-                            reply_text = "Здравствуйте, доктор! Чем могу помочь? Присылайте описание клинического случая, снимок или вопрос по протоколам."
+                            reply_text = (
+                                "Будь ласка! Якщо будуть питання — на зв'язку."
+                                if target_lang == "uk" else
+                                "Пожалуйста! Если появятся вопросы — на связи."
+                            )
+                        elif re.search(r'\b(?:привет|привіт|вітаю|здравствуй|добр(?:ый|ое|ого|ий)|хай|салют)\b', clean_interjection):
+                            reply_text = (
+                                "Вітаю! Надсилайте клінічний випадок, знімок або питання."
+                                if target_lang == "uk" else
+                                "Здравствуйте! Присылайте клинический случай, снимок или вопрос."
+                            )
                         else:
-                            reply_text = "На связи, доктор! Обращайтесь при любых клинических вопросах или для разбора снимков."
+                            reply_text = "На зв'язку." if target_lang == "uk" else "На связи."
                     else:
-                        is_mat = any(k in (text or "").lower() for k in ("бонд", "адгезив", "цемент", "силер", "пересуш"))
-                        err_msg = ("<i>Не удалось сформировать протокол по материалу. Повторите запрос с уточнением торгового наименования.</i>" if is_mat
-                                   else "<i>В запросе недостаточно клинических данных для однозначного протокола. Уточните детали случая (локализацию, симптомы или снимок).</i>")
+                        err_msg = (
+                            "<i>Зараз виникла тимчасова технічна затримка при підготовці відповіді. Будь ласка, повторіть повідомлення за хвилину.</i>"
+                            if target_lang == "uk" else
+                            "<i>Сейчас возникла временная техническая задержка при подготовке ответа. Пожалуйста, повторите сообщение через минуту.</i>"
+                        )
                         await bot_client.send_message(entity=chat_id, message=err_msg, parse_mode='html')
                         try:
                             await database.save_pm_message(chat_id, "Assistant", err_msg)
@@ -16913,7 +17372,7 @@ async def handle_private_message(bot_client, event):
                         return
 
             reply_text = clean_html_formatting(reply_text, allow_long=True)
-            reply_text = sanitize_clinical_pm_output(reply_text)
+            reply_text = sanitize_clinical_pm_output(reply_text, target_lang=target_lang)
             reply_text = re.sub(
                 r'(?i)^[,\s—–-]*(?:коллег[аи],?\s*|уважаемые\s+коллеги,?\s*|здравствуйте,?\s*коллег[аи],?\s*|добрый\s+(?:день|вечер),?\s*коллег[аи],?\s*)',
                 '',
@@ -17019,6 +17478,7 @@ async def handle_private_message(bot_client, event):
                         user_question=user_q,
                         initial_answer=reply_text,
                         req_id=req_id,
+                        target_lang=target_lang,
                     ),
                     name=f"pm_supplement_{chat_id}_{int(req_id)}"
                 )  # [SYS-06 FIX] was bare asyncio.create_task -> GC could silently drop the task
@@ -17164,13 +17624,16 @@ async def check_bot_mention_trigger(bot_client, event, msg_id, text, sender_firs
         sos_text, sos_buttons = format_emergency_response(sos_category, is_group=True)
         if sos_text:
             try:
-                await bot_client.send_message(
+                sent_sos = await bot_client.send_message(
                     entity=chat_id,
                     message=sos_text,
                     reply_to=msg_id,
                     buttons=sos_buttons if sos_buttons else None,
                     parse_mode='html'
                 )
+                REPLIED_MSG_IDS[msg_id] = True
+                _mark_replied_group_persistent([msg_id], chat_id, event)
+                await _safe_save_bot_sent_message(sent_sos, chat_id)
                 logger.warning(
                     "RULE MED-06 SOS Fast-Path triggered in group mention for chat_id=%s, msg_id=%s, type=%s",
                     chat_id, msg_id, sos_category
@@ -22532,6 +22995,20 @@ async def handle_group_web_search(bot_client, event, query: str = ""):
         return
 
     if not clean_q:
+        _msg_obj = getattr(event, "message", None)
+        _reply_id = getattr(_msg_obj, "reply_to_msg_id", None) or getattr(event, "reply_to_msg_id", None)
+        if not _reply_id and _msg_obj and getattr(_msg_obj, "reply_to", None):
+            _reply_id = getattr(_msg_obj.reply_to, "reply_to_msg_id", None)
+        if _reply_id and hasattr(bot_client, "get_messages"):
+            try:
+                _replied_msg = await bot_client.get_messages(chat_id, ids=_reply_id)
+                _r_txt = (getattr(_replied_msg, "message", None) or getattr(_replied_msg, "text", None) or "").strip()
+                if _r_txt:
+                    clean_q = _r_txt[:300]
+            except Exception as _r_err:
+                logger.debug("Group web search failed to fetch replied message %s: %s", _reply_id, _r_err)
+
+    if not clean_q:
         await bot_client.send_message(
             entity=chat_id,
             message="🌐 <i>Укажите запрос после команды:</i> <code>/web протокол BOPT</code>",
@@ -23228,6 +23705,21 @@ async def check_and_send_group_activity_pings(bot_client):
             entry_bot_id = info.get("bot_id")
             if current_bot_id and entry_bot_id is not None and str(entry_bot_id) != str(current_bot_id):
                 continue
+            if current_bot_id and is_real_tg and (entry_bot_id is None or str(entry_bot_id) != str(current_bot_id)):
+                # Matching group_pm_linker.py: require matching bot_id or confirmed fresh PM in pm_messages
+                _has_fresh_pm = False
+                try:
+                    _pm_rows = await query_db_async(
+                        "SELECT date FROM pm_messages WHERE user_id = ? AND sender_name IN ('User', 'Врач') ORDER BY id DESC LIMIT 1",
+                        (uid_int,),
+                    )
+                    if _pm_rows and _pm_rows[0] and _pm_rows[0][0]:
+                        _pm_dt = _parse_state_dt(_pm_rows[0][0])
+                        _has_fresh_pm = (now - _pm_dt) <= timedelta(days=30)
+                except Exception as _pm_err:
+                    logger.debug("Group ping fresh PM check failed for uid=%s: %s", uid_int, _pm_err)
+                if not _has_fresh_pm:
+                    continue
             if callable(unreach_fn) and unreach_fn(uid_int):
                 continue
             # АНТИСПАМ: если врач уже пропустил ЛС-пинг (unanswered_pings >= 1) или пинг уже отправлен — никогда не навязываться групповыми тизерами!
@@ -23260,7 +23752,7 @@ async def check_and_send_group_activity_pings(bot_client):
             try:
                 if is_real_tg:
                     entry_bot_id = pings.get(chat_id_str, {}).get("bot_id")
-                    if entry_bot_id is None:
+                    if current_bot_id and (entry_bot_id is None or str(entry_bot_id) != str(current_bot_id)):
                         await asyncio.wait_for(bot_client.get_input_entity(chat_id), timeout=10.0)
                 reachable_targets.append(chat_id)
             except Exception as entity_err:

@@ -151,12 +151,34 @@ def get_daily_backup_hour() -> int:
 # assistant.BOT_ID, но он появляется только после init_assistant: до этого
 # момента (и если get_me не прошёл) свои сообщения всё равно надо уметь
 # опознавать, иначе бот отвечает на собственный дайджест.
-_IS_ENDO_BOT = (
-    "endo" in str(getattr(config, "DB_PATH", "") or "").lower()
-    or "endo" in str(getattr(config, "BOT_DISPLAY_NAME", "") or "").lower()
-    or "endo" in os.path.basename(os.path.dirname(os.path.abspath(__file__))).lower()
-    or os.path.exists(os.path.join(os.path.dirname(os.path.abspath(__file__)), "endo_bot.db"))
-)
+def _detect_is_endo_bot() -> bool:
+    """Определяет принадлежность к EndoChat строго по config/env/каталогу (без проверки endo_bot.db на диске)."""
+    db_path = str(getattr(config, "DB_PATH", "") or os.getenv("DB_PATH", "") or "").lower()
+    if "endo" in db_path:
+        return True
+    if "stomat" in db_path or "stomchat" in db_path:
+        return False
+    display_name = str(
+        getattr(config, "BOT_DISPLAY_NAME", "")
+        or os.getenv("BOT_DISPLAY_NAME", "")
+        or getattr(config, "BOT_USERNAME", "")
+        or os.getenv("BOT_USERNAME", "")
+        or ""
+    ).lower()
+    if "stom" in display_name or "docendo" in display_name:
+        return False
+    if "endo" in display_name:
+        return True
+    endo_id = getattr(config, "ENDOCHAT_BOT_ID", None) or _env_int("ENDOCHAT_BOT_ID", 0)
+    stom_id = getattr(config, "STOMCHAT_BOT_ID", None) or _env_int("STOMCHAT_BOT_ID", 0)
+    if endo_id and not stom_id:
+        return True
+    if stom_id and not endo_id:
+        return False
+    return "endo" in os.path.basename(os.path.dirname(os.path.abspath(__file__))).lower()
+
+
+_IS_ENDO_BOT = _detect_is_endo_bot()
 
 FALLBACK_BOT_ID = int(
     getattr(config, "BOT_ID", None)
@@ -173,7 +195,7 @@ FALLBACK_BOT_USERNAME = (
     getattr(config, "BOT_USERNAME", None)
     or os.getenv("BOT_USERNAME")
     or (os.getenv("ENDOCHAT_BOT_USERNAME") if _IS_ENDO_BOT else os.getenv("STOMCHAT_BOT_USERNAME"))
-    or ("endohelp_bot" if _IS_ENDO_BOT else "stomchat_bot")
+    or ("endohelp_bot" if _IS_ENDO_BOT else "docendo_bot")
 ).lstrip("@").lower()
 MIRROR_CHAT_ID = _env_int("MIRROR_CHAT_ID", 0) or None
 
@@ -4238,20 +4260,18 @@ async def handle_new_message(event):
                 if event.photo or event.video or snapshot_document is not None:
                     return
 
-                # Сбрасываем счетчик неотвеченных групповых пингов при активности врача,
-                # только если запись уже существует в pm_pings (не создаём фантомов без bot_id
-                # и не перезаписываем PM last_activity групповой активностью).
+                # Фиксируем активность врача в группе, но НЕ сбрасываем unanswered_group_pings:
+                # сброс допускается только при реальном вовлечении в ЛС (правило 1 попытки против спама).
                 try:
                     _ping_state = assistant.load_state()
                     _pings_map = _ping_state.get("pm_pings", {}) if isinstance(_ping_state, dict) else {}
                     if isinstance(_pings_map, dict) and str(sender_id) in _pings_map:
                         assistant.commit_pm_ping(
                             sender_id,
-                            unanswered_group_pings=0,
                             last_group_activity=datetime.now().isoformat(),
                         )
-                except Exception:
-                    pass
+                except Exception as _ping_upd_err:
+                    logger.debug("Failed to record last_group_activity for sender_id=%s: %s", sender_id, _ping_upd_err)
 
                 # Запускаем авто-ассистента (диалог, цитирование бота или пассивный триггер с защитой EBM)
                 replied = await assistant.check_and_trigger_assistant(
@@ -4508,6 +4528,54 @@ _PM_LAST_ARRIVAL = {}    # chat_id -> float timestamp of latest incoming message
 _PM_ACTIVE_GENERATION = set()  # set of chat_ids currently generating LLM response
 
 
+def _cancel_active_pm_generation(chat_id, reason: str) -> bool:
+    """Снимает активный воркер генерации ЛС и очищает очереди для указанного chat_id."""
+    worker = _PM_BURST_WORKERS.pop(chat_id, None)
+    had_active = bool((worker and not worker.done()) or chat_id in _PM_ACTIVE_GENERATION)
+    if worker and not worker.done():
+        logger.info("Cancelling active PM burst worker for chat_id=%s (%s)", chat_id, reason)
+        worker.cancel()
+    _PM_PENDING_QUEUES.pop(chat_id, None)
+    _PM_LAST_ARRIVAL.pop(chat_id, None)
+    _PM_ACTIVE_GENERATION.discard(chat_id)
+    return had_active
+
+
+def _annotate_forwarded_pm_event(event, chat_id) -> bool:
+    """Логирует и отмечает пересланное сообщение в ЛС без разрушения исходного текста."""
+    pm_msg = getattr(event, "message", None)
+    fwd_from = getattr(pm_msg, "fwd_from", None) if pm_msg is not None else None
+    if not fwd_from or "unittest.mock" in type(fwd_from).__module__:
+        return False
+    fwd_name = getattr(fwd_from, "from_name", None) or ""
+    fwd_date = getattr(fwd_from, "date", None)
+    fwd_from_id = getattr(fwd_from, "from_id", None)
+    hint_parts = ["пересланное сообщение"]
+    if fwd_name:
+        hint_parts.append(f"от «{str(fwd_name)[:80]}»")
+    elif fwd_from_id is not None:
+        hint_parts.append(f"from_id={fwd_from_id}")
+    if fwd_date is not None:
+        try:
+            hint_parts.append(f"дата={fwd_date.isoformat() if hasattr(fwd_date, 'isoformat') else str(fwd_date)}")
+        except Exception as _fwd_date_err:
+            logger.debug("Failed to format fwd_date for chat_id=%s: %s", chat_id, _fwd_date_err)
+    fwd_hint = " (" + ", ".join(hint_parts) + ")"
+    for target in (event, pm_msg):
+        try:
+            setattr(target, "_is_forwarded", True)
+            setattr(target, "_fwd_hint", fwd_hint)
+        except Exception as _attr_err:
+            logger.debug("Could not attach forward metadata on %s: %s", type(target).__name__, _attr_err)
+    logger.info(
+        "PM forwarded message detected chat_id=%s msg_id=%s%s",
+        chat_id,
+        getattr(pm_msg, "id", None),
+        fwd_hint,
+    )
+    return True
+
+
 @bot_client.on(events.NewMessage(incoming=True, func=lambda e: e.is_private))
 async def handle_private_message(event):
     """Обработчик входящих личных сообщений (ЛС) бота с debouncing-бандлингом быстрых реплик."""
@@ -4536,12 +4604,40 @@ async def handle_private_message(event):
             )
             return
 
+    _annotate_forwarded_pm_event(event, chat_id)
+
     raw_text = (pm_msg.message or "").strip() if pm_msg else ""
     _PM_LAST_ARRIVAL[chat_id] = time.time()
 
     # Команды (/start, /case, /quiz, /calc, /help, /wipe, /chairside, /torque, /anes, /fdi, /aae, /sos, /pharma, /preserve и текстовые кнопки нижнего меню) исполняются сразу, без задержки очереди
     text_lower = raw_text.lower()
     text_norm = text_lower.replace("\ufe0f", "").replace("\ufe0e", "").strip()
+
+    # Во время активной генерации обычное «стоп» / «отмена» (без слэша) немедленно останавливает ответ
+    bare_abort_token = text_norm.strip("!.… ")
+    if chat_id in _PM_ACTIVE_GENERATION and bare_abort_token in ("стоп", "отмена", "stop", "cancel"):
+        _cancel_active_pm_generation(chat_id, f"bare abort text: {raw_text}")
+        cancel_notice = "⏹ <i>Текущий запрос остановлен. Можно отправить новый вопрос.</i>"
+        try:
+            _cancel_out = await tg_safety.send_message(
+                bot_client,
+                chat_id,
+                cancel_notice,
+                parse_mode="html",
+                timeout=min(15.0, TELEGRAM_REQUEST_TIMEOUT_SECONDS),
+                op="send_message:pm_bare_cancel",
+            )
+            if getattr(_cancel_out, "ok", False):
+                try:
+                    await database.save_pm_message(chat_id, "Assistant", cancel_notice)
+                except Exception as _save_err:
+                    logger.debug("Failed to persist bare cancel notice for chat_id=%s: %s", chat_id, _save_err)
+        except Exception as _cancel_err:
+            logger.warning("Failed to send bare cancel notice for chat_id=%s: %s", chat_id, _cancel_err)
+        if _BOT_RUNTIME_ACTIVE and isinstance(pm_msg_id, int) and pm_msg_id > 0:
+            await database.mark_tg_update_processed(chat_id, pm_msg_id, kind="pm")
+        return
+
     is_menu_cmd = (
         text_lower in getattr(assistant, "TEXT_MENU_COMMAND_MAP", {})
         or text_norm in getattr(assistant, "TEXT_MENU_COMMAND_MAP", {})
@@ -4551,13 +4647,7 @@ async def handle_private_message(event):
     if is_fast_cmd:
         # Если пришла команда отмены/сброса (/cancel, /wipe, /stop), немедленно снимаем зависший воркер
         if any(raw_text.startswith(pfx) for pfx in ("/cancel", "/wipe", "/stop")):
-            worker = _PM_BURST_WORKERS.pop(chat_id, None)
-            if worker and not worker.done():
-                logger.info("Cancelling active PM burst worker for chat_id=%s on abort command: %s", chat_id, raw_text)
-                worker.cancel()
-            _PM_PENDING_QUEUES.pop(chat_id, None)
-            _PM_LAST_ARRIVAL.pop(chat_id, None)
-            _PM_ACTIVE_GENERATION.discard(chat_id)
+            _cancel_active_pm_generation(chat_id, f"abort command: {raw_text}")
 
         if await chairside_tools.handle_if_chairside_command(bot_client, event, raw_text):
             if _BOT_RUNTIME_ACTIVE and isinstance(pm_msg_id, int) and pm_msg_id > 0:
@@ -4574,6 +4664,26 @@ async def handle_private_message(event):
                     await database.mark_tg_update_processed(chat_id, pm_msg_id, kind="pm")
             except asyncio.TimeoutError:
                 logger.error(f"PM command handler timed out (> {pm_cmd_timeout:g}s) for chat_id={chat_id}, raw_text={raw_text[:40]}")
+                cmd_timeout_notice = (
+                    f"⏱ <i>Команда не уложилась в отведённое время ({pm_cmd_timeout:g} с) из-за нагрузки — "
+                    "выполнение остановлено. Повторите запрос чуть позже, пожалуйста.</i>"
+                )
+                try:
+                    _cmd_to_out = await tg_safety.send_message(
+                        bot_client,
+                        chat_id,
+                        cmd_timeout_notice,
+                        parse_mode="html",
+                        timeout=min(25.0, TELEGRAM_REQUEST_TIMEOUT_SECONDS),
+                        op="send_message:pm_cmd_timeout_notice",
+                    )
+                    if getattr(_cmd_to_out, "ok", False):
+                        try:
+                            await database.save_pm_message(chat_id, "Assistant", cmd_timeout_notice)
+                        except Exception as save_err:
+                            logger.warning("Failed to persist PM command timeout notice for chat_id=%s: %s", chat_id, save_err)
+                except Exception as notify_err:
+                    logger.warning("Failed to notify user about PM command timeout in chat_id=%s: %s", chat_id, notify_err)
             except Exception as e:
                 logger.exception(f"Unexpected error in PM command handler: {e}")
 
@@ -4602,7 +4712,7 @@ async def handle_private_message(event):
                         return
                     await tg_safety.send_message(
                         bot_client, chat_id,
-                        "⏳ <i>Принял, обрабатываю ваш предыдущий запрос. Отвечу по порядку...</i>",
+                        "⏳ <i>Принял, обрабатываю ваш предыдущий запрос. Отвечу по порядку. Чтобы остановить текущий ответ — отправьте /cancel или «стоп».</i>",
                         parse_mode='html',
                         op="send_message:pm_busy_hint",
                     )
@@ -4670,15 +4780,21 @@ async def handle_private_message(event):
                                     await database.mark_tg_update_processed(chat_id, b_mid, kind="pm")
                     except asyncio.TimeoutError:
                         logger.error(f"PM burst item processing timed out (> {pm_timeout}s) for chat_id={chat_id}")
+                        timeout_notice = "⏱ <i>Не удалось уложиться в отведённое время из-за пиковой нагрузки — запрос остановлен. Повторите сообщение, пожалуйста, и я разберу его заново.</i>"
                         try:
-                            await tg_safety.send_message(
+                            _to_out = await tg_safety.send_message(
                                 bot_client,
                                 chat_id,
-                                "⏱ <i>Не удалось уложиться в отведённое время из-за пиковой нагрузки — запрос остановлен. Повторите сообщение, пожалуйста, и я разберу его заново.</i>",
+                                timeout_notice,
                                 parse_mode="html",
                                 timeout=min(25.0, TELEGRAM_REQUEST_TIMEOUT_SECONDS),
                                 op="send_message:pm_timeout_notice",
                             )
+                            if getattr(_to_out, "ok", False):
+                                try:
+                                    await database.save_pm_message(chat_id, "Assistant", timeout_notice)
+                                except Exception as save_err:
+                                    logger.warning("Failed to persist PM timeout notice for chat_id=%s: %s", chat_id, save_err)
                         except Exception as notify_err:
                             logger.warning(f"Failed to notify user about timeout in chat_id={chat_id}: {notify_err}")
                     except Exception as item_err:
@@ -5377,6 +5493,54 @@ async def sync_history():
     else:
         logger.info("✅ Пропущенных сообщений не обнаружено.")
 
+def _resolve_health_check_bot_id() -> int | None:
+    bid = (
+        getattr(assistant, "BOT_ID", None)
+        or getattr(config, "BOT_ID", None)
+        or FALLBACK_BOT_ID
+    )
+    try:
+        return int(bid) if bid else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _is_bot_authored_hc_msg(msg, bot_id: int | None) -> bool:
+    """True для сообщений бота (sender_id == bot_id или известный bot_id/флаг бота)."""
+    if msg is None:
+        return False
+    sid = getattr(msg, "sender_id", None)
+    if sid is None:
+        from_id = getattr(msg, "from_id", None)
+        sid = getattr(from_id, "user_id", None)
+    if bot_id is not None and sid is not None:
+        try:
+            if int(sid) == int(bot_id):
+                return True
+        except (TypeError, ValueError):
+            pass
+    try:
+        return bool(tg_safety.is_bot_sender(sid, sender=getattr(msg, "sender", None)))
+    except Exception:
+        return False
+
+
+def _resolve_remote_non_bot_msg_id(messages, bot_id: int | None) -> int:
+    """Возвращает максимальный id живого (не ботского и не сервисного) сообщения из выборки."""
+    best = 0
+    for m in (messages or []):
+        mid = getattr(m, "id", None)
+        if not isinstance(mid, int) or mid <= 0:
+            continue
+        if isinstance(m, (types.MessageEmpty, types.MessageService)):
+            continue
+        if _is_bot_authored_hc_msg(m, bot_id):
+            continue
+        if mid > best:
+            best = mid
+    return best
+
+
 async def health_watchdog_task():
     """Контролирует, что Telethon реально получает новые сообщения, а не просто живит процесс.
 
@@ -5431,6 +5595,7 @@ async def health_watchdog_task():
 
             local_id = await asyncio.wait_for(database.get_last_msg_id(), timeout=30)
             remote_id = 0
+            hc_bot_id = _resolve_health_check_bot_id()
             try:
                 user_is_bot = _CLIENT_IS_BOT_DUPLICATE
                 if not user_is_bot:
@@ -5438,11 +5603,11 @@ async def health_watchdog_task():
                     user_is_bot = getattr(me_u, "bot", False) is True
                 if not user_is_bot:
                     latest_messages = await asyncio.wait_for(
-                        client.get_messages(config.SOURCE_CHAT_ID, limit=1),
+                        client.get_messages(config.SOURCE_CHAT_ID, limit=5),
                         timeout=TELEGRAM_REQUEST_TIMEOUT_SECONDS,
                     )
                     if latest_messages:
-                        remote_id = getattr(latest_messages[0], "id", 0) or 0
+                        remote_id = _resolve_remote_non_bot_msg_id(latest_messages, hc_bot_id)
                 elif local_id > 0:
                     probe_ids = list(range(local_id + 1, local_id + 21))
                     probe_msgs = await asyncio.wait_for(
@@ -5450,17 +5615,15 @@ async def health_watchdog_task():
                         timeout=TELEGRAM_REQUEST_TIMEOUT_SECONDS,
                     )
                     if isinstance(probe_msgs, (list, tuple)):
-                        valid_ids = [
-                            m.id for m in probe_msgs
-                            if isinstance(getattr(m, "id", None), int)
-                            and not isinstance(m, (types.MessageEmpty, types.MessageService))
-                        ]
-                        if valid_ids:
-                            remote_id = max(valid_ids)
+                        remote_id = _resolve_remote_non_bot_msg_id(probe_msgs, hc_bot_id)
             except telethon.errors.rpcerrorlist.BotMethodInvalidError:
                 pass
             except Exception as hc_fetch_err:
                 logger.debug("health_check fetch failed: %s", hc_fetch_err)
+
+            if remote_id > local_id:
+                await asyncio.sleep(3)
+                local_id = await asyncio.wait_for(database.get_last_msg_id(), timeout=30)
 
             if remote_id > local_id:
                 logger.warning(

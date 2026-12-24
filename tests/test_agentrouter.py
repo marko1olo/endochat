@@ -130,7 +130,7 @@ try:
     gc.generate_text("Быстрый разбор у кресла", status_context={"kind": "pm_chat", "thinking_level": "MEDIUM", "max_tokens": 4096}, timeout=25.0)
 finally:
     gc.get_openai_client = _orig_get_openai_client
-check("AgentRouter DeepSeek держит reasoning_effort=high и max_tokens>=100000 даже на MEDIUM/25с", len(CAPTURED_CHAT_CALLS) > 0 and CAPTURED_CHAT_CALLS[0]["payload"].get("reasoning_effort") == "high" and (CAPTURED_CHAT_CALLS[0]["payload"].get("max_tokens") or 0) >= 100000)
+check("AgentRouter DeepSeek уважает MEDIUM и держит max_tokens>=100000", len(CAPTURED_CHAT_CALLS) > 0 and CAPTURED_CHAT_CALLS[0]["payload"].get("reasoning_effort") == "medium" and (CAPTURED_CHAT_CALLS[0]["payload"].get("max_tokens") or 0) >= 100000)
 
 CAPTURED_CHAT_CALLS.clear()
 

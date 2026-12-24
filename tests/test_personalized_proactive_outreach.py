@@ -847,13 +847,21 @@ class TestPersonalizedProactiveOutreach(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(ok)
         self.assertIn("recent_last_dispute_ping", reason)
 
-        entry_group = {
+        entry_group_recent = {
             "last_activity": (now - timedelta(days=4)).isoformat(),
             "last_group_ping": (now - timedelta(hours=20)).isoformat(),
         }
-        ok2, reason2 = can_send_proactive_outreach(902, entry_group, now=now)
-        self.assertTrue(ok2)
-        self.assertEqual(reason2, "eligible")
+        ok2, reason2 = can_send_proactive_outreach(902, entry_group_recent, now=now)
+        self.assertFalse(ok2)
+        self.assertIn("last_group_ping", reason2)
+
+        entry_group_old = {
+            "last_activity": (now - timedelta(days=4)).isoformat(),
+            "last_group_ping": (now - timedelta(hours=73)).isoformat(),
+        }
+        ok3, reason3 = can_send_proactive_outreach(903, entry_group_old, now=now)
+        self.assertTrue(ok3)
+        self.assertEqual(reason3, "eligible")
 
     async def test_flood_wait_uses_tg_safety_and_does_not_penalize_ping_failures(self):
         """FloodWaitError через tg_safety.send_message НЕ увеличивает ping_failures и прерывает цикл."""

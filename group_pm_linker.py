@@ -114,7 +114,8 @@ NOTIFY_COOLDOWN_SECONDS = 60.0
 # ── Настройки связки споров / «годноты» в ЛС ────────────────────────────────
 DISPUTE_LOOKBACK_HOURS: float = 2.5          # Свежие сообщения группы (~2 часа)
 DISPUTE_PING_COOLDOWN_HOURS: float = 24.0    # Отдельный кулдаун для комментария по спору (Механика А)
-HIGHLIGHT_PING_COOLDOWN_HOURS: float = 48.0  # Кулдаун для тизера «годноты» (Механика Б)
+HIGHLIGHT_PING_COOLDOWN_HOURS: float = 72.0  # Кулдаун для тизера «годноты» (единый кросс-канальный 72ч)
+CROSS_CHANNEL_COOLDOWN_HOURS: float = 72.0   # Единый кросс-канальный кулдаун (last_group_ping и last_ping_time)
 HIGHLIGHT_WAVE_COOLDOWN_HOURS: float = 8.0   # Чат-уровневый кулдаун между волнами Механики Б
 HIGHLIGHT_ROOT_DEDUP_HOURS: float = 24.0     # Дедупликация по root_msg_id
 HIGHLIGHT_TOPIC_DEDUP_HOURS: float = 18.0    # Дедупликация похожей темы (12-24ч)
@@ -1633,7 +1634,7 @@ async def _select_highlight_peers(
             continue
 
         last_gp = _safe_parse_dt(info.get("last_group_ping"))
-        if last_gp and (now_msk - last_gp).total_seconds() < HIGHLIGHT_PING_COOLDOWN_HOURS * 3600.0:
+        if last_gp and (now_msk - last_gp).total_seconds() < max(HIGHLIGHT_PING_COOLDOWN_HOURS, CROSS_CHANNEL_COOLDOWN_HOURS) * 3600.0:
             continue
 
         last_dp = _safe_parse_dt(info.get("last_dispute_ping"))
@@ -1641,7 +1642,7 @@ async def _select_highlight_peers(
             continue
 
         last_pm_ping = _safe_parse_dt(info.get("last_ping_time"))
-        if last_pm_ping and (now_msk - last_pm_ping).total_seconds() < 24.0 * 3600.0:
+        if last_pm_ping and (now_msk - last_pm_ping).total_seconds() < CROSS_CHANNEL_COOLDOWN_HOURS * 3600.0:
             continue
 
         last_act = _safe_parse_dt(info.get("last_activity"))

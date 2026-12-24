@@ -102,9 +102,9 @@ async def test_summarizer_and_digest_pdf_do_not_cross_leak_bot_username(monkeypa
     monkeypatch.setenv("ENDOCHAT_BOT_USERNAME", "endohelp_bot")
 
     assert summarizer._is_endo_repo() is False
-    assert summarizer._get_bot_username() == "stomchat_bot"
+    assert summarizer._get_bot_username() == "docendo_bot"
     assert digest_pdf._is_endo_environment() is False
-    assert digest_pdf._get_bot_username() == "stomchat_bot"
+    assert digest_pdf._get_bot_username() == "docendo_bot"
 
     # EndoChat environment must NOT pick up STOMCHAT_BOT_USERNAME
     monkeypatch.setattr(config, "DB_PATH", "endo_bot.db", raising=False)

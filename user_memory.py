@@ -119,6 +119,36 @@ def _strip_reasoning_text(text: str) -> str:
     return cleaned.strip()
 
 
+def _extract_json_object_with_meta(text: str) -> tuple[Optional[dict], bool]:
+    """
+    Надёжный извлекатель JSON-объекта из произвольного текста LLM с флагом truncation.
+    Возвращает (parsed_dict_or_none, was_truncated).
+    """
+    if not text or not isinstance(text, str):
+        return None, False
+
+    cleaned_input = _strip_reasoning_text(text)
+    if not cleaned_input:
+        return None, False
+
+    unclosed_fence = False
+    # Шаг 1: проверяем содержимое ```json ... ``` (или ``` ... ```) без ломки на вложенных '}'
+    fence_match = re.search(r"```(?:json)?\s*([\s\S]*?)```", cleaned_input, re.IGNORECASE)
+    if fence_match:
+        fenced_body = fence_match.group(1).strip()
+        if fenced_body and "{" in fenced_body:
+            parsed_fenced, was_trunc = _extract_balanced_json_dict(fenced_body, return_meta=True)
+            if parsed_fenced:
+                return parsed_fenced, was_trunc
+    elif re.match(r"^\s*```(?:json)?\s*", cleaned_input, re.IGNORECASE):
+        # Незакрытый code-fence (обрыв ответа по лимиту токенов)
+        unclosed_fence = True
+        cleaned_input = re.sub(r"^\s*```(?:json)?\s*", "", cleaned_input, count=1, flags=re.IGNORECASE)
+
+    parsed, was_trunc = _extract_balanced_json_dict(cleaned_input, return_meta=True)
+    return parsed, bool(was_trunc or (parsed is not None and unclosed_fence))
+
+
 def _extract_json_object(text: str) -> Optional[dict]:
     """
     Надёжный извлекатель JSON-объекта из произвольного текста LLM.
@@ -131,32 +161,14 @@ def _extract_json_object(text: str) -> Optional[dict]:
     5. Truncation Guard: корректно закрывает обрезанные строки, массивы и объекты,
        удаляя висячие запятые/двоеточия; никогда не возвращает пустой {} из обрезанного '{'.
     """
-    if not text or not isinstance(text, str):
-        return None
-
-    cleaned_input = _strip_reasoning_text(text)
-    if not cleaned_input:
-        return None
-
-    # Шаг 1: проверяем содержимое ```json ... ``` (или ``` ... ```) без ломки на вложенных '}'
-    fence_match = re.search(r"```(?:json)?\s*([\s\S]*?)```", cleaned_input, re.IGNORECASE)
-    if fence_match:
-        fenced_body = fence_match.group(1).strip()
-        if fenced_body and "{" in fenced_body:
-            parsed_fenced = _extract_balanced_json_dict(fenced_body)
-            if parsed_fenced:
-                return parsed_fenced
-    elif re.match(r"^\s*```(?:json)?\s*", cleaned_input, re.IGNORECASE):
-        # Незакрытый code-fence (обрыв ответа по лимиту токенов)
-        cleaned_input = re.sub(r"^\s*```(?:json)?\s*", "", cleaned_input, count=1, flags=re.IGNORECASE)
-
-    return _extract_balanced_json_dict(cleaned_input)
+    parsed, _was_truncated = _extract_json_object_with_meta(text)
+    return parsed
 
 
-def _extract_balanced_json_dict(text: str) -> Optional[dict]:
+def _extract_balanced_json_dict(text: str, return_meta: bool = False):
     start = text.find("{")
     if start == -1:
-        return None
+        return (None, False) if return_meta else None
 
     stack = []
     in_string = False
@@ -183,22 +195,22 @@ def _extract_balanced_json_dict(text: str) -> Optional[dict]:
             if not stack:
                 candidate = text[start : i + 1]
                 try:
-                    parsed = json.loads(candidate)
+                    parsed = json.loads(candidate, strict=False)
                     if isinstance(parsed, dict):
-                        return parsed
+                        return (parsed, False) if return_meta else parsed
                 except (json.JSONDecodeError, ValueError):
                     # Пробуем убрать висячую запятую перед '}' / ']'
                     no_trailing = re.sub(r",\s*([}\]])", r"\1", candidate)
                     try:
-                        parsed = json.loads(no_trailing)
+                        parsed = json.loads(no_trailing, strict=False)
                         if isinstance(parsed, dict):
-                            return parsed
+                            return (parsed, False) if return_meta else parsed
                     except (json.JSONDecodeError, ValueError):
                         pass
                 next_start = text.find("{", i + 1)
                 if next_start == -1:
-                    return None
-                return _extract_balanced_json_dict(text[next_start:])
+                    return (None, False) if return_meta else None
+                return _extract_balanced_json_dict(text[next_start:], return_meta=return_meta)
 
     # Truncation Guard: если ответ оборвался на середине (стек не пуст)
     if stack:
@@ -211,9 +223,9 @@ def _extract_balanced_json_dict(text: str) -> Optional[dict]:
 
         suffix = "".join(reversed(stack))
         try:
-            parsed = json.loads(repaired + suffix)
+            parsed = json.loads(repaired + suffix, strict=False)
             if isinstance(parsed, dict) and parsed:
-                return parsed
+                return (parsed, True) if return_meta else parsed
         except (json.JSONDecodeError, ValueError):
             pass
 
@@ -225,20 +237,20 @@ def _extract_balanced_json_dict(text: str) -> Optional[dict]:
         for k in range(len(stack), 0, -1):
             sub_suffix = "".join(reversed(stack[:k]))
             try:
-                parsed = json.loads(cleaned + sub_suffix)
+                parsed = json.loads(cleaned + sub_suffix, strict=False)
                 if isinstance(parsed, dict) and parsed:
-                    return parsed
+                    return (parsed, True) if return_meta else parsed
             except (json.JSONDecodeError, ValueError):
                 pass
             alt_cleaned = re.sub(r",\s*[^,\[\{\]]+$", "", cleaned)
             try:
-                parsed = json.loads(alt_cleaned + sub_suffix)
+                parsed = json.loads(alt_cleaned + sub_suffix, strict=False)
                 if isinstance(parsed, dict) and parsed:
-                    return parsed
+                    return (parsed, True) if return_meta else parsed
             except (json.JSONDecodeError, ValueError):
                 pass
 
-    return None
+    return (None, bool(stack)) if return_meta else None
 
 
 _NEGATIVE_META_RE = re.compile(
@@ -1097,7 +1109,8 @@ def format_clinician_memory_prompt(
     header_intro = (
         "=== ДОЛГОВРЕМЕННАЯ ПАМЯТЬ И КЛИНИЧЕСКИЙ ПРОФИЛЬ ВРАЧА ===\n"
         "[Справочная информация для ассистента: этот блок сформирован и непрерывно актуализируется ИИ на основе анализа сообщений доктора в чате и истории общения в ЛС. Память содержит его подтвержденную специализацию, используемые протоколы/материалы и обсуждавшиеся клинические случаи. Опирайся на эти знания, веди диалог на равных коллега-коллеге и не переспрашивай то, что уже известно.\n"
-        "КРИТИЧЕСКИЙ ЗАПРЕТ ГАЛЛЮЦИНАЦИЙ: Категорически запрещено додумывать неподтвержденные предпочтения врача (не утверждай, что доктор использует методику, если он только задавал вопрос о ней; не считай названный материал единственным любимым, если врач прямо не заявил об этом)]:\n"
+        "КРИТИЧЕСКИЙ ЗАПРЕТ ГАЛЛЮЦИНАЦИЙ: Категорически запрещено додумывать неподтвержденные предпочтения врача (не утверждай, что доктор использует методику, если он только задавал вопрос о ней; не считай названный материал единственным любимым, если врач прямо не заявил об этом).\n"
+        "ИЗОЛЯЦИЯ ПРОШЛЫХ КЕЙСОВ: Исторические клинические случаи из памяти НЕЛЬЗЯ переносить или смешивать с новым вопросом о другом зубе или другом пациенте, если врач прямо не ссылается на них.]:\n"
     )
 
     facts_str = ""
@@ -1227,10 +1240,9 @@ async def format_users_chunk_context(
 
             profile_text = ""
             if grp_sum:
-                # Берем до 250 символов самой сути профиля для чанка
-                profile_text = grp_sum[:250].strip()
-                if len(grp_sum) > 250:
-                    profile_text += "..."
+                # Берем до 250 символов по границе предложения/слова без обрезки посреди слова
+                import html_safe
+                profile_text = html_safe.clip_at_sentence_text(grp_sum, 250).strip()
 
             desc_parts = []
             if spec:
@@ -1460,8 +1472,10 @@ async def update_clinician_memory_async(
    - Уточняй специализацию ТОЛЬКО если врач сам прямо назвал её («я ортопед», «веду терапевтический прием», «я хирург») либо систематически описывает соответствующие манипуляции от первого лица во множестве кейсов.
    - Если врач просто задает вопрос или специализация не подтверждена словами врача — возвращай пустую строку "" (сохраняя текущую подтвержденную специализацию).
 
-3. ОБНОВЛЕНИЕ МАТЕРИАЛОВ, ОСНАЩЕНИЯ И КЕЙСОВ:
+3. ОБНОВЛЕНИЕ МАТЕРИАЛОВ, ОСНАЩЕНИЯ, ЯЗЫКА И КЕЙСОВ:
    - Обновляй материалы, бренды и аппараты врача ТОЛЬКО при прямом подтверждении врачом их использования в своей клинике.
+   - ПРИОРИТЕТ ПРЯМЫХ ЗАЯВЛЕНИЙ И ПОПРАВОК ВРАЧА: если доктор прямо поправляет ассистента или уточняет свой материал/протокол (например: «Я universal работаю» вместо ранее предположенного OptiBond FL), БЕЗУСЛОВНО заменяй старое предположение на прямое утверждение врача!
+   - Если врач пишет на украинском языке, кратко отметь предпочтительный язык общения («Язык общения: украинский»).
    - Добавляй новые разобранные клинические кейсы (с указанием номера зуба по FDI и патологии) и динамику по старым.
    - Удали пустые фразы, эмоциональные междометия и устаревшие детали.
 
@@ -1489,7 +1503,7 @@ async def update_clinician_memory_async(
             return
 
         resp_text = response.text.strip()
-        parsed = _extract_json_object(resp_text)
+        parsed, was_truncated = _extract_json_object_with_meta(resp_text)
         if not parsed:
             preview = re.sub(r"\s+", " ", resp_text)[:180]
             logger.error(
@@ -1501,6 +1515,20 @@ async def update_clinician_memory_async(
         new_spec = parsed.get("specialty", "").strip()
         rewritten_summary = parsed.get("rewritten_summary", "").strip()
         new_facts = parsed.get("new_facts", [])
+
+        is_shrunk = bool(
+            current_summary
+            and len(current_summary) > 800
+            and rewritten_summary
+            and len(rewritten_summary) < len(current_summary) * 0.45
+        )
+        if was_truncated or is_shrunk:
+            logger.warning(
+                "Preserving current PM summary for user %s (truncated=%s, old_len=%d, new_len=%d); cursor NOT advanced.",
+                user_id, was_truncated, len(current_summary), len(rewritten_summary),
+            )
+            if was_truncated:
+                return
 
         # Разрешение специализации с защитой от клинического дрифта и инъекций
         final_spec = resolve_clinician_specialty(current_spec, new_spec, is_group_daemon=False)
@@ -1514,7 +1542,7 @@ async def update_clinician_memory_async(
         if len(current_facts) > 30:
             current_facts = current_facts[-30:]
 
-        final_summary = rewritten_summary if rewritten_summary else current_summary
+        final_summary = current_summary if is_shrunk else (rewritten_summary if rewritten_summary else current_summary)
         final_summary = deduplicate_clinical_summary(final_summary)
 
         # Жесткий потолок 64 КБ с безопасной обрезкой по предложению/строке
@@ -1522,17 +1550,19 @@ async def update_clinician_memory_async(
             import html_safe
             final_summary = html_safe.clip_at_sentence_text(final_summary, PM_USER_MEMORY_LIMIT)
 
-        # Сохраняем актуализированную память в БД вместе с курсором last_pm_analyzed_id
-        latest_pm_id = mem.get("last_pm_analyzed_id") or 0
-        try:
-            db_latest_pm_id = await asyncio.wait_for(
-                database.get_latest_pm_message_id(user_id),
-                timeout=10.0,
-            )
-            if isinstance(db_latest_pm_id, int) and db_latest_pm_id > int(latest_pm_id or 0):
-                latest_pm_id = db_latest_pm_id
-        except Exception:
-            pass
+        # Сохраняем актуализированную память в БД; при деградации/усечении курсор НЕ двигаем
+        latest_pm_id = None
+        if not (was_truncated or is_shrunk):
+            latest_pm_id = mem.get("last_pm_analyzed_id") or 0
+            try:
+                db_latest_pm_id = await asyncio.wait_for(
+                    database.get_latest_pm_message_id(user_id),
+                    timeout=10.0,
+                )
+                if isinstance(db_latest_pm_id, int) and db_latest_pm_id > int(latest_pm_id or 0):
+                    latest_pm_id = db_latest_pm_id
+            except Exception:
+                pass
 
         await asyncio.wait_for(
             database.save_user_memory(
@@ -1710,6 +1740,8 @@ async def process_group_memory_daemon_batch(min_new_messages: int = 3, limit: in
      * Оптика и увеличение (микроскопы Leica, Zeiss, Zumax, CJ-Optik; бинокуляры ExamVision, Univet с увеличением 2.5x-5.0x).
      * Адгезивные концепции (OptiBond FL, Clearfil SE Bond, IDS, DME, BOPT).
      * Материалы (силеры BioRoot RCS, TotalFill, MTA; композиты Estelite, Gradia, Harmonize; цементы Panavia, Variolink).
+   - Прямые заявления и поправки врача всегда важнее предположений бота (если врач уточняет «Я universal работаю», заменяй ранее предположенный материал, например OptiBond FL, на прямое заявление доктора).
+   - Если врач пишет на украинском языке, кратко отметь «Язык общения: украинский».
    - Характерные клинические случаи с номерами зубов по FDI (1.1-4.8) и позиция в дискуссиях.
 
 1.1. ПРИНЦИП ЧИСТОЙ КЛИНИЧЕСКОЙ СУЩНОСТИ (SCHEMA-DRIVEN CLINICAL EXTRACTION):
@@ -1748,7 +1780,7 @@ async def process_group_memory_daemon_batch(min_new_messages: int = 3, limit: in
                 continue
 
             resp_text = response.text.strip()
-            parsed = _extract_json_object(resp_text)
+            parsed, was_truncated = _extract_json_object_with_meta(resp_text)
             if not parsed:
                 preview = re.sub(r"\s+", " ", resp_text)[:180]
                 logger.warning(
@@ -1761,9 +1793,27 @@ async def process_group_memory_daemon_batch(min_new_messages: int = 3, limit: in
             new_grp_summary = parsed.get("group_summary", "").strip()
             new_facts = parsed.get("new_facts", [])
 
+            is_shrunk = bool(
+                current_group_summary
+                and len(current_group_summary) > 800
+                and new_grp_summary
+                and len(new_grp_summary) < len(current_group_summary) * 0.45
+            )
+            if was_truncated or is_shrunk:
+                logger.warning(
+                    "Preserving current group summary for user %s (truncated=%s, old_len=%d, new_len=%d); cursor NOT advanced.",
+                    user_id, was_truncated, len(current_group_summary), len(new_grp_summary),
+                )
+                if was_truncated:
+                    continue
+
             final_spec = resolve_clinician_specialty(current_spec, new_spec, is_group_daemon=True)
             cleaned_new_summary = deduplicate_clinical_summary(new_grp_summary) if new_grp_summary else ""
-            final_grp_summary = cleaned_new_summary if cleaned_new_summary else deduplicate_clinical_summary(current_group_summary)
+            final_grp_summary = (
+                deduplicate_clinical_summary(current_group_summary)
+                if is_shrunk
+                else (cleaned_new_summary if cleaned_new_summary else deduplicate_clinical_summary(current_group_summary))
+            )
 
             current_facts = clean_clinician_facts(current_facts)
             if isinstance(new_facts, list):
@@ -1786,7 +1836,7 @@ async def process_group_memory_daemon_batch(min_new_messages: int = 3, limit: in
                     group_summary=final_grp_summary,
                     facts_json=json.dumps(current_facts, ensure_ascii=False),
                     group_message_count=mem.get("group_message_count", 0) + len(msgs),
-                    last_group_analyzed_id=last_processed_id,
+                    last_group_analyzed_id=None if (was_truncated or is_shrunk) else last_processed_id,
                     username=sender_username,
                     first_name=sender_name
                 ),

@@ -224,8 +224,8 @@ async def run():
         reset(for_all("503 Service Unavailable"))
         await vision.describe_image(["/tmp/fake.jpg"], is_passive=True)
         firsts.add(models_used()[0])
-    check("фоновая загрузка по-прежнему размазывает квоту по пулу",
-          firsts == set(ALL_MODELS), f"got {firsts}")
+    check("фоновая загрузка держит Gemini первым и ротирует внутри пула Gemini",
+          firsts == {M35, M31}, f"got {firsts}")
 
     print("\n[6] Приоритет не сузил каскад: резервные модели остались доступны")
     reset({M35: Exception("400 invalid_request: unsupported image"),

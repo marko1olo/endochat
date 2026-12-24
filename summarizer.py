@@ -21,7 +21,7 @@ import user_memory
 import clinical_cognitive_core
 from collections import Counter
 from blocking_tools import create_telegraph_page_async, generate_gemini_text_async
-from datetime import datetime
+from datetime import datetime, timezone
 
 logger = logging.getLogger(__name__)
 TELEGRAPH_TIMEOUT_SECONDS = 60
@@ -102,10 +102,10 @@ def _is_endo_repo() -> bool:
             or getattr(config, "BOT_DISPLAY_NAME", "")
             or ""
         ).lower()
+        if "stom" in bot_name or "docendo" in bot_name:
+            return False
         if "endo" in bot_name:
             return True
-        if "stom" in bot_name:
-            return False
         if getattr(config, "ENDOCHAT_BOT_ID", None) and not getattr(config, "STOMCHAT_BOT_ID", None):
             return True
         if getattr(config, "STOMCHAT_BOT_ID", None) and not getattr(config, "ENDOCHAT_BOT_ID", None):
@@ -118,10 +118,10 @@ def _is_endo_repo() -> bool:
     if "stomat" in env_db or "stomchat" in env_db:
         return False
     env_bot = str(os.getenv("BOT_USERNAME", "") or os.getenv("BOT_DISPLAY_NAME", "") or "").lower()
+    if "stom" in env_bot or "docendo" in env_bot:
+        return False
     if "endo" in env_bot:
         return True
-    if "stom" in env_bot:
-        return False
     if os.getenv("ENDOCHAT_BOT_ID") and not os.getenv("STOMCHAT_BOT_ID"):
         return True
     if os.getenv("STOMCHAT_BOT_ID") and not os.getenv("ENDOCHAT_BOT_ID"):
@@ -152,7 +152,7 @@ def _get_bot_username() -> str:
     u = os.getenv("BOT_USERNAME") or os.getenv("ENDOCHAT_BOT_USERNAME" if is_endo else "STOMCHAT_BOT_USERNAME")
     if u:
         return u.lstrip("@")
-    return "endohelp_bot" if is_endo else "stomchat_bot"
+    return "endohelp_bot" if is_endo else "docendo_bot"
 
 
 def _get_bot_deep_link():
@@ -482,6 +482,56 @@ async def _deliver_digest_pdf_or_fallback(
                 )
                 if outcome.ok:
                     pdf_delivered = True
+                    sent_pdf_msg = getattr(outcome, "value", None)
+                    sent_pdf_id = getattr(sent_pdf_msg, "id", None)
+                    if isinstance(sent_pdf_id, int) and sent_pdf_id > 0:
+                        try:
+                            await asyncio.wait_for(
+                                database.save_bot_sent_message(sent_pdf_id, chat_id),
+                                timeout=15.0,
+                            )
+                        except Exception as db_bot_err:
+                            logger.warning(
+                                "Failed to save_bot_sent_message for %s PDF msg_id=%s: %s",
+                                kind, sent_pdf_id, db_bot_err,
+                            )
+                        source_chat_id = getattr(config, "SOURCE_CHAT_ID", None)
+                        if source_chat_id and chat_id == source_chat_id:
+                            try:
+                                bot_sender_id = (
+                                    getattr(config, "BOT_ID", None)
+                                    or (
+                                        getattr(config, "ENDOCHAT_BOT_ID", None)
+                                        if _is_endo_repo()
+                                        else getattr(config, "STOMCHAT_BOT_ID", None)
+                                    )
+                                    or 0
+                                )
+                                try:
+                                    import assistant as _ast_mod
+                                    bot_sender_id = getattr(_ast_mod, "BOT_ID", None) or bot_sender_id
+                                except Exception:
+                                    pass
+                                bot_uname = _get_bot_username()
+                                await asyncio.wait_for(
+                                    database.save_message(
+                                        msg_id=sent_pdf_id,
+                                        sender_id=int(bot_sender_id) if bot_sender_id else 0,
+                                        sender_name=getattr(config, "BOT_DISPLAY_NAME", None) or bot_uname,
+                                        sender_username=bot_uname,
+                                        text=(pdf_caption or pdf_title or "PDF digest"),
+                                        date=getattr(sent_pdf_msg, "date", None) or datetime.now(timezone.utc),
+                                        reply_to_msg_id=topic_id or None,
+                                        has_media=True,
+                                        media_type="document",
+                                    ),
+                                    timeout=15.0,
+                                )
+                            except Exception as db_msg_err:
+                                logger.warning(
+                                    "Failed to save_message for %s PDF msg_id=%s: %s",
+                                    kind, sent_pdf_id, db_msg_err,
+                                )
                     logger.info("PDF %s digest document delivered to chat=%s", kind, chat_id)
                 else:
                     logger.warning("PDF %s digest send_file failed: %s", kind, outcome.error or outcome.reason)
@@ -1023,9 +1073,9 @@ async def _create_telegraph_page_resilient(title: str, telegraph_html: str, full
         )
         try:
             from html_safe import split_html_for_telegraph
-            chunks = split_html_for_telegraph(full_html, max_len=18000)
+            chunks = split_html_for_telegraph(full_html, max_len=9500)
             if len(chunks) <= 1:
-                chunks = split_html_for_telegraph(full_html, max_len=9500)
+                chunks = split_html_for_telegraph(full_html, max_len=6500)
 
             if len(chunks) >= 2:
                 logger.info("Splitting article into %d linked Telegraph pages", len(chunks))
