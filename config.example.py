@@ -110,9 +110,13 @@ AGENTROUTER_MODEL = get_env("AGENTROUTER_MODEL", "")
 # вопрос врача уйдёт ответ без ссылок.
 SEARCH_PROVIDER = get_env("SEARCH_PROVIDER", "")
 TAVILY_API_KEY = get_env("TAVILY_API_KEY")
+KEENABLE_API_KEYS = parse_keys(get_env("KEENABLE_API_KEYS", ""))
+KEENABLE_SEARCH_MODE = get_env("KEENABLE_SEARCH_MODE", "pro")
 
 if SEARCH_PROVIDER == "tavily" and not TAVILY_API_KEY:
     print("ВНИМАНИЕ: Выбран провайдер Tavily, но TAVILY_API_KEY не установлен. Поиск работать не будет.")
+if SEARCH_PROVIDER == "keenable" and not KEENABLE_API_KEYS:
+    print("ВНИМАНИЕ: Выбран провайдер Keenable, но KEENABLE_API_KEYS не установлен. Будет использован резервный поиск.")
 
 # Файл базы. Путь относительный: абсолютный путь с именем пользователя в
 # версионном файле — та же утечка, что и имя сессии.

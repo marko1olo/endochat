@@ -29,8 +29,10 @@ _SECRET_TAIL = 5
 # диагностика не оказалась первым источником утечки.
 _SECRET_PATTERNS = (
     re.compile(r"AIza[0-9A-Za-z_\-]{20,}"),
+    re.compile(r"\bAQ\.[0-9A-Za-z_\-]{20,}"),
     re.compile(r"\b(?:sk|gsk)_[0-9A-Za-z]{16,}"),
     re.compile(r"tvly-[0-9A-Za-z_\-]{10,}"),
+    re.compile(r"\bkeen_[0-9A-Za-z_\-]{12,}"),
     re.compile(r"\b\d{8,12}:[A-Za-z0-9_\-]{30,}"),
     re.compile(r"(?<=[?&]key=)[0-9A-Za-z_\-]{15,}"),
     re.compile(r"(?<=[Bb]earer )[0-9A-Za-z._\-]{20,}"),
@@ -405,7 +407,75 @@ def _web_search_sync(query, max_results):
     results = []
     errors = []
     tavily_key = getattr(config, "TAVILY_API_KEY", None)
-    prefer_tavily = getattr(config, "SEARCH_PROVIDER", "") == "tavily"
+    raw_keenable = getattr(config, "KEENABLE_API_KEYS", None) or ()
+    if isinstance(raw_keenable, str):
+        keenable_keys = [k.strip() for k in raw_keenable.split(",") if k.strip()]
+    else:
+        keenable_keys = [str(k).strip() for k in raw_keenable if str(k).strip()]
+    keenable_mode = str(getattr(config, "KEENABLE_SEARCH_MODE", "pro") or "pro").strip().lower()
+    if keenable_mode not in ("pro", "realtime"):
+        keenable_mode = "pro"
+    search_provider = str(getattr(config, "SEARCH_PROVIDER", "") or "").strip().lower()
+    prefer_keenable = search_provider == "keenable"
+    prefer_tavily = search_provider == "tavily"
+
+    def _try_keenable(record_error=True):
+        out = []
+        if not keenable_keys:
+            return out
+        import random
+        import httpx
+
+        rotated_keys = list(keenable_keys)
+        random.shuffle(rotated_keys)
+        payload = {
+            "query": query,
+            "max_results": max(1, min(int(max_results or 5), 20)),
+            "mode": keenable_mode,
+        }
+        last_err = None
+        for idx, api_key in enumerate(rotated_keys):
+            try:
+                with httpx.Client(timeout=15.0, trust_env=False) as client:
+                    resp = client.post(
+                        "https://api.keenable.ai/v1/search",
+                        headers={
+                            "X-API-Key": api_key,
+                            "Content-Type": "application/json",
+                        },
+                        json=payload,
+                    )
+                if resp.status_code != 200:
+                    last_err = f"HTTP {resp.status_code}: {_redact(resp.text)[:160]}"
+                    if resp.status_code in (401, 402, 403, 429) or resp.status_code >= 500:
+                        logger.warning(
+                            "web search: keenable key #%d/%d returned HTTP %s; rotating.",
+                            idx + 1, len(rotated_keys), resp.status_code,
+                        )
+                        continue
+                    break
+                data = resp.json()
+                for item in (data.get("results") or []):
+                    if not isinstance(item, dict):
+                        continue
+                    url = item.get("url")
+                    title = str(item.get("title") or "").strip()
+                    snippet = str(item.get("snippet") or item.get("content") or item.get("body") or "").strip()
+                    if not url or not _is_valid_http_url(url) or not (snippet or title):
+                        continue
+                    text = f"{title}\n{snippet}" if (title and snippet and title not in snippet) else (snippet or title)
+                    out.append({"text": text, "url": url})
+                if out:
+                    return out
+                last_err = None
+                break
+            except Exception as exc:
+                last_err = f"{type(exc).__name__}: {_redact(str(exc))[:200]}"
+                logger.warning("web search: провайдер keenable отказал: %s", _describe_exception(exc))
+                continue
+        if not out and last_err and record_error:
+            errors.append(f"keenable: {last_err}")
+        return out
 
     def _try_tavily(record_error=True):
         out = []
@@ -474,12 +544,22 @@ def _web_search_sync(query, max_results):
                 logger.warning("web search: провайдер ddgs отказал: %s", _describe_exception(exc))
         return out
 
-    if prefer_tavily and tavily_key:
+    if prefer_keenable and keenable_keys:
+        results = _try_keenable(record_error=True)
+        if not results and tavily_key:
+            results = _try_tavily(record_error=True)
+        if not results:
+            results = _try_ddgs()
+    elif prefer_tavily and tavily_key:
         results = _try_tavily(record_error=True)
+        if not results and keenable_keys:
+            results = _try_keenable(record_error=True)
         if not results:
             results = _try_ddgs()
     else:
         results = _try_ddgs()
+        if not results and keenable_keys:
+            results = _try_keenable(record_error=ddgs_failed)
         if not results and tavily_key:
             results = _try_tavily(record_error=ddgs_failed)
 
