@@ -249,3 +249,130 @@ def test_agentrouter_pm_chat_timeout_does_not_starve_fallback_models():
     assert ar_calls, f"expected agentrouter attempt, got {calls}"
     assert all(c[2] <= 85.0 for c in ar_calls), f"AgentRouter attempt timeout too high: {ar_calls}"
     assert fb_calls and resp is not None and "Fallback clinical answer" in resp.text
+
+
+def test_steering_payload_and_runtime_core_have_backbone_and_visual_honesty():
+    import clinical_cognitive_core as ccc
+
+    steering = gc.CHAIRSIDE_PEER_STEERING_PAYLOAD
+    for banned in (
+        "ЗАПРЕТ КОНТРАРНОГО СПОРА",
+        "ЗАПРЕТ ОБЛИЧЕНИЯ АВТОРСКИХ ХАКОВ",
+        "Не придирайся к ракурсу или качеству снимков",
+    ):
+        assert banned not in steering, f"softening clause survived: {banned}"
+    assert "АНТИ-СИКОФАНТСТВО" in steering
+    assert "ЧЕСТНОСТЬ ВИЗУАЛИЗАЦИИ" in steering
+    assert "АНТИ-СИКОФАНТСТВО" in ccc.RUNTIME_COGNITIVE_CORE
+    assert "Отлично, что извлекли" not in ccc.MASTER_COGNITIVE_ARCHITECTURE
+
+
+def test_effective_temperatures_by_task_kind():
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    captured = {}
+
+    class _FakeClient:
+        def __init__(self, provider):
+            self.chat = self
+            self.completions = self
+
+        def create(self, **kwargs):
+            captured["temp"] = kwargs.get("temperature")
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content='{"ok": true}'), finish_reason="stop")]
+            )
+
+    expected = [
+        ("response_validator", 0.1),
+        ("daemon_memory", 0.2),
+        ("pm_web_lookup", 0.2),
+        ("pm_chat", 0.35),
+    ]
+    for kind, want_temp in expected:
+        captured.clear()
+        with patch.object(gc, "provider_pool", side_effect=lambda p: ["k1"] if p in ("gemini", "groq", "agentrouter") else []), \
+             patch.object(gc, "available_keys", side_effect=lambda p, keys, model_name=None: (list(keys), [], 0)), \
+             patch.object(gc, "get_provider_client", side_effect=lambda p, k, timeout=None: _FakeClient(p)), \
+             patch.object(gc, "note_success", lambda *a, **kw: None):
+            resp = gc.generate_text("Разбери кейс по 3.6", {"kind": kind, "thinking_level": "HIGH"}, timeout=30.0)
+        assert resp is not None and captured.get("temp") == want_temp, f"{kind}: got {captured.get('temp')}, want {want_temp}"
+
+
+def test_cascade_prefers_stable_lite_over_unstable_heavy_gemini():
+    from unittest.mock import patch
+
+    with patch.object(gc, "provider_pool", side_effect=lambda p: ["k1"] if p in ("gemini", "groq", "agentrouter") else []):
+        for ctx in (
+            {"kind": "pm_chat", "thinking_level": "HIGH"},
+            {"kind": "assistant_media", "has_media": True},
+            {"kind": "pm_web_lookup", "thinking_level": "MEDIUM"},
+        ):
+            models = [m for m, _p in gc.cascade_for_context(ctx)]
+            assert models.index("gemini-3.1-flash-lite") < models.index("gemini-3.8-flash"), ctx
+            assert models.index("gemini-3.5-flash-lite") < models.index("gemini-3.7-flash"), ctx
+            assert models.index("gemini-3.1-flash-lite") < models.index("gemini-3.6-flash"), ctx
+
+
+def test_validator_and_supplement_prompts_block_sycophancy_and_qwen():
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, patch
+
+    seen_validator = []
+
+    async def _fake_gen(prompt, ctx, timeout=25.0):
+        seen_validator.append(prompt)
+        return SimpleNamespace(text='{"ok": true, "reason": "ok"}'), None
+
+    with patch.object(assistant, "generate_gemini_text_async", side_effect=_fake_gen):
+        ok, _ = asyncio.run(assistant.check_response_quality(["Врач: обошел ступеньку"], "Ступенька пройдена. Промойте 3% NaOCl.", invited=True))
+    assert ok is True and seen_validator
+    assert "СИКОФАНТСТВО" in seen_validator[0]
+    assert "МГНОВЕННО ОДОБРИ" not in seen_validator[0]
+
+    seen_fallback = []
+
+    async def _fake_fb(prompt, ctx, timeout=25.0):
+        seen_fallback.append(prompt)
+        return SimpleNamespace(text="Отломок извлечен. Промойте 3% NaOCl без давления и сделайте снимок контроля."), None
+
+    with patch.object(assistant, "generate_gemini_text_async", side_effect=_fake_fb):
+        txt, _ = asyncio.run(assistant.generate_dialogue_fallback_async(["Врач: достал отломок"], "bad", None, "too soft", current_text="достал отломок"))
+    assert txt and seen_fallback
+    assert "Отлично, что извлекли" not in seen_fallback[0]
+
+    used_supp_models = []
+    seen_supp_prompts = []
+
+    class _FakeGroq:
+        def __init__(self):
+            self.chat = self
+            self.completions = self
+
+        def create(self, **kwargs):
+            used_supp_models.append(kwargs.get("model"))
+            seen_supp_prompts.append(kwargs["messages"][0]["content"])
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content="NONE"), finish_reason="stop")]
+            )
+
+    with patch.object(gc, "provider_pool", side_effect=lambda p: ["gsk-test"] if p == "groq" else []), \
+         patch.object(gc, "available_keys", side_effect=lambda p, keys, model_name=None: (list(keys), [], 0)), \
+         patch.object(gc, "get_provider_client", side_effect=lambda p, k, timeout=None: _FakeGroq()), \
+         patch.object(gc, "note_success", lambda *a, **kw: None):
+        res = assistant._query_groq_supplement_sync("Вопрос по 3.6", "Ответ по 3.6")
+    assert res == "NONE"
+    assert used_supp_models == ["openai/gpt-oss-120b"]
+    assert all("qwen" not in m.lower() for m in used_supp_models)
+    assert seen_supp_prompts and "ЗАПРЕЩЕНО противоречить" in seen_supp_prompts[0]
+
+    # Language parity guard drops mismatched Ukrainian/Russian supplement before send
+    sent_msgs = []
+    with patch.object(assistant, "_ACTIVE_PM_REQUESTS", {999: 1.0}), \
+         patch.object(assistant, "generate_fast_pm_supplement_async", AsyncMock(return_value=("Ось важливе доповнення для лікування зуба 36 без кислот та перекису.", None))), \
+         patch.object(assistant, "check_response_quality", AsyncMock(return_value=(True, "ok"))), \
+         patch.object(assistant.tg_safety, "send_message", AsyncMock(side_effect=lambda *a, **kw: sent_msgs.append(a))):
+        asyncio.run(assistant._async_pm_supplement_job(None, 999, "Вопрос про зуб 36", "Ответ про зуб 36", 1.0, target_lang="ru"))
+    assert sent_msgs == []

@@ -251,7 +251,8 @@ check("виды работ найдены в вызывающих файлах",
 # Сводки — единственные, кому тяжёлый каскад положен: их ждут не в диалоге.
 HEAVY_ALLOWED = {"daily", "weekly", "group_summary"}
 TRIAGE_FIRST = "gemini-3.1-flash-lite"
-CHAT_FIRST = "openai/gpt-oss-120b"
+CHAT_FIRST = "gemini-3.1-flash-lite"
+WEB_LOOKUP_FIRST = "openai/gpt-oss-120b"
 VISION_FIRST = "gemini-3.5-flash-lite"
 
 
@@ -270,6 +271,8 @@ for kind in sorted(real_kinds):
         expected = TRIAGE_FIRST
     elif kind in ("vision", "image_description", "chairside_vision"):
         expected = VISION_FIRST
+    elif kind in ("pm_web_lookup", "group_web_lookup"):
+        expected = WEB_LOOKUP_FIRST
     else:
         expected = CHAT_FIRST
     check(f"«{kind}» начинает с {expected}", first == expected, f"got {first}")
@@ -300,7 +303,12 @@ for label, text in (
     ("limit 500 requests", "429 Too Many Requests: rate limit reached, limit 500 requests per day"),
     ("503 в тексте 429", "429 rate limit; retry later (503 upstream note)"),
 ):
-    reset({"openai/gpt-oss-120b": Exception("400 bad request"), GEMINI_TEST_MODEL: Exception(text)}, spend_full_timeout=False)
+    reset({
+        "gemini-3.1-flash-lite": Exception("400 bad request"),
+        "gemini-3.5-flash-lite": Exception("400 bad request"),
+        "openai/gpt-oss-120b": Exception("400 bad request"),
+        GEMINI_TEST_MODEL: Exception(text),
+    }, spend_full_timeout=False)
     gc.generate_text("вопрос", {"kind": "pm_chat"}, timeout=90)
     banned = gc.get_banned_models()
     cooled = gc.get_key_cooldowns()
@@ -311,12 +319,18 @@ for label, text in (
           (gc.get_last_failure() or {}).get("reason") != "model_overloaded",
           f"got {gc.get_last_failure()}")
 
-reset({"openai/gpt-oss-120b": Exception("400 bad request"), GEMINI_TEST_MODEL: Exception("429 quota exceeded, limit 500 per day")},
-      spend_full_timeout=False)
+reset({
+    "gemini-3.1-flash-lite": Exception("400 bad request"),
+    "gemini-3.5-flash-lite": Exception("400 bad request"),
+    "openai/gpt-oss-120b": Exception("400 bad request"),
+    GEMINI_TEST_MODEL: Exception("429 quota exceeded, limit 500 per day"),
+}, spend_full_timeout=False)
 gc.generate_text("вопрос", {"kind": "pm_chat"}, timeout=90)
 cooled_keys = [k for k in GOOGLE_KEYS if gc._key_fingerprint("gemini", k) in gc.get_key_cooldowns()]
+test_model_keys = [k for m, k, _ in REQUESTS if m == GEMINI_TEST_MODEL]
 check("на 429 испробован не один ключ, а несколько", len(cooled_keys) >= 1
-      and len(set(k for _, k, _ in REQUESTS)) == len(REQUESTS), f"got {len(REQUESTS)} запросов")
+      and len(test_model_keys) >= 1 and len(set(test_model_keys)) == len(test_model_keys),
+      f"got {len(test_model_keys)} запросов на {GEMINI_TEST_MODEL}")
 check("следующая модель каскада всё равно опрошена", len(set(models_used())) > 1,
       f"got {models_used()}")
 
@@ -450,25 +464,29 @@ check("«llama_triage» НЕ содержит agentrouter", not any(p == "agentr
 check(f"«llama_triage» НЕ содержит {ar_model}", not any(m == ar_model for m, _ in triage_cascade))
 check("«llama_triage» НЕ содержит gemini-3.8-flash", not any(m == "gemini-3.8-flash" for m, _ in triage_cascade))
 
-# 2. Клинические ответы врачам (чат, ЛС, медиа): gpt-6.2-sol идёт ПЕРВЫМ
+# 2. Клинические ответы врачам (чат, ЛС, медиа): AgentRouter идет ПЕРВЫМ,
+# затем стабильные Gemini lite (84-88% успеха за 7д), далее Groq 120b и нестабильные 3.6/3.8/3.7-flash.
 chat_cascade = gc.cascade_for_context({"kind": "pm_chat", "thinking_level": "HIGH"})
 check(f"«pm_chat» начинает с {ar_model} (agentrouter)", chat_cascade[0] == (ar_model, "agentrouter"))
-check("«pm_chat» 2-я модель openai/gpt-oss-120b", chat_cascade[1] == ("openai/gpt-oss-120b", "groq"))
-check("«pm_chat» 3-я модель gemini-3.6-flash", chat_cascade[2] == ("gemini-3.6-flash", "gemini"))
-check("«pm_chat» 4-я модель gemini-3.8-flash", chat_cascade[3] == ("gemini-3.8-flash", "gemini"))
-check("«pm_chat» 5-я модель gemini-3.7-flash", chat_cascade[4] == ("gemini-3.7-flash", "gemini"))
+check("«pm_chat» 2-я модель gemini-3.1-flash-lite", chat_cascade[1] == ("gemini-3.1-flash-lite", "gemini"))
+check("«pm_chat» 3-я модель gemini-3.5-flash-lite", chat_cascade[2] == ("gemini-3.5-flash-lite", "gemini"))
+check("«pm_chat» 4-я модель openai/gpt-oss-120b", chat_cascade[3] == ("openai/gpt-oss-120b", "groq"))
+check("«pm_chat» 5-я модель gemini-3.6-flash", chat_cascade[4] == ("gemini-3.6-flash", "gemini"))
+check("«pm_chat» 6-я модель gemini-3.8-flash", chat_cascade[5] == ("gemini-3.8-flash", "gemini"))
+check("«pm_chat» 7-я модель gemini-3.7-flash", chat_cascade[6] == ("gemini-3.7-flash", "gemini"))
 
 asst_cascade = gc.cascade_for_context({"kind": "assistant", "thinking_level": "HIGH"})
 check(f"«assistant» начинает с {ar_model} (agentrouter)", asst_cascade[0] == (ar_model, "agentrouter"))
 
 media_cascade = gc.cascade_for_context({"kind": "assistant_media", "has_media": True})
 check(f"«assistant_media» с has_media начинает с {ar_model} (agentrouter)", media_cascade[0] == (ar_model, "agentrouter"))
-check("«assistant_media» 2-я модель openai/gpt-oss-120b", media_cascade[1] == ("openai/gpt-oss-120b", "groq"))
-check("«assistant_media» 3-я модель gemini-3.6-flash", media_cascade[2] == ("gemini-3.6-flash", "gemini"))
-check("«assistant_media» 4-я модель gemini-3.8-flash", media_cascade[3] == ("gemini-3.8-flash", "gemini"))
-check("«assistant_media» 5-я модель gemini-3.7-flash", media_cascade[4] == ("gemini-3.7-flash", "gemini"))
-check("«assistant_media» 6-я модель qwen/qwen3.8-27b", media_cascade[5] == (config.GROQ_MODEL, "groq"))
-check("«assistant_media» 7-я модель gemini-3.5-flash-lite (в самый конец для медиа)", media_cascade[6] == ("gemini-3.5-flash-lite", "gemini"))
+check("«assistant_media» 2-я модель gemini-3.1-flash-lite", media_cascade[1] == ("gemini-3.1-flash-lite", "gemini"))
+check("«assistant_media» 3-я модель gemini-3.5-flash-lite", media_cascade[2] == ("gemini-3.5-flash-lite", "gemini"))
+check("«assistant_media» 4-я модель openai/gpt-oss-120b", media_cascade[3] == ("openai/gpt-oss-120b", "groq"))
+check("«assistant_media» 5-я модель gemini-3.6-flash", media_cascade[4] == ("gemini-3.6-flash", "gemini"))
+check("«assistant_media» 6-я модель gemini-3.8-flash", media_cascade[5] == ("gemini-3.8-flash", "gemini"))
+check("«assistant_media» 7-я модель gemini-3.7-flash", media_cascade[6] == ("gemini-3.7-flash", "gemini"))
+check("«assistant_media» 8-я модель qwen/qwen3.8-27b", media_cascade[7] == (config.GROQ_MODEL, "groq"))
 
 prompt_media_cascade = gc.cascade_for_context({"kind": "pm_chat"}, prompt="[МУЛЬТИМОДАЛЬНОЕ ЗРЕНИЕ: снимок зуба 3.6]")
 check(f"Авто-детект медиа начинает с {ar_model} (agentrouter)", prompt_media_cascade[0] == (ar_model, "agentrouter"))
@@ -495,7 +513,11 @@ class Err413(Exception):
         return "Error code: 413 - {'error': {'message': 'Request too large for model openai/gpt-oss-120b limit 8000'}}"
 
 # 5.1. 413 не крутит ключи, а сразу переходит к следующей модели
-reset({"openai/gpt-oss-120b": Err413()}, spend_full_timeout=False)
+reset({
+    "gemini-3.1-flash-lite": Exception("400 bad request"),
+    "gemini-3.5-flash-lite": Exception("400 bad request"),
+    "openai/gpt-oss-120b": Err413(),
+}, spend_full_timeout=False)
 gc.generate_text("клинический вопрос", {"kind": "pm_chat"}, timeout=90)
 groq_120b_reqs = [m for m in models_used() if m == "openai/gpt-oss-120b"]
 check("413 на Groq вызывает break сразу без ретрая по остальным ключам", len(groq_120b_reqs) == 1, f"got {len(groq_120b_reqs)} reqs")

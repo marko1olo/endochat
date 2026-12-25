@@ -667,7 +667,7 @@ class TestPMProdRegressionFixes(unittest.IsolatedAsyncioTestCase):
 
         def fake_available(provider, keys, model_name=None):
             calls.append(("avail", model_name, list(keys)))
-            if model_name == "qwen/qwen3.8-27b":
+            if model_name == "openai/gpt-oss-120b":
                 return ["k1", "k2", "k3"], [], 0
             return ["k1"], [], 0
 
@@ -675,9 +675,9 @@ class TestPMProdRegressionFixes(unittest.IsolatedAsyncioTestCase):
             def __init__(self, key):
                 self.key = key
 
-            def create(self, model, messages, temperature=0.2, max_tokens=600):
+            def create(self, model, messages, temperature=0.2, max_tokens=900):
                 calls.append(("req", model, self.key))
-                if model == "qwen/qwen3.8-27b":
+                if model == "openai/gpt-oss-120b":
                     raise RuntimeError("429 rate limit exceeded")
                 msg = MagicMock(content="<ul><li>Проверьте апикальную проходимость.</li></ul>")
                 return MagicMock(choices=[MagicMock(message=msg)])
@@ -701,13 +701,13 @@ class TestPMProdRegressionFixes(unittest.IsolatedAsyncioTestCase):
             res = assistant._query_groq_supplement_sync("Боль 3.6?", "Ответ", timeout=12.0)
 
         self.assertIn("Проверьте апикальную проходимость", res or "")
-        self.assertIn(("avail", "qwen/qwen3.8-27b", ["k1", "k2", "k3"]), calls)
+        self.assertIn(("avail", "openai/gpt-oss-120b", ["k1", "k2", "k3"]), calls)
         self.assertIn(("avail", "llama-3.3-70b-versatile", ["k1", "k2", "k3"]), calls)
-        # Не сжигает k3 для qwen, делает паузу >=2.5с между k1 и k2
-        qwen_reqs = [c for c in calls if c[0] == "req" and c[1] == "qwen/qwen3.8-27b"]
-        self.assertEqual(len(qwen_reqs), 2)
+        # Не сжигает k3 для gpt-oss-120b, делает паузу >=2.5с между k1 и k2
+        primary_reqs = [c for c in calls if c[0] == "req" and c[1] == "openai/gpt-oss-120b"]
+        self.assertEqual(len(primary_reqs), 2)
         self.assertTrue(any(s >= 2.5 for s in sleeps))
-        note_fail.assert_any_call("groq", "k1", "429 rate limit exceeded", model_name="qwen/qwen3.8-27b")
+        note_fail.assert_any_call("groq", "k1", "429 rate limit exceeded", model_name="openai/gpt-oss-120b")
         note_ok.assert_called_once_with("groq", "k1", model_name="llama-3.3-70b-versatile")
 
     async def test_pm_validated_flagship_skips_redundant_supplement(self):
