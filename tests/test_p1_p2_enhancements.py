@@ -604,3 +604,15 @@ def test_round4_pragmatic_redteam_regressions(tmp_path):
         asyncio.run(_cursor_scenario())
     finally:
         config.DB_PATH = orig_db
+
+    # 15. Round 5: meddling tooth-guessing & grammar-mangling regexes removed
+    import proactive_outreach
+    po_prof = proactive_outreach.extract_clinician_outreach_profile(
+        990011,
+        recent_messages=[{"sender_name": "User", "text": "Ирригация 2.5% 1.7 мл, зазор 3.5 мм, торк 35 Нсм, контроль 14 дней, в 4.6 болит, зуб 36"}],
+    )
+    assert "4.6" in po_prof.tracked_teeth and "3.6" in po_prof.tracked_teeth
+    for fake_t in ("2.5", "1.7", "3.5", "1.4"):
+        assert fake_t not in po_prof.tracked_teeth, f"Unit leaked as fake FDI tooth: {fake_t}"
+    assert "лингвальный" in assistant.sanitize_clinical_pm_output("На 1.3-2.3 фиксируют лингвальный элемент.", target_lang="ru")
+    assert "піднебінно від MB1" in assistant.sanitize_clinical_pm_output("Пошук MB2 проводиться лингвально от MB1.", target_lang="uk")

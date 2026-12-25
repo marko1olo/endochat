@@ -12931,7 +12931,7 @@ PM_RUNTIME_FEW_SHOT_EXAMPLES = """
 
 ПРИМЕР 2 (Короткая реплика у кресла / follow-up: «достал», «обошёл», «не садится», «были под коронками»):
 ❌ BAD: «Уточните, о каком зубе или системе идёт речь. В вашем сообщении отсутствует вопрос.» или лекция на 4 абзаца с нуля.
-✅ GOOD (схема мышления): [Короткая опора на сущность из <active_case_anchors> без переспроса] -> [Живое подтверждение или немедленная причина затруднения] -> [Ровно 1 следующий практический шаг с раствором/инструментом/усилием] -> [Готовая развилка или финал точкой БЕЗ встречных вопросов]. Объём: 2–4 ёмких предложения.
+✅ GOOD (схема мышления): [Короткая опора на сущность из <pm_dialogue_history> без переспроса] -> [Живое подтверждение или немедленная причина затруднения] -> [Ровно 1 следующий практический шаг с раствором/инструментом/усилием] -> [Готовая развилка или финал точкой БЕЗ встречных вопросов]. Объём: 2–4 ёмких предложения.
 
 ПРИМЕР 3 (Острое осложнение / витальный триаж):
 ❌ BAD: «Не переживайте, такое бывает. Давайте разберём возможные причины отёка. Обратитесь к врачу.»
@@ -13173,16 +13173,8 @@ async def _async_pm_supplement_job(bot_client, chat_id, user_question, initial_a
             logger.info(f"PM supplement discarded due to language mismatch for chat_id={chat_id} (target_lang={_eff_lang})")
             return
 
-        # Дополнительная проверка на посторонние зубы, не упомянутые в контексте врача
-        context_teeth = set(re.findall(r'(?<!\d)([1-4][1-8])(?!\d)', f"{user_question} {initial_answer}"))
-        if context_teeth:
-            supp_teeth = set(re.findall(r'(?<!\d)([1-4][1-8])(?!\d)', body_only))
-            foreign_teeth = supp_teeth - context_teeth
-            if foreign_teeth:
-                logger.info("PM supplement introduced foreign teeth %s not in context %s. Dropping supplement.", foreign_teeth, context_teeth)
-                return
-
         # Валидация качества фонового дополнения рецензентом с жестким таймаутом
+        # (без слепого regex-отсева "посторонних зубов", который резал "14 дней" / "22 мм" / "35 Нсм")
         try:
             supp_ok, supp_reason = await asyncio.wait_for(
                 check_response_quality(
@@ -14408,20 +14400,9 @@ def sanitize_clinical_pm_output(reply_text: str, target_lang: Optional[str] = No
             return m.group(0)
         text = hypo_acid_re.sub(_hypo_clause_repl, text)
 
-    # Анатомическая номенклатура верхней челюсти (1.1-2.8, MB2): строго нёбно/палатально (поклаузная изоляция, не портим 3.6/4.6!)
+    # Анатомическая номенклатура для MB1/MB2 (общие ошибки челюстей ловит рецензент и clinical_anatomy_guard, без грубой regex-подмены грамматики)
     text = re.sub(r'(?i)\bл[иі]нгвально\s+(?:от|від)\s+MB1\b', 'піднебінно від MB1' if is_uk else 'нёбно от MB1', text)
     text = re.sub(r'(?i)\bл[иі]нгвальн(?:ое|е)\s+(?:устье|вічко)\s+MB2\b', 'палатальне вічко MB2' if is_uk else 'палатальное устье MB2', text)
-    _upper_ctx_re = re.compile(r'(?i)(?:\b[12]\.[1-8]\b|\b[12][1-8]\s*(?:зуб|моляр|премоляр)|\bзуб\w*\s*[12][1-8]\b|\bMB2\b|(?:верхн\w+|верхньо\w*)\s+(?:челюст|щелеп|моляр|премоляр|зуб))')
-    _lower_ctx_re = re.compile(r'(?i)(?:\b[34]\.[1-8]\b|\b[34][1-8]\s*(?:зуб|моляр|премоляр)|\bзуб\w*\s*[34][1-8]\b|(?:нижн\w+|нижньо\w*)\s+(?:челюст|щелеп|моляр|премоляр|зуб))')
-    if _upper_ctx_re.search(text):
-        _pal_repl = 'палатально/піднебінно' if is_uk else 'палатально/нёбно'
-        _clauses = re.split(r'((?<=[.!?;])\s+|\n+|,\s*(?=(?:а|но|однако|але|проте)\b))', text, flags=re.IGNORECASE)
-        _rebuilt = []
-        for _seg in _clauses:
-            if _upper_ctx_re.search(_seg) and not _lower_ctx_re.search(_seg) and not re.search(r'(?i)(?:ретейнер|брекет|ортодонт|дуг[аиу]|аппарат)', _seg):
-                _seg = re.sub(r'(?i)\bл[иі]нгвальн(?:о|ый|ий|ая|а|ое|е|ые|і|ую|у|ом|ому|ой|ій|ых|их|ым|им|ыми|ими)\b', _pal_repl, _seg)
-            _rebuilt.append(_seg)
-        text = "".join(_rebuilt)
 
     text = re.sub(r'\n{3,}', '\n\n', text).strip()
     if _sources_footer:
@@ -16736,16 +16717,10 @@ async def handle_private_message(bot_client, event):
 
         # Анализ роли реплики врача в диалоге (ответ на вопрос бота / follow-up / новый вопрос)
         dialogue_turn, last_bot_context = classify_pm_dialogue_turn(text, prior_history, now_dt)
-        # Сущности кейса извлекаются ТОЛЬКО из текущей активной сессии (recent_session_history),
-        # и ТОЛЬКО если диалог продолжает активный кейс (DIALOGUE_ANSWER / DIALOGUE_FOLLOWUP).
-        # Для нового вопроса/снимка (STANDALONE_QUERY) контекст прошлых закрытых сессий НЕ переносится!
-        if dialogue_turn in ("DIALOGUE_ANSWER", "DIALOGUE_FOLLOWUP") and recent_session_history:
-            case_entities = extract_pm_case_entities(recent_session_history, text)
-            if last_bot_context:
-                last_bot_snippet = last_bot_context[:300]
-                search_context_text = f"{last_bot_snippet} {case_entities} {search_context_text}".strip()
-        else:
-            case_entities = "" 
+        # НЕ подставляем угаданные регуляркой номера зубов/диагнозы в промпт — LLM сама читает живую <pm_dialogue_history> без искажений!
+        case_entities = ""
+        if dialogue_turn in ("DIALOGUE_ANSWER", "DIALOGUE_FOLLOWUP") and recent_session_history and last_bot_context:
+            search_context_text = f"{last_bot_context[:300]} {search_context_text}".strip()
 
         context_msgs = format_pm_history_timeline(prior_history, now_dt=now_dt)
         _recent_user_turns = [
@@ -17391,8 +17366,13 @@ async def handle_private_message(bot_client, event):
             if web_grounding_task is not None and not web_grounding_task.done():
                 web_grounding_task.cancel()
 
-        # Pre-LLM детерминированный педиатрический гард в основном PM-потоке (включая активный контекст кейса и текст документа)
-        _ped_pm_src = "\n".join(x for x in (case_entities, current_text, _doc_text_for_safety) if x)
+        # Pre-LLM детерминированный педиатрический гард в основном PM-потоке (по живому тексту, без regex-экстрактора)
+        _ped_hist_part = (
+            " ".join(doctor_msgs[-2:])
+            if dialogue_turn in ("DIALOGUE_ANSWER", "DIALOGUE_FOLLOWUP") and doctor_msgs
+            else ""
+        )
+        _ped_pm_src = "\n".join(x for x in (_ped_hist_part, current_text, _doc_text_for_safety) if x)
         _ped_pm = check_pediatric_anesthesia_safety(_ped_pm_src) if not is_conversational_turn else None
         if _ped_pm is not None and _ped_pm.data.get("drug") == "stopfactor":
             _ped_stop_html = clean_html_formatting(_ped_pm.direct_response, allow_long=False)
@@ -17455,17 +17435,14 @@ async def handle_private_message(bot_client, event):
                 dialogue_focus_block_media = f"""[АКТИВНЫЙ ДИАЛОГ: ПРИКРЕПЛЕН СНИМОК В РАМКАХ ТЕКУЩЕГО КЕЙСА]:
 Предыдущий шаг консилиума: «{last_bot_context}»
 Подпись/реплика врача к снимку: «{text or '(без подписи)'}»
-АКТИВНЫЕ СУЩНОСТИ КЕЙСА: {case_entities if case_entities else '(извлекай все анатомические и клинические ориентиры напрямую из контекста истории переписки)'}
-ДИРЕКТИВА CHAIRSIDE COMPLETENESS: Оцени снимок в прямом контексте обсуждаемого случая ({case_entities}) и выдай законченный клинический протокол сразу."""
+ДИРЕКТИВА CHAIRSIDE COMPLETENESS: Опирайся напрямую на <pm_dialogue_history> и текущий снимок и выдай законченный клинический протокол сразу."""
             elif dialogue_turn == "DIALOGUE_FOLLOWUP":
                 dialogue_focus_block_media = f"""[УТОЧНЕНИЕ С ПРИКРЕПЛЕНИЕМ СНИМКА ПО ТЕКУЩЕМУ КЕЙСУ (FOLLOW-UP)]:
 {text or '(без подписи)'}
-АКТИВНЫЕ СУЩНОСТИ КЕЙСА: {case_entities if case_entities else '(извлекай все анатомические и клинические ориентиры напрямую из контекста истории переписки)'}
-ДИРЕКТИВА CHAIRSIDE COMPLETENESS: Дай исчерпывающий экспертный разбор снимка в контексте случая."""
+ДИРЕКТИВА CHAIRSIDE COMPLETENESS: Дай исчерпывающий экспертный разбор снимка в прямом контексте <pm_dialogue_history>."""
             else:
                 dialogue_focus_block_media = f"""[АКТУАЛЬНЫЙ КЛИНИЧЕСКИЙ РАЗБОР СНИМКА (СЕЙЧАС)]:
 {text or "(без подписи)"}
-АКТИВНЫЕ СУЩНОСТИ КЕЙСА: {case_entities if case_entities else '(извлекай все анатомические и клинические ориентиры напрямую из контекста истории переписки)'}
 ДИРЕКТИВА CHAIRSIDE COMPLETENESS: Дай исчерпывающий, структурированный клинический разбор снимка с первого раза."""
 
             prompt = f"""
@@ -17483,8 +17460,6 @@ async def handle_private_message(bot_client, event):
 <pm_dialogue_history>
 {chr(10).join(_fit_pm_history(context_msgs)) if context_msgs else "(история пуста)"}
 </pm_dialogue_history>
-
-<active_case_anchors>{case_entities if case_entities else "(новый или автономный разбор снимка)"}</active_case_anchors>
 
 Описание изображения (распознано моделью зрения — предварительная гипотеза):
 {media_description}
@@ -17708,11 +17683,10 @@ async def handle_private_message(bot_client, event):
                 dialogue_focus_block = f"""[ПРОДОЛЖЕНИЕ ПРЕДЫДУЩЕГО КЛИНИЧЕСКОГО РАЗБОРА (CONTINUATION)]:
 Предыдущий фрагмент ответа консилиума: «{last_bot_context}»
 Запрос врача (СЕЙЧАС): «{text}»
-АКТИВНЫЕ СУЩНОСТИ КЕЙСА: {case_entities if case_entities else '(извлекай все анатомические и клинические ориентиры напрямую из контекста истории переписки)'}
 
 ИНСТРУКЦИЯ ПО ПРОДОЛЖЕНИЮ:
 1. Начинай СРАЗУ с недостающих последующих этапов протокола / разбора, которые не вошли в предыдущий ответ. Не повторяй уже написанное и не начинай разбор с нуля!
-2. Сохраняй 100% непрерывность случая ({case_entities}).
+2. Сохраняй 100% непрерывность случая по <pm_dialogue_history>.
 3. Оформляй текст естественными абзацами и списками через «•» с выделением параметров через <b>...</b>; тег <code>...</code> используй ТОЛЬКО для готового шаблона записи в карту 043/у или рецепта Rp., но НЕ для обычных предложений или параметров."""
             elif dialogue_turn == "DIALOGUE_ANSWER":
                 is_short_update = is_clinical_progress or len((text or "").split()) <= 12
@@ -17720,10 +17694,9 @@ async def handle_private_message(bot_client, event):
                     dialogue_focus_block = f"""[АКТИВНЫЙ ДИАЛОГ: РЕПЛИКА / ОТВЕТ ВРАЧА В ТЕКУЩЕМ КЛИНИЧЕСКОМ КЕЙСЕ]:
 Предыдущий шаг консилиума (твой ответ/вопрос): «{last_bot_context}»
 Реплика врача (СЕЙЧАС): «{text}»
-АКТИВНЫЕ СУЩНОСТИ КЕЙСА: {case_entities if case_entities else '(извлекай все анатомические и клинические ориентиры напрямую из контекста истории переписки)'}
 
 ИНСТРУКЦИЯ ПО ВЕДЕНИЮ ДИАЛОГА (ВРАЧ — ВРАЧУ):
-1. НЕРАЗРЫВНОСТЬ КОНТЕКСТА: реплика врача «{text}» строго относится к обсуждаемому кейсу ({case_entities}). Категорически запрещено переспрашивать номер зуба, систему имплантата или ранее озвученные факты!
+1. НЕРАЗРЫВНОСТЬ КОНТЕКСТА: реплика врача «{text}» продолжает обсуждаемый в <pm_dialogue_history> кейс. Бери номер зуба, систему имплантата и детали напрямую из живой переписки (учитывая все правки врача), не переспрашивай уже названное!
 2. CHAIRSIDE MENTOR (2–4 ЕМКИХ ПРЕДЛОЖЕНИЯ):
    - Кратко зафиксируй этап без дежурных похвал и льстивых оборотов (при заклинивании или осложнении — сразу безопасный первый шаг).
    - Дай ровно один конкретный следующий процедурный шаг (раствор, концентрация, экспозиция, бондинг, снимок контроля).
@@ -17737,10 +17710,9 @@ async def handle_private_message(bot_client, event):
                     dialogue_focus_block = f"""[АКТИВНЫЙ ДИАЛОГ: РЕПЛИКА / ОТВЕТ ВРАЧА В ТЕКУЩЕМ КЛИНИЧЕСКОМ КЕЙСЕ]:
 Предыдущий шаг консилиума (твой ответ/вопрос): «{last_bot_context}»
 Реплика/ответ врача (СЕЙЧАС): «{text}»
-АКТИВНЫЕ СУЩНОСТИ КЕЙСА: {case_entities if case_entities else '(извлекай все анатомические и клинические ориентиры напрямую из контекста истории переписки)'}
 
 ИНСТРУКЦИЯ ПО ВЕДЕНИЮ ДИАЛОГА (ВРАЧ — ВРАЧУ):
-1. НЕРАЗРЫВНОСТЬ КОНТЕКСТА (CLINICAL ENTITY CONTINUITY): реплика врача «{text}» относится к обсуждаемому зубу/пациенту ({case_entities}). Категорически запрещено сбрасывать контекст или требовать «уточнить, о чем речь»!
+1. НЕРАЗРЫВНОСТЬ КОНТЕКСТА (CLINICAL ENTITY CONTINUITY): реплика врача «{text}» относится к обсуждаемому случаю в <pm_dialogue_history>. Извлекай зуб, платформу и анамнез напрямую из истории с учётом последних поправок врача!
 2. Зафиксируй клинический статус с сохранением преемственности анамнеза (например: подтверждение эмфиземы по крепитации / отсутствие артикаина и выбор замены / препарирование под коронки и оценка феррула).
 3. ДИРЕКТИВА CHAIRSIDE COMPLETENESS: врач находится у кресла / на приеме. Выдай четкий, завершенный клинический алгоритм:
    - Немедленные действия у кресла;
@@ -17758,10 +17730,9 @@ async def handle_private_message(bot_client, event):
                     dialogue_focus_block = f"""[УТОЧНЯЮЩИЙ ВОПРОС ПО ТЕКУЩЕМУ КЕЙСУ У КРЕСЛА (CHAIRSIDE FOLLOW-UP)]:
 Предыдущий шаг консилиума: «{last_bot_context}»
 Вопрос врача (СЕЙЧАС): «{text}»
-АКТИВНЫЕ СУЩНОСТИ КЕЙСА: {case_entities if case_entities else '(извлекай все анатомические и клинические ориентиры напрямую из контекста истории переписки)'}
 
 ИНСТРУКЦИЯ ПО ФОКУСУ:
-1. НЕРАЗРЫВНОСТЬ КОНТЕКСТА: вопрос «{text}» относится к текущему клиническому случаю ({case_entities}). Категорически запрещено переспрашивать зуб, платформу или исходные данные!
+1. НЕРАЗРЫВНОСТЬ КОНТЕКСТА: вопрос «{text}» продолжает текущий случай из <pm_dialogue_history>. Бери зуб, платформу и детали напрямую из истории, не переспрашивая уже названное!
 2. CHAIRSIDE MENTOR (2–4 ЕМКИХ ПРЕДЛОЖЕНИЯ):
    - Ответь прямо и по существу вопроса (сравнение материалов, протокол фиксации, параметр торка).
    - Укажи ключевой физический/клинический параметр или граничное условие (например, толщина стенки, феррул, тип шахты).
@@ -17773,15 +17744,13 @@ async def handle_private_message(bot_client, event):
                     dialogue_focus_block = f"""[УТОЧНЯЮЩИЙ ВОПРОС ПО ТЕКУЩЕМУ КЛИНИЧЕСКОМУ СЛУЧАЮ (FOLLOW-UP)]:
 Предыдущий шаг консилиума: «{last_bot_context}»
 Вопрос врача (СЕЙЧАС): «{text}»
-АКТИВНЫЕ СУЩНОСТИ КЕЙСА: {case_entities if case_entities else '(извлекай все анатомические и клинические ориентиры напрямую из контекста истории переписки)'}
 
 ИНСТРУКЦИЯ ПО ФОКУСУ:
-Вопрос развивает текущий клинический случай ({case_entities}). Отвечай с полной опорой на установленный контекст диалога.
+Вопрос развивает текущий клинический случай из <pm_dialogue_history>. Отвечай с полной опорой на установленный контекст диалога.
 ДИРЕКТИВА CHAIRSIDE COMPLETENESS: дай исчерпывающий клинический ответ с первого раза со всеми практическими нюансами, точными параметрами, последовательностью действий у кресла и границами безопасности. В <code>...</code> оборачивай только готовый блок 043/у или рецепт Rp., не обычный текст. Без урезания до тизеров!"""
             else:
                 dialogue_focus_block = f"""[АКТУАЛЬНЫЙ ВОПРОС ВРАЧА (СЕЙЧАС)]:
 {text}
-АКТИВНЫЕ СУЩНОСТИ КЕЙСА: {case_entities if case_entities else '(извлекай все анатомические и клинические ориентиры напрямую из контекста истории переписки)'}
 
 ИНСТРУКЦИЯ:
 ДИРЕКТИВА CHAIRSIDE COMPLETENESS (УНИВЕРСАЛЬНЫЙ СТАНДАРТ КОНСУЛЬТАЦИИ):
@@ -17801,7 +17770,6 @@ async def handle_private_message(bot_client, event):
 {chr(10).join(_fit_pm_history(context_msgs)) if context_msgs else "(ранее диалога не было)"}
 </pm_dialogue_history>
 
-<active_case_anchors>{case_entities if case_entities else "(новый независимый запрос — не переноси зубы из закрытых сессий)"}</active_case_anchors>
 <attached_media>{'true' if has_media else 'false'}</attached_media>
 
 <current_turn>
@@ -17929,7 +17897,7 @@ async def handle_private_message(bot_client, event):
                         )
                     elif is_clinical_progress or dialogue_turn in ("DIALOGUE_ANSWER", "DIALOGUE_FOLLOWUP") or (len((text or "").split()) <= 15 and dialogue_turn != "STANDALONE_QUERY"):
                         continuation_guidance = (
-                            f"Реплика врача («{text}») — это ответ или уточнение в рамках текущего клинического случая ({case_entities}). "
+                            f"Реплика врача («{text}») — это ответ или уточнение в рамках текущего клинического случая из <pm_dialogue_history>. "
                             "Сохраняй непрерывность контекста (зуб, диагноз, анестетики, материалы)! "
                             "ДИРЕКТИВА CHAIRSIDE COMPLETENESS: на короткие реплики у кресла отвечай лаконично и прицельно (2–4 предложения) без чтения лекций с нуля. "
                             "На новые вопросы — выдавай исчерпывающий структурированный протокол с брендами, дозировками и пределами безопасности. "

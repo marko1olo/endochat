@@ -189,9 +189,11 @@ class TestPMChairsideCompletenessAndEntities(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(len(captured_prompts) >= 1)
         final_prompt = captured_prompts[-1]
 
-        # Проверяем универсальную преемственность контекста
+        # Проверяем универсальную преемственность контекста напрямую через живую <pm_dialogue_history> (без regex-инжекции)
         self.assertIn("Были ранее под коронками", final_prompt)
-        self.assertIn("Зубы (FDI): 43, 44, 45", final_prompt)
+        self.assertIn("43,44,45", final_prompt)
+        self.assertNotIn("<active_case_anchors>", final_prompt)
+        self.assertNotIn("Зубы (FDI):", final_prompt)
         self.assertIn("ДИРЕКТИВА CHAIRSIDE COMPLETENESS", final_prompt)
         self.assertIn("CLINICAL ENTITY CONTINUITY", final_prompt)
 
@@ -258,8 +260,9 @@ class TestPMChairsideCompletenessAndEntities(unittest.IsolatedAsyncioTestCase):
         final_prompt = captured_prompts[-1]
 
         self.assertIn("Пишет , что шуршит как пакет", final_prompt)
-        self.assertIn("Подкожная эмфизема", final_prompt)
-        self.assertIn("Крепитация", final_prompt)
+        self.assertIn("подкожная эмфизема", final_prompt.lower())
+        self.assertIn("снежный хруст", final_prompt.lower())
+        self.assertNotIn("<active_case_anchors>", final_prompt)
         self.assertIn("ДИРЕКТИВА CHAIRSIDE COMPLETENESS", final_prompt)
         self.assertIn("НЕРАЗРЫВНОСТЬ КОНТЕКСТА", final_prompt)
 
@@ -390,11 +393,12 @@ class TestPMChairsideCompletenessAndEntities(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(len(captured_prompts) >= 1)
         final_prompt = captured_prompts[-1]
 
-        # 1. Текущая реплика и активные сущности
+        # 1. Текущая реплика и реальная история в <pm_dialogue_history> (без regex-инжекции <active_case_anchors>)
         self.assertIn("RED 109.953", final_prompt)
-        self.assertIn("Neodent Grand Morse (GM)", final_prompt)
+        self.assertIn("Neodent Grand Morse", final_prompt)
         self.assertIn("109.953", final_prompt)
-        self.assertIn("Ø5×8 мм", final_prompt)
+        self.assertIn("5х8", final_prompt)
+        self.assertNotIn("<active_case_anchors>", final_prompt)
 
         # 2. Директивы преемственности и полноты
         self.assertIn("ДИРЕКТИВА CHAIRSIDE COMPLETENESS", final_prompt)

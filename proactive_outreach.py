@@ -130,7 +130,13 @@ _MATERIALS_AND_SYSTEMS = [
     "BOPT", "IDS", "DME"
 ]
 
-_TOOTH_FDI_RE = re.compile(r'(?<!\d)(?:[1-4]\.[1-8]|[1-4][1-8])(?!\d)')
+# Требуем явный зубной контекст (зуб 36 / 36 зуб / fdi 36) ИЛИ точечный FDI без единиц измерения ("в 4.6"),
+# чтобы "14 дней", "2.5%", "3.5 мм", "35 Нсм", "1.7 мл" НЕ превращались в фейковые зубы FDI
+_TOOTH_FDI_RE = re.compile(
+    r'(?i)(?:зуб[а-яёіїєґ]*|fdi|tooth|позици[ия]|област[ьи])\s*[:№#]?\s*([1-4]\.[1-8]|[1-4][1-8])\b'
+    r'|\b([1-4]\.[1-8]|[1-4][1-8])\s*(?:зуб[а-яёіїєґ]*|tooth)\b'
+    r'|\b([1-4]\.[1-8])\b(?!\s*(?:%|мм|mm|мл|ml|мг|mg|см|cm|кг|kg|н\s*[·*]?\s*см|ncm|г\b|ч\b|час|мин|сек|дн|лет|год|мес|нед|бар|атм|°))'
+)
 
 # Признаки реального клинического случая пациента (Режим А) vs теоретический вопрос
 _OPEN_CASE_PATIENT_RE = re.compile(
@@ -555,7 +561,7 @@ def extract_clinician_outreach_profile(
             break
 
     # 2. Извлечение отслеживаемых зубов по FDI
-    raw_teeth = _TOOTH_FDI_RE.findall(full_corpus)
+    raw_teeth = [m.group(1) or m.group(2) or m.group(3) for m in _TOOTH_FDI_RE.finditer(full_corpus) if (m.group(1) or m.group(2) or m.group(3))]
     teeth_set: List[str] = []
     seen_teeth = set()
     for t in raw_teeth:
