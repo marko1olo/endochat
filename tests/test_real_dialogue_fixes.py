@@ -172,6 +172,42 @@ def test_unread_pm_batch_includes_intermediate_correction_on_interval():
     assert json.loads(saved["facts_json"]) == ["Работает на universal адгезиве"]
 
 
+def test_group_web_search_enforces_pediatric_guard_before_web_results():
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, patch
+
+    sent = []
+
+    class _FakeBot:
+        async def send_message(self, **kw):
+            sent.append(kw.get("message", ""))
+            return SimpleNamespace(id=77)
+
+        async def edit_message(self, *args, **kw):
+            msg = args[2] if len(args) > 2 else kw.get("text", "")
+            sent.append(msg)
+            return SimpleNamespace(id=77)
+
+    ev_stop = SimpleNamespace(chat_id=-100555, id=1, sender_id=10, message=SimpleNamespace(id=1, reply_to_msg_id=None))
+    with patch.object(assistant, "_has_replied_group_persistent", AsyncMock(return_value=False)), \
+         patch.object(assistant, "_mark_replied_group_persistent"), \
+         patch.object(assistant, "check_user_cooldown", return_value=0), \
+         patch("web_lookup.run_lookup", AsyncMock()) as mock_run:
+        asyncio.run(assistant.handle_group_web_search(_FakeBot(), ev_stop, "дитині 10 років німесулід"))
+    mock_run.assert_not_awaited()
+    assert sent and "НИМЕСУЛИД" in sent[0].upper()
+
+    sent.clear()
+    ev_dose = SimpleNamespace(chat_id=-100555, id=2, sender_id=10, message=SimpleNamespace(id=2, reply_to_msg_id=None))
+    with patch.object(assistant, "_has_replied_group_persistent", AsyncMock(return_value=False)), \
+         patch.object(assistant, "_mark_replied_group_persistent"), \
+         patch.object(assistant, "check_user_cooldown", return_value=0), \
+         patch("web_lookup.run_lookup", AsyncMock(return_value={"outcome": "ok", "text": "DailyMed 7 мг/кг = 105 мг [1]", "sources": [{"url": "https://dailymed.nlm.nih.gov/x"}]})):
+        asyncio.run(assistant.handle_group_web_search(_FakeBot(), ev_dose, "артикаин ребенку 15 кг максимальная доза"))
+    assert len(sent) >= 2 and "5" in sent[-1] and "75" in sent[-1] and "DailyMed" in sent[-1]
+
+
 def test_group_pm_linker_display_name_sanitizer():
     assert gpl._sanitize_colleague_display_name("🇸🇦") == ""
     assert gpl._sanitize_colleague_display_name("A") == ""

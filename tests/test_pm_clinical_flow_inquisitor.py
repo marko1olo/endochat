@@ -806,10 +806,12 @@ class TestPMProdRegressionFixes(unittest.IsolatedAsyncioTestCase):
         ev_web = MagicMock(chat_id=555010, sender_id=555010)
         ev_web.answer = AsyncMock()
         with patch("assistant.database.get_last_pm_messages", AsyncMock(return_value=rows)), \
+             patch("assistant.database.save_pm_message", AsyncMock()) as mock_save_nba, \
              patch("web_lookup.run_lookup", AsyncMock(return_value={"outcome": "ok", "text": "<b>Свежий протокол</b> [1]", "sources": []})), \
              patch("assistant.send_message_chunks_async", AsyncMock()) as mock_web_send:
             await assistant.handle_nba_callback(AsyncMock(), ev_web, "nba:web:пульпит")
         mock_web_send.assert_called_once()
+        mock_save_nba.assert_awaited_once()
         self.assertIn("Свежий протокол", mock_web_send.call_args.args[2])
 
 

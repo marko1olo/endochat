@@ -16051,6 +16051,19 @@ async def handle_private_message(bot_client, event):
                 )
                 return
 
+            # Rule 12.1 / 14.1: детерминированный педиатрический гард ДО веб-поиска,
+            # чтобы зарубежные инструкции (DailyMed 7 мг/кг) не перекрывали консервативный
+            # детский потолок (5 мг/кг, math.floor карпул, запрет артикаина <4 лет / <15 кг).
+            _ped_web = check_pediatric_anesthesia_safety(query_param)
+            if _ped_web is not None and _ped_web.data.get("drug") == "stopfactor":
+                _ped_msg = clean_html_formatting(_ped_web.direct_response, allow_long=False)
+                await tg_safety.send_message(
+                    bot_client, chat_id, _ped_msg,
+                    timeout=WEB_DELIVERY_TIMEOUT_SECONDS, op="send_message:web_ped_stop",
+                    logger=logger, parse_mode='html', link_preview=False,
+                )
+                return
+
             cooldown_left = check_user_cooldown(chat_id, chat_id, "web_lookup",
                                                 seconds=WEB_COOLDOWN_SECONDS)
             if cooldown_left > 0:
@@ -16133,7 +16146,14 @@ async def handle_private_message(bot_client, event):
             # Разметка проходит через clean_html_formatting: он оставляет ровно
             # <b>, <i>, <code> и экранирует остальное. Битый тег от модели Telegram
             # отклоняет ЦЕЛИКОМ — врач не увидел бы ни ответа, ни ссылок.
-            answer_text = clean_html_formatting(WEB_ANSWER_HEADER + lookup["text"], allow_long=True)
+            _web_body = WEB_ANSWER_HEADER + lookup["text"]
+            if _ped_web is not None and _ped_web.direct_response:
+                _web_body = (
+                    f"{_ped_web.direct_response}\n\n"
+                    f"<b>Дополнительно из открытых источников (проверяйте возрастной лимит и объём карпулы 1.7 vs 1.8 мл):</b>\n"
+                    f"{lookup['text']}"
+                )
+            answer_text = clean_html_formatting(_web_body, allow_long=True)
             answer_text = sanitize_clinical_pm_output(answer_text)
             if len(answer_text) > 4000:
                 await send_message_chunks_async(bot_client, chat_id, answer_text, parse_mode='html')
@@ -23052,6 +23072,18 @@ async def handle_group_web_search(bot_client, event, query: str = ""):
             _mark_replied_group_persistent([msg_id], chat_id, event)
         return
 
+    _ped_grp_web = check_pediatric_anesthesia_safety(clean_q)
+    if _ped_grp_web is not None and _ped_grp_web.data.get("drug") == "stopfactor":
+        await bot_client.send_message(
+            entity=chat_id,
+            message=clean_html_formatting(_ped_grp_web.direct_response, allow_long=False),
+            reply_to=msg_id,
+            parse_mode='html',
+        )
+        if msg_id:
+            _mark_replied_group_persistent([msg_id], chat_id, event)
+        return
+
     if not _is_offline_catchup_message(event):
         cooldown = check_user_cooldown(chat_id, getattr(event, "sender_id", 0), "group_web", seconds=12)
         if cooldown > 0:
@@ -23114,7 +23146,14 @@ async def handle_group_web_search(bot_client, event, query: str = ""):
             )
 
         if outcome == web_lookup.OUTCOME_OK and raw_txt:
-            final_msg = clean_html_formatting(WEB_ANSWER_HEADER + raw_txt, allow_long=False)
+            _grp_body = WEB_ANSWER_HEADER + raw_txt
+            if _ped_grp_web is not None and _ped_grp_web.direct_response:
+                _grp_body = (
+                    f"{_ped_grp_web.direct_response}\n\n"
+                    f"<b>Дополнительно из открытых источников (проверяйте возрастной лимит и объём карпулы 1.7 vs 1.8 мл):</b>\n"
+                    f"{raw_txt}"
+                )
+            final_msg = clean_html_formatting(_grp_body, allow_long=False)
             final_msg = sanitize_clinical_pm_output(final_msg)
         elif raw_txt:
             final_msg = clean_html_formatting(raw_txt, allow_long=False)
