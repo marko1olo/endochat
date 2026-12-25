@@ -4008,23 +4008,25 @@ async def handle_new_message(event):
                     or cmd_mentioned
                 )
 
-            if event.photo or event.video or snapshot_document is not None:
+            _is_clinical_video = clinical_media_kind(event.message) == "video" if getattr(event, "video", None) else False
+            if event.photo or _is_clinical_video or snapshot_document is not None:
                 _summon_only_media = bool(getattr(config, "SUMMON_ONLY_GROUP_MODE", False)) and not bool(getattr(config, "ENABLE_PASSIVE_MEDIA", False))
                 _reply_to_bot_media = False
                 if getattr(event, "is_reply", False) and reply_to_msg_id:
                     try:
-                        _p_row = await database.get_message_by_id(reply_to_msg_id)
-                        if _p_row and tg_safety.is_bot_sender(sender_id=_p_row[1] if len(_p_row) > 1 else None):
+                        _p_info = await database.get_message_author_info(reply_to_msg_id)
+                        _p_sid = _p_info.get("sender_id") if isinstance(_p_info, dict) else None
+                        if _p_sid and tg_safety.is_bot_sender(sender_id=_p_sid):
                             _reply_to_bot_media = True
-                    except Exception:
+                    except Exception as _r_bot_err:
+                        logger.warning("Failed to check reply_to_msg_id=%s author for group media: %s", reply_to_msg_id, _r_bot_err)
                         _reply_to_bot_media = False
                 _caption_has_urgent = bool(
-                    event.video
+                    _reply_to_bot_media
                     or (
                         text and (
                             is_media_command
                             or (hasattr(assistant, "detect_pm_emergency") and assistant.detect_pm_emergency(text))
-                            or _reply_to_bot_media
                         )
                     )
                 )
@@ -4517,9 +4519,21 @@ async def handle_edited_pm_message(event):
         msg_obj = getattr(event, "message", None)
         msg_id = getattr(msg_obj, "id", None)
         new_text = (getattr(msg_obj, "message", None) or "").strip()
-        if not chat_id or not isinstance(msg_id, int) or msg_id <= 0 or not new_text or new_text.startswith("/"):
+        if not chat_id or not isinstance(msg_id, int) or msg_id <= 0 or new_text.startswith("/"):
             return
+        # Обновляем текст прямо в очереди debounce, если сообщение ещё не успело уйти в LLM/БД
+        pending_q = _PM_PENDING_QUEUES.get(chat_id) or []
+        for q_ev in pending_q:
+            q_msg = getattr(q_ev, "message", None)
+            if getattr(q_msg, "id", None) == msg_id:
+                q_msg.message = new_text
+                logger.info("PM pending queue message edited chat_id=%s tg_msg_id=%s new_len=%s", chat_id, msg_id, len(new_text))
+                return
         if not hasattr(database, "update_pm_message_by_tg_id"):
+            return
+        # Если текст очищен (удалена подпись к фото/документу) — update_pm_message_by_tg_id сохранит префикс [Прикреплён ...]
+        has_msg_media = bool(getattr(msg_obj, "photo", None) or getattr(msg_obj, "document", None) or getattr(msg_obj, "video", None))
+        if not new_text and not has_msg_media:
             return
         updated = await asyncio.wait_for(
             database.update_pm_message_by_tg_id(chat_id, msg_id, new_text), timeout=30

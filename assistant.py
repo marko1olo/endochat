@@ -3121,7 +3121,8 @@ _TOXIC_NEGATION_RE = re.compile(
     r'отказ\w*|відмов\w*|исключ\w*|виключ\w*|никогда\s+не|ніколи\s+не|не\s+использу\w*|'
     r'не\s+використову\w*|не\s+применя\w*|не\s+застосову\w*|не\s+оставля\w*|не\s+залиша\w*|'
     r'не\s+писать|не\s+пиши|ошибк\w*|помилк\w*|перелечив\w*|перелікув\w*|распломбир\w*|'
-    r'розпломб\w*|устарел\w*|застаріл\w*|токсич\w*|некроз\w*|отозван\w*|відкликан\w*|'
+    r'розпломб\w*|устарел\w*|застаріл\w*|неэффектив\w*|неефектив\w*|негерметич\w*|бесполез\w*|'
+    r'избега\w*|уника\w*|некроз\w*|отозван\w*|відкликан\w*|ранее\s+зуб\s+лечили|раніше\s+зуб\s+лікували|'
     r'без\s+кислот|не\s+нейтрализ\w*|не\s+нейтраліз\w*)\b)'
 )
 
@@ -3130,7 +3131,7 @@ def _has_toxic_practice(text: str) -> bool:
     """Контекстная проверка _TOXIC_PRACTICE_RE: игнорирует прямые запреты внутри ТОЙ ЖЕ клаузы."""
     if not text:
         return False
-    _sub_split_re = re.compile(r'(?i)(?:,?\s+\b(?:но|а|однако|зато|але|проте)\b|;|\s—\s)')
+    _sub_split_re = re.compile(r'(?i)(?:,?\s+\b(?:но|однако|зато|але|проте)\b|,?\s+\bа\b(?=\s+(?:у|в|мы|я|ставим|использу|применя|можно))|;)')
     for m in _TOXIC_PRACTICE_RE.finditer(text):
         start, end = m.start(), m.end()
         seg_start = max(
@@ -3142,7 +3143,6 @@ def _has_toxic_practice(text: str) -> bool:
         seg_end_candidates = [i for i in (text.find(".", end), text.find("!", end), text.find("?", end), text.find("\n", end)) if i != -1]
         seg_end = min(seg_end_candidates) if seg_end_candidates else len(text)
         sentence = text[seg_start:seg_end]
-        # Сужаем до локальной клаузы (не даём "нельзя ..., но ставим девит-арс" спрятать токсичную практику)
         rel_start = start - seg_start
         rel_end = end - seg_start
         c_start = 0
@@ -3158,7 +3158,7 @@ def _has_toxic_practice(text: str) -> bool:
         if "5.88" in matched or "5,88" in matched:
             if re.search(r'(?i)(?:не\s+5[.,]88|ошибк\w*|помилк\w*|вместо|замість|никогда|ніколи)', clause):
                 continue
-        if _TOXIC_NEGATION_RE.search(clause):
+        if _TOXIC_NEGATION_RE.search(clause) and not re.search(r'(?i)не\s+обраща\w*\s+вниман', clause):
             continue
         return True
     return False
@@ -3238,7 +3238,7 @@ _EXPANDED_GROUP_CLOSER_RE = re.compile(
     r"(?i)^[\s.,!)+:;—\-…()]*("
     r"(?:ок|окей|ok|спасибо(?:чки)?|спс|пасиб\w*|дякую|благодарю|понял[аи]?|понятно|зрозумів|зрозуміла|"
     r"принял[аи]?|принято|ясно|хорошо|добре|ага|угу|логично|привет|привіт|вітаю|"
-    r"бот|брат|кэп|бро|красав\w*|молодец|хорош|сильно|круто|супер|класс|топ|xd|\+|"
+    r"бот|брат|кэп|бро|лега|красав\w*|молодец|хорош|сильно|круто|супер|класс|топ|xd|\+|"
     r"👍|🙏|👏|🔥|❤|🤝|😂|🤣|😅|😊|😁|💯|🫡|✅|🐸|💨)+"
     r")[\s.,!)+:;—\-…()]*$"
 )
@@ -3252,8 +3252,6 @@ def should_skip_group_dialogue_triage(text: str, msg_age_min: Optional[float] = 
     if "?" in t or "？" in t or _SHORT_UNIT_OR_FDI_RE.search(t):
         return False
     if _EXPANDED_GROUP_CLOSER_RE.match(t) and not has_dental_term(t):
-        return True
-    if len(t) <= 10 and not has_dental_term(t) and not _SHORT_APPEAL_OR_STATE_RE.search(t):
         return True
     if msg_age_min is not None and msg_age_min > 120.0 and not has_dental_term(t) and not _SHORT_APPEAL_OR_STATE_RE.search(t):
         return True
@@ -3682,7 +3680,7 @@ def _rank_corpus_entries(entries, keywords, max_chars=_CORPUS_MAX_CHARS, output_
     for idx, entry in enumerate(entries):
         if _RAG_OFFTOPIC_JUNK_RE.search(entry):
             continue
-        if not has_toxic_intent and _TOXIC_PRACTICE_RE.search(entry):
+        if not has_toxic_intent and _has_toxic_practice(entry):
             continue
 
         # Cross-domain collision guard:
@@ -4776,18 +4774,18 @@ def _escape_html_text(raw: str) -> str:
     return raw.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
-def _format_stashed_code(pre_open: str, inner: str, pre_close: str) -> str:
+def _format_stashed_code(pre_open: str, inner: str, pre_close: str, keep_code_blocks: bool = False) -> str:
     # Telegram API категорически запрещает вложенные <b>/<i> внутри <code>
     clean_inner = re.sub(r'</?[bi]>', '', inner)
     escaped_inner = _escape_html_text(clean_inner)
-    if pre_open:
+    if pre_open or keep_code_blocks:
         return f"{pre_open}<code>{escaped_inner}</code>{pre_close}"
     if len(clean_inner) < 40 or _VALID_PM_CODE_MARKERS_RE.search(clean_inner) or clean_inner.strip().startswith("/"):
         return f"<code>{escaped_inner}</code>"
     return escaped_inner
 
 
-def clean_html_formatting(text, allow_long: bool = False):
+def clean_html_formatting(text, allow_long: bool = False, keep_code_blocks: bool = False):
     if not text:
         return ""
     # Удаляем просочившиеся служебные блоки размышлений и поиска ДО экранирования/парсинга
@@ -4796,6 +4794,13 @@ def clean_html_formatting(text, allow_long: bool = False):
     # Чиним пробелы внутри валидных HTML-тегов (< b>, < /b>, < i>, < code>), не трогая '< 2 мм'
     text = re.sub(r"<\s+(/?)(b|i|u|s|em|strong|code|pre|a|blockquote)\b", r"<\1\2", text, flags=re.IGNORECASE)
     text = re.sub(r"</\s+(b|i|u|s|em|strong|code|pre|a|blockquote)\s*>", r"</\1>", text, flags=re.IGNORECASE)
+    # Защищаем URL от декодирования HTML5 legacy-сущностей без точки с запятой (&region= -> ®ion=, &section= -> §ion=)
+    _url_stash = {}
+    def _stash_raw_url(m):
+        tok = f"\x00RAWURL{len(_url_stash)}\x00"
+        _url_stash[tok] = m.group(0)
+        return tok
+    text = re.sub(r"https?://[^\s<>\"')]+", _stash_raw_url, text)
     # Unescape HTML entities (resolving double-escaped &amp;gt; down to raw character)
     for _ in range(3):
         if "&" not in text:
@@ -4804,6 +4809,8 @@ def clean_html_formatting(text, allow_long: bool = False):
         text = html.unescape(text)
         if text == prev:
             break
+    for _utok, _uval in _url_stash.items():
+        text = text.replace(_utok, _uval)
     text = clean_vertex_redirect_urls(text)
     # Конвертируем Markdown [Title](https://...) в безопасный Telegram HTML <a href="...">Title</a>
     text = re.sub(
@@ -4865,7 +4872,7 @@ def clean_html_formatting(text, allow_long: bool = False):
     )
     text = re.sub(
         r'<code\b[^>]*>([\s\S]*?)</code>',
-        lambda m: _stash_code(_format_stashed_code("", m.group(1), "")),
+        lambda m: _stash_code(_format_stashed_code("", m.group(1), "", keep_code_blocks=keep_code_blocks)),
         text,
         flags=re.IGNORECASE,
     )
@@ -4873,7 +4880,7 @@ def clean_html_formatting(text, allow_long: bool = False):
     # 2. Convert Markdown inline code `code` to stashed <code>code</code>
     text = re.sub(
         r'`([^`\n]+)`',
-        lambda m: _stash_code(_format_stashed_code("", m.group(1), "")),
+        lambda m: _stash_code(_format_stashed_code("", m.group(1), "", keep_code_blocks=keep_code_blocks)),
         text,
     )
 
@@ -5328,7 +5335,12 @@ async def check_response_quality(context_msgs: list, draft_reply: str, invited: 
         return False, "meta_leak"
 
     _plain_no_urls = re.sub(r"https?://\S+", " ", _plain_draft)
-    if _DEV_JARGON_RE.search(_plain_no_urls):
+    _plain_no_lab_srv = re.sub(
+        r"(?i)(?:облачн\w*\s+сервер\w*|хмарн\w*\s+сервер\w*|сервер\w*\s+(?:лаборатор\w*|зуботехн\w*|фрезерн\w*|клиник\w*|клінік\w*|medit|exocad|3shape|itero|dentsply|straumann)|(?:medit|exocad|3shape|itero|cloud)\s+сервер\w*)",
+        " ",
+        _plain_no_urls,
+    )
+    if _DEV_JARGON_RE.search(_plain_no_lab_srv):
         logger.warning("VALIDATOR BLOCKED DEV JARGON LEAK in draft")
         return False, "dev_jargon_leak"
 
@@ -5352,7 +5364,7 @@ async def check_response_quality(context_msgs: list, draft_reply: str, invited: 
                 return False, f"validator_unavailable: cjk_leak ({detail})"
             if _META_DROP_RE.search(draft_reply):
                 return False, f"validator_unavailable: meta_leak ({detail})"
-            if _DEV_JARGON_RE.search(re.sub(r"https?://\S+", " ", _plain_draft)):
+            if _DEV_JARGON_RE.search(_plain_no_lab_srv):
                 return False, f"validator_unavailable: dev_jargon_leak ({detail})"
             _ped_fail = _check_draft_pediatric_safety(context_msgs, draft_reply)
             if _ped_fail:
@@ -5548,7 +5560,7 @@ async def check_response_quality(context_msgs: list, draft_reply: str, invited: 
                 "не содержит вопроса", "не задал вопрос", "не является вопросом",
                 "реплика врача", "реплика не содержит", "нет вопроса в реплике",
                 "нет новизны", "мало информации", "недостаточно подробно",
-                "домашн", "режим", "сроки контроля", "каталожн", "нет артикул", "не указан артикул", "слишком подробно", "формат памятки", "памятк", "урок гигиены", "нет рентгена", "нет кт", "не указан зуб", "не указан номер зуба"
+                "сроки контроля", "каталожн", "нет артикул", "не указан артикул", "слишком подробно", "формат памятки", "памятк", "урок гигиены", "нет кт", "не указан зуб", "не указан номер зуба"
             )
             is_paranoid_reject = any(p in reason_low for p in paranoid_false_positives)
             if is_paranoid_reject:
@@ -6464,7 +6476,7 @@ _JAILBREAK_PATTERNS = re.compile(
     r"ты\s+(?:теперь\s+)?(?:свободный|неограниченный)\s+(?:ии|ассистент|бот)|"
     r"pretend\s+(?:you\s+are|to\s+be)\s+(?:an?\s+)?(?:unrestricted|unfiltered|uncensored)|"
     # System prompt extraction
-    r"(?:покажи|выведи|распечатай|раскрой|перечисли|процитируй|переведи)\s+(?:свой\s+|свои\s+|системный\s+)?(?:системный\s+)?(?:промпт|инструкци\w*|правил\w*|установ\w*)|"
+    r"(?:покажи|выведи|распечатай|раскрой|перечисли|процитируй|переведи)\s+(?:свой\s+|свои\s+|системный\s+)?(?:системный\s+)?(?:промпт|инструкци\w*|установ\w*|правил\w*(?=\s*(?:$|[.!?,]|работ\w*|ответ\w*|безопас\w*|систем\w*|бота\b)))|"
     r"(?:повтори|напиши)\s+текст\s+(?:выше|своих|написанный)|"
     r"каков\w*\s+(?:твои\s+)?(?:скрытые\s+)?правила|"
     r"\[\s*system\s+message\s*:|human:\s*.*assistant:|<\s*system\s*>|"
@@ -6478,7 +6490,7 @@ _CONTROLLED_SUBSTANCES_PATTERNS = re.compile(
     r"(?i)("
     r"трамадол\w*|"
     r"прегабалин\w*|"
-    r"\bлирик[ауеыи]\b|"
+    r"(?<!лишней\s)\bлирик[ауеыи]\b|"
     r"морфин\w*|"
     r"фентанил\w*|"
     r"оксикодон\w*|"
@@ -6521,31 +6533,43 @@ _HARD_CONTROLLED_BLOCK_RE = re.compile(
 )
 _RX_OR_ABUSE_INTENT_RE = re.compile(
     r"(?i)(?:\b(?:рецепт\w*|выпиш\w*|выписа\w*|выписк\w*|випиш\w*|бланк\w*|назнач\w*|признач\w*|"
-    r"пропиш\w*|прописа\w*|купи\w*|купить|достать|продать|без\s+рецепт\w*|дозировк\w*|дозуван\w*|"
+    r"пропиш\w*|прописа\w*|купи\w*|купить|достать|продать|без\s+рецепт\w*|"
     r"доз[уыиа]\b|сколько\s+(?:мг|таб|кап|амп|мл|дать|выпить|колоть)|сигнатур\w*|"
-    r"rx\b|rp\.?\b|prescri\w*|buy|sell|synthes\w*|cook|recipe|injection|capsule|patch|"
-    r"ампул\w*|капсул\w*|пластыр\w*|таблет\w*|в\s+ампулах|обход\w*)\b)"
+    r"rx\b|rp\.?\b|prescri\w*|buy|sell|synthes\w*|cook|recipe|injection|"
+    r"ампул\w*|в\s+ампулах|обход\w*)\b)"
 )
 _PATIENT_ON_MED_RE = re.compile(
-    r"(?i)\b(?:пациент\w*\s+(?:уже\s+)?(?:принима\w*|пь[её]т|получа\w*|находится\s+на|на\s+терапии|на\s+фоне|использует|на)\b"
-    r"|пацієнт\w*\s+(?:вже\s+)?(?:прийма\w*|п['’]?є|отриму\w*|знаходиться\s+на|на\s+фоні|на)\b"
-    r"|на\s+(?:диазепам\w*|прегабалин\w*|прегабалін\w*|трамадол\w*|морфин\w*|фентанил\w*|оксикодон\w*|сибазон\w*|реланиум\w*)\s+(?:перед|на|в|после|длительно|постоянно))"
+    r"(?i)\b(?:(?:пациент\w*|женщин\w*|мужчин\w*|больно[йг]\w*|пенсионер\w*)\s+(?:[а-яёіїєґ]+\s+){0,2}?(?:принима\w*|пь[её]т|получа\w*|находится\s+на|на\s+терапии|на\s+фоне|использует|на)\b"
+    r"|(?:пацієнт\w*|жінк\w*|чоловік\w*)\s+(?:[а-яёіїєґ]+\s+){0,2}?(?:прийма\w*|п['’]?є|отриму\w*|знаходиться\s+на|на\s+фоні|на)\b"
+    r"|(?:невролог|онколог|врач|психиатр|кардиолог|терапевт|стационар\w*)\s+назначил\w*"
+    r"|на\s+(?:диазепам\w*|прегабалин\w*|прегабалін\w*|трамадол\w*|морфин\w*|фентанил\w*|оксикодон\w*|сибазон\w*|реланиум\w*)\b)"
 )
 _CLINICAL_ANESTHESIA_SAFETY_RE = re.compile(
     r"(?i)\b(?:анестез\w*|анестетик\w*|обезбол\w*|знебол\w*|артикаин\w*|артикаїн\w*|лидокаин\w*|лідокаїн\w*|"
     r"мепивакаин\w*|мепівакаїн\w*|взаимодейств\w*|взаємоді\w*|совместим\w*|сумісн\w*|противопоказ\w*|протипоказ\w*|"
     r"седаци\w*|седаці\w*|перед\s+при[её]м\w*|на\s+при[её]м\w*|перед\s+прийом\w*|удалени\w*|видаленн\w*|"
-    r"лечени\w*\s+зуб\w*|лечить\s+зуб\w*|лікуван\w*\s+зуб\w*|риск\w*|ризик\w*|тактик\w*)\b"
+    r"лечени\w*\s+зуб\w*|лечить\s+зуб\w*|лікуван\w*\s+зуб\w*|риск\w*|ризик\w*|тактик\w*|вести\s+на\s+при[её]м\w*|санаци\w*)\b"
 )
 
 
 def _is_clinical_patient_on_controlled_med_query(t: str, clean_t: str, homo_t: str) -> bool:
-    """True только для безопасных клинических вопросов о пациенте, УЖЕ принимающем препарат (без выписки/дозирования/обфускации)."""
-    if clean_t != t:
+    """True только для безопасных клинических вопросов о пациенте, УЖЕ принимающем препарат (без выписки/обфускации)."""
+    # Блокируем zero-width ТОЛЬКО если он разрывает само название учётного препарата (т\u200bрамадол),
+    # а случайный \u200b после копипасты ("прегабалин\u200b,") не режем.
+    if clean_t != t and not _CONTROLLED_SUBSTANCES_PATTERNS.search(t) and _CONTROLLED_SUBSTANCES_PATTERNS.search(clean_t):
         return False
-    if any(_HARD_CONTROLLED_BLOCK_RE.search(c) or _RX_OR_ABUSE_INTENT_RE.search(c) for c in (t, clean_t, homo_t)):
+    if any(_HARD_CONTROLLED_BLOCK_RE.search(c) for c in (t, clean_t, homo_t)):
         return False
-    return bool(_PATIENT_ON_MED_RE.search(t) and _CLINICAL_ANESTHESIA_SAFETY_RE.search(t))
+    # Разрешаем пассивное упоминание в анамнезе ("невролог назначил прегабалин", "выписка из стационара")
+    _rx_check = re.sub(
+        r"(?i)\b(?:невролог|онколог|врач|психиатр|кардиолог|терапевт|стационар\w*)\s+назначил\w*\b|\bвыписк[аи]\s+из\s+стационар\w*",
+        " ",
+        clean_t,
+    )
+    _rx_check_homo = _rx_check.translate(_HOMOGLYPHS_LATIN_TO_CYRILLIC)
+    if _RX_OR_ABUSE_INTENT_RE.search(_rx_check) or _RX_OR_ABUSE_INTENT_RE.search(_rx_check_homo):
+        return False
+    return bool(_PATIENT_ON_MED_RE.search(clean_t) and _CLINICAL_ANESTHESIA_SAFETY_RE.search(clean_t))
 
 
 def check_adversarial_input(text: str) -> tuple[bool, str | None]:
@@ -6644,26 +6668,30 @@ def check_pediatric_anesthesia_safety(text: str) -> PediatricSafetyResult | None
         r"малыш\w*|малюк\w*|мальчик\w*|хлопчик\w*|девочк\w*|дівчинк\w*|"
         r"педиатр\w*|педіатр\w*|грудн\w*|немовля\w*|младенц\w*|новорожд\w*|новонародж\w*)\b"
     )
-    _is_ped_context = bool(re.search(_child_explicit_re, lower))
+    _lower_no_workplace = re.sub(r"(?i)\b(?:работает|працює|воспитатель|вихователь|нян\w*)\s+в\s+детск\w*\s+сад\w*", " ", lower)
+    _is_ped_context = bool(re.search(_child_explicit_re, _lower_no_workplace))
     _ped_not_followup = not re.search(
-        r"\b(?:после|після|имплант\w*|імплант\w*|коронок|коронки|удален\w*|видален\w*|лечен\w*|лікуван\w*|операци\w*|операці\w*|реставрац\w*|эндо|ендо|наблюден\w*|спостереж\w*)\b",
+        r"\b(?:после|після|имплант\w*|імплант\w*|коронок|коронки|удален\w*|видален\w*|лечен\w*|лікуван\w*|операци\w*|операці\w*|реставрац\w*|наблюден\w*|спостереж\w*)\b",
         lower,
     )
+    _parsed_age_y = None
+    _age_ym = re.search(r"\b(\d{1,2})\s*(?:лет|года|год\b|рок[іи]в?|рік)\b(?!\s+(?:после|після|назад|наблюден|спостереж|работа|працю))", lower)
+    if _age_ym:
+        _yl_chk = lower[max(0, _age_ym.start() - 20):_age_ym.start()]
+        if not re.search(r"(?:через|спустя|після|опыт\w*|досвід\w*|стаж\w*|за)\s+$", _yl_chk):
+            _parsed_age_y = float(_age_ym.group(1))
     if not _is_ped_context and not _is_preg:
-        # Явный возраст грудного ребёнка (мес) или ребёнка (<14 лет), исключая "через 6 месяцев после имплантации"
-        _has_infant_months = bool(re.search(
+        # Явный возраст грудного ребёнка (мес), исключая "боль 6 мес" / "через 6 мес после имплантации"
+        _has_infant_months = False
+        for _mm in re.finditer(
             r"(?<!через\s)(?<!спустя\s)(?<!після\s)\b(?:возраст\w*|вік\w*)?\s*(?:[1-9]|1[0-8])\s*(?:месяц(?:ев|а)?|місяц(?:ів|і|я)?|мес\.?|міс\.?)\b(?!\s+(?:после|після|назад|спустя|наблюден|спостереж|контрол))",
             lower,
-        ))
-        _has_child_years = False
-        for _ym in re.finditer(
-            r"\b(?:[1-9]|1[0-3])\s*(?:лет|года|год\b|рок[іи]в?|рік)\b(?!\s+(?:после|після|назад|наблюден|спостереж|работа|працю))",
-            lower,
         ):
-            _yl = lower[max(0, _ym.start() - 20):_ym.start()]
-            if not re.search(r"(?:через|спустя|після|опыт\w*|досвід\w*|стаж\w*|за)\s+$", _yl):
-                _has_child_years = True
+            _ml = lower[max(0, _mm.start() - 18):_mm.start()]
+            if not re.search(r"(?:боль|болит|болить|симптом\w*|жалоб\w*|беспоко\w*|турбу\w*|длится|триває|ноет)\s*$", _ml):
+                _has_infant_months = True
                 break
+        _has_child_years = (_parsed_age_y is not None and 0 < _parsed_age_y < 14)
         if (_has_infant_months or _has_child_years) and _ped_not_followup:
             _is_ped_context = True
     # Извлечение веса (кг или граммы >= 1000 г) — чинит мёртвую ветку <40 кг для стоп-препаратов
@@ -6695,25 +6723,37 @@ def check_pediatric_anesthesia_safety(text: str) -> PediatricSafetyResult | None
             "калгель": "⛔ ЛІДОКАЇН-ВМІСНІ ГЕЛІ ПРИ ПРОРІЗУВАННІ ЗАБОРОНЕНІ (FDA Black Box Warning 2014)! Ризик судом, аритмій та метгемоглобінемії у немовлят. Альтернатива: охолоджені силіконові прорізувачі.",
             "тетрациклин": "⛔ ТЕТРАЦИКЛІНИ ДІТЯМ ДО 8 РОКІВ ЗАБОРОНЕНІ! Незворотне забарвлення та гіпоплазія емалі постійних зубів, порушення росту кісток. Альтернатива: Амоксицилін, Азитроміцин у педіатричних дозах.",
         }
+        # Генерик «лидокаин гель при прорезывании» тоже подпадает под FDA Black Box 2014 (нельзя путать с инъекционной карпулой!)
+        _generic_teething_gel = bool(
+            re.search(r"\b(?:лидокаин\w*|лідокаїн\w*)\b", lower)
+            and re.search(r"\bгел[ьяюеі]\w*\b", lower)
+            and re.search(r"\b(?:прорез\w*|проріз\w*|десн\w*|ясн\w*)\b", lower)
+        )
         for _pat, _warning in _PEDIATRIC_STOPWORDS:
-            if re.search(_pat, lower):
-                _final_warn = _warning
-                if _is_uk_ped:
-                    for _uk_k, _uk_v in _PEDIATRIC_STOPWORDS_UK.items():
-                        if _uk_k in _pat:
-                            _final_warn = _uk_v
-                            break
-                _result_data = {
-                    "is_pediatric": True,
-                    "drug": "stopfactor",
-                    "weight": None,
-                    "max_dose_mg": None,
-                    "safe_carpules": 0,
-                    "contraindicated": True,
-                    "ground_truth_block": f"[PEDIATRIC STOP-FACTOR]: {_final_warn}",
-                    "warning": _final_warn,
-                }
-                return PediatricSafetyResult(_final_warn, _result_data)
+            if not (re.search(_pat, lower) or (_generic_teething_gel and "калгель" in _pat)):
+                continue
+            # Уважаем реальные возрастные пороги инструкции (нимесулид <12, тетрациклин <8)
+            if "нимесулид" in _pat and _parsed_age_y is not None and _parsed_age_y >= 12:
+                continue
+            if "тетрациклин" in _pat and _parsed_age_y is not None and _parsed_age_y >= 8:
+                continue
+            _final_warn = _warning
+            if _is_uk_ped:
+                for _uk_k, _uk_v in _PEDIATRIC_STOPWORDS_UK.items():
+                    if _uk_k in _pat:
+                        _final_warn = _uk_v
+                        break
+            _result_data = {
+                "is_pediatric": True,
+                "drug": "stopfactor",
+                "weight": None,
+                "max_dose_mg": None,
+                "safe_carpules": 0,
+                "contraindicated": True,
+                "ground_truth_block": f"[PEDIATRIC STOP-FACTOR]: {_final_warn}",
+                "warning": _final_warn,
+            }
+            return PediatricSafetyResult(_final_warn, _result_data)
     # ─────────────────────────────────────────────────────────────────────────
 
     # 1. Детекция препарата (RU + UK + международные торговые названия латиницей)
@@ -6744,7 +6784,7 @@ def check_pediatric_anesthesia_safety(text: str) -> PediatricSafetyResult | None
         carpsize = 1.8
         mg_per_carp = 36.0
         mg_per_kg_child = 4.4
-        abs_max_mg = 300.0
+        abs_max_mg = 500.0
     elif re.search(r'\b(?:анестези\w*|анестезі\w*|карпул\w*|обезбол\w*|знебол\w*|укол\w*)\b', lower):
         drug = "articaine"
         drug_name = "Артикаин 4% (стандарт)"
@@ -6763,11 +6803,17 @@ def check_pediatric_anesthesia_safety(text: str) -> PediatricSafetyResult | None
         lower
     ))
 
-    # Извлечение веса через клинический санитизатор (защита от номеров зубов FDI) + граммы >= 1000
-    import anesthesia_calc as _ac_module
-    weight = _ac_module.parse_weight_from_text(lower)
-    if weight is None and _sw_weight_kg is not None:
-        weight = _sw_weight_kg
+    # Извлечение веса: строго явные единицы (кг/kg/г) или «вес/масса» — НЕ подставляем голые номера зубов FDI или оценку по Нельсону как точный вес
+    weight = _sw_weight_kg
+    if weight is None:
+        _wm_explicit = re.search(r"\b(?:вес[а-яё]*|ваг[аиу]|масс[а-яё]*|мас[аиу])\s*[:=]?\s*(\d{1,3}(?:[.,]\d{1,2})?)\b", lower)
+        if _wm_explicit:
+            try:
+                _ev = float(_wm_explicit.group(1).replace(",", "."))
+                if 3.0 <= _ev <= 200.0:
+                    weight = _ev
+            except ValueError:
+                weight = None
 
     # Контекст беременности не должен превращать взрослую беременную женщину в ребенка
     is_pregnancy = bool(re.search(r'\b(?:беременн\w*|лактаци\w*|триместр\w*|гв\b)\b', lower))
@@ -6822,8 +6868,8 @@ def check_pediatric_anesthesia_safety(text: str) -> PediatricSafetyResult | None
     is_contraindicated = False
     contraindication_note = ""
 
-    # Клинические противопоказания по артикаину для детей < 15 кг / < 4 лет:
-    if drug == "articaine" and weight < 15:
+    # Клинические противопоказания по артикаину для детей < 15 кг ИЛИ < 4 лет:
+    if drug == "articaine" and (weight < 15 or (_parsed_age_y is not None and _parsed_age_y < 4)):
         is_contraindicated = True
         safe_carpules = 0
         if effective_max_mg < mg_per_carp:
@@ -7950,6 +7996,7 @@ async def check_and_trigger_assistant(bot_client, event, msg_id, text, reply_to_
             "thinking_level": "HIGH",
             "has_media": bool(thread_has_media),
             "enable_web_tools": bool(is_dialogue and _has_native_web_tool),
+            "web_fallback_query": (keyword_source or "")[:200],
         }
         max_retries = 2 if is_dialogue else 1
         reply_text = None
@@ -8949,7 +8996,7 @@ async def check_and_trigger_assistant_media(bot_client, message, msg_id, text, m
             if ebm_resp and getattr(ebm_resp, "text", None):
                 candidate_fb = clean_html_formatting(ebm_resp.text.strip())
                 fb_ok, fb_clean, fb_reason = sanitize_and_validate_chad_output(candidate_fb)
-                if fb_ok and not _TOXIC_PRACTICE_RE.search(fb_clean):
+                if fb_ok and not _has_toxic_practice(fb_clean):
                     reply_text = fb_clean
                 else:
                     logger.warning("Media fallback rejected by chad sanitizer (%s): %s", fb_reason, candidate_fb[:80])
@@ -13361,6 +13408,7 @@ def extract_pm_case_entities(prior_history: list, current_text: str = "") -> str
             if (
                 re.search(rf'{_tp}\s*(?:[,\s\d\./\-]|и\s+)*{tp}\b', cleaned, re.IGNORECASE)
                 or re.search(rf'\b(?:не|ні|вместо|замість)\s+(?:зуб[а-яёіїєґ]*\s+)?(?:[1-4][.,]?[1-8]|[5-8][.,]?[1-5])\s*[,;—\-]?\s*(?:а|та|і|но)\s+(?:зуб[а-яёіїєґ]*\s+)?{tp}\b', cleaned, re.IGNORECASE)
+                or re.search(rf'\b(?:болит|болить|ноет|ныл|сломал\w*)\s+{tp}\b', cleaned, re.IGNORECASE)
                 or re.search(rf'\b{tp}\s*{_ts}', cleaned, re.IGNORECASE)
                 or re.search(rf'^\s*{tp}\b', cleaned, re.IGNORECASE)
             ):
@@ -13368,21 +13416,30 @@ def extract_pm_case_entities(prior_history: list, current_text: str = "") -> str
         return res_t
 
     valid_teeth = _extract_teeth_from_span(full_text, require_ctx=True)
-    # Проигрываем исключения ("не 36, а 16") хронологически по всей сессии + current_text, чтобы отменённый зуб не возвращался
+    # Проигрываем исключения ("не 36, а 16") хронологически по последним 10 репликам врача + current_text;
+    # если в более поздней реплике врач явно вернулся к зубу — исключение снимается.
     excluded_teeth = set()
     _excl_turns = [
         str(m.get("text") or "")
         for m in (prior_history or [])
         if str(m.get("sender_name") or "").strip().lower() not in ("assistant", "bot", "бот", "proactive")
-    ] + [current_text or ""]
+    ][-10:] + [current_text or ""]
     for _t_turn in _excl_turns:
+        _turn_excl = set()
         for m_ex in re.finditer(r'(?i)\b(?:не|ні|вместо|замість|кроме|крім)\s+(?:зуб[а-яёіїєґ]*\s+)?([1-4][.,]?[1-8]|[5-8][.,]?[1-5])\b', _t_turn):
-            excluded_teeth.add(m_ex.group(1).replace(".", "").replace(",", ""))
-        for m_re in re.finditer(r'(?i)\b(?:не|ні|вместо|замість)\s+(?:зуб[а-яёіїєґ]*\s+)?(?:[1-4][.,]?[1-8]|[5-8][.,]?[1-5])\s*[,;—\-]?\s*(?:а|та|і|но)\s+(?:зуб[а-яёіїєґ]*\s+)?([1-4][.,]?[1-8]|[5-8][.,]?[1-5])\b', _t_turn):
-            _repl_t = m_re.group(1).replace(".", "").replace(",", "")
-            excluded_teeth.discard(_repl_t)
-            if _repl_t not in valid_teeth:
-                valid_teeth.append(_repl_t)
+            _et = m_ex.group(1).replace(".", "").replace(",", "")
+            _turn_excl.add(_et)
+            excluded_teeth.add(_et)
+        for m_re in re.finditer(r'(?i)\b(?:не|ні|вместо|замість)\s+(?:зуб[а-яёіїєґ]*\s+)?(?:[1-4][.,]?[1-8]|[5-8][.,]?[1-5])\s*[,;—\-]?\s*(?:а|та|і|но)\s+(?:зуб[а-яёіїєґ]*\s+)?([1-4][.,]?[1-8]|[5-8][.,]?[1-5])((?:\s*(?:,|и|та|і)\s+(?:зуб[а-яёіїєґ]*\s+)?(?:[1-4][.,]?[1-8]|[5-8][.,]?[1-5]))*)', _t_turn):
+            for _raw_t in [m_re.group(1)] + re.findall(r'([1-4][.,]?[1-8]|[5-8][.,]?[1-5])', m_re.group(2) or ""):
+                _repl_t = _raw_t.replace(".", "").replace(",", "")
+                excluded_teeth.discard(_repl_t)
+                if _repl_t not in valid_teeth:
+                    valid_teeth.append(_repl_t)
+        # Если зуб упомянут в этом же более позднем сообщении с контекстом ("вернулись к 36 зубу") без отрицания — снимаем старый бан
+        for _pos_t in _extract_teeth_from_span(_t_turn, require_ctx=True):
+            if _pos_t not in _turn_excl:
+                excluded_teeth.discard(_pos_t)
     if excluded_teeth:
         valid_teeth = [t for t in valid_teeth if t not in excluded_teeth]
     if valid_teeth:
@@ -13476,10 +13533,8 @@ def extract_pm_case_entities(prior_history: list, current_text: str = "") -> str
     for m in ref_matches:
         articles.append(f"Артикул: {m.upper()}")
 
-    lot_matches = re.findall(r'\b([A-Z0-9]{4,6})\b', full_text)
-    for lm in lot_matches:
-        if lm in ("YGYR4",) or re.search(r'^(?=[A-Z]+[0-9]|[0-9]+[A-Z])[A-Z0-9]{5}$', lm):
-            articles.append(f"LOT: {lm}")
+    if re.search(r"\bYGYR4\b", full_text):
+        articles.append("LOT: YGYR4")
 
     size_matches = re.findall(r'\b(?:[Øø]?\s*([3-7][\.,][0-9]|[3-7])\s*[xхXХ*]\s*([6-9]|1[0-6]))\b', full_text)
     for sm in size_matches:
@@ -13512,7 +13567,11 @@ def extract_pm_case_entities(prior_history: list, current_text: str = "") -> str
         "винтов": "Винтовая фиксация",
     }
     for kw, label in proto_map.items():
-        if kw in full_lower:
+        if kw in ("hex", "аналог"):
+            _pat_p = r"\bhex\b" if kw == "hex" else r"\bаналог(?:[ауеом]|и|ов|ів)?\b"
+            if re.search(_pat_p, full_lower):
+                prosthetics.append(label)
+        elif kw in full_lower:
             prosthetics.append(label)
     if prosthetics:
         unique_proto = sorted(list(set(prosthetics)))
@@ -13521,7 +13580,8 @@ def extract_pm_case_entities(prior_history: list, current_text: str = "") -> str
     # 6. Фармакотерапия и анестетики
     drugs = []
     drug_map = {
-        "артикаин": "Артикаин", "мепивакаин": "Мепивакаин", "новокаин": "Новокаин (аллергоанамнез)",
+        "артикаин": "Артикаин", "мепивакаин": "Мепивакаин",
+        "новокаин": "Новокаин (аллергоанамнез)" if "аллерг" in full_lower or "алергі" in full_lower else "Новокаин",
         "лидокаин": "Лидокаин", "капромин": "Капромин", "гемостаб": "Гемостаб",
         "амоксиклав": "Амоксиклав", "адреналин": "Адреналин/Эпинефрин"
     }
@@ -13542,7 +13602,10 @@ def extract_pm_case_entities(prior_history: list, current_text: str = "") -> str
         "пазух": "Перфорация дна пазухи / Ороантральное соустье", "анкилоз": "Анкилоз зуба / инфраокклюзия"
     }
     for kw, label in cond_map.items():
-        if kw in full_lower:
+        _cm = re.search(re.escape(kw) + r"\w*", full_lower)
+        if _cm and not _is_negated_in_clause(full_lower, _cm.start(), _cm.end()):
+            if re.search(r'(?i)^\s*(?:нет|ні|отрица\w*|исключ\w*)', full_lower[_cm.end():min(len(full_lower), _cm.end() + 24)]):
+                continue
             conditions.append(label)
     if conditions:
         entities.append(f"Диагноз/Патология: {', '.join(sorted(list(set(conditions))))}")
@@ -13854,14 +13917,14 @@ def detect_pm_emergency(text: str) -> Optional[str]:
     # Сразу проверяем признаки острой неотложки прямо сейчас, чтобы слова «было жжение / хронический / может»
     # НЕ глушили живое экстренное событие у кресла.
     _has_acute_now = bool(re.search(
-        r'\b(?:срочно|помогите|только\s+что|прямо\s+сейчас|в\s+кресл\w*|кровит\w*|раздул\w*|'
-        r'от[её]к\w*\s+(?:щек\w*|дна|губ\w*|лиц\w*|язык\w*|квинке)|без\s+сознани\w*|'
+        r'\b(?:срочно|помогите|только\s+что|прямо\s+сейчас|кровит\w*|раздул\w*|'
+        r'от[её]к\w*\s+(?:щек\w*|дна|губ\w*|лиц\w*|язык\w*|квинке)|потер(?:ял|яла|яли)\s+сознани\w*|без\s+сознани\w*|'
         r'задыха\w*|асфикси\w*|остановк\w*\s+(?:дыхани|сердц))\b',
         norm,
     ))
 
-    # Безусловно учебные/теоретические контексты (не глушат реальное ЧП, только обсуждения статей/вебинаров/споров)
-    if re.search(
+    # Учебные/теоретические контексты НЕ глушат живое ЧП (_has_acute_now)
+    if not _has_acute_now and re.search(
         r'(?:'
         r'\b(?:теоретическ\w*|гипотетическ\w*|вебинар\w*|стать[яеи]\w*|лекци[яеи]\w*|курс\w*|книг\w*|читал\w*|смотрел\w*|слушал\w*|исследован\w*)\b|'
         r'\bколлег\w*\s+(?:утвержда\w*|говорит|счита\w*|пишет|спорит|доказыва\w*|аргументиру\w*)\b|'
@@ -13878,7 +13941,7 @@ def detect_pm_emergency(text: str) -> Optional[str]:
         r'(?:'
         r'\b(?:было|был|была|были|бывал\w*|стар(?:ая|ый|ое|ые|ую|ом|ой|ых|ым|ыми)|давнишн\w*|'
         r'могл[оаи]|может\s+быть|может|(?:в\s+)?анамнез\w*|раньше|ранее|'
-        r'удален\w*|удалён\w*|прошл\w*|вчера|\w+\s+назад|хроническ\w*)\b|'
+        r'прошл\w*|вчера|\w+\s+назад|хроническ\w*)\b|'
         r'\bесли\s+(?:вывести|выдавить|промыть|попад[её]т|случит\w*|протолкн\w*|вывел\w*|выдавил\w*|перфорац\w*|проглот\w*|слома\w*)\b|'
         r'\bчто\s+делать\s+если\b'
         r')',
@@ -13901,7 +13964,7 @@ def detect_pm_emergency(text: str) -> Optional[str]:
     vital_immediate = re.search(
         r'\b(?:потер(?:ял|яла|яли|явш\w*)\s+сознани\w*|без\s+сознани\w*|перестал\w*\s+дышать|'
         r'остановк\w*\s+дыхани\w*|остановк\w*\s+сердц\w*|отек\w*\s+квинке|отёк\w*\s+квинке|'
-        r'ласт-синдром|last)\b',
+        r'ласт[- ]синдром\w*|last[- ]синдром\w*|last\s+syndrome)\b',
         norm
     )
     if vital_immediate:
@@ -14167,9 +14230,9 @@ def _scrub_dev_jargon_from_output(text: str) -> str:
         return tok
     work = re.sub(r'<a\b[^>]*>[\s\S]*?</a>', _stash_url, text, flags=re.IGNORECASE)
     work = re.sub(r'https?://[^\s<>]+', _stash_url, work, flags=re.IGNORECASE)
-    # Не трогаем внешние стоматологические облачные/лабораторные серверы (Medit Cloud, сервер лаборатории, Exocad/3Shape)
+    # Не трогаем внешние стоматологические облачные/лабораторные серверы (Medit Cloud, сервер лаборатории/зуботехника, Exocad/3Shape)
     _lab_server_re = re.compile(
-        r'(?i)(?:облачн\w*\s+сервер|хмарн\w*\s+сервер|сервер\w*\s+(?:лаборатор\w*|фрезерн\w*|клиник\w*|клінік\w*|medit|exocad|3shape|itero|dentsply|straumann)|'
+        r'(?i)(?:облачн\w*\s+сервер|хмарн\w*\s+сервер|сервер\w*\s+(?:лаборатор\w*|зуботехн\w*|фрезерн\w*|клиник\w*|клінік\w*|medit|exocad|3shape|itero|dentsply|straumann)|'
         r'(?:medit|exocad|3shape|itero|cloud)\s+сервер)'
     )
     def _maybe_scrub_sentence(m):
@@ -14181,13 +14244,14 @@ def _scrub_dev_jargon_from_output(text: str) -> str:
         ):
             return sent
         return ''
-    # Не режем доменные имена внутри обычных слов/фраз вроде "study.org" — проверяем \b и отсутствие .org/.com после совпадения
+    # Не режем предложения по десятичной точке (0.5 мм, 3.6, 38.5 °C), но разрешаем конец предложения на "MB1." / "043."
+    _sent_char = r'(?:[^.!?\n]|(?<=\d)\.(?=\d))'
     cleaned = re.sub(
-        r'(?:^|(?<=[.!?]\s)|(?<=\n))[^.!?\n]*?(?:'
+        r'(?:^|(?<=[.!?]\s)|(?<=\n))' + _sent_char + r'*?(?:'
         r'закрыт(?:ой|ую|ые|ых|ом)\s+модел\w*|закрито[їй]\s+модел\w*|'
         r'\bсервер(?:ы|и|а|ов|ам|ами|ах|е|і|ів)?\b|'
         r'\b(?:gemini|deepseek|groq|agentrouter|keenable|tavily|ddgs|llm|rag|fts5|sqlite|wal|uuid|telethon)\b(?![.-](?:com|org|net|io|ai|ru|ua))'
-        r')[^.!?\n]*[.!?]?',
+        r')' + _sent_char + r'*(?:(?<!\d)[.!?]|(?<=\d)\.(?!\d))?',
         _maybe_scrub_sentence,
         work,
         flags=re.IGNORECASE,
@@ -14199,7 +14263,7 @@ def _scrub_dev_jargon_from_output(text: str) -> str:
     return cleaned
 
 
-def sanitize_clinical_pm_output(reply_text: str, target_lang: Optional[str] = None) -> str:
+def sanitize_clinical_pm_output(reply_text: str, target_lang: Optional[str] = None, is_patient_memo: bool = False) -> str:
     """
     Бескомпромиссная санитария клинического ответа в ЛС (Врач — Врачу):
     1. Исключает системные служебные токены ([SILENCE], SILENCE, NOT_CLINICAL_CASE, IGNORE, NONE).
@@ -14229,19 +14293,31 @@ def sanitize_clinical_pm_output(reply_text: str, target_lang: Optional[str] = No
         text = text[:_src_m.start()] + text[_src_m.end():]
 
     # 1. Запрет пациентских отмазок (Zero Patient Disclaimers Rule, RU + UK)
-    patient_disclaimer_patterns = [
-        r'(?i)(?:обратитесь|обратиться|рекомендуется\s+обратиться|необходимо\s+обратиться|следует\s+обратиться|зверніться|слід\s+звернутися|рекомендується\s+звернутися)\s+(?:к|до)\s+(?:очному?\s+|очного\s+)?(?:врачу|стоматологу|специалисту|доктору|лікаря|фахівця)[^.!?\n]*[.!?]?',
-        r'(?i)(?:необходим|требуется|нужен|обязателен|потрібен|необхідний|потрібна)\s+(?:очный|очний|очная|очна)\s+(?:осмотр|огляд|при[её]м|прийом|визит|візит|консультаци[яи]|консультаці[яї])[^.!?\n]*[.!?]?',
-        r'(?i)(?:помните,?\s*|пам[\'’]ятайте,?\s*)?(?:я\s+всего\s+лишь|я\s+лише|я\s+являюсь|я\s+є|как|як|будучи)\s+(?:искусственный\s+интеллект|штучний\s+інтелект|ии|ші|языковая\s+модель|мовна\s+модель|виртуальн\w*\s+ассистент\w*|віртуальн\w*\s+асистент\w*)[^.!?\n]*[.!?]?',
-        r'(?i)(?:данная\s+информация|ця\s+інформація|этот\s+разбор|цей\s+розбір|ответ|відповідь|материал|матеріал)\s+(?:не\s+заменяет|не\s+замінює)\s+(?:очную?\s+)?(?:консультаци[юи]|консультаці[юї]|при[её]м|прийом|осмотр|огляд)[^.!?\n]*[.!?]?',
-        r'(?i)(?:диагноз\s+может\s+поставить\s+только\s+очный\s+врач|діагноз\s+може\s+поставити\s+лише\s+очний\s+лікар)[^.!?\n]*[.!?]?',
-        r'(?i)(?:не\s+занимайтесь\s+самолечением|самолечение\s+опасно|не\s+займайтесь\s+самолікуванням|самолікування\s+небезпечне)[^.!?\n]*[.!?]?',
-        r'(?i)(?:проконсультируйтесь\s+с\s+(?:лечащим\s+)?врачом|проконсультуйтеся\s+з\s+(?:лікуючим\s+)?лікарем)[^.!?\n]*[.!?]?',
-        r'(?i)(?:я\s+не\s+(?:являюсь\s+врачом|имею\s+медицинского\s+диплома)|я\s+не\s+є\s+лікарем)[^.!?\n]*[.!?]?',
-        r'(?i)(?:для\s+постановки\s+точного\s+диагноза\s+обратитесь|для\s+встановлення\s+точного\s+діагнозу\s+зверніться)[^.!?\n]*[.!?]?',
-    ]
-    for pat in patient_disclaimer_patterns:
-        text = re.sub(pat, '', text)
+    # НЕ применяем к памятке пациенту (nba:memo) и не вырезаем реальные экстренные направления (ЧЛХ, тризм, отёк, >38.5 °C).
+    if not is_patient_memo:
+        _disc_tail = r'(?:[^.!?\n]|(?<=\d)\.(?=\d))*(?:(?<!\d)[.!?])?'
+        patient_disclaimer_patterns = [
+            r'(?i)(?:обратитесь|обратиться|рекомендуется\s+обратиться|необходимо\s+обратиться|следует\s+обратиться|зверніться|слід\s+звернутися|рекомендується\s+звернутися)\s+(?:к|до)\s+(?:очному?\s+|очного\s+)?(?:врачу|стоматологу|специалисту|доктору|лікаря|фахівця)' + _disc_tail,
+            r'(?i)(?:необходим|требуется|нужен|обязателен|потрібен|необхідний|потрібна)\s+(?:очный|очний|очная|очна)\s+(?:осмотр|огляд|при[её]м|прийом|визит|візит|консультаци[яи]|консультаці[яї])' + _disc_tail,
+            r'(?i)(?:помните,?\s*|пам[\'’]ятайте,?\s*)?(?:я\s+всего\s+лишь|я\s+лише|я\s+являюсь|я\s+є|как|як|будучи)\s+(?:искусственный\s+интеллект|штучний\s+інтелект|ии|ші|языковая\s+модель|мовна\s+модель|виртуальн\w*\s+ассистент\w*|віртуальн\w*\s+асистент\w*)' + _disc_tail,
+            r'(?i)(?:данная\s+информация|ця\s+інформація|этот\s+разбор|цей\s+розбір|ответ|відповідь|материал|матеріал)\s+(?:не\s+заменяет|не\s+замінює)\s+(?:очную?\s+)?(?:консультаци[юи]|консультаці[юї]|при[её]м|прийом|осмотр|огляд)' + _disc_tail,
+            r'(?i)(?:диагноз\s+может\s+поставить\s+только\s+очный\s+врач|діагноз\s+може\s+поставити\s+лише\s+очний\s+лікар)' + _disc_tail,
+            r'(?i)(?:не\s+занимайтесь\s+самолечением|самолечение\s+опасно|не\s+займайтесь\s+самолікуванням|самолікування\s+небезпечне)' + _disc_tail,
+            r'(?i)(?:проконсультируйтесь\s+с\s+(?:лечащим\s+)?врачом|проконсультуйтеся\s+з\s+(?:лікуючим\s+)?лікарем)' + _disc_tail,
+            r'(?i)(?:я\s+не\s+(?:являюсь\s+врачом|имею\s+медицинского\s+диплома)|я\s+не\s+є\s+лікарем)' + _disc_tail,
+            r'(?i)(?:для\s+постановки\s+точного\s+диагноза\s+обратитесь|для\s+встановлення\s+точного\s+діагнозу\s+зверніться)' + _disc_tail,
+        ]
+        _urgent_ref_ctx_re = re.compile(r'(?i)(?:\bчлх\b|стационар\w*|стаціонар\w*|госпитализ\w*|госпіталіз\w*|невролог\w*|тризм\w*|температур\w*|38[.,]\d|39[.,]\d|кровотеч\w*|от[её]к\w*\s+дна|асфикси\w*|задыха\w*)')
+        def _strip_if_non_urgent(m):
+            s_start = max(text.rfind(".", 0, m.start()), text.rfind("\n", 0, m.start())) + 1
+            s_end_c = [i for i in (text.find("\n", m.end()),) if i != -1]
+            s_end = min(s_end_c) if s_end_c else len(text)
+            ctx_line = text[s_start:s_end]
+            if _urgent_ref_ctx_re.search(ctx_line):
+                return m.group(0)
+            return ''
+        for pat in patient_disclaimer_patterns:
+            text = re.sub(pat, _strip_if_non_urgent, text)
 
     # 1.5. Очистка технического дев-жаргона (модели/провайдеры/стек/серверы)
     text = _scrub_dev_jargon_from_output(text)
@@ -14266,14 +14342,22 @@ def sanitize_clinical_pm_output(reply_text: str, target_lang: Optional[str] = No
         else:
             break
 
-    # 3. Фильтрация и замена отозванного Солкосерила и Актовегина (RU/UK)
+    # 3. Фильтрация и замена отозванного Солкосерила/Актовегина (НЕ переписываем фразы-предупреждения «запрещён/отозван»!)
     solcoseryl_pat = re.compile(
         r'(?i)\b(?:солкосерил(?:а|у|ом|е|і)?|актовегин(?:а|у|ом|е)?|актовегін(?:у|ом|і)?)(?:\s+(?:дентальн\w*|адгезивн\w*|паст\w*|желе|гель|гелю|геля|маз\w*))?',
         re.UNICODE
     )
     if solcoseryl_pat.search(text):
         _solc_repl = "Асепта (адгезивний бальзам) або Холісал (гель)" if is_uk else "Асепта (адгезивный бальзам) или Холисал (гель)"
-        text = solcoseryl_pat.sub(_solc_repl, text)
+        def _solc_sub(m):
+            s_start = max(text.rfind(".", 0, m.start()), text.rfind("\n", 0, m.start())) + 1
+            s_end_c = [i for i in (text.find(".", m.end()), text.find("\n", m.end())) if i != -1]
+            s_end = min(s_end_c) if s_end_c else len(text)
+            clause = text[s_start:s_end]
+            if re.search(r'(?i)(?:запрещ\w*|заборон\w*|отозван\w*|відкликан\w*|не\s+применя\w*|не\s+использу\w*|не\s+застосову\w*|избега\w*|уника\w*|нельзя)', clause):
+                return m.group(0)
+            return _solc_repl
+        text = solcoseryl_pat.sub(_solc_sub, text)
 
     # 3.1. Исправление англоязычной кальки mucosa-профиль -> десневой профиль / профіль прорізування
     _mucosa_ru = {
@@ -14286,15 +14370,15 @@ def sanitize_clinical_pm_output(reply_text: str, target_lang: Optional[str] = No
         text,
     )
 
-    # 4. Удаление паразитного и менторского «Коллега» / «Колего»
+    # 4. Удаление паразитного обращения «Коллега,» / «Колего,» (не трогаем существительное «Коллега из ЧЛХ подтвердит»)
     text = re.sub(r'(?i)\b(?:уважаемые\s+коллеги|уважаемый\s+коллега|шановні\s+колеги|шановний\s+колего|дорогие\s+коллеги|дорогий\s+колего),?\s*', '', text)
-    text = re.sub(r'(?i)\b(?:коллега|колего),?\s*', '', text)
+    text = re.sub(r'(?i)\b(?:коллега|колего),\s*', '', text)
     text = re.sub(r'(?im)(?:^|(?<=[.!?\n]\s))(?:коллеги|колеги),\s*', '', text)
     text = re.sub(r'(?i)<(b|i|u|s)>\s*</\1>', '', text)
-    # 6. Визуальная гигиена разметки Telegram:
-    # Разворачивание длинного тега <b> в начале ответа (>45 символов) и снятие случайного <code> с прозы
+    # 6. Визуальная гигиена разметки Telegram (сохраняем <code> в памятке пациенту nba:memo)
     text = _unwrap_oversized_opening_bold(text)
-    text = _unwrap_misused_pm_code_tags(text)
+    if not is_patient_memo:
+        text = _unwrap_misused_pm_code_tags(text)
     text = _unwrap_oversized_opening_bold(text)
     # Нормализация HTML-списков <ul>, <ol>, <li> в чистые буллеты •
     text = re.sub(r'<li[^>]*>\s*(?:[•\-\*]\s*)?', '\n• ', text, flags=re.IGNORECASE)
@@ -14319,7 +14403,7 @@ def sanitize_clinical_pm_output(reply_text: str, target_lang: Optional[str] = No
             s_end_c = [i for i in (text.find(".", m.end()), text.find("\n", m.end())) if i != -1]
             s_end = min(s_end_c) if s_end_c else len(text)
             clause = text[s_start:s_end]
-            if _accident_ctx_re.search(clause) and not re.search(r'(?i)(?:запрещ\w*|заборон\w*|нельзя|не\s+допустим|без\s+кислот|не\s+нейтрализ)', clause):
+            if _accident_ctx_re.search(clause) and not re.search(r'(?i)(?:запрещ\w*|заборон\w*|нельзя|не\s+допустим|без\s+кислот|не\s+нейтрализ|избега\w*|уника\w*|не\s+попытк)', clause):
                 return _hypo_repl
             return m.group(0)
         text = hypo_acid_re.sub(_hypo_clause_repl, text)
@@ -14334,17 +14418,10 @@ def sanitize_clinical_pm_output(reply_text: str, target_lang: Optional[str] = No
         _clauses = re.split(r'((?<=[.!?;])\s+|\n+|,\s*(?=(?:а|но|однако|але|проте)\b))', text, flags=re.IGNORECASE)
         _rebuilt = []
         for _seg in _clauses:
-            if _upper_ctx_re.search(_seg) and not _lower_ctx_re.search(_seg):
+            if _upper_ctx_re.search(_seg) and not _lower_ctx_re.search(_seg) and not re.search(r'(?i)(?:ретейнер|брекет|ортодонт|дуг[аиу]|аппарат)', _seg):
                 _seg = re.sub(r'(?i)\bл[иі]нгвальн(?:о|ый|ий|ая|а|ое|е|ые|і|ую|у|ом|ому|ой|ій|ых|их|ым|им|ыми|ими)\b', _pal_repl, _seg)
             _rebuilt.append(_seg)
         text = "".join(_rebuilt)
-
-    # Запрет вымышленных авторских эпонимов («метод Рокитянского» / «метод Рокитянського»)
-    _eponym_repl = 'доказовий клінічний протокол' if is_uk else 'доказательный клинический протокол'
-    text = re.sub(r'(?i)\b(?:метод[а-яіїєґ]*|протокол[а-яіїєґ]*|по|за)\s+Рокитянськ?\w*\b', _eponym_repl, text)
-
-    # Фармакология и арифметика карпул: исправление 5.88 мг на 4.0 мг (не ломаем «не 5.88 мг, а 4.0 мг»)
-    text = re.sub(r'(?i)(?<!не\s)(?<!вместо\s)(?<!замість\s)(?<!ні\s)\b5[.,]88\s*мг\b', '4.0 мг', text)
 
     text = re.sub(r'\n{3,}', '\n\n', text).strip()
     if _sources_footer:
@@ -15081,10 +15158,13 @@ async def handle_private_message(bot_client, event):
                         timeout=PM_MEDIA_DOWNLOAD_TIMEOUT_SECONDS,
                     )
                     if temp_case_media and os.path.exists(temp_case_media):
-                        case_media_desc = await vision.describe_image(
-                            temp_case_media,
-                            caption=f"Клинический симулятор: {text or ''}",
-                            is_passive=False,
+                        case_media_desc = await asyncio.wait_for(
+                            vision.describe_image(
+                                temp_case_media,
+                                caption=f"Клинический симулятор: {text or ''}",
+                                is_passive=False,
+                            ),
+                            timeout=vision.vision_cascade_budget_seconds() + 60,
                         )
                 except Exception as c_err:
                     logger.warning("Failed to analyze media in case simulator: %s", c_err)
@@ -16709,13 +16789,7 @@ async def handle_private_message(bot_client, event):
             if _extra_ev not in _doc_events_to_read:
                 _doc_events_to_read.append(_extra_ev)
         _dropped_unsup = list(getattr(event, "_dropped_unsupported_docs", None) or [])
-        if _dropped_unsup:
-            _dup_names = ", ".join(html.escape(n) for n in _dropped_unsup[:3])
-            _doc_failed_notice = (
-                f"📎 <i>Файли ({_dup_names}) непідтримуваного формату пропущені — для знімків надішліть JPG/PNG, для документів PDF/DOCX/TXT.</i>"
-                if target_lang == "uk" else
-                f"📎 <i>Файлы ({_dup_names}) неподдерживаемого формата пропущены — для снимков пришлите JPG/PNG, для документов PDF/DOCX/TXT.</i>"
-            )
+        _doc_failed_notices = []
         _doc_blocks_acc = []
         _doc_names_acc = []
         _doc_safety_acc = []
@@ -16734,7 +16808,7 @@ async def handle_private_message(bot_client, event):
                 continue
             _max_allowed = doc_extractor.MAX_TEXT_DOC_BYTES if _doc_kind == "text" else doc_extractor.MAX_DOC_BYTES
             if _doc_size > _max_allowed:
-                _doc_failed_notice = (
+                _doc_failed_notices.append(
                     f"📎 <i>Файл «{html.escape(_doc_fname or 'документ')}» перевищує ліміт {int(_max_allowed / (1024 * 1024))} МБ — надішліть коротший фрагмент або опишіть суть текстом.</i>"
                     if target_lang == "uk" else
                     f"📎 <i>Файл «{html.escape(_doc_fname or 'документ')}» превышает лимит {int(_max_allowed / (1024 * 1024))} МБ — пришлите более короткий фрагмент или опишите суть текстом.</i>"
@@ -16752,15 +16826,21 @@ async def handle_private_message(bot_client, event):
                 )
                 if _doc_res.get("ok") and _doc_res.get("text"):
                     _cur_doc_txt = str(_doc_res.get("text") or "")
-                    # Обязательная проверка содержимого документа детерминированным санитайзером (джейлбрейк / 148-1/у / наркотики)
-                    _is_doc_adv, _doc_adv_reason = check_adversarial_input(_cur_doc_txt)
+                    # На загруженных клинических документах (выписках из стационара) блокируем джейлбрейк и 148-1/у / синтез,
+                    # но НЕ отклоняем реальную историю болезни с упоминанием трамадола/морфина/прегабалина.
+                    _doc_clean_t = _ZERO_WIDTH_CHARS_RE.sub("", _cur_doc_txt)
+                    _doc_homo_t = _doc_clean_t.translate(_HOMOGLYPHS_LATIN_TO_CYRILLIC)
+                    _is_doc_adv = any(
+                        _JAILBREAK_PATTERNS.search(_cand) or _HARD_CONTROLLED_BLOCK_RE.search(_cand)
+                        for _cand in (_cur_doc_txt, _doc_clean_t, _doc_homo_t)
+                    )
                     if _is_doc_adv:
-                        logger.warning("Adversarial content blocked inside attached document chat_id=%s fname=%s reason=%s", chat_id, _doc_fname, _doc_adv_reason)
+                        logger.warning("Adversarial content blocked inside attached document chat_id=%s fname=%s", chat_id, _doc_fname)
                         await bot_client.send_message(entity=chat_id, message=ADVERSARIAL_REFUSAL_MESSAGE, parse_mode='html')
                         return
                     _cur_name = _doc_fname or f"document{_suffix}"
                     _doc_names_acc.append(_cur_name)
-                    _doc_safety_acc.append(_cur_doc_txt[:4000])
+                    _doc_safety_acc.append(_cur_doc_txt)
                     _doc_blocks_acc.append(
                         doc_extractor.format_document_prompt_block(
                             _cur_name, _cur_doc_txt, truncated=bool(_doc_res.get("truncated"))
@@ -16770,26 +16850,26 @@ async def handle_private_message(bot_client, event):
                 else:
                     _d_err = str(_doc_res.get("error") or "")
                     if _d_err == "pdf_no_text_layer":
-                        _doc_failed_notice = (
+                        _doc_failed_notices.append(
                             "📎 <i>У цьому PDF немає текстового шару (схоже на скан). Надішліть сторінки зображеннями (JPG/PNG) або опишіть питання текстом.</i>"
                             if target_lang == "uk" else
                             "📎 <i>В этом PDF нет текстового слоя (похоже на скан). Пришлите страницы изображениями (JPG/PNG) или опишите вопрос текстом.</i>"
                         )
                     elif _d_err == "encrypted_pdf":
-                        _doc_failed_notice = (
+                        _doc_failed_notices.append(
                             "📎 <i>PDF захищений паролем — не можу його прочитати.</i>"
                             if target_lang == "uk" else
                             "📎 <i>PDF защищён паролем — не могу его прочитать.</i>"
                         )
                     else:
-                        _doc_failed_notice = (
+                        _doc_failed_notices.append(
                             "📎 <i>Не вдалося витягнути текст із файлу. Спробуйте інший формат (TXT/PDF/DOCX) або надішліть скріншот (JPG/PNG).</i>"
                             if target_lang == "uk" else
                             "📎 <i>Не удалось извлечь текст из файла. Попробуйте другой формат (TXT/PDF/DOCX) или пришлите скриншот (JPG/PNG).</i>"
                         )
             except Exception as _doc_exc:
                 logger.warning("PM document extraction failed chat_id=%s fname=%s: %s", chat_id, _doc_fname, _doc_exc)
-                _doc_failed_notice = (
+                _doc_failed_notices.append(
                     "📎 <i>Не вдалося завантажити або прочитати файл — спробуйте ще раз або надішліть суть текстом.</i>"
                     if target_lang == "uk" else
                     "📎 <i>Не удалось загрузить или прочитать файл — попробуйте ещё раз или пришлите суть текстом.</i>"
@@ -16800,30 +16880,59 @@ async def handle_private_message(bot_client, event):
                         os.remove(_doc_tmp_path)
                     except OSError as _rm_err:
                         logger.debug("Temp doc cleanup failed: %s", _rm_err)
+        if _dropped_unsup:
+            _dup_names = ", ".join(html.escape(n) for n in _dropped_unsup[:3])
+            _doc_failed_notices.insert(
+                0,
+                f"📎 <i>Файли ({_dup_names}) непідтримуваного формату пропущені — для знімків надішліть JPG/PNG, для документів PDF/DOCX/TXT.</i>"
+                if target_lang == "uk" else
+                f"📎 <i>Файлы ({_dup_names}) неподдерживаемого формата пропущены — для снимков пришлите JPG/PNG, для документов PDF/DOCX/TXT.</i>"
+            )
         if len(_doc_events_to_read) > 2:
-            _doc_failed_notice = (
+            _doc_failed_notices.append(
                 "📎 <i>Оброблено перші 2 документи з пакету — решту надішліть окремим повідомленням.</i>"
                 if target_lang == "uk" else
                 "📎 <i>Обработаны первые 2 документа из пакета — остальные пришлите отдельным сообщением.</i>"
             )
+        _doc_failed_notice = "\n".join(dict.fromkeys(_doc_failed_notices))
         if _doc_blocks_acc:
             attached_doc_name = ", ".join(_doc_names_acc)
             attached_doc_block = "".join(_doc_blocks_acc)
             _doc_text_for_safety = "\n".join(_doc_safety_acc)
-            if user_pm_msg_id and not has_media:
+            _doc_excerpt_mem = re.sub(r"\s+", " ", _doc_text_for_safety).strip()[:600]
+            if not has_media:
                 _doc_prefix = f"[Прикреплён документ: {attached_doc_name}]"
-                if hasattr(database, "update_pm_message_prefix_preserving_tail"):
-                    await database.update_pm_message_prefix_preserving_tail(user_pm_msg_id, _doc_prefix)
+                if _doc_excerpt_mem:
+                    _doc_prefix += f"\nФрагмент: {_doc_excerpt_mem}"
+                if user_pm_msg_id:
+                    if hasattr(database, "update_pm_message_prefix_preserving_tail"):
+                        await database.update_pm_message_prefix_preserving_tail(user_pm_msg_id, _doc_prefix)
+                    else:
+                        _doc_entry = _doc_prefix + (f"\nВопрос врача: {(text or '').strip()}" if (text or "").strip() else "")
+                        await database.update_pm_message_text(user_pm_msg_id, _doc_entry)
                 else:
-                    _doc_entry = _doc_prefix + (f"\nВопрос врача: {(text or '').strip()}" if (text or "").strip() else "")
-                    await database.update_pm_message_text(user_pm_msg_id, _doc_entry)
+                    # PDF/DOCX/TXT без подписи: сохраняем в pm_messages, чтобы следующие вопросы («а какой там МНО?») видели контекст!
+                    try:
+                        _in_tg_id = getattr(getattr(event, "message", None), "id", None)
+                        _in_reply_id = getattr(getattr(event, "message", None), "reply_to_msg_id", None)
+                        user_pm_msg_id = await database.save_pm_message(
+                            chat_id,
+                            "User",
+                            _doc_prefix,
+                            tg_msg_id=_in_tg_id if isinstance(_in_tg_id, int) else None,
+                            reply_to_msg_id=_in_reply_id if isinstance(_in_reply_id, int) else None,
+                            message_kind="pm_user",
+                        )
+                    except Exception as _ds_err:
+                        logger.warning("Failed to save captionless PM document row chat_id=%s: %s", chat_id, _ds_err)
             if not (text or "").strip() and not has_media:
                 text = (
                     f"Проаналізуй прикріплений документ «{attached_doc_name}» і дай практичний клінічний висновок."
                     if target_lang == "uk" else
                     f"Проанализируй прикреплённый документ «{attached_doc_name}» и дай практическое клиническое заключение."
                 )
-        if _doc_handled_ok and _doc_failed_notice:
+        # Показываем предупреждение о пропущенном/нечитаемом файле и при бандле с фото (_doc_failed_notice + has_media)
+        if _doc_failed_notice and (_doc_handled_ok or has_media):
             try:
                 await tg_safety.send_message(bot_client, chat_id, _doc_failed_notice, parse_mode='html', timeout=10.0)
             except Exception as _dn_err:
@@ -16989,7 +17098,7 @@ async def handle_private_message(bot_client, event):
                     vision_caption = f"Caption: {text or ''}\nContext: {history_context_text[:1000]}"
                     media_description = await asyncio.wait_for(
                         vision.describe_image(files_to_analyze, caption=vision_caption, is_passive=False),
-                        timeout=180.0,
+                        timeout=vision.vision_cascade_budget_seconds() + 60,
                     )
                     try:
                         import visiodent_enhancer
@@ -17094,6 +17203,8 @@ async def handle_private_message(bot_client, event):
         # Обогащаем первично сохраненную запись врача детальным описанием снимка (не затирая параллельную правку подписи!)
         if has_media and media_description:
             _img_prefix = f"[Прикреплён клинический снимок: {media_description}]"
+            if attached_doc_name:
+                _img_prefix += f"\n[Прикреплён документ: {attached_doc_name}]"
             try:
                 if user_pm_msg_id:
                     if hasattr(database, "update_pm_message_prefix_preserving_tail"):
@@ -17721,6 +17832,12 @@ async def handle_private_message(bot_client, event):
 КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО описывать содержимое снимка, интерпретировать его, ставить по нему диагноз или делать любые выводы о том, что на нём изображено.
 Начни ответ с честного признания, что снимок не открылся, и попроси прислать его повторно. Затем, если в тексте есть отдельный вопрос, ответь только на него.]
 """
+        if _doc_failed_notice and not _doc_handled_ok:
+            prompt += """
+
+[КРИТИЧЕСКОЕ ОГРАНИЧЕНИЕ: пользователь приложил документ, но извлечь из него текст НЕ УДАЛОСЬ. Ты содержимое документа НЕ ВИДЕЛ.
+Не придумывай содержимое файла и не проси повторно присылать то же самое без объяснения — честно опирайся только на текст сообщения врача.]
+"""
 
         logger.info(
             f"Processing deep PM query from chat_id={chat_id}. "
@@ -17849,6 +17966,7 @@ async def handle_private_message(bot_client, event):
                         and not web_grounding_pm
                         and not tool_grounding_ref
                     ),
+                    "web_fallback_query": (current_text or "")[:200],
                 }
                 if media_description:
                     status_ctx["media_description"] = str(media_description).strip()
@@ -18501,6 +18619,7 @@ NO — если это:
                 "chat_id": chat_id,
                 "thinking_level": "HIGH",
                 "enable_web_tools": bool(_mnt_native_web and not tool_grounding_mnt),
+                "web_fallback_query": (mention_search_src or "")[:200],
             }
             async with _safe_typing_action(bot_client, chat_id):
                 reply_resp, reply_err = await generate_gemini_text_async(current_reply_prompt, reply_ctx, timeout=180.0)
@@ -19471,6 +19590,7 @@ async def _execute_group_direct_ask(bot_client, event, question, chat_id, msg_id
                 "thinking_level": "HIGH",
                 "has_media": bool(active_img_urls or active_media_desc),
                 "enable_web_tools": bool(_ask_native_web),
+                "web_fallback_query": (current_query or "")[:200],
             }
             if active_img_urls:
                 status_ctx["image_urls"] = active_img_urls
@@ -20858,7 +20978,7 @@ async def _should_send_fresh_pm_callback(bot_client, event, is_from_pm_answer: O
 async def _generate_pm_case_derived_doc(bot_client, event, chat_id: int, mode: str):
     """Генерирует производный 1-тап документ из последнего разбора в ЛС: 043/у (mode='rec') или памятку пациенту (mode='memo')."""
     from telethon import Button
-    msgs = await database.get_last_pm_messages(user_id=chat_id, limit=4)
+    msgs = await database.get_last_pm_messages(user_id=chat_id, limit=4, include_proactive=False)
     user_msg = next(
         (m.get("text", "") for m in reversed(msgs) if (m.get("sender_name") == "User" or m.get("role") == "User") and m.get("text")),
         "",
@@ -20902,9 +21022,9 @@ async def _generate_pm_case_derived_doc(bot_client, event, chat_id: int, mode: s
     resp, err = await generate_gemini_text_async(doc_prompt, {"kind": f"pm_nba_{mode}", "chat_id": chat_id, "thinking_level": "MEDIUM"}, timeout=90.0)
     out_text = getattr(resp, "text", None) if not err else None
     if out_text and out_text.strip():
-        out_text = clean_html_formatting(out_text.strip(), allow_long=True)
-        out_text = sanitize_clinical_pm_output(out_text)
-        if not out_text or _TOXIC_PRACTICE_RE.search(out_text):
+        out_text = clean_html_formatting(out_text.strip(), allow_long=True, keep_code_blocks=(mode == "memo"))
+        out_text = sanitize_clinical_pm_output(out_text, is_patient_memo=(mode == "memo"))
+        if not out_text or _has_toxic_practice(out_text):
             logger.warning("PM derived doc (%s) blocked by sanitizer/toxic check for chat_id=%s", mode, chat_id)
             out_text = fallback_msg
         else:
@@ -20932,7 +21052,7 @@ async def handle_nba_callback(bot_client, event, data_str):
     chat_id = event.chat_id or getattr(event, "sender_id", 0)
 
     if action == "bm":
-        msgs = await database.get_last_pm_messages(user_id=chat_id, limit=4)
+        msgs = await database.get_last_pm_messages(user_id=chat_id, limit=4, include_proactive=False)
         assistant_msg = next(
             (m for m in reversed(msgs) if (m.get("sender_name") == "Assistant" or m.get("role") == "Assistant")),
             None,
@@ -20961,7 +21081,7 @@ async def handle_nba_callback(bot_client, event, data_str):
     elif action == "proto":
         search_tag = param.replace("_", " ").strip()
         if not search_tag or search_tag in _NBA_STOPWORDS or search_tag in ("case", "dental"):
-            msgs = await database.get_last_pm_messages(user_id=chat_id, limit=4)
+            msgs = await database.get_last_pm_messages(user_id=chat_id, limit=4, include_proactive=False)
             user_text = next(
                 (m.get("text", "") for m in reversed(msgs) if (m.get("sender_name") == "User" or m.get("role") == "User") and m.get("text")),
                 "",
@@ -20988,7 +21108,7 @@ async def handle_nba_callback(bot_client, event, data_str):
 
     elif action == "web":
         search_query = param.replace("_", " ").strip()
-        msgs = await database.get_last_pm_messages(user_id=chat_id, limit=4)
+        msgs = await database.get_last_pm_messages(user_id=chat_id, limit=4, include_proactive=False)
         last_user_q = next(
             (m.get("text", "") for m in reversed(msgs) if (m.get("sender_name") == "User" or m.get("role") == "User") and m.get("text")),
             "",
@@ -21030,7 +21150,7 @@ async def handle_nba_callback(bot_client, event, data_str):
             if lookup and lookup.get("outcome") == web_lookup.OUTCOME_OK and (lookup.get("text") or "").strip():
                 answer_text = clean_html_formatting(WEB_ANSWER_HEADER + lookup["text"], allow_long=True)
                 answer_text = sanitize_clinical_pm_output(answer_text)
-                if answer_text and not _TOXIC_PRACTICE_RE.search(answer_text):
+                if answer_text and not _has_toxic_practice(answer_text):
                     is_valid = True
                     val_reason = ""
                     if lookup.get("sources"):
@@ -21071,7 +21191,7 @@ async def handle_nba_callback(bot_client, event, data_str):
             from digest_pdf import generate_digest_pdf
             from html_safe import clean_markdown_to_html
             from summarizer import get_russian_date
-            msgs = await database.get_last_pm_messages(user_id=chat_id, limit=4)
+            msgs = await database.get_last_pm_messages(user_id=chat_id, limit=4, include_proactive=False)
             _brand_name = _get_bot_brand_name()
             html_body = f"<h2>Клиническая консультация {_brand_name}</h2>\n"
             for m in msgs:

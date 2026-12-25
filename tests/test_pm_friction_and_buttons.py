@@ -336,12 +336,12 @@ async def test_pm_cloud_link_unsupported_doc_and_tight_missing_photo():
         assert any("облач" in (s["message"] or "").lower() and "JPG/PNG" in (s["message"] or "") for s in bot.sent)
         gen_mock.assert_not_awaited()
 
-        # Non-image doc WITH caption "посмотри снимок" triggers unsupported-file notice, NOT missing-photo
+        # Unreadable PDF WITH caption "посмотри снимок" triggers doc-failure notice, NOT missing-photo
         bot.sent.clear()
         ev_pdf = _make_pm_event(701, 2, "Посмотри снимок", document=SimpleNamespace(mime_type="application/pdf", attributes=[]))
         with patch.object(assistant.media_tools, "image_document", return_value=None):
             await assistant.handle_private_message(bot, ev_pdf)
-        assert any("разобрать не могу" in (s["message"] or "").lower() for s in bot.sent)
+        assert any(("не удалось" in (s["message"] or "").lower()) or ("не прочитан" in (s["message"] or "").lower()) for s in bot.sent)
         assert all("не прикрепился" not in (s["message"] or "").lower() for s in bot.sent)
 
         # "какой файл взять" must NOT trigger missing-photo guard

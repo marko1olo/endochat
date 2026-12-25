@@ -1326,7 +1326,7 @@ async def check_and_send_personalized_outreach(bot_client: Any) -> int:
 
         try:
             # 1. Читаем ЛС-историю из SQLite ДО вызова Telegram API и ДО LLM
-            recent_pm = await database.get_last_pm_messages(chat_id, limit=10)
+            recent_pm = await database.get_last_pm_messages(chat_id, limit=10, include_proactive=False)
 
             # Для реального Telegram-клиента: старые записи без bot_id допускаются
             # ТОЛЬКО если у пользователя есть свежие осмысленные ЛС-сообщения.

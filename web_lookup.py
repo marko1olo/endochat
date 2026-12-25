@@ -1244,7 +1244,7 @@ def build_scientific_query(query: str) -> str:
             en_term = _translate_ru_token(w)
             if en_term:
                 translated_tokens.append(en_term)
-            elif re.search(r"[a-zA-Z0-9]", w):
+            elif re.search(r"[a-zA-Z0-9]", w) or ("-" in w and len(w) >= 3) or any(ch.isupper() for ch in w[1:]):
                 translated_tokens.append(w)
         i += 1
 

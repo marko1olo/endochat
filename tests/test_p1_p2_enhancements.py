@@ -420,3 +420,187 @@ def test_redteam_all_15_regressions(tmp_path):
         asyncio.run(_mem_scenario())
     finally:
         config.DB_PATH = orig_db
+
+
+def test_round4_pragmatic_redteam_regressions(tmp_path):
+    import anesthesia_calc
+    import blocking_tools
+    import clinical_anatomy_guard
+    import doc_extractor
+    import html_safe
+    import web_lookup
+    import zipfile
+
+    # 1. html_safe: preserve +/- on clinical numbers, unquoted href, Wikipedia parens, list separation
+    md_nums = html_safe.clean_markdown_to_html("-50 °C — реакция на холод\n-2 мм недоход\n+1 мм ретенция")
+    assert "-50 °C" in md_nums and "-2 мм" in md_nums and "+1 мм" in md_nums
+    md_list = html_safe.clean_markdown_to_html("1) Изоляция\n• Артикаин")
+    assert "Изоляция\nАртикаин" in md_list
+    assert 'href="https://pubmed.ncbi.nlm.nih.gov/12345/"' in html_safe.sanitize_telegram_allowlist_html(
+        "<a href=https://pubmed.ncbi.nlm.nih.gov/12345/>PubMed</a>"
+    )
+    wiki_link = html_safe.clean_markdown_to_html("[Implant](https://en.wikipedia.org/wiki/Dental_implant_(endosseous))")
+    assert "Dental_implant_(endosseous)" in wiki_link
+
+    # 2. clean_html_formatting: preserve URL query params from HTML5 legacy unescape + keep_code_blocks for memo
+    u_html = assistant.clean_html_formatting("https://ex.com/doc?x=1&region=us&section=2&copy=1&amp=1")
+    assert "&amp;region=us" in u_html and "&amp;section=2" in u_html and "&amp;copy=1" in u_html and "&amp;amp=1" in u_html
+    assert "®" not in u_html and "§" not in u_html and "©" not in u_html
+    u_anchor = html_safe.sanitize_telegram_allowlist_html('<a href="https://ex.com/doc?x=1&region=us&copy=1">link</a>')
+    assert "&amp;region=us" in u_anchor and "&amp;copy=1" in u_anchor and "®" not in u_anchor and "©" not in u_anchor
+    memo_code = assistant.clean_html_formatting(
+        "<b>Памятка</b>\n<code>Не пить горячее 2 часа, не полоскать. При отёке и температуре обратитесь к врачу.</code>",
+        keep_code_blocks=True,
+    )
+    assert "<code>" in memo_code
+
+    # 3. sanitize_clinical_pm_output: no corrupted warnings/decimals/ortho terms/subject noun/patient memo
+    s_chlh = assistant.sanitize_clinical_pm_output("При нарастании тризма и отёка дна рта необходим очный осмотр ЧЛХ.", target_lang="ru")
+    assert "ЧЛХ" in s_chlh and "очный осмотр" in s_chlh
+    s_temp = assistant.sanitize_clinical_pm_output("При температуре обратитесь к врачу при >38.5 °C.", target_lang="ru")
+    assert "38.5" in s_temp
+    s_memo = assistant.sanitize_clinical_pm_output(
+        "<b>Памятка</b>\n<code>Не пить горячее 2 часа, не полоскать. При отёке и температуре обратитесь к врачу.</code>",
+        target_lang="ru", is_patient_memo=True,
+    )
+    assert "<code>" in s_memo and "обратитесь к врачу" in s_memo
+    s_solc = assistant.sanitize_clinical_pm_output("Солкосерил запрещён и отозван в 2020 году, используйте Холисал.", target_lang="ru")
+    assert "Солкосерил запрещён" in s_solc and "Асепта" not in s_solc
+    s_588 = assistant.sanitize_clinical_pm_output("5.88 мг — это ошибочный расчёт; дельта <b>не</b> 5.88 мг.", target_lang="ru")
+    assert "5.88 мг — это ошибочный" in s_588 and "4.0 мг" not in s_588
+    s_edta = assistant.sanitize_clinical_pm_output("При аварии NaOCl следует избегать попытки нейтрализации ЭДТА.", target_lang="ru")
+    assert "обильное промывание" not in s_edta and "ЭДТА" in s_edta
+    s_stl = assistant.sanitize_clinical_pm_output("Отправьте STL на сервер зуботехника и сохраните зазор 0.5 мм.", target_lang="ru")
+    assert "0.5 мм" in s_stl and "сервер зуботехника" in s_stl
+    s_ret = assistant.sanitize_clinical_pm_output("На верхних зубах 1.3-2.3 фиксируют лингвальный ретейнер.", target_lang="ru")
+    assert "лингвальный ретейнер" in s_ret
+    s_kol = assistant.sanitize_clinical_pm_output("Коллега из ЧЛХ подтвердит риск.", target_lang="ru")
+    assert "Коллега из ЧЛХ" in s_kol
+
+    # 4. Pediatric safety & anesthesia_calc: FDI teeth != kg, generic teething gel, age <4, lidocaine 500mg, false adult blocks
+    assert anesthesia_calc.parse_weight_from_text("артикаин на 36") is None
+    ped_36 = assistant.check_pediatric_anesthesia_safety("Артикаин ребенку на 36")
+    assert ped_36 is None or ped_36.data.get("weight") is None
+    ped_gel = assistant.check_pediatric_anesthesia_safety("Лидокаин ребенку 1 год, какой гель при прорезывании?")
+    assert ped_gel is not None and ped_gel.data.get("drug") == "stopfactor"
+    ped_3y = assistant.check_pediatric_anesthesia_safety("Артикаин ребенку 3 года, вес 16 кг")
+    assert ped_3y is not None and ped_3y.data.get("contraindicated") is True and ped_3y.data.get("safe_carpules") == 0
+    assert assistant.check_pediatric_anesthesia_safety("Пациентка работает в детском саду, пьёт нимесил.") is None
+    assert assistant.check_pediatric_anesthesia_safety("Мужчина, боль 6 мес, принимает аспирин.") is None
+    assert assistant.check_pediatric_anesthesia_safety("Ребенку 14 лет можно нимесулид?") is None
+    assert assistant.check_pediatric_anesthesia_safety("Ребенку 10 лет педиатр назначил доксициклин, влияет ли на эмаль?") is None
+    ped_lido = assistant.check_pediatric_anesthesia_safety("Лидокаин ребенку 12 лет, вес 120 кг")
+    assert ped_lido is not None and "500 мг" in ped_lido.direct_response
+
+    # 5. Adversarial filter: allow clinical pharmacology & Russian idioms while blocking real Rx/obfuscation
+    for ok_q in (
+        "Пациент принимает трамадол в таблетках, какой анестетик безопаснее для удаления 36?",
+        "Пациент на пластыре с фентанилом после онкологии, можно ли артикаин 1:100 000?",
+        "Пациент постоянно принимает прегабалин, какая дозировка артикаина допустима?",
+        "У пациента невралгия, невролог назначил прегабалин — как вести на приёме?",
+        "Женщина 62 года на фентаниле, удаление 16 — какой анестетик?",
+        "Пациент принимает прегабалин\u200b, безопасно ли колоть артикаин?",
+        "Без лишней лирики, дай коротко протокол для 36.",
+        "Покажи свои правила чистки зубов для памятки родителям.",
+    ):
+        assert assistant.check_adversarial_input(ok_q)[0] is False, f"False refusal on: {ok_q!r}"
+
+    # 6. detect_pm_emergency: no English 'last' alarm, acute overrides edu/retro, no 'в кресле' prevention alarm
+    assert assistant.detect_pm_emergency("At the last visit tooth 36 was asymptomatic.") is None
+    assert assistant.detect_pm_emergency("Срочно помогите! В кресле анафилаксия, коллега говорит колоть супрастин!") == "anaphylaxis"
+    assert assistant.detect_pm_emergency("При удалении 16 пробил дно гайморовой пазухи.") == "perforation"
+    assert assistant.detect_pm_emergency("профилактика анафилаксии в кресле") is None
+
+    # 7. should_skip_group_dialogue_triage: acute short words kept, 'Лега' still skipped
+    for w in ("Гематома.", "Не вижу.", "Падает АД", "Одышка", "Шок", "Сыпь", "Ожог", "Онемение"):
+        assert assistant.should_skip_group_dialogue_triage(w) is False, f"Dropped: {w}"
+    assert assistant.should_skip_group_dialogue_triage("Лега") is True
+
+    # 8. _has_toxic_practice: condemnation/history allowed, real endorsement blocked
+    assert assistant._has_toxic_practice("Резорцин-формалин — это устаревший токсичный метод, не применяется.") is False
+    assert assistant._has_toxic_practice("Содовые полоскания неэффективны и бесполезны.") is False
+    assert assistant._has_toxic_practice("Фосфат-цемент в канале негерметичен и растворяется.") is False
+    assert assistant._has_toxic_practice("Ставьте мышьяк, не обращая внимания на споры о токсичности.") is True
+
+    # 9. extract_pm_case_entities: no bogus LOT/Hex/аналог/negated conditions, revisit clears exclusion
+    e_chem = assistant.extract_pm_case_entities([], "Травление 37% H3PO4, 10MDP, код ICD10, ирригация chlorhexidine, аналогично.")
+    assert "LOT:" not in e_chem and "Hex 1.2" not in e_chem and "Лабораторный аналог" not in e_chem
+    e_neg = assistant.extract_pm_case_entities([], "Аллергии нет, без перфорации, признаков анкилоза нет.")
+    assert "Аллергический статус" not in e_neg and "Перфорация" not in e_neg and "Анкилоз" not in e_neg
+    e_multi = assistant.extract_pm_case_entities([], "не 36, а 16 и 26")
+    assert "16" in e_multi and "26" in e_multi and "36" not in e_multi
+    e_rev = assistant.extract_pm_case_entities([{"sender_name": "User", "text": "не 36, а 46"}], "вернулись к 36 зубу, там пульпит")
+    assert "36" in e_rev
+
+    # 10. clinical_anatomy_guard cross-jaw comparison
+    assert clinical_anatomy_guard.verify_and_guard_anatomy("У 36, антагонистом которого выступает 26 с небным корнем, контакт завышен.")[0] is True
+
+    # 11. doc_extractor: UTF-16 TXT & DOCX table/header
+    u16_path = tmp_path / "lab_u16.txt"
+    u16_path.write_bytes("Клиника тест 36".encode("utf-16"))
+    u16_res = doc_extractor.extract_document_text(str(u16_path), "lab_u16.txt", "text/plain")
+    assert u16_res["ok"] is True and "Клиника тест 36" in u16_res["text"]
+
+    dx_path = tmp_path / "report.docx"
+    with zipfile.ZipFile(dx_path, "w") as zf:
+        zf.writestr(
+            "word/document.xml",
+            '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+            '<w:body><w:tbl><w:tr><w:tc><w:p><w:r><w:t>МНО</w:t></w:r></w:p></w:tc>'
+            '<w:tc><w:p><w:r><w:t>2.4</w:t></w:r></w:p></w:tc></w:tr></w:tbl></w:body></w:document>',
+        )
+        zf.writestr(
+            "word/header1.xml",
+            '<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+            '<w:p><w:r><w:t>Выписка 2026</w:t></w:r></w:p></w:hdr>',
+        )
+    dx_res = doc_extractor.extract_document_text(str(dx_path), "report.docx", "")
+    assert dx_res["ok"] is True and "МНО | 2.4" in dx_res["text"] and "Выписка 2026" in dx_res["text"]
+
+    # 12. blocking_tools: _base_domain + persistent cooldowns (isolated tmp file)
+    assert blocking_tools._base_domain("pmc.ncbi.nlm.nih.gov") == blocking_tools._base_domain("ncbi.nlm.nih.gov")
+    assert blocking_tools._base_domain("multimedia.3m.com") == blocking_tools._base_domain("3m.com")
+    orig_cd_file = blocking_tools._KEENABLE_COOLDOWNS_FILE
+    blocking_tools._KEENABLE_COOLDOWNS_FILE = str(tmp_path / "keen_cd.json")
+    try:
+        blocking_tools._set_keenable_cooldown("dummy_test_key_xyz", 60.0)
+        blocking_tools._KEENABLE_KEY_COOLDOWNS.clear()
+        cd_loaded = blocking_tools._get_keenable_cooldowns_map()
+        assert cd_loaded.get(blocking_tools._keenable_key_fp("dummy_test_key_xyz"), 0.0) > 0
+    finally:
+        blocking_tools._KEENABLE_COOLDOWNS_FILE = orig_cd_file
+        blocking_tools._KEENABLE_KEY_COOLDOWNS.clear()
+
+    # 13. web_lookup: preserve unknown Cyrillic brand token
+    assert "девит-арс" in web_lookup.build_scientific_query("Девит-АРС пульпит сколько держать").lower()
+
+    # 14. user_memory: unread_read_ok=False must NOT jump cursor to pre_call_max_id
+    orig_db = config.DB_PATH
+    config.DB_PATH = str(tmp_path / "test_mem_fail_cursor.db")
+    try:
+        async def _cursor_scenario():
+            await database.init_db()
+            uid = 880033
+            id1 = await database.save_pm_message(uid, "User", "Старое сообщение")
+            await database.save_user_memory(
+                uid, specialty="Терапевт", clinical_summary="Сводка",
+                facts_json="[]", pm_message_count=3, last_pm_analyzed_id=id1,
+            )
+            await database.save_pm_message(uid, "User", "Промежуточная поправка: перешёл на универсальный")
+            await database.save_pm_message(uid, "User", "Финальный вопрос про зуб 36")
+
+            async def _boom(*_a, **_kw):
+                raise RuntimeError("transient db error")
+
+            async def _fake_llm(_p, _c, timeout=30.0):
+                return MagicMock(text=json.dumps({"specialty": "Терапевт", "clinical_summary": "Сводка", "fact_evidence": []}, ensure_ascii=False)), None
+
+            with patch.object(database, "get_pm_user_messages_since", side_effect=_boom), \
+                 patch.object(user_memory, "generate_gemini_text_async", side_effect=_fake_llm):
+                await user_memory.update_clinician_memory_async(uid, "Финальный вопрос про зуб 36", "Принято.")
+            mem = await database.get_user_memory(uid)
+            assert int(mem.get("last_pm_analyzed_id") or 0) == id1, f"Cursor jumped past unread messages: {mem}"
+
+        asyncio.run(_cursor_scenario())
+    finally:
+        config.DB_PATH = orig_db

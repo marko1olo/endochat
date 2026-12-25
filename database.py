@@ -2402,7 +2402,7 @@ async def update_pm_message_by_tg_id(user_id, tg_msg_id, new_text) -> bool:
             row = db.execute(
                 "SELECT id, text FROM pm_messages "
                 "WHERE user_id = ? AND tg_msg_id = ? "
-                "AND LOWER(COALESCE(sender_name, '')) IN ('user', 'врач') "
+                "AND LOWER(COALESCE(sender_name, '')) IN ('user', 'врач', 'Врач') "
                 "ORDER BY id DESC LIMIT 1",
                 (int(user_id), int(tg_msg_id)),
             ).fetchone()
@@ -2463,7 +2463,7 @@ async def get_pm_user_messages_since(user_id: int, after_id: int = 0, limit: int
             rows = db.execute(
                 "SELECT id, sender_name, text, date FROM pm_messages "
                 "WHERE user_id = ? AND id > ? "
-                "AND LOWER(COALESCE(sender_name, '')) NOT IN ('assistant', 'bot', 'бот', 'proactive') "
+                "AND LOWER(COALESCE(sender_name, '')) NOT IN ('assistant', 'bot', 'бот', 'Бот', 'proactive') "
                 "AND LOWER(COALESCE(message_kind, '')) != 'proactive' "
                 "ORDER BY id DESC LIMIT ?",
                 (user_id, int(after_id or 0), max(1, min(int(limit or 10), 30))),

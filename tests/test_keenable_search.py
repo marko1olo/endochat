@@ -3,7 +3,18 @@ from unittest.mock import patch
 
 import httpx
 
+import pytest
 import blocking_tools as bt
+
+
+@pytest.fixture(autouse=True)
+def _isolate_keenable_cooldowns(tmp_path, monkeypatch):
+    monkeypatch.setattr(bt, "_KEENABLE_COOLDOWNS_FILE", str(tmp_path / "keenable_cooldowns.json"))
+    bt._KEENABLE_KEY_COOLDOWNS.clear()
+    bt._WEB_SEARCH_CACHE.clear()
+    yield
+    bt._KEENABLE_KEY_COOLDOWNS.clear()
+    bt._WEB_SEARCH_CACHE.clear()
 
 
 def _fake_config(**overrides):

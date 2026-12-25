@@ -15,7 +15,7 @@ import os
 import re
 import xml.etree.ElementTree as ET
 import zipfile
-from typing import Dict
+from typing import Dict, Optional
 
 logger = logging.getLogger("doc_extractor")
 
@@ -78,31 +78,8 @@ def _normalize_whitespace(text: str) -> str:
     return text.strip()
 
 
-def _extract_docx_text(path: str) -> Dict[str, object]:
-    if not zipfile.is_zipfile(path):
-        return {"ok": False, "kind": "docx", "text": "", "pages": 0, "truncated": False, "error": "invalid_docx"}
-
-    parts = []
-    total_xml_read = 0
-    with zipfile.ZipFile(path, "r") as zf:
-        names = set(zf.namelist())
-        if "word/document.xml" not in names:
-            return {"ok": False, "kind": "docx", "text": "", "pages": 0, "truncated": False, "error": "invalid_docx"}
-        info = zf.getinfo("word/document.xml")
-        if info.file_size > MAX_DOCX_XML_BYTES:
-            return {"ok": False, "kind": "docx", "text": "", "pages": 0, "truncated": False, "error": "doc_too_large"}
-        if info.file_size > 0 and info.compress_size <= 0:
-            return {"ok": False, "kind": "docx", "text": "", "pages": 0, "truncated": False, "error": "zip_bomb_rejected"}
-        if info.compress_size > 0 and (info.file_size / info.compress_size) > MAX_DOCX_COMPRESSION_RATIO:
-            return {"ok": False, "kind": "docx", "text": "", "pages": 0, "truncated": False, "error": "zip_bomb_rejected"}
-
-        with zf.open(info, "r") as stream:
-            raw_xml = stream.read(MAX_DOCX_XML_BYTES + 1)
-        total_xml_read += len(raw_xml)
-        if total_xml_read > MAX_DOCX_XML_BYTES:
-            return {"ok": False, "kind": "docx", "text": "", "pages": 0, "truncated": False, "error": "doc_too_large"}
-
-    # Защита от DTD/entity expansion в любой кодировке (вкл. UTF-16 BOM и DTD после комментариев)
+def _extract_docx_xml_paragraphs(raw_xml: bytes) -> Optional[list]:
+    """Проверяет XML на DTD/entity и извлекает параграфы O(N) явным стеком."""
     import xml.parsers.expat as _expat
     try:
         _chk_parser = _expat.ParserCreate()
@@ -112,20 +89,24 @@ def _extract_docx_text(path: str) -> Dict[str, object]:
         _chk_parser.EntityDeclHandler = _reject_doctype
         _chk_parser.Parse(raw_xml, True)
     except ValueError:
-        return {"ok": False, "kind": "docx", "text": "", "pages": 0, "truncated": False, "error": "unsafe_xml"}
+        return None
     except _expat.ExpatError:
-        return {"ok": False, "kind": "docx", "text": "", "pages": 0, "truncated": False, "error": "invalid_docx"}
+        return []
 
-    # Однопроходный O(N) обход вместо O(N^2) на вложенных <w:p>
     ns_w = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
     tag_p = f"{ns_w}p"
     tag_t = f"{ns_w}t"
     tag_tab = f"{ns_w}tab"
     tag_br = f"{ns_w}br"
+    tag_tr = f"{ns_w}tr"
+    tag_tc = f"{ns_w}tc"
     root = ET.fromstring(raw_xml)
+    out = []
     p_depth = 0
+    tr_depth = 0
     cur_runs = []
-    # Используем явный стек для O(N) обхода с закрытием параграфов
+    cur_row_cells = []
+    cur_cell_paras = []
     stack = [(root, False)]
     while stack:
         elem, exiting = stack.pop()
@@ -135,10 +116,24 @@ def _extract_docx_text(path: str) -> Dict[str, object]:
                 if p_depth == 0:
                     line = "".join(cur_runs).strip()
                     if line:
-                        parts.append(line)
+                        if tr_depth > 0:
+                            cur_cell_paras.append(line)
+                        else:
+                            out.append(line)
                     cur_runs = []
+            elif elem.tag == tag_tc and tr_depth > 0:
+                if cur_cell_paras:
+                    cur_row_cells.append(" ".join(cur_cell_paras))
+                    cur_cell_paras = []
+            elif elem.tag == tag_tr:
+                tr_depth = max(0, tr_depth - 1)
+                if tr_depth == 0 and cur_row_cells:
+                    out.append(" | ".join(cur_row_cells))
+                    cur_row_cells = []
             continue
-        if elem.tag == tag_p:
+        if elem.tag == tag_tr:
+            tr_depth += 1
+        elif elem.tag == tag_p:
             if p_depth > 0 and cur_runs:
                 cur_runs.append("\n")
             p_depth += 1
@@ -153,6 +148,53 @@ def _extract_docx_text(path: str) -> Dict[str, object]:
         children = list(elem)
         for child in reversed(children):
             stack.append((child, False))
+    return out
+
+
+def _extract_docx_text(path: str) -> Dict[str, object]:
+    if not zipfile.is_zipfile(path):
+        return {"ok": False, "kind": "docx", "text": "", "pages": 0, "truncated": False, "error": "invalid_docx"}
+
+    parts = []
+    total_xml_read = 0
+    _extra_part_re = re.compile(r"^word/(?:header\d*|footer\d*|footnotes|endnotes|comments)\.xml$", re.IGNORECASE)
+    with zipfile.ZipFile(path, "r") as zf:
+        names = set(zf.namelist())
+        if "word/document.xml" not in names:
+            return {"ok": False, "kind": "docx", "text": "", "pages": 0, "truncated": False, "error": "invalid_docx"}
+        ordered_parts = ["word/document.xml"] + sorted(n for n in names if _extra_part_re.match(n))
+        for part_name in ordered_parts:
+            info = zf.getinfo(part_name)
+            remaining = MAX_DOCX_XML_BYTES - total_xml_read
+            if remaining <= 0:
+                break
+            if info.file_size > remaining:
+                if part_name == "word/document.xml":
+                    return {"ok": False, "kind": "docx", "text": "", "pages": 0, "truncated": False, "error": "doc_too_large"}
+                continue
+            if info.file_size > 0 and info.compress_size <= 0:
+                return {"ok": False, "kind": "docx", "text": "", "pages": 0, "truncated": False, "error": "zip_bomb_rejected"}
+            if info.compress_size > 0 and (info.file_size / info.compress_size) > MAX_DOCX_COMPRESSION_RATIO:
+                return {"ok": False, "kind": "docx", "text": "", "pages": 0, "truncated": False, "error": "zip_bomb_rejected"}
+
+            with zf.open(info, "r") as stream:
+                raw_xml = stream.read(remaining + 1)
+            total_xml_read += len(raw_xml)
+            if total_xml_read > MAX_DOCX_XML_BYTES:
+                if part_name == "word/document.xml":
+                    return {"ok": False, "kind": "docx", "text": "", "pages": 0, "truncated": False, "error": "doc_too_large"}
+                break
+
+            part_paras = _extract_docx_xml_paragraphs(raw_xml)
+            if part_paras is None:
+                return {"ok": False, "kind": "docx", "text": "", "pages": 0, "truncated": False, "error": "unsafe_xml"}
+            if part_name == "word/document.xml" and not part_paras and len(raw_xml) > 0:
+                # Validate truly broken main XML vs empty doc
+                try:
+                    ET.fromstring(raw_xml)
+                except ET.ParseError:
+                    return {"ok": False, "kind": "docx", "text": "", "pages": 0, "truncated": False, "error": "invalid_docx"}
+            parts.extend(part_paras)
 
     text = _normalize_whitespace("\n".join(parts))
     if not text:
@@ -171,47 +213,69 @@ def _extract_pdf_text(path: str) -> Dict[str, object]:
     truncated = False
     used_backend = False
     backend_error = False
+    pypdf_encrypted = False
 
     try:
         import pypdf  # type: ignore
         used_backend = True
         reader = pypdf.PdfReader(path)
         if getattr(reader, "is_encrypted", False):
-            return {"ok": False, "kind": "pdf", "text": "", "pages": 0, "truncated": False, "error": "encrypted_pdf"}
-        total_pages = len(reader.pages)
-        limit = min(total_pages, MAX_PDF_PAGES)
-        truncated = total_pages > MAX_PDF_PAGES
-        for idx in range(limit):
-            page_txt = (reader.pages[idx].extract_text() or "").strip()
-            if page_txt:
-                pages_text.append(f"[Стр. {idx + 1}]\n{page_txt}")
+            # Многие лабораторные PDF имеют только owner-пароль (ограничение печати) и открываются пустым паролем
+            try:
+                _dec = reader.decrypt("")
+            except Exception:
+                _dec = 0
+            if not _dec:
+                pypdf_encrypted = True
+        if not pypdf_encrypted:
+            total_pages = len(reader.pages)
+            limit = min(total_pages, MAX_PDF_PAGES)
+            truncated = total_pages > MAX_PDF_PAGES
+            for idx in range(limit):
+                page_txt = (reader.pages[idx].extract_text() or "").strip()
+                if page_txt:
+                    pages_text.append(f"[Стр. {idx + 1}]\n{page_txt}")
     except ImportError:
         pass
     except Exception as pypdf_err:
         backend_error = True
         logger.warning("pypdf extraction failed for %s: %s", os.path.basename(path), pypdf_err)
 
-    if not pages_text:
+    _non_ws_len = len(re.sub(r"\s+", "", "".join(re.sub(r"^\[Стр\. \d+\]\s*", "", p) for p in pages_text)))
+    need_fitz = (not pages_text) or backend_error or pypdf_encrypted or (_non_ws_len < 30)
+    if need_fitz:
         try:
             import fitz  # type: ignore
             used_backend = True
             with fitz.open(path, filetype="pdf") as doc:
                 if getattr(doc, "needs_pass", False):
                     return {"ok": False, "kind": "pdf", "text": "", "pages": 0, "truncated": False, "error": "encrypted_pdf"}
-                total_pages = len(doc)
-                limit = min(total_pages, MAX_PDF_PAGES)
-                truncated = total_pages > MAX_PDF_PAGES
-                for idx in range(limit):
+                fitz_pages = []
+                fitz_total = len(doc)
+                fitz_limit = min(fitz_total, MAX_PDF_PAGES)
+                fitz_truncated = fitz_total > MAX_PDF_PAGES
+                for idx in range(fitz_limit):
                     page_txt = (doc[idx].get_text("text") or "").strip()
                     if page_txt:
-                        pages_text.append(f"[Стр. {idx + 1}]\n{page_txt}")
-            backend_error = False
+                        fitz_pages.append(f"[Стр. {idx + 1}]\n{page_txt}")
+                fitz_non_ws = len(re.sub(r"\s+", "", "".join(re.sub(r"^\[Стр\. \d+\]\s*", "", p) for p in fitz_pages)))
+                if fitz_pages and (not pages_text or fitz_non_ws >= _non_ws_len):
+                    pages_text = fitz_pages
+                    total_pages = fitz_total
+                    truncated = fitz_truncated
+                elif not pages_text:
+                    total_pages = fitz_total
+                    truncated = fitz_truncated
+                pypdf_encrypted = False
+                backend_error = False
         except ImportError:
             pass
         except Exception as fitz_err:
             backend_error = True
             logger.warning("fitz extraction failed for %s: %s", os.path.basename(path), fitz_err)
 
+    if pypdf_encrypted:
+        return {"ok": False, "kind": "pdf", "text": "", "pages": 0, "truncated": False, "error": "encrypted_pdf"}
     if not used_backend:
         return {"ok": False, "kind": "pdf", "text": "", "pages": 0, "truncated": False, "error": "pdf_lib_unavailable"}
 
@@ -227,10 +291,13 @@ def _extract_plain_text(path: str) -> Dict[str, object]:
         raw = f.read(MAX_TEXT_DOC_BYTES + 1)
     if len(raw) > MAX_TEXT_DOC_BYTES:
         return {"ok": False, "kind": "text", "text": "", "pages": 0, "truncated": False, "error": "doc_too_large"}
-    try:
-        decoded = raw.decode("utf-8")
-    except UnicodeDecodeError:
-        decoded = raw.decode("cp1251", errors="replace")
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        decoded = raw.decode("utf-16", errors="replace")
+    else:
+        try:
+            decoded = raw.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            decoded = raw.decode("cp1251", errors="replace")
     text = _normalize_whitespace(decoded)
     if not text:
         return {"ok": False, "kind": "text", "text": "", "pages": 0, "truncated": False, "error": "empty_document"}

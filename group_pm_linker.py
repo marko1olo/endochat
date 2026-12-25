@@ -976,15 +976,14 @@ def _record_thread_seen(
     highlight_sent: int,
     persist: bool,
 ) -> None:
-    """Фиксирует обработанный тред в памяти и (при отправках) в assistant_state.json."""
+    """Фиксирует обработанный тред в памяти и в assistant_state.json (только когда persist=True)."""
+    if not persist:
+        return
     now_ts = time.time()
     _DISPUTE_THREAD_CACHE[f"root:{int(root_msg_id)}"] = now_ts
     norm_t = _normalize_topic(topic)
     if norm_t:
         _DISPUTE_THREAD_CACHE[f"topic:{norm_t}"] = now_ts
-
-    if not persist:
-        return
     try:
         import assistant
         state = assistant.load_state()
@@ -1962,7 +1961,7 @@ async def evaluate_and_send_dispute_and_highlight_pings(
             now_msk=now_msk,
             dispute_sent=result["dispute_sent"],
             highlight_sent=result["highlight_sent"],
-            persist=(total_sent > 0 or not wave_cooldown_blocked),
+            persist=(total_sent > 0),
         )
         result["status"] = "sent" if total_sent > 0 else "no_eligible_recipients"
         return result

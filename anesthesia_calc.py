@@ -369,9 +369,9 @@ def parse_clinical_query_params(text: str) -> Dict[str, Any]:
         except ValueError:
             pass
 
-    # 6.2. Контекстный вес («вес 70», «на 80», «масса 65»)
+    # 6.2. Контекстный вес («вес 70», «масса 65» — НЕ голое «на 36» / «для 16», чтобы зубы FDI не читались как кг)
     if weight is None:
-        m_ctx = re.search(r'\b(?:вес[а-яё]*|на|для|масс[а-яё]*)\s+(-\d{1,3}(?:\.\d{1,2})?|\d{1,3}(?:\.\d{1,2})?)\b', sanitized)
+        m_ctx = re.search(r'\b(?:вес[а-яё]*|ваг[аиу]|масс[а-яё]*|мас[аиу])\s+(-\d{1,3}(?:\.\d{1,2})?|\d{1,3}(?:\.\d{1,2})?)\b', sanitized)
         if m_ctx:
             try:
                 weight = float(m_ctx.group(1))
@@ -393,8 +393,13 @@ def parse_clinical_query_params(text: str) -> Dict[str, Any]:
                     break
 
     # 6.4. Изолированное число (включая отрицательные и до клинического потолка 300 кг)
+    # НЕ принимаем голые номера зубов FDI ("артикаин на 36", "на 16, 26 и 36") за вес в кг!
     if weight is None:
-        for num_str in re.findall(r'(?<![\w\.\-])(-?\d+(?:\.\d+)?)\b', sanitized):
+        _is_standalone_num = bool(re.fullmatch(r'\s*-?\d+(?:\.\d+)?\s*', sanitized))
+        for m_num in re.finditer(r'(?<![\w\.\-])(-?\d+(?:\.\d+)?)\b', sanitized):
+            num_str = m_num.group(1)
+            if not _is_standalone_num and re.fullmatch(r'(?:[1-4][1-8]|[5-8][1-5])', num_str):
+                continue
             try:
                 val = float(num_str)
                 if val < 0:

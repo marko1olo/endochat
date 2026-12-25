@@ -626,7 +626,7 @@ class TestPersonalizedProactiveOutreach(unittest.IsolatedAsyncioTestCase):
                 "group_summary": "Обсуждает виниры и циркон в группе.",
             }
 
-        async def fake_get_last_pm(uid, limit=10):
+        async def fake_get_last_pm(uid, limit=10, **kwargs):
             if uid == 777001:
                 return [
                     {
@@ -765,7 +765,7 @@ class TestPersonalizedProactiveOutreach(unittest.IsolatedAsyncioTestCase):
                 }
             return {}
 
-        async def fake_get_last_pm(uid, limit=10):
+        async def fake_get_last_pm(uid, limit=10, **kwargs):
             if uid == 501:
                 return [
                     {
@@ -898,7 +898,7 @@ class TestPersonalizedProactiveOutreach(unittest.IsolatedAsyncioTestCase):
                 "facts_json": json.dumps(["Использует BioRoot RCS"]),
             }
 
-        async def fake_get_last_pm(_uid, limit=10):
+        async def fake_get_last_pm(_uid, limit=10, **kwargs):
             return [{
                 "sender_name": "User",
                 "text": "Пациент с болью в зубе 3.6, оставил кальций.",

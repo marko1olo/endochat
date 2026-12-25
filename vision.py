@@ -1022,9 +1022,9 @@ async def _describe_bytes_cascade(
                         }
                         if provider == "agentrouter":
                             chat_kwargs["reasoning_effort"] = "medium"
-                            chat_kwargs["max_tokens"] = 8192
+                            chat_kwargs["max_tokens"] = 32768
                         else:
-                            chat_kwargs["max_tokens"] = 1600 if provider == "groq" else 4096
+                            chat_kwargs["max_tokens"] = 3072 if provider == "groq" else 4096
                         wait_timeout = min(call_http_timeout + 10.0, max(10.0, deadline - time.monotonic() + 2.0))
                         for _kw_retry in range(3):
                             try:

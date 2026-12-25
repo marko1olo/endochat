@@ -1484,7 +1484,7 @@ async def _update_clinician_memory_locked(
                 user_id, last_analyzed_id, cur_is_trivial,
             )
             return
-        if analyzed_max_id == 0 and hasattr(database, "get_latest_pm_message_id"):
+        if analyzed_max_id == 0 and unread_read_ok and hasattr(database, "get_latest_pm_message_id"):
             try:
                 _pre_id = await asyncio.wait_for(database.get_latest_pm_message_id(user_id), timeout=10.0)
                 if isinstance(_pre_id, int) and _pre_id > 0:
@@ -1493,7 +1493,7 @@ async def _update_clinician_memory_locked(
                 logger.debug("PM pre-call latest message id lookup failed for %s: %s", user_id, _pre_err)
         if user_message and user_message.strip():
             cur_clean = user_message.strip()
-            if not unread_user_texts or cur_clean not in unread_user_texts[-1]:
+            if not unread_user_texts or cur_clean[:200] not in unread_user_texts[-1]:
                 unread_user_texts.append(cur_clean[:2000])
         evidence_corpus = "\n---\n".join(unread_user_texts) if unread_user_texts else user_message[:2000]
         # Берём хвост [-3600:], чтобы самые свежие поправки и факты врача гарантированно попали в окно анализа

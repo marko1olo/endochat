@@ -45,24 +45,54 @@ _HREF_ATTR_RE = re.compile(r"""href\s*=\s*(?:"([^"]*)"|'([^']*)')""", re.IGNOREC
 _CLASS_ATTR_RE = re.compile(r"""class\s*=\s*(?:"([^"]*)"|'([^']*)')""", re.IGNORECASE)
 
 
+def _extract_tag_attr(raw_tag: str, attr_name: str) -> str:
+    """Извлекает значение HTML-атрибута (в двойных/одинарных кавычках или без кавычек) через stdlib HTMLParser."""
+    from html.parser import HTMLParser
+
+    found = ""
+    target = attr_name.lower()
+
+    class _AttrParser(HTMLParser):
+        def handle_starttag(self, _tag, attrs):
+            nonlocal found
+            for k, v in attrs:
+                if (k or "").lower() == target and v is not None:
+                    found = v
+                    break
+
+        def handle_startendtag(self, tag, attrs):
+            self.handle_starttag(tag, attrs)
+
+    try:
+        parser = _AttrParser(convert_charrefs=False)
+        parser.feed(raw_tag)
+        parser.close()
+    except Exception:
+        return ""
+    return found.strip()
+
+
 def _sanitized_open_tag(name: str, raw_tag: str) -> str | None:
     """Нормализует открывающий тег из TELEGRAM_ALLOWED_TAGS; возвращает None, если тег невалиден."""
     if name == "a":
-        m = _HREF_ATTR_RE.search(raw_tag)
-        href = (m.group(1) if m.group(1) is not None else m.group(2)).strip() if m else ""
+        href = _extract_tag_attr(raw_tag, "href")
         if not re.match(r"^(?:https?://|tg://|mailto:)", href, re.IGNORECASE):
             return None
-        safe_href = html.escape(html.unescape(href), quote=True)
+        # Декодируем только сущности с точкой с запятой, чтобы не корёжить &region= / &section= / &copy= в URL
+        _unesc_href = re.sub(
+            r"&(?:amp|lt|gt|quot|apos|#\d+|#x[0-9a-fA-F]+);",
+            lambda _m: html.unescape(_m.group(0)),
+            href,
+        )
+        safe_href = html.escape(_unesc_href, quote=True)
         return f'<a href="{safe_href}">'
     if name == "code":
-        m = _CLASS_ATTR_RE.search(raw_tag)
-        cls = (m.group(1) if m.group(1) is not None else m.group(2)).strip() if m else ""
+        cls = _extract_tag_attr(raw_tag, "class")
         if cls and re.match(r"^[a-zA-Z0-9_.:-]+$", cls):
             return f'<code class="{cls}">'
         return "<code>"
     if name == "span":
-        m = _CLASS_ATTR_RE.search(raw_tag)
-        cls = (m.group(1) if m.group(1) is not None else m.group(2)).strip() if m else ""
+        cls = _extract_tag_attr(raw_tag, "class")
         if "tg-spoiler" in cls.split():
             return '<span class="tg-spoiler">'
         return None
@@ -855,7 +885,7 @@ def clean_markdown_to_html(text):
         url = html.escape(m.group(2).strip(), quote=True)
         return f'<a href="{url}">{label}</a>'
 
-    text = re.sub(r'\[([^\]\n]+)\]\((https?://[^\s)]+)\)', _convert_md_link, text)
+    text = re.sub(r'\[([^\]\n]+)\]\((https?://(?:[^\s()]|\([^\s()]*\))+)\)', _convert_md_link, text)
 
     # Экранируем голые '&' и угловые скобки вне HTML-тегов (например, pH < 5.5, A & B)
     def _escape_non_tag_chars(fragment: str) -> str:
@@ -885,7 +915,7 @@ def clean_markdown_to_html(text):
     text = re.sub(r'\*\*', '', text)
 
     # 2. Обработка заголовков ###, списков и маркеров изображений / таблиц
-    marker_re = re.compile(r'^[ \t]*[\-•*+—▶️🛑✅🌟]+\s*')
+    marker_re = re.compile(r'^[ \t]*(?:[-*+—][ \t]+|[•▶️🛑✅🌟]+\s*)')
     heading_re = re.compile(r'^[ \t]*#{1,6}\s+(.*)')
     image_re = re.compile(r'^[ \t]*\[(?:IMG|CLINICAL_TABLE|CLINICAL_CODE)_\d+\][ \t]*$')
 
@@ -1010,8 +1040,8 @@ def clean_markdown_to_html(text):
         if current_is_heading:
             should_join = False
 
-        # Два пункта списка — две строки.
-        if is_list_item and final_is_list and final_is_list[-1]:
+        # Два пункта списка — две строки; маркер списка не клеится к предыдущему не-точечному тексту.
+        if is_list_item:
             should_join = False
 
         if should_join:
@@ -1069,9 +1099,12 @@ def sanitize_telegram_allowlist_html(fragment: str) -> str:
     if not fragment:
         return ""
 
+    _src_lines = fragment.split("\n")
+
     class _Allowlist(HTMLParser):
         def __init__(self):
-            super().__init__(convert_charrefs=True)
+            # convert_charrefs=False: иначе HTMLParser декодирует legacy-сущности без ';' внутри URL (&region= -> ®ion=)
+            super().__init__(convert_charrefs=False)
             self.out: list[str] = []
             self.drop_depth: int = 0
             self.kept_stack: list[tuple[str, str]] = []  # (orig_tag, emit_tag)
@@ -1155,6 +1188,28 @@ def sanitize_telegram_allowlist_html(fragment: str) -> str:
             if self.drop_depth > 0 or not data:
                 return
             self.out.append(html.escape(data, quote=False))
+
+        def handle_entityref(self, name: str):
+            if self.drop_depth > 0 or not name:
+                return
+            lineno, col = self.getpos()
+            src_line = _src_lines[lineno - 1] if 0 < lineno <= len(_src_lines) else ""
+            raw_ent = f"&{name};"
+            if src_line.startswith(raw_ent, col):
+                self.out.append(html.escape(html.unescape(raw_ent), quote=False))
+            else:
+                self.out.append(f"&amp;{name}")
+
+        def handle_charref(self, name: str):
+            if self.drop_depth > 0 or not name:
+                return
+            lineno, col = self.getpos()
+            src_line = _src_lines[lineno - 1] if 0 < lineno <= len(_src_lines) else ""
+            raw_ent = f"&#{name};"
+            if src_line.startswith(raw_ent, col):
+                self.out.append(html.escape(html.unescape(raw_ent), quote=False))
+            else:
+                self.out.append(f"&amp;#{name}")
 
     parser = _Allowlist()
     parser.feed(fragment)

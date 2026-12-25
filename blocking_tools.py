@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -415,10 +416,72 @@ def _is_valid_http_url(url: str) -> bool:
 
 
 _KEENABLE_KEY_COOLDOWNS = {}
+_KEENABLE_COOLDOWNS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "keenable_cooldowns.json")
 _WEB_SEARCH_CACHE = {}
 _WEB_STATE_LOCK = threading.Lock()
 _WEB_SEARCH_CACHE_MAX_ENTRIES = 64
 _WEB_SEARCH_CACHE_TTL_SECONDS = 1800.0
+_WEB_SNIPPET_CACHE_TTL_SECONDS = 60.0
+
+
+def _keenable_key_fp(api_key: str) -> str:
+    return hashlib.sha256(str(api_key or "").encode("utf-8")).hexdigest()[:16]
+
+
+def _get_keenable_cooldowns_map() -> dict:
+    """Объединяет in-memory кулдауны с дисковым файлом (wall-clock), чтобы они жили между подпроцессами."""
+    now_wall = time.time()
+    out = {}
+    try:
+        if os.path.exists(_KEENABLE_COOLDOWNS_FILE):
+            with open(_KEENABLE_COOLDOWNS_FILE, "r", encoding="utf-8") as fh:
+                raw = json.load(fh)
+            if isinstance(raw, dict):
+                for fp, until_ts in raw.items():
+                    if isinstance(until_ts, (int, float)) and until_ts > now_wall:
+                        out[str(fp)] = float(until_ts)
+    except Exception as exc:
+        logger.debug("keenable cooldowns load skipped: %s", _describe_exception(exc))
+    with _WEB_STATE_LOCK:
+        for k, until_ts in list(_KEENABLE_KEY_COOLDOWNS.items()):
+            if until_ts > now_wall:
+                fp = _keenable_key_fp(k)
+                if until_ts > out.get(fp, 0.0):
+                    out[fp] = float(until_ts)
+            else:
+                _KEENABLE_KEY_COOLDOWNS.pop(k, None)
+    return out
+
+
+def _set_keenable_cooldown(api_key: str, seconds: float) -> None:
+    if not api_key or seconds <= 0:
+        return
+    until_wall = time.time() + float(seconds)
+    fp = _keenable_key_fp(api_key)
+    with _WEB_STATE_LOCK:
+        _KEENABLE_KEY_COOLDOWNS[api_key] = until_wall
+        try:
+            cur = {}
+            now_wall = time.time()
+            if os.path.exists(_KEENABLE_COOLDOWNS_FILE):
+                with open(_KEENABLE_COOLDOWNS_FILE, "r", encoding="utf-8") as fh:
+                    raw = json.load(fh)
+                if isinstance(raw, dict):
+                    cur = {str(k): float(v) for k, v in raw.items() if isinstance(v, (int, float)) and v > now_wall}
+            cur[fp] = max(cur.get(fp, 0.0), until_wall)
+            tmp_path = f"{_KEENABLE_COOLDOWNS_FILE}.{os.getpid()}.tmp"
+            with open(tmp_path, "w", encoding="utf-8") as fh:
+                json.dump(cur, fh)
+            os.replace(tmp_path, _KEENABLE_COOLDOWNS_FILE)
+        except Exception as exc:
+            logger.debug("keenable cooldowns save skipped: %s", _describe_exception(exc))
+
+
+def _base_domain(h: str) -> str:
+    parts = [p for p in str(h or "").lower().split(".") if p]
+    if len(parts) >= 3 and parts[-2] in ("co", "com", "org", "edu", "gov", "ind", "ac"):
+        return ".".join(parts[-3:])
+    return ".".join(parts[-2:]) if len(parts) >= 2 else (parts[0] if parts else "")
 _KEENABLE_SKIP_EXACT_DOMAINS = (
     "vk.com", "t.me", "youtube.com", "rutube.ru", "instagram.com",
     "facebook.com", "avito.ru", "ozon.ru", "wildberries.ru",
@@ -445,6 +508,9 @@ def _is_keenable_skipped_url(url: str) -> bool:
         return any(_wl._host_matches(host, bad) for bad in _KEENABLE_SKIP_EXACT_DOMAINS)
     except Exception:
         return False
+
+
+_LAST_WEB_SEARCH_TELEMETRY = {}
 
 
 def _web_search_sync(query, max_results, timeout=None):
@@ -540,7 +606,10 @@ def _web_search_sync(query, max_results, timeout=None):
         priority_urls.sort(key=lambda x: 0 if _best_re.search(x) else 1)
         fetch_urls = (priority_urls + fallback_urls)[:4]
         rem = _time_left()
-        if not fetch_urls or rem < 3.5:
+        if not fetch_urls:
+            return items
+        if rem < 3.5:
+            logger.info("web search: keenable fetch skipped (low remaining budget=%.2fs, urls=%d)", rem, len(fetch_urls))
             return items
         _telemetry["fetch_req"] = len(fetch_urls)
         fetch_t0 = time.monotonic()
@@ -601,10 +670,10 @@ def _web_search_sync(query, max_results, timeout=None):
             if unmatched_req and unmatched_res:
                 req_by_host = {}
                 for ru in unmatched_req:
-                    req_by_host.setdefault(_host_of_safe(ru), []).append(ru)
+                    req_by_host.setdefault(_base_domain(_host_of_safe(ru)), []).append(ru)
                 res_by_host = {}
                 for fu, fhost, ftxt in unmatched_res:
-                    res_by_host.setdefault(fhost, []).append(ftxt)
+                    res_by_host.setdefault(_base_domain(fhost), []).append(ftxt)
                 for h, reqs in req_by_host.items():
                     ress = res_by_host.get(h) or []
                     if h and len(reqs) == 1 and len(ress) == 1:
@@ -628,9 +697,8 @@ def _web_search_sync(query, max_results, timeout=None):
         import random
         import httpx
 
-        now_mono = time.monotonic()
-        with _WEB_STATE_LOCK:
-            alive_keys = [k for k in keenable_keys if _KEENABLE_KEY_COOLDOWNS.get(k, 0.0) <= now_mono]
+        cd_map = _get_keenable_cooldowns_map()
+        alive_keys = [k for k in keenable_keys if cd_map.get(_keenable_key_fp(k), 0.0) <= time.time()]
         if not alive_keys:
             # Все ключи на кулдауне — не бьёмся в стену, сразу уходим на Tavily/DDGS.
             if record_error:
@@ -654,7 +722,7 @@ def _web_search_sync(query, max_results, timeout=None):
             if rem < 2.5:
                 last_err = last_err or "deadline exhausted before keenable call"
                 break
-            req_timeout = min(12.0, max(2.5, rem - 0.5))
+            req_timeout = min(12.0, max(2.5, (rem * 0.55) if rem >= 10.0 else (rem - 0.5)))
             s_t0 = time.monotonic()
             try:
                 with httpx.Client(timeout=req_timeout, trust_env=False) as client:
@@ -670,8 +738,7 @@ def _web_search_sync(query, max_results, timeout=None):
                         last_err = f"HTTP {resp.status_code}: {_redact(resp.text)[:160]}"
                         if resp.status_code in (401, 402, 403, 429) or resp.status_code >= 500:
                             cd = 3600.0 if resp.status_code == 402 else (1800.0 if resp.status_code in (401, 403) else (120.0 if resp.status_code == 429 else 45.0))
-                            with _WEB_STATE_LOCK:
-                                _KEENABLE_KEY_COOLDOWNS[api_key] = time.monotonic() + cd
+                            _set_keenable_cooldown(api_key, cd)
                             _telemetry["rotations"] += 1
                             logger.warning(
                                 "web search: keenable key #%d/%d returned HTTP %s (cooldown %.0fs); rotating.",
@@ -699,7 +766,7 @@ def _web_search_sync(query, max_results, timeout=None):
                     _telemetry["ru"] = len(out)
                     # Кириллический запрос (RU/UK) часто уходит в рекламные лендинги; английский вариант
                     # вытаскивает eIFU, PubMed и руководства. Сливаем оба, если хватает времени.
-                    if out and re.search(r"[а-яёА-ЯЁіїєґІЇЄҐ]", query) and _time_left() >= 4.0:
+                    if out and re.search(r"[а-яёА-ЯЁіїєґІЇЄҐ]", query) and _time_left() >= 10.0:
                         try:
                             import web_lookup as _wl
                             en_query = (_wl.build_scientific_query(query) or "").strip()
@@ -744,17 +811,17 @@ def _web_search_sync(query, max_results, timeout=None):
 
     def _try_tavily(record_error=True):
         out = []
-        if not tavily_key:
+        if not tavily_key or _time_left() < 2.5:
             return out
         try:
             from tavily import TavilyClient
-
+            _tv_to = min(15, max(2, int(_time_left() - 0.5)))
             try:
                 response = TavilyClient(api_key=tavily_key).search(
                     query=query,
                     search_depth="basic",
                     max_results=max_results,
-                    timeout=15,
+                    timeout=_tv_to,
                 )
             except TypeError:
                 response = TavilyClient(api_key=tavily_key).search(
@@ -779,11 +846,13 @@ def _web_search_sync(query, max_results, timeout=None):
     def _try_ddgs():
         nonlocal ddgs_failed
         out = []
+        if _time_left() < 2.5:
+            return out
         try:
             from ddgs import DDGS
-
+            _ddgs_to = min(20, max(2, int(_time_left() - 0.5)))
             try:
-                ddgs_instance = DDGS(timeout=20)
+                ddgs_instance = DDGS(timeout=_ddgs_to)
             except TypeError:
                 ddgs_instance = DDGS()
             ddgs_region = "wt-wt" if all(ord(c) < 128 for c in (query or "")) else "ru-ru"
@@ -848,6 +917,8 @@ def _web_search_sync(query, max_results, timeout=None):
         len(results), _telemetry["search_ms"], _telemetry["fetch_ms"],
         _telemetry["rotations"], len(errors),
     )
+    global _LAST_WEB_SEARCH_TELEMETRY
+    _LAST_WEB_SEARCH_TELEMETRY = dict(_telemetry)
     return results, errors
 
 
@@ -1407,12 +1478,6 @@ def keenable_multi_search_sync(queries, max_results=4, max_fetch=2, timeout=14.0
     def _norm_u(u):
         return re.sub(r"^https?://(?:www\.)?", "", str(u or "").strip().lower()).split("#", 1)[0].rstrip("/")
 
-    def _base_domain(h):
-        parts = [p for p in str(h or "").lower().split(".") if p]
-        if len(parts) >= 3 and parts[-2] in ("co", "com", "org", "edu", "gov", "ind", "ac"):
-            return ".".join(parts[-3:])
-        return ".".join(parts[-2:]) if len(parts) >= 2 else (parts[0] if parts else "")
-
     def _single_query(q_str):
         t0 = time.monotonic()
         bypass_cache = False
@@ -1425,12 +1490,13 @@ def keenable_multi_search_sync(queries, max_results=4, max_fetch=2, timeout=14.0
         if not bypass_cache:
             with _WEB_STATE_LOCK:
                 hit = _WEB_SEARCH_CACHE.get(cache_key)
-                if hit and (time.monotonic() - hit[0]) < _WEB_SEARCH_CACHE_TTL_SECONDS:
-                    return q_str, [dict(e) for e in hit[1]], 0, int((time.monotonic() - t0) * 1000), False
+                if hit:
+                    _ttl = _WEB_SEARCH_CACHE_TTL_SECONDS if (len(hit) >= 3 and hit[2] > 0) else _WEB_SNIPPET_CACHE_TTL_SECONDS
+                    if (time.monotonic() - hit[0]) < _ttl:
+                        return q_str, [dict(e) for e in hit[1]], (hit[2] if len(hit) >= 3 else 0), int((time.monotonic() - t0) * 1000), False
 
-        now_mono = time.monotonic()
-        with _WEB_STATE_LOCK:
-            alive = [k for k in keenable_keys if _KEENABLE_KEY_COOLDOWNS.get(k, 0.0) <= now_mono]
+        cd_map = _get_keenable_cooldowns_map()
+        alive = [k for k in keenable_keys if cd_map.get(_keenable_key_fp(k), 0.0) <= time.time()]
         had_provider_error = False
         if not alive:
             had_provider_error = True
@@ -1441,7 +1507,7 @@ def keenable_multi_search_sync(queries, max_results=4, max_fetch=2, timeout=14.0
             if rem < 2.0:
                 had_provider_error = True
                 break
-            req_to = min(10.0, max(2.5, rem - 0.5))
+            req_to = min(10.0, max(2.5, (rem * 0.55) if rem >= 8.0 else (rem - 0.5)))
             try:
                 with httpx.Client(timeout=req_to, trust_env=False) as client:
                     s_resp = client.post(
@@ -1462,8 +1528,7 @@ def keenable_multi_search_sync(queries, max_results=4, max_fetch=2, timeout=14.0
                         had_provider_error = True
                         if s_resp.status_code in (401, 402, 403, 429) or s_resp.status_code >= 500:
                             cd = 3600.0 if s_resp.status_code == 402 else (1800.0 if s_resp.status_code in (401, 403) else (120.0 if s_resp.status_code == 429 else 45.0))
-                            with _WEB_STATE_LOCK:
-                                _KEENABLE_KEY_COOLDOWNS[api_key] = time.monotonic() + cd
+                            _set_keenable_cooldown(api_key, cd)
                             logger.warning("keenable tool search key #%d HTTP %s (cd %.0fs)", idx + 1, s_resp.status_code, cd)
                             continue
                         return q_str, [], 0, int((time.monotonic() - t0) * 1000), True
@@ -1508,6 +1573,8 @@ def keenable_multi_search_sync(queries, max_results=4, max_fetch=2, timeout=14.0
                     fetched_ok = 0
                     f_rem = deadline - time.monotonic()
                     f_urls = [it["url"] for it in items[: max(0, int(max_fetch or 2))]]
+                    if f_urls and f_rem < 3.0:
+                        logger.info("keenable tool fetch skipped for %r (low remaining=%.2fs, urls=%d)", q_str[:60], f_rem, len(f_urls))
                     if f_urls and f_rem >= 3.0:
                         f_prompt = (
                             f"Query: {q_str}. Extract ONLY verbatim facts answering this query: exact material class "
@@ -1515,14 +1582,25 @@ def keenable_multi_search_sync(queries, max_results=4, max_fetch=2, timeout=14.0
                             "pour/storage/setting times, shelf life after opening, torques, dosages, contraindications, "
                             "clinical outcomes (RR/CI/%), and DOI/year. Skip menus/ads. Reply NO_RELEVANT_INFO if irrelevant."
                         )
-                        try:
-                            f_resp = client.post(
-                                "https://api.keenable.ai/v1/fetch",
-                                headers={"X-API-Key": api_key, "Content-Type": "application/json"},
-                                json={"urls": f_urls, "content": {"max_chars": 2400, "prompt": f_prompt}},
-                                timeout=min(10.0, max(2.5, f_rem - 0.5)),
-                            )
-                            if f_resp.status_code == 200:
+                        _fetch_keys = [api_key] + [k for k in alive if k != api_key][:1]
+                        for _f_idx, _f_key in enumerate(_fetch_keys):
+                            _cur_f_rem = deadline - time.monotonic()
+                            if _cur_f_rem < (6.0 if _f_idx > 0 else 3.0):
+                                break
+                            try:
+                                f_resp = client.post(
+                                    "https://api.keenable.ai/v1/fetch",
+                                    headers={"X-API-Key": _f_key, "Content-Type": "application/json"},
+                                    json={"urls": f_urls, "content": {"max_chars": 2400, "prompt": f_prompt}},
+                                    timeout=min(10.0, max(2.5, _cur_f_rem - 0.5)),
+                                )
+                                if f_resp.status_code != 200:
+                                    logger.warning("keenable tool fetch HTTP %s key #%d query=%r", f_resp.status_code, _f_idx + 1, q_str[:60])
+                                    if f_resp.status_code in (401, 402, 403, 429) or f_resp.status_code >= 500:
+                                        _fcd = 3600.0 if f_resp.status_code == 402 else (1800.0 if f_resp.status_code in (401, 403) else (120.0 if f_resp.status_code == 429 else 45.0))
+                                        _set_keenable_cooldown(_f_key, _fcd)
+                                        continue
+                                    break
                                 req_norm = {_norm_u(u) for u in f_urls}
                                 by_norm = {}
                                 no_info = set()
@@ -1566,8 +1644,10 @@ def keenable_multi_search_sync(queries, max_results=4, max_fetch=2, timeout=14.0
                                     if nt and len(nt) > len(it.get("text") or ""):
                                         it["text"] = nt
                                         fetched_ok += 1
-                        except Exception as f_exc:
-                            logger.info("keenable tool fetch skipped for %r: %s", q_str[:60], _describe_exception(f_exc))
+                                break
+                            except Exception as f_exc:
+                                logger.info("keenable tool fetch skipped key #%d for %r: %s", _f_idx + 1, q_str[:60], _describe_exception(f_exc))
+                                continue
 
                     out_items = [
                         {"url": it["url"], "title": it.get("title") or "", "text": it["text"][:2350]}
@@ -1578,7 +1658,7 @@ def keenable_multi_search_sync(queries, max_results=4, max_fetch=2, timeout=14.0
                             if len(_WEB_SEARCH_CACHE) >= _WEB_SEARCH_CACHE_MAX_ENTRIES:
                                 oldest_k = min(_WEB_SEARCH_CACHE, key=lambda k: _WEB_SEARCH_CACHE[k][0])
                                 _WEB_SEARCH_CACHE.pop(oldest_k, None)
-                            _WEB_SEARCH_CACHE[cache_key] = (time.monotonic(), [dict(e) for e in out_items])
+                            _WEB_SEARCH_CACHE[cache_key] = (time.monotonic(), [dict(e) for e in out_items], fetched_ok)
                     return q_str, out_items, fetched_ok, int((time.monotonic() - t0) * 1000), False
             except Exception as exc:
                 had_provider_error = True
@@ -2152,9 +2232,11 @@ async def web_search_async(query, max_results, timeout):
     ck = _web_cache_key(query, max_results)
     if not bypass_cache:
         hit = _WEB_SEARCH_CACHE.get(ck)
-        if hit and (time.monotonic() - hit[0]) < _WEB_SEARCH_CACHE_TTL_SECONDS:
-            logger.info("web search: cache hit query=%r results=%d", str(query)[:60], len(hit[1]))
-            return [dict(e) for e in hit[1]], None
+        if hit:
+            _ttl = _WEB_SEARCH_CACHE_TTL_SECONDS if (len(hit) >= 3 and hit[2]) else _WEB_SNIPPET_CACHE_TTL_SECONDS
+            if (time.monotonic() - hit[0]) < _ttl:
+                logger.info("web search: cache hit query=%r results=%d", str(query)[:60], len(hit[1]))
+                return [dict(e) for e in hit[1]], None
 
     payload, error = await _run_json_tool(
         "web-search",
@@ -2167,11 +2249,17 @@ async def web_search_async(query, max_results, timeout):
     # Пустышка (ни текста, ни ссылки) врачу не показывается и в счёт находок не
     # идёт: иначе поиск отчитается «нашлось 3», а показать будет нечего.
     cleaned = [entry for entry in entries if entry["text"] or entry["url"]]
+    _tel = payload.get("telemetry") if isinstance(payload, dict) else None
+    _has_full_fetch = bool(
+        not isinstance(_tel, dict)
+        or _tel.get("provider") != "keenable"
+        or int(_tel.get("fetch_ok") or 0) > 0
+    )
     if cleaned and not bypass_cache:
         if len(_WEB_SEARCH_CACHE) >= _WEB_SEARCH_CACHE_MAX_ENTRIES:
             oldest_key = min(_WEB_SEARCH_CACHE, key=lambda k: _WEB_SEARCH_CACHE[k][0])
             _WEB_SEARCH_CACHE.pop(oldest_key, None)
-        _WEB_SEARCH_CACHE[ck] = (time.monotonic(), [dict(e) for e in cleaned])
+        _WEB_SEARCH_CACHE[ck] = (time.monotonic(), [dict(e) for e in cleaned], _has_full_fetch)
     return cleaned, None
 
 
@@ -2867,7 +2955,7 @@ def _main():
                     "error": "web search failed: " + "; ".join(errors),
                     "results": [],
                 })
-            _json_exit({"ok": True, "results": results})
+            _json_exit({"ok": True, "results": results, "telemetry": _LAST_WEB_SEARCH_TELEMETRY})
 
         if action == "whisper-transcribe":
             # Бюджет из payload передаём внутрь: без него перебор ключей
