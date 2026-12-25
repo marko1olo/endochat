@@ -39,9 +39,9 @@ logger = logging.getLogger(__name__)
 MAX_QUEUE_BACKLOG = 500
 
 # Параметры повторных попыток при блокировках БД
-DB_LOCK_RETRY_ATTEMPTS = 3
-DB_LOCK_RETRY_BASE_DELAY = 0.3  # секунды
-DB_LOCK_RETRY_MAX_DELAY = 1.5   # секунды
+DB_LOCK_RETRY_ATTEMPTS = 2
+DB_LOCK_RETRY_BASE_DELAY = 0.25  # секунды
+DB_LOCK_RETRY_MAX_DELAY = 1.0   # секунды
 
 # Пути баз данных, для которых режим журнала WAL уже активирован в текущем процессе
 _WAL_READY_PATHS: Set[str] = set()
@@ -88,7 +88,7 @@ def connect_db(db_path: Optional[str] = None, timeout: float = 30.0) -> sqlite3.
         parent_dir.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(path, timeout=timeout)
     try:
-        conn.execute("PRAGMA busy_timeout = 30000")
+        conn.execute(f"PRAGMA busy_timeout = {int(min(max(timeout, 1.0), 10.0) * 1000)}")
         conn.execute("PRAGMA synchronous = NORMAL")
         conn.execute("PRAGMA cache_size = -4000")
         with _WAL_READY_LOCK:

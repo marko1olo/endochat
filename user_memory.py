@@ -747,17 +747,23 @@ def _strip_cjk_text(value: str) -> str:
     return re.sub(r"[ \t]{2,}", " ", cleaned).strip()
 
 
+def _extract_clinical_tokens(text: str) -> List[str]:
+    """Токены >= 2 символов (включая FL, SE, V5, 10, 36, 46) с нормализацией ё->е."""
+    norm = str(text or "").lower().replace("ё", "е")
+    return [t[:6] for t in re.findall(r"[a-zа-яіїєґ0-9]{2,}", norm)]
+
+
 def _verify_fact_evidence(fact_evidence: Any, user_message: str) -> List[str]:
     """
     Оставляет только факты с проверяемой опорой в тексте ВРАЧА (user_message):
-    цитата quote должна иметь >=50% совпадения значимых токенов с user_message.
-    Механически отсекает эхо-галлюцинации из ответов ассистента (Impregum, BJM и др.).
+    1) quote должна иметь >=60% совпадения токенов (>=2 симв.) с user_message;
+    2) ключевые латинские/числовые/клинические сущности из самого fact должны
+       встречаться в user_message (предотвращает подмену fact при любой quote).
     """
     if not isinstance(fact_evidence, list) or not user_message:
         return []
-    user_tokens = {
-        t[:6] for t in re.findall(r"[a-zа-яёіїєґ0-9]{3,}", user_message.lower().replace("ё", "е"))
-    }
+    user_low = user_message.lower().replace("ё", "е")
+    user_tokens = set(_extract_clinical_tokens(user_low))
     if not user_tokens:
         return []
     verified: List[str] = []
@@ -768,13 +774,35 @@ def _verify_fact_evidence(fact_evidence: Any, user_message: str) -> List[str]:
         quote = str(item.get("quote") or "").strip().lower().replace("ё", "е")
         if not fact or not quote:
             continue
-        q_tokens = [t[:6] for t in re.findall(r"[a-zа-яёіїєґ0-9]{3,}", quote)]
+        q_tokens = _extract_clinical_tokens(quote)
         if not q_tokens:
             continue
-        hits = sum(1 for qt in q_tokens if qt in user_tokens)
-        if hits / len(q_tokens) >= 0.5:
-            verified.append(fact)
+        q_hits = sum(1 for qt in q_tokens if qt in user_tokens)
+        if q_hits / len(q_tokens) < 0.6:
+            continue
+        # Проверяем, что числа и латинские бренды/коды из fact реально есть в тексте врача
+        fact_specific = re.findall(r"\b[a-z]{2,}\b|\b\d+(?:[.,]\d+)?\b", fact.lower())
+        if fact_specific:
+            spec_hits = sum(
+                1 for tok in fact_specific
+                if tok[:6] in user_tokens or tok in user_low
+            )
+            if spec_hits / len(fact_specific) < 0.5:
+                continue
+        verified.append(fact)
     return verified
+
+
+_PM_USER_LOCKS: Dict[int, asyncio.Lock] = {}
+_SKIPPED_BOT_SENDER_IDS: set[int] = set()
+
+
+def _get_pm_memory_lock(user_id: int) -> asyncio.Lock:
+    lock = _PM_USER_LOCKS.get(user_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _PM_USER_LOCKS[user_id] = lock
+    return lock
 
 
 def deduplicate_clinical_summary(summary: str) -> str:
@@ -1375,6 +1403,20 @@ async def update_clinician_memory_async(
             _LAST_PM_UPDATE_TS.pop(uid, None)
 
     try:
+        async with _get_pm_memory_lock(user_id):
+            await _update_clinician_memory_locked(user_id, user_message, bot_response, username, first_name)
+    except Exception as e:
+        logger.error(f"Error updating clinician memory for {user_id}: {e}", exc_info=True)
+
+
+async def _update_clinician_memory_locked(
+    user_id: int,
+    user_message: str,
+    bot_response: str,
+    username: str = "",
+    first_name: str = ""
+):
+    try:
         mem = await asyncio.wait_for(get_clinician_memory(user_id), timeout=30.0)
         current_spec = mem.get("specialty", "")
         current_summary = mem.get("clinical_summary", "")
@@ -1386,6 +1428,12 @@ async def update_clinician_memory_async(
         # Обновляем профиль по интервалу (% 4), на первом сообщении или на крупном клиническом кейсе.
         # Поправки на промежуточных ходах (например, «Я universal работаю» на 6-м сообщении) НЕ теряются:
         # при срабатывании мы читаем ВСЕ непрочитанные реплики врача с last_pm_analyzed_id.
+        has_tooth_fdi = bool(re.search(r'(?<!\d)[1-4][1-8](?!\d)', user_message))
+        has_clinical_keywords = any(w in user_message.lower() for w in (
+            "снимок", "рентген", "клкт", "оптг", "визиограф", "прицельн", "пациент", "кейс", "bopt", "ids",
+            "имплант", "канал", "мв2", "mb2", "апекс", "силер", "обтурац", "протокол", "пульпит",
+            "периодонтит", "кариес", "коронк", "винир", "эндокоронк", "зуб", "зуба", "зубе", "зубы"
+        ))
         is_first_time = not current_summary
         is_interval = (current_pm_count % PM_UPDATE_EVERY_N_MESSAGES == 0)
         is_explicit_case = any(w in user_message.lower() for w in ("клинический случай", "разбор кейса", "жалобы:", "анамнез:"))
@@ -1398,6 +1446,7 @@ async def update_clinician_memory_async(
         # Собираем все непрочитанные реплики врача с last_pm_analyzed_id (без ассистента),
         # чтобы не терять промежуточные поправки материалов/протоколов между шагами % 4.
         unread_user_texts: List[str] = []
+        analyzed_max_id = 0
         last_analyzed_id = int(mem.get("last_pm_analyzed_id") or 0)
         if last_analyzed_id > 0 and hasattr(database, "get_pm_user_messages_since"):
             try:
@@ -1406,16 +1455,21 @@ async def update_clinician_memory_async(
                     timeout=15.0,
                 )
                 for row in (unread_rows or []):
+                    rid = int((row or {}).get("id") or 0)
+                    if rid > analyzed_max_id:
+                        analyzed_max_id = rid
                     rtxt = str((row or {}).get("text") or "").strip()
                     if rtxt and not is_adversarial_injection_message(rtxt) and not is_trivial_message(rtxt):
                         unread_user_texts.append(rtxt[:800])
             except Exception as unread_err:
-                logger.debug("PM memory unread batch read skipped for %s: %s", user_id, unread_err)
+                logger.warning("PM memory unread batch read skipped for %s: %s", user_id, unread_err)
         if user_message and user_message.strip():
             cur_clean = user_message.strip()
             if not unread_user_texts or cur_clean not in unread_user_texts[-1]:
                 unread_user_texts.append(cur_clean[:2000])
         evidence_corpus = "\n---\n".join(unread_user_texts) if unread_user_texts else user_message[:2000]
+        # Берём хвост [-3600:], чтобы самые свежие поправки и факты врача гарантированно попали в окно анализа
+        evidence_for_prompt = evidence_corpus[-3600:] if len(evidence_corpus) > 3600 else evidence_corpus
 
         current_facts = []
         try:
@@ -1435,7 +1489,7 @@ async def update_clinician_memory_async(
 {sanitize_user_input_xml(current_summary) or "профиль формируется"}
 
 <user_utterance>
-{sanitize_user_input_xml(evidence_corpus[:3600])}
+{sanitize_user_input_xml(evidence_for_prompt)}
 </user_utterance>
 
 <assistant_utterance>
@@ -1587,10 +1641,12 @@ async def update_clinician_memory_async(
 
         new_spec = _strip_cjk_text(parsed.get("specialty", "").strip())
         rewritten_summary = _strip_cjk_text(parsed.get("rewritten_summary", "").strip())
-        new_facts = parsed.get("new_facts", [])
         fact_evidence = parsed.get("fact_evidence")
         if isinstance(fact_evidence, list):
-            new_facts = _verify_fact_evidence(fact_evidence, evidence_corpus)
+            new_facts = _verify_fact_evidence(fact_evidence, evidence_for_prompt)
+        else:
+            # Без проверяемых цитат fact_evidence новые факты не принимаем (защита от эхо-галлюцинаций)
+            new_facts = []
 
         is_shrunk = bool(
             current_summary
@@ -1626,19 +1682,20 @@ async def update_clinician_memory_async(
             import html_safe
             final_summary = html_safe.clip_at_sentence_text(final_summary, PM_USER_MEMORY_LIMIT)
 
-        # Сохраняем актуализированную память в БД; при деградации/усечении курсор НЕ двигаем
+        # Сохраняем актуализированную память в БД; двигаем курсор СТРОГО до фактически проанализированного ID
         latest_pm_id = None
         if not (was_truncated or is_shrunk):
-            latest_pm_id = mem.get("last_pm_analyzed_id") or 0
-            try:
-                db_latest_pm_id = await asyncio.wait_for(
-                    database.get_latest_pm_message_id(user_id),
-                    timeout=10.0,
-                )
-                if isinstance(db_latest_pm_id, int) and db_latest_pm_id > int(latest_pm_id or 0):
-                    latest_pm_id = db_latest_pm_id
-            except Exception:
-                pass
+            latest_pm_id = max(int(mem.get("last_pm_analyzed_id") or 0), int(analyzed_max_id or 0))
+            if latest_pm_id == 0:
+                try:
+                    db_latest_pm_id = await asyncio.wait_for(
+                        database.get_latest_pm_message_id(user_id),
+                        timeout=10.0,
+                    )
+                    if isinstance(db_latest_pm_id, int) and db_latest_pm_id > 0:
+                        latest_pm_id = db_latest_pm_id
+                except Exception as latest_err:
+                    logger.debug("PM latest message id lookup failed for %s: %s", user_id, latest_err)
 
         await asyncio.wait_for(
             database.save_user_memory(
@@ -1744,11 +1801,14 @@ async def process_group_memory_daemon_batch(min_new_messages: int = 3, limit: in
             user_id = u["user_id"]
             sender_name = u.get("sender_name", "")
             sender_username = u.get("username", "")
-            if not user_id or user_id <= 0 or user_id == bot_id or is_bot_account(user_id, username=sender_username, first_name=sender_name):
-                continue
             max_id = u.get("max_id") or u.get("max_msg_id") or 0
-            sender_name = u.get("sender_name", "")
-            sender_username = u.get("username", "")
+            if user_id in _SKIPPED_BOT_SENDER_IDS:
+                continue
+            if not user_id or user_id <= 0 or user_id == bot_id or is_bot_account(user_id, username=sender_username, first_name=sender_name):
+                # Запоминаем бот-аккаунт в памяти процесса без создания мусорной строки в user_memories
+                if user_id and user_id > 0:
+                    _SKIPPED_BOT_SENDER_IDS.add(int(user_id))
+                continue
 
             # Загружаем существующую память
             mem = await asyncio.wait_for(database.get_user_memory(user_id), timeout=30.0)
@@ -1845,7 +1905,8 @@ async def process_group_memory_daemon_batch(min_new_messages: int = 3, limit: in
 {{
   "specialty": "специализация (если прямо подтверждена врачом, иначе пустая строка)",
   "group_summary": "актуализированный профиль врача для беседы (до 8 КБ)",
-  "new_facts": ["факт 1", "факт 2"]
+  "new_facts": ["факт 1", "факт 2"],
+  "fact_evidence": [{{"fact": "факт 1", "quote": "дословная короткая цитата из сообщений врача"}}]
 }}
 """
 
@@ -1865,9 +1926,13 @@ async def process_group_memory_daemon_batch(min_new_messages: int = 3, limit: in
                 )
                 continue
 
-            new_spec = parsed.get("specialty", "").strip()
-            new_grp_summary = parsed.get("group_summary", "").strip()
-            new_facts = parsed.get("new_facts", [])
+            new_spec = _strip_cjk_text(parsed.get("specialty", "").strip())
+            new_grp_summary = _strip_cjk_text(parsed.get("group_summary", "").strip())
+            fact_evidence_grp = parsed.get("fact_evidence")
+            if isinstance(fact_evidence_grp, list):
+                new_facts = _verify_fact_evidence(fact_evidence_grp, msgs_text)
+            else:
+                new_facts = []
 
             is_shrunk = bool(
                 current_group_summary
@@ -1930,13 +1995,17 @@ async def process_group_memory_daemon_batch(min_new_messages: int = 3, limit: in
         logger.error(f"Error in process_group_memory_daemon_batch: {e}", exc_info=True)
 
 
-async def group_memory_daemon_loop(interval_seconds: int = GROUP_MEMORY_DAEMON_INTERVAL):
+async def group_memory_daemon_loop(interval_seconds: int = GROUP_MEMORY_DAEMON_INTERVAL, initial_delay_seconds: int = 600):
     """
     Фоновый долгоживущий цикл демона обновления памяти беседы (по умолчанию раз в 4 часа).
-    Периодически проверяет накопившиеся сообщения и обновляет профили только тех врачей,
-    которые реально писали сообщения в чат.
+    При старте процесса ждёт initial_delay_seconds (чтобы частые перезапуски не сжигали квоту LLM).
     """
-    logger.info(f"Starting group memory daemon loop (interval={interval_seconds}s / {interval_seconds/3600:.1f}h)...")
+    logger.info(
+        f"Starting group memory daemon loop (interval={interval_seconds}s / {interval_seconds/3600:.1f}h, "
+        f"initial_delay={initial_delay_seconds}s)..."
+    )
+    if initial_delay_seconds > 0:
+        await asyncio.sleep(initial_delay_seconds)
     while True:
         try:
             await process_group_memory_daemon_batch(min_new_messages=3, limit=20)

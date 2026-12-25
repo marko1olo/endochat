@@ -150,8 +150,10 @@ check("детектор random поймал бы возврат",
       "random.randint" in "candidate = random.randint(100000, 999999)")
 check("детектор <u> поймал бы возврат", "<u>\\1</u>" in 'sub(kw, r"<u>\\1</u>", content)')
 check("экранирование действительно превращает тег в текст",
-      "&lt;" in A.clean_html_formatting("<mark>x</mark>"),
-      "если бы не экранировалось, проверка выше ничего не значила")
+      "<mark>" not in A.clean_html_formatting("<mark>x</mark>")
+      and "x" in A.clean_html_formatting("<mark>x</mark>")
+      and "&lt;b и c&gt;" in A.clean_html_formatting("<b и c>"),
+      "неподдерживаемый тег не снят или некорректный тег не экранирован")
 
 shutil.rmtree(_TMPDIR, ignore_errors=True)
 

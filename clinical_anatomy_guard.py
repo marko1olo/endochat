@@ -176,19 +176,25 @@ FDI_ANATOMY_INVARIANTS: Dict[int, ToothAnatomyInvariant] = _build_fdi_invariants
 
 # ── Регулярные выражения для топографической и корневой защиты ──
 
+_NON_FDI_TAIL_RE = (
+    r'(?!\s*(?:[-–—]\s*\d+(?:[.,]\d+)?\s*(?:мм|mm|см|cm|мл|ml|мг|mg|мкг|mcg|кг|kg|%|°|н[·\s]*см|ncm|с\b|сек|мин|хв|ч\b|год|лет|рок))'
+    r'|\s*(?:мм|mm|см|cm|мл|ml|мг|mg|мкг|mcg|кг|kg|%|°|н[·\s]*см|ncm|бар|bar|мвт|mw|вт|лет|год|года|годика|рок\w*|рік|міс\w*|мес\w*|тиж\w*|нед\w*|мин|хв|сек|час|ч\b|руб|\$|€|:\d'
+    r'|г\b|гр\b|грамм\w*|случа\w*|випадк\w*|пациент\w*|пацієнт\w*|раз\b|дн\w*|единиц\w*|одиниц\w*|балл\w*|бал\w*|точ\w*|канал\w*|процент\w*|відсотк\w*))'
+)
+
 _FDI_EXTRACT_RE = re.compile(
     r'(?:'
     r'(?:\b(?:зуб[а-яёіїєґ]*|fdi|tooth|област[ьи]|сегмент[а-яёіїєґ]*)\s*#?\s*)([1-4][.,\-]?[1-8]|[5-8][.,\-]?[1-5])\b'
     r'|'
     r'\b([1-4][.,\-][1-8]|[5-8][.,\-][1-5]|[1-4][1-8]|[5-8][1-5])\s*(?:зуб[а-яёіїєґ]*|fdi|tooth)\b'
     r'|'
-    r'(?<![\d.])\b([1-4][.][1-8]|[5-8][.][1-5])\b(?![\d.])'
+    r'(?<![\d.])\b([1-4][.][1-8]|[5-8][.][1-5])\b(?![\d.])' + _NON_FDI_TAIL_RE +
     r'|'
-    r'(?<![\d,])\b([1-4][,][1-8]|[5-8][,][1-5])\b(?![\d,])'
+    r'(?<![\d,])\b([1-4][,][1-8]|[5-8][,][1-5])\b(?![\d,])' + _NON_FDI_TAIL_RE +
     r'|'
-    r'\b(?:в|на|к|для|у)\s+([1-4][\-][1-8]|[5-8][\-][1-5])\b'
+    r'\b(?:в|на|к|для|у)\s+([1-4][\-][1-8]|[5-8][\-][1-5])\b' + _NON_FDI_TAIL_RE +
     r'|'
-    r'\b(?:в|на|к|для|у)\s+([1-4][1-8]|[5-8][1-5])\b(?!\s*(?:лет|год|года|годика|кг|%|мм|см|мл|мг|мин|сек|час|ч\b|руб|\$|€|:\d))'
+    r'\b(?:в|на|к|для|у)\s+([1-4][1-8]|[5-8][1-5])\b' + _NON_FDI_TAIL_RE +
     r')',
     re.IGNORECASE
 )
@@ -223,11 +229,11 @@ _MANDIBLE_FORBIDDEN_SURFACE_RE = re.compile(
 # На верхней челюсти НЕТ язычного (lingual) корня, канала или стенки/поверхности
 _MAXILLA_FORBIDDEN_ROOT_RE = re.compile(
     r'\b(?:'
-    r'(?:язычн\w*|лингвальн\w*|язиков\w*|lingual)\s+'
+    r'(?:язычн\w*|л[иі]нгвальн\w*|язиков\w*|lingual)\s+'
     r'(?:кор[еинiі]\w*|канал\w*|root\w*|canal\w*)'
     r'|'
     r'(?:кор[еинiі]\w*|канал\w*|root\w*|canal\w*)\s+'
-    r'(?:язычн\w*|лингвальн\w*|язиков\w*|lingual)'
+    r'(?:язычн\w*|л[иі]нгвальн\w*|язиков\w*|lingual)'
     r'|'
     r'radix\s+lingual\w*'
     r')\b',
@@ -236,11 +242,11 @@ _MAXILLA_FORBIDDEN_ROOT_RE = re.compile(
 
 _MAXILLA_FORBIDDEN_SURFACE_RE = re.compile(
     r'\b(?:'
-    r'(?:язычн\w*|лингвальн\w*|язиков\w*|lingual)\s+'
+    r'(?:язычн\w*|л[иі]нгвальн\w*|язиков\w*|lingual)\s+'
     r'(?:поверхн\w*|ст[еі]нк\w*|кра[ея]\w*|wall\w*|surface\w*)'
     r'|'
     r'(?:поверхн\w*|ст[еі]нк\w*|кра[ея]\w*|wall\w*|surface\w*)\s+'
-    r'(?:язычн\w*|лингвальн\w*|язиков\w*|lingual)'
+    r'(?:язычн\w*|л[иі]нгвальн\w*|язиков\w*|lingual)'
     r')\b',
     re.IGNORECASE
 )
@@ -248,18 +254,26 @@ _MAXILLA_FORBIDDEN_SURFACE_RE = re.compile(
 # Паттерн строгого онтологического отрицания / опровержения (например, "у 36 нет небного корня")
 _NEGATION_RE = re.compile(
     r'\b(?:'
-    r'не\s+имеет|нет|отсутствует|не\s+бывает|не\s+может\s+быть|исключен[оа]?|'
-    r'в\s+отличие\s+от|не\s+путать\s+с|не\s+является|ошибочно\s+называть|'
-    r'не\s+существует|немає|відсутній|відсутня'
+    r'не\s+имеет|не\s+має|нет|немає?|отсутствует|не\s+бывает|не\s+буває|'
+    r'не\s+может\s+быть|не\s+може\s+бути|исключен[оа]?|виключен[оа]?|'
+    r'в\s+отличие\s+от|на\s+відміну\s+від|не\s+путать\s+с|не\s+плутати\s+з|'
+    r'не\s+является|не\s+є|ошибочно\s+называть|помилково\s+називати|'
+    r'не\s+существует|не\s+існує|відсутн[іійяє]'
     r')\b',
     re.IGNORECASE
 )
 
+_CLAUSE_SPLIT_RE = re.compile(r'(?:[.!?;\n]|,\s*(?:зато|но|однако|а|але|проте|зате)\b|\s—\s)', re.IGNORECASE)
+
 
 def _is_negated_match(text: str, start_pos: int, end_pos: int, window: int = 50) -> bool:
-    """Проверяет, окружено ли вхождение отрицанием (например, 'нет небного корня')."""
-    prefix = text[max(0, start_pos - window):start_pos]
-    suffix = text[end_pos:min(len(text), end_pos + window)]
+    """Проверяет, окружено ли вхождение отрицанием внутри той же клаузы (например, 'нет небного корня')."""
+    raw_prefix = text[max(0, start_pos - window):start_pos]
+    raw_suffix = text[end_pos:min(len(text), end_pos + window)]
+    prefix_parts = _CLAUSE_SPLIT_RE.split(raw_prefix)
+    prefix = prefix_parts[-1] if prefix_parts else raw_prefix
+    suffix_parts = _CLAUSE_SPLIT_RE.split(raw_suffix)
+    suffix = suffix_parts[0] if suffix_parts else raw_suffix
     return bool(_NEGATION_RE.search(prefix) or _NEGATION_RE.search(suffix))
 
 
@@ -377,7 +391,7 @@ def verify_and_guard_anatomy(
                         ctx_win = seg_text[max(0, m.start() - 30):min(len(seg_text), m.end() + 30)].replace("\n", " ")
                         violations.append(
                             f"Зуб {fdi} ({inv.name_ru}): анатомическая галлюцинация '{matched_term}' [фрагмент: {ctx_win}]. "
-                            f"У зубов нижней челюсти (31-48) НЕ БЫВАЕТ небных корней/каналов! "
+                            f"У зубов нижней челюсти (31-48, 71-85) НЕ БЫВАЕТ небных корней/каналов! "
                             f"Корни нижних моляров: медиальный (MB, ML), дистальный (D, DB, DL), либо Radix Entomolaris/Paramolaris."
                         )
                 for m in _MANDIBLE_FORBIDDEN_SURFACE_RE.finditer(seg_text):
@@ -395,7 +409,7 @@ def verify_and_guard_anatomy(
                         ctx_win = seg_text[max(0, m.start() - 30):min(len(seg_text), m.end() + 30)].replace("\n", " ")
                         violations.append(
                             f"Зуб {fdi} ({inv.name_ru}): анатомическая галлюцинация '{matched_term}' [фрагмент: {ctx_win}]. "
-                            f"У зубов верхней челюсти (11-28) корень/канал НЕБНЫЙ (palatal), язычного корня/канала не существует."
+                            f"У зубов верхней челюсти (11-28, 51-65) корень/канал НЕБНЫЙ (palatal), язычного корня/канала не существует."
                         )
                 for m in _MAXILLA_FORBIDDEN_SURFACE_RE.finditer(seg_text):
                     if not _is_negated_match(seg_text, m.start(), m.end()):
@@ -412,7 +426,7 @@ def verify_and_guard_anatomy(
         if t in FDI_ANATOMY_INVARIANTS
     }
     if len(jaws_in_text) > 1 or (mentions_lower_jaw and mentions_upper_jaw):
-        clauses = [c.strip() for c in re.split(r"(?<=[.!?;])\s+|\n+", text) if c.strip()]
+        clauses = [c.strip() for c in re.split(r"(?<=[.!?;])\s+|\n+|,\s*(?=(?:а|но|однако|зато|але|проте|зате)\b)", text, flags=re.IGNORECASE) if c.strip()]
         for clause in clauses:
             c_teeth = extract_fdi_teeth_from_text(clause)
             if not c_teeth:

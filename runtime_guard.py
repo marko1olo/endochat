@@ -251,7 +251,11 @@ def clear_runtime_memory_caches():
     try:
         import database
         if hasattr(database, "shrink_memory_sync"):
-            database.shrink_memory_sync()
+            # Do not execute blocking SQLite PRAGMA shrink_memory directly on the asyncio event loop.
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                database.shrink_memory_sync()
     except Exception:
         pass
 
@@ -265,7 +269,7 @@ def enforce_memory_headroom(limit_mb: float = MEMORY_MAX_MB - 50.0) -> bool:
     rss = get_memory_usage_mb()
     if rss is None:
         return True
-    if rss >= (MEMORY_HIGH_MB - 30.0):
+    if rss >= MEMORY_HIGH_MB:
         check_and_enforce_memory_limits()
         rss = get_memory_usage_mb() or rss
     return rss < limit_mb
@@ -570,7 +574,7 @@ def _arm_c_watchdog() -> None:
             for candidate in (target_path, os.devnull):
                 try:
                     _c_watchdog_file = open(candidate, "a", encoding="utf-8")
-                    _c_watchdog_path = target_path
+                    _c_watchdog_path = candidate
                     break
                 except OSError:
                     _c_watchdog_file = None
@@ -785,7 +789,7 @@ def dump_active_tasks(dump_file):
             is_done = t.done() if hasattr(t, "done") else False
             is_canc = t.cancelled() if hasattr(t, "cancelled") else False
             dump_file.write(f"Task name={name!r} age={age:.1f}s done={is_done} cancelled={is_canc}\n")
-            if hasattr(t, "get_stack"):
+            if hasattr(t, "get_stack") and threading.current_thread() is threading.main_thread():
                 stack = t.get_stack()
                 if stack:
                     import traceback

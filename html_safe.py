@@ -1052,7 +1052,7 @@ _DROP_CONTENT_TAGS = frozenset({"script", "style", "noscript", "template", "head
 _BLOCK_BREAK_TAGS = frozenset({"p", "div", "section", "article", "header", "footer", "h1", "h2", "h3", "h4", "h5", "h6", "tr", "ul", "ol"})
 _CELL_SPACE_TAGS = frozenset({"td", "th"})
 _VALID_START_TAG_RE = re.compile(
-    r"""^<[a-zA-Z][a-zA-Z0-9-]*(?:\s+(?:href|class|language|style|id|title|data-[a-z0-9-]+)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+)|\s+expandable)*\s*/?>$""",
+    r"""^<[a-zA-Z][a-zA-Z0-9-]*(?:\s+[a-zA-Z_:][a-zA-Z0-9_.:-]*(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?)*\s*/?>$""",
     re.IGNORECASE,
 )
 
@@ -1078,11 +1078,24 @@ def sanitize_telegram_allowlist_html(fragment: str) -> str:
 
         def handle_starttag(self, tag: str, attrs):
             raw_tag = self.get_starttag_text() or ""
+            name = (tag or "").lower()
+            if name in TELEGRAM_ALLOWED_TAGS:
+                if raw_tag and not _VALID_START_TAG_RE.match(raw_tag):
+                    if self.drop_depth == 0:
+                        self.out.append(html.escape(raw_tag, quote=False))
+                    return
+                if self.drop_depth == 0:
+                    sanitized = _sanitized_open_tag(name, raw_tag or f"<{name}>")
+                    if sanitized is not None:
+                        emit_name_m = re.match(r"<([a-zA-Z0-9-]+)", sanitized)
+                        emit_name = emit_name_m.group(1).lower() if emit_name_m else name
+                        self.kept_stack.append((name, emit_name))
+                        self.out.append(sanitized)
+                return
             if raw_tag and not _VALID_START_TAG_RE.match(raw_tag):
                 if self.drop_depth == 0:
                     self.out.append(html.escape(raw_tag, quote=False))
                 return
-            name = (tag or "").lower()
             if name in _DROP_CONTENT_TAGS:
                 self.drop_depth += 1
                 return
@@ -1102,15 +1115,6 @@ def sanitize_telegram_allowlist_html(fragment: str) -> str:
                 if self.out and not self.out[-1].endswith((" ", "\n")):
                     self.out.append(" ")
                 return
-            if name in TELEGRAM_ALLOWED_TAGS:
-                raw = self.get_starttag_text() or f"<{name}>"
-                sanitized = _sanitized_open_tag(name, raw)
-                if sanitized is not None:
-                    # Нормализуем имя закрывающего тега (например, <strong> -> <b>? оставляем как в raw)
-                    emit_name_m = re.match(r"<([a-zA-Z0-9-]+)", sanitized)
-                    emit_name = emit_name_m.group(1).lower() if emit_name_m else name
-                    self.kept_stack.append((name, emit_name))
-                    self.out.append(sanitized)
 
         def handle_startendtag(self, tag: str, attrs):
             name = (tag or "").lower()

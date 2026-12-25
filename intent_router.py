@@ -319,7 +319,8 @@ def detect_user_intent(text: str) -> UserIntent:
            or re.match(rf'^(сколько|какая)\s+(карпул|дозировка|доза|максимальная\s+доза)\s+(?:препарата\s+)?{_ANESTHETIC_DRUGS}[а-я]*\b', norm_no_punct) \
            or re.match(rf'^(дозировк[аиеу]?|доза|дозы|расчет|расчёт)\s+(препарата\s+)?{_ANESTHETIC_DRUGS}[а-я]*\b', norm_no_punct) \
            or re.match(rf'^(посчитай|рассчитай)\s+(?:мне\s+)?(дозировку\s+)?{_ANESTHETIC_DRUGS}[а-я]*\b', norm_no_punct) \
-           or re.match(rf'^{_ANESTHETIC_DRUGS}[а-я]*(?:\s+\d+\s*(?:кг|мл|%))?$', norm_no_punct) \
+           or re.match(rf'^{_ANESTHETIC_DRUGS}[а-я]*(?:\s+\d+(?:[.,]\d+)?\s*(?:кг|мл|%))*(?:\s+\d+(?:[.,]\d+)?\s*(?:кг|мл|%))?$', norm_no_punct) \
+           or re.match(r'^\d+(?:[.,]\d+)?\s*(?:кг|kg|лет|год\w*)\s+(?:сколько|какая|доза|дозировка|карпул\w*)', norm_no_punct) \
            or re.match(r'^(дозировка|расчет|расчёт)\s+анестезии\b', norm_no_punct):
             return UserIntent(INTENT_CALCULATOR, clean)
 

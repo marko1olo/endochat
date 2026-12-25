@@ -307,9 +307,13 @@ def extract_vision_metadata(raw_text: str) -> dict:
         else:
             parsed["modality"] = classify_modality_fallback(sec_text)
 
-        tooth_m = re.search(r"(?:зуб[а-я]*|tooth|target_tooth)[\s:#*-]*([1-4]\.?[1-8])\b", sec_text, re.IGNORECASE)
+        tooth_m = re.search(r"(?:зуб[а-яіїєґ]*|tooth|target_tooth)[\s:#*-]*([1-4]\.?[1-8]|[5-8]\.?[1-5])\b", sec_text, re.IGNORECASE)
         if not tooth_m:
-            tooth_m = re.search(r"(?<!\d)([1-4]\.?[1-8])(?!\d)", sec_text)
+            tooth_m = re.search(
+                r"(?<![\d.,])([1-4]\.?[1-8]|[5-8]\.?[1-5])(?![\d.,])(?!\s*(?:мм|mm|см|cm|мл|ml|мг|mg|кг|kg|%|°|н[·\s]*см|ncm|лет|год|рок|міс|мес|дн|хв|мин|сек|ч\b))",
+                sec_text,
+                re.IGNORECASE,
+            )
         if tooth_m:
             try:
                 parsed["target_tooth"] = int(tooth_m.group(1).replace(".", ""))
@@ -1020,7 +1024,7 @@ async def _describe_bytes_cascade(
                             chat_kwargs["reasoning_effort"] = "medium"
                             chat_kwargs["max_tokens"] = 8192
                         else:
-                            chat_kwargs["max_tokens"] = 800 if provider == "groq" else 4096
+                            chat_kwargs["max_tokens"] = 1600 if provider == "groq" else 4096
                         wait_timeout = min(call_http_timeout + 10.0, max(10.0, deadline - time.monotonic() + 2.0))
                         for _kw_retry in range(3):
                             try:
@@ -1168,10 +1172,9 @@ async def _describe_bytes_cascade(
                         err_status = getattr(e, "status_code", None)
                         if gemini_client._is_content_blocked_error(err_raw):
                             logger.warning(
-                                "Vision %s (%s) content-blocked (prompt-level refusal); skipping without global model ban.",
+                                "Vision %s (%s) content-blocked (prompt-level refusal); skipping without global model ban or key penalty.",
                                 provider, model_name,
                             )
-                            gemini_client.note_key_failure(provider, api_key, err_raw, model_name=model_name)
                             switch_model = True
                             break
                         if gemini_client._is_payload_too_large_error(err_raw, status_code=err_status):
@@ -1186,31 +1189,20 @@ async def _describe_bytes_cascade(
                                 )
                                 switch_model = True
                                 break
-                            cur_total = sum(len(b) for b in cur_bytes_list)
-                            compressed, shrank = await asyncio.to_thread(
-                                _fit_images_to_budget_sync,
-                                cur_bytes_list,
-                                max(20_000, int(cur_total * 0.6)),
-                                VISION_413_RETRY_TIERS,
-                                True,
-                            )
-                            if shrank and _compress_attempt < 2:
-                                new_total = sum(len(b) for b in compressed)
-                                logger.warning(
-                                    "Vision payload too large (413) for %s images; downscaled %sB -> %sB and retrying %s (%s).",
-                                    len(cur_bytes_list), cur_total, new_total, provider, model_name,
-                                )
-                                cur_bytes_list = compressed
-                                cur_image_urls = _build_image_data_urls(cur_bytes_list)
-                                continue
-
+                            # Сначала разделяем альбом на отдельные кадры, НЕ ухудшая разрешение рентгенограмм
                             if allow_split and len(cur_bytes_list) > 1:
                                 logger.warning(
-                                    "Vision payload too large (413) for %s images; splitting album into per-image calls.",
+                                    "Vision payload too large (413) for %s images; splitting album into per-image calls before downscaling.",
                                     len(cur_bytes_list),
                                 )
                                 frame_results = []
                                 for idx, single_bytes in enumerate(cur_bytes_list):
+                                    if deadline is not None and (deadline - time.monotonic()) < 8.0:
+                                        logger.warning(
+                                            "Vision album split stopped early at frame %d/%d due to deadline.",
+                                            idx + 1, len(cur_bytes_list),
+                                        )
+                                        break
                                     single_url = cur_image_urls[idx]
                                     single_prompt = _single_frame_prompt(
                                         system_prompt, idx + 1, len(cur_bytes_list)
@@ -1229,6 +1221,26 @@ async def _describe_bytes_cascade(
                                         frame_results.append((idx + 1, single_res))
                                 if frame_results:
                                     return _merge_album_descriptions(frame_results, cur_image_urls)
+                                switch_model = True
+                                break
+
+                            cur_total = sum(len(b) for b in cur_bytes_list)
+                            compressed, shrank = await asyncio.to_thread(
+                                _fit_images_to_budget_sync,
+                                cur_bytes_list,
+                                max(20_000, int(cur_total * 0.6)),
+                                VISION_413_RETRY_TIERS,
+                                True,
+                            )
+                            if shrank and _compress_attempt < 2:
+                                new_total = sum(len(b) for b in compressed)
+                                logger.warning(
+                                    "Vision payload too large (413) for %s images; downscaled %sB -> %sB and retrying %s (%s).",
+                                    len(cur_bytes_list), cur_total, new_total, provider, model_name,
+                                )
+                                cur_bytes_list = compressed
+                                cur_image_urls = _build_image_data_urls(cur_bytes_list)
+                                continue
 
                             logger.warning(
                                 "Vision payload too large (413) for %s images on %s (%s). Switching to next model in cascade.",
@@ -1377,28 +1389,32 @@ async def describe_image(file_paths, caption: str = None, is_passive: bool = Fal
 
             prefer_ukrainian = _is_ukrainian_text(caption or "")
             language_directive = (
-                "СТРОГО НА УКРАЇНСЬКІЙ МОВІ (сохраняй украинский язык автора, не переводи на русский, без суржика) БЕЗ XML-ТЕГОВ:"
+                "СТРОГО УКРАЇНСЬКОЮ МОВОЮ (зберігай українську мову автора, не перекладай російською, без суржику) БЕЗ XML-ТЕГІВ:"
                 if prefer_ukrainian
                 else "СТРОГО НА РУССКОМ БЕЗ XML-ТЕГОВ:"
             )
 
             system_prompt = (
                 f"Стоматологическое фото.{context}{album_notice}{video_collage_guidance} "
-                f"Оцени любые кадры (фото, RG, ОПТГ, КЛКТ, сканы), не требуя других. "
+                f"Оцени любой кадр (фото, RG, ОПТГ, КЛКТ, скан), не требуя других. "
                 f"НЕМЕДИЦИНСКИЕ (мем, котик, еда, скриншот): не выдумывай зубы, разбери их смысл. "
-                f"КАТЕГОРИЧЕСКИЙ ЗАПРЕТ ЗЕРКАЛИРОВАНИЯ И ПЕРЕСКАЗА (ZERO MIRRORING & DEEP SYNTHESIS): не повторяй подпись. "
-                f"клинико-рентгенологический статус (Macro + Micro): Архитектура и прикус, зубные ряды, материалы, этап лечения, фасад vs орально. "
-                f"ОБЯЗАТЕЛЬНЫЙ СИСТЕМАТИЧЕСКИЙ 4-ЗОННЫЙ РАДИОЛОГИЧЕСКИЙ АЛГОРИТМ (RG/КТ/КЛКТ/ОПТГ; исключена слепота к деталям; АНТИ-ТУННЕЛЬНОЕ ЗРЕНИЕ: ретенция/дистопия 4.8 не отменяет шарик/дентикль 4.7): "
-                f"Зона 1 (Коронка и пульпарная камера): дентиклей/петрификатов пульпы (не пропускать дентикли в центре коронки, ликвидировать любую слепоту к «шарикам/петрификатам в пульпарной камере»), скрытый апроксимальный кариес, нависающие края реставраций; ПОСТОПЕРАЦИОННЫЙ АУДИТ КОРОНОК ПОСЛЕ ФИКСАЦИИ (рентгеноконтрастность излишков цемента, точность посадки на уступ, отсутствие щелей и микрозазоров, open margin). "
-                f"Зона 2 (Корневая система и каналы): Вертуччи, Шнайдер, отломки инструментов, перфорации, обтурация. "
-                f"Зона 3 (Периапикальный периодонт и окружающая кость): lamina dura, периодонтальной щели, периапикальные очаги деструкции (PAI 1-5), резорбция корней. "
-                f"Зона 4 (Смежные анатомические ориентиры): дно гайморовой пазухи, нижнечелюстной канал, ментальное отверстие. "
-                f"РАЗДЕЛЕНИЕ ОБЪЕКТИВНОЙ КАРТИНЫ И ИНТЕРПРЕТАЦИИ: Объективная картина: рентген-плотность, контуры; Клиническая интерпретация и дифдиагноз. "
-                f"КАТЕГОРИЧЕСКИЙ ВЫКОС ДЕЖУРНЫХ РОБОТИЗИРОВАННЫХ ФРАЗ («На представленном снимке визуализируется», «Следует отметить, что», «В целом можно сказать»): дай четкую, емкую клиническую картину для доктора с модальности и FDI. "
-                f"ПРАВИЛА ДОСТОВЕРНОСТИ: Отделяй наблюдение от истолкования; НЕ ставь диагноз по одному снимку; при помехах — недоступность обзора (полноценный ответ); без фантомных чисел (миллиметры, длина, дефект), если не читаются на снимке. Для фото 3-6 фраз. "
+                f"БЕЗ ЗЕРКАЛИРОВАНИЯ: не повторяй подпись. "
+                f"клинико-рентгенологический статус (Macro+Micro): прикус, зубные ряды, материалы, этап лечения, фасад/орально. "
+                f"4 ЗОНЫ (RG/КТ/ОПТГ; анти-туннель: ретенция 4.8 не отменяет дентикль 4.7): "
+                f"1) Коронка/пульпарная камера: дентикли/петрификаты в центре коронки, скрытый апроксимальный кариес, нависающие края; "
+                f"после фиксации коронок — излишки цемента, посадка на уступ, микрозазоры (open margin). "
+                f"2) Корни/каналы: Вертуччи, Шнайдер, отломки, перфорации, обтурация. "
+                f"3) Периапикально/кость: lamina dura, периодонтальная щель, очаги (PAI 1-5), резорбция. "
+                f"4) Ориентиры: гайморова пазуха, нижнечелюстной канал, ментальное отверстие. "
+                f"Объективно (плотность, контуры) отдельно от интерпретации и дифдиагноза. "
+                f"Без штампов («На снимке визуализируется», «Следует отметить»): сразу модальность, FDI и суть. "
+                f"ПРАВИЛА ДОСТОВЕРНОСТИ: Отделяй наблюдение от истолкования; НЕ ставь диагноз по одному снимку; "
+                f"если смаз, блики или ракурс не дают оценить область — укажи это и рекомендуй прицельный снимок/КЛКТ или осмотр; "
+                f"«не видно» — полноценный ответ; без выдуманных чисел (миллиметры, длина, дефект), если не читаются на снимке. "
+                f"Фото: 3-6 фраз. "
                 f"{clinical_cognitive_core.VISION_COGNITIVE_ARCHITECTURE} "
                 f"{language_directive}\n"f"[ПОДРОБНОЕ ОПИСАНИЕ]\n(клинический разбор)\n"f"[КРАТКАЯ ПОДПИСЬ]\n(без кавычек)\n"f"[МЕТАДАННЫЕ]\n"
-                f'{{"modality":"PERIAPICAL_XRAY|CBCT|PANORAMIC_OPG|CLINICAL_PHOTO|NON_DENTAL","has_clinical_doubt":bool,"target_tooth":11-48|null,"doubt_subject":str|null,"recommended_quadrant":2|3|4|null}}'
+                f'{{"modality":"PERIAPICAL_XRAY|CBCT|PANORAMIC_OPG|CLINICAL_PHOTO|NON_DENTAL","has_clinical_doubt":bool,"target_tooth":11-48 or 51-85|null,"doubt_subject":str|null,"recommended_quadrant":2|3|4|null}}'
             )
 
             result = await _describe_bytes_cascade(

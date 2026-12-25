@@ -2105,7 +2105,10 @@ async def outbox_worker_task(bot_client):
                             delivery_ok = False
                             err_prefix = f"{outcome.kind}" if outcome.kind == outcome.reason else f"{outcome.kind}:{outcome.reason}"
                             err_str = f"{err_prefix}: {outcome.error}"
-                            if outcome.kind in (tg_safety.KIND_FLOOD, tg_safety.KIND_TRANSIENT):
+                            if (
+                            outcome.kind in (tg_safety.KIND_FLOOD, tg_safety.KIND_TRANSIENT)
+                            or outcome.reason == tg_safety.REASON_TIMEOUT
+                        ):
                                 next_retry = current_retries + 1
                                 if next_retry >= OUTBOX_MAX_RETRIES:
                                     logger.warning(
@@ -2146,7 +2149,10 @@ async def outbox_worker_task(bot_client):
 
                     if delivery_ok:
                         await asyncio.wait_for(database.mark_outbox_sent(oid), timeout=30)
-                        await asyncio.wait_for(database.save_pm_message(chat_id, "Assistant", text), timeout=30)
+                        try:
+                            await asyncio.wait_for(database.save_pm_message(chat_id, "Assistant", text), timeout=30)
+                        except Exception as pm_save_err:
+                            logger.warning("Outbox msg %d sent OK, but save_pm_message failed for chat_id=%s: %s", oid, chat_id, pm_save_err)
                         logger.info("Outbox worker successfully delivered msg %d (%d chunks) to chat_id=%s", oid, len(chunks), chat_id)
                 except Exception as send_err:
                     err_str = str(send_err)
@@ -2185,18 +2191,21 @@ async def pm_ping_scheduler_task(bot_client):
                 except Exception as e:
                     logger.error(f"Error in pm_ping_scheduler_task (PM pings): {e}")
 
-                try:
-                    await asyncio.wait_for(
-                        assistant.check_and_send_group_activity_pings(bot_client),
-                        timeout=PING_PHASE_TIMEOUT_SECONDS,
-                    )
-                except asyncio.TimeoutError:
-                    logger.error(
-                        "Group activity pings timed out after %ss — проход прерван, цикл продолжается",
-                        PING_PHASE_TIMEOUT_SECONDS,
-                    )
-                except Exception as e:
-                    logger.error(f"Error in pm_ping_scheduler_task (group pings): {e}")
+                if not getattr(config, "SUMMON_ONLY_GROUP_MODE", False):
+                    try:
+                        await asyncio.wait_for(
+                            assistant.check_and_send_group_activity_pings(bot_client),
+                            timeout=PING_PHASE_TIMEOUT_SECONDS,
+                        )
+                    except asyncio.TimeoutError:
+                        logger.error(
+                            "Group activity pings timed out after %ss — проход прерван, цикл продолжается",
+                            PING_PHASE_TIMEOUT_SECONDS,
+                        )
+                    except Exception as e:
+                        logger.error(f"Error in pm_ping_scheduler_task (group pings): {e}")
+                else:
+                    logger.debug("pm_ping_scheduler_task: SUMMON_ONLY_GROUP_MODE active, skipping group activity ping scan.")
         except Exception as loop_err:
             logger.error(f"Global error in pm_ping_scheduler_task loop: {loop_err}")
 
@@ -4000,71 +4009,90 @@ async def handle_new_message(event):
                 )
 
             if event.photo or event.video or snapshot_document is not None:
-                should_trigger_media = (not is_media_command) and (not is_offline_catchup)
-                if getattr(event, "grouped_id", None):
-                    # [SYS-03 FIX] Guard against late-arriving frames after album was already processed.
-                    g_id = event.grouped_id
-                    if g_id in _processed_album_ids:
-                        logger.info("Late media for already-processed album %s ignored", g_id)
-                        return
-
-                    if g_id not in _pending_albums:
-                        _pending_albums[g_id] = []
-
-                        async def _process_album_after_delay(target_gid, trig_asst=should_trigger_media, is_bulk=is_offline_catchup):
-                            try:
-                                last_len = 0
-                                # Wait for album to stabilize (up to 10s, 5 intervals of 2s)
-                                for _ in range(5):
-                                    await asyncio.sleep(2.0)
-                                    curr = len(_pending_albums.get(target_gid, []))
-                                    if curr > 0 and curr == last_len:
-                                        break
-                                    last_len = curr
-
-                                msgs = _pending_albums.pop(target_gid, [])
-                                # Mark as processed BEFORE enqueue so late frames are rejected,
-                                # not silently erased by our own finally block.
-                                _processed_album_ids[target_gid] = True
-                                if msgs:
-                                    combined_text = "\n".join([m.message for m in msgs if m.message]).strip()
-                                    album_has_command = False
-                                    for m in msgs:
-                                        m_text = getattr(m, "message", "") or ""
-                                        if m_text:
-                                            m_low = m_text.strip().lower()
-                                            m_m, _ = strip_bot_mention(m_text)
-                                            if (
-                                                m_low.startswith(("/", "итог", "викторина", "опрос", "удалить", "wipe"))
-                                                or m_m
-                                            ):
-                                                album_has_command = True
-                                                break
-                                    effective_trig_asst = trig_asst and not album_has_command
-                                    await enqueue_media_analysis(
-                                        msgs,
-                                        msgs[0].id,
-                                        combined_text,
-                                        bulk=is_bulk,
-                                        trigger_assistant=effective_trig_asst,
-                                    )
-                            except Exception as album_err:
-                                logger.error(f"Error processing album {target_gid}: {album_err}")
-                            finally:
-                                # Only remove our own slot — not a newly arrived frame
-                                _pending_albums.pop(target_gid, None)
-
-                        runtime_guard.create_task(_process_album_after_delay(g_id, should_trigger_media, is_offline_catchup), name=f"album_{g_id}")
-
-                    _pending_albums[g_id].append(event.message)
-                else:
-                    await enqueue_media_analysis(
-                        [event.message],
-                        msg_id,
-                        text,
-                        bulk=is_offline_catchup,
-                        trigger_assistant=should_trigger_media,
+                _summon_only_media = bool(getattr(config, "SUMMON_ONLY_GROUP_MODE", False)) and not bool(getattr(config, "ENABLE_PASSIVE_MEDIA", False))
+                _caption_has_urgent = bool(
+                    text and (
+                        is_media_command
+                        or (hasattr(assistant, "detect_pm_emergency") and assistant.detect_pm_emergency(text))
+                        or bool(getattr(event, "is_reply", False))
                     )
+                )
+                if _summon_only_media and not _caption_has_urgent:
+                    # Ленивый Vision при SUMMON_ONLY_GROUP_MODE=True: не тратим квоту на фоновые мемы/фото в группе.
+                    # Пишем непустой маркер, чтобы recover_pending_media_analysis не перекачивал их на рестарте;
+                    # при прямом /ask или реплае бот догрузит оригинал по msg_id через extract_multimodal_images_async.
+                    _lazy_ids = [msg_id]
+                    try:
+                        await database.update_media_description(msg_id, "[медиа — по запросу]")
+                    except Exception as _lazy_err:
+                        logger.warning("Failed to mark lazy group media msg_id=%s: %s", msg_id, _lazy_err)
+                    logger.info("SUMMON_ONLY_GROUP_MODE: deferred group Vision for msg_ids=%s (on-demand via /ask or reply).", _lazy_ids)
+                else:
+                    should_trigger_media = (not is_media_command) and (not is_offline_catchup)
+                    if getattr(event, "grouped_id", None):
+                        # [SYS-03 FIX] Guard against late-arriving frames after album was already processed.
+                        g_id = event.grouped_id
+                        if g_id in _processed_album_ids:
+                            logger.info("Late media for already-processed album %s ignored", g_id)
+                            return
+
+                        if g_id not in _pending_albums:
+                            _pending_albums[g_id] = []
+
+                            async def _process_album_after_delay(target_gid, trig_asst=should_trigger_media, is_bulk=is_offline_catchup):
+                                try:
+                                    last_len = 0
+                                    # Wait for album to stabilize (up to 10s, 5 intervals of 2s)
+                                    for _ in range(5):
+                                        await asyncio.sleep(2.0)
+                                        curr = len(_pending_albums.get(target_gid, []))
+                                        if curr > 0 and curr == last_len:
+                                            break
+                                        last_len = curr
+
+                                    msgs = _pending_albums.pop(target_gid, [])
+                                    # Mark as processed BEFORE enqueue so late frames are rejected,
+                                    # not silently erased by our own finally block.
+                                    _processed_album_ids[target_gid] = True
+                                    if msgs:
+                                        combined_text = "\n".join([m.message for m in msgs if m.message]).strip()
+                                        album_has_command = False
+                                        for m in msgs:
+                                            m_text = getattr(m, "message", "") or ""
+                                            if m_text:
+                                                m_low = m_text.strip().lower()
+                                                m_m, _ = strip_bot_mention(m_text)
+                                                if (
+                                                    m_low.startswith(("/", "итог", "викторина", "опрос", "удалить", "wipe"))
+                                                    or m_m
+                                                ):
+                                                    album_has_command = True
+                                                    break
+                                        effective_trig_asst = trig_asst and not album_has_command
+                                        await enqueue_media_analysis(
+                                            msgs,
+                                            msgs[0].id,
+                                            combined_text,
+                                            bulk=is_bulk,
+                                            trigger_assistant=effective_trig_asst,
+                                        )
+                                except Exception as album_err:
+                                    logger.error(f"Error processing album {target_gid}: {album_err}")
+                                finally:
+                                    # Only remove our own slot — not a newly arrived frame
+                                    _pending_albums.pop(target_gid, None)
+
+                            runtime_guard.create_task(_process_album_after_delay(g_id, should_trigger_media, is_offline_catchup), name=f"album_{g_id}")
+
+                        _pending_albums[g_id].append(event.message)
+                    else:
+                        await enqueue_media_analysis(
+                            [event.message],
+                            msg_id,
+                            text,
+                            bulk=is_offline_catchup,
+                            trigger_assistant=should_trigger_media,
+                        )
         # Групповые команды и модерация
         async def run_group_features():
             try:
@@ -4658,8 +4686,10 @@ async def handle_private_message(event):
             pm_cmd_timeout = 60.0
             try:
                 pm_cmd_timeout = float(getattr(assistant, "get_pm_command_timeout", lambda _t: 60.0)(raw_text))
-                async with _pm_user_lock(chat_id):
-                    await asyncio.wait_for(assistant.handle_private_message(bot_client, event), timeout=pm_cmd_timeout)
+                async def _exec_pm_cmd():
+                    async with _pm_user_lock(chat_id):
+                        await assistant.handle_private_message(bot_client, event)
+                await asyncio.wait_for(_exec_pm_cmd(), timeout=pm_cmd_timeout)
                 if _BOT_RUNTIME_ACTIVE and isinstance(pm_msg_id, int) and pm_msg_id > 0:
                     await database.mark_tg_update_processed(chat_id, pm_msg_id, kind="pm")
             except asyncio.TimeoutError:
@@ -4812,10 +4842,11 @@ async def handle_private_message(event):
         finally:
             _PM_ACTIVE_GENERATION.discard(chat_id)
             _PM_LAST_ARRIVAL.pop(chat_id, None)
-            _PM_BURST_WORKERS.pop(chat_id, None)
-            # Race guard: rearm worker only if task was not cancelled and process is still running
             current_t = asyncio.current_task()
-            is_cancelled = current_t and current_t.cancelled()
+            if _PM_BURST_WORKERS.get(chat_id) is current_t:
+                _PM_BURST_WORKERS.pop(chat_id, None)
+            # Race guard: rearm worker only if task was not cancelled/cancelling and process is still running
+            is_cancelled = current_t and (current_t.cancelled() or (hasattr(current_t, "cancelling") and current_t.cancelling() > 0))
             if not is_cancelled and _PM_PENDING_QUEUES.get(chat_id):
                 import runtime_guard as _rg
                 task = _rg.create_task(run_burst_worker(), name=f"pm_burst_rearm_{chat_id}")

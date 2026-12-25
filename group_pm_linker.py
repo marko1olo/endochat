@@ -1903,7 +1903,8 @@ async def evaluate_and_send_dispute_and_highlight_pings(
                             break
 
         # ── Механика Б: тизер профильным коллегам при споре / «годноте» ─────
-        if _is_highlight_wave_cooldown_active(state, highlights, now_msk):
+        wave_cooldown_blocked = _is_highlight_wave_cooldown_active(state, highlights, now_msk)
+        if wave_cooldown_blocked:
             logger.debug("Highlight wave skipped: chat-level %.0fh cooldown active.", HIGHLIGHT_WAVE_COOLDOWN_HOURS)
             highlight_peers: List[int] = []
         else:
@@ -1953,7 +1954,7 @@ async def evaluate_and_send_dispute_and_highlight_pings(
             now_msk=now_msk,
             dispute_sent=result["dispute_sent"],
             highlight_sent=result["highlight_sent"],
-            persist=(total_sent > 0),
+            persist=(total_sent > 0 or not wave_cooldown_blocked),
         )
         result["status"] = "sent" if total_sent > 0 else "no_eligible_recipients"
         return result

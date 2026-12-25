@@ -8,7 +8,6 @@ tests/test_pm_clinical_flow_inquisitor.py — Беспощадный Red Team т
 
 import asyncio
 import os
-import re
 import sys
 import unittest
 import tempfile
@@ -544,7 +543,7 @@ class TestPMProdRegressionFixes(unittest.IsolatedAsyncioTestCase):
         ]
         captured_prompts = []
 
-        async def fake_gemini(prompt, status_ctx=None, timeout=None):
+        async def fake_gemini(prompt, status_ctx=None, timeout=None, **kwargs):
             captured_prompts.append(prompt)
             return MagicMock(text="Этап 2: нёбная поверхность и адгезивная фиксация..."), None
 

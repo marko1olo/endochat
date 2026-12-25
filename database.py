@@ -118,7 +118,11 @@ def close_db(checkpoint: bool = True) -> bool:
 
 
 async def close_db_async(checkpoint: bool = True) -> bool:
-    """Асинхронное закрытие базы данных с выполнением wal_checkpoint(TRUNCATE)."""
+    """Асинхронное закрытие базы данных с дренированием _DB_EXECUTOR и wal_checkpoint(TRUNCATE)."""
+    try:
+        await _run_db(lambda: checkpoint_wal(mode="PASSIVE", max_retries=2, retry_delay=0.05))
+    except Exception as exc:
+        logger.debug("close_db_async pre-drain passive checkpoint skipped: %s", exc)
     loop = asyncio.get_running_loop()
     return await asyncio.wait_for(
         loop.run_in_executor(None, lambda: close_db(checkpoint=checkpoint)),
@@ -2357,7 +2361,7 @@ async def get_last_pm_messages(user_id, limit=25):
 
 
 async def get_pm_user_messages_since(user_id: int, after_id: int = 0, limit: int = 10):
-    """Возвращает реплики врача (не Assistant) из pm_messages с id > after_id в хронологическом порядке."""
+    """Возвращает последние реплики врача (не Assistant) из pm_messages с id > after_id в хронологическом порядке."""
     if not user_id:
         return []
 
@@ -2366,9 +2370,10 @@ async def get_pm_user_messages_since(user_id: int, after_id: int = 0, limit: int
             rows = db.execute(
                 "SELECT id, sender_name, text, date FROM pm_messages "
                 "WHERE user_id = ? AND id > ? AND LOWER(COALESCE(sender_name, '')) NOT IN ('assistant', 'bot', 'бот') "
-                "ORDER BY id ASC LIMIT ?",
+                "ORDER BY id DESC LIMIT ?",
                 (user_id, int(after_id or 0), max(1, min(int(limit or 10), 30))),
             ).fetchall()
+            rows.reverse()
             return [
                 {"id": row[0], "sender_name": row[1], "text": row[2], "date": str(row[3]) if row[3] else ""}
                 for row in rows
@@ -2584,8 +2589,8 @@ async def save_user_memory(
                 new_cnt = message_count if message_count is not None else (existing[4] or 0)
                 new_pm_cnt = max(pm_message_count, existing[5] or 0) if pm_message_count is not None else (existing[5] or 0)
                 new_grp_cnt = group_message_count if group_message_count is not None else (existing[6] or 0)
-                new_pm_id = last_pm_analyzed_id if last_pm_analyzed_id is not None else (existing[7] or 0)
-                new_grp_id = last_group_analyzed_id if last_group_analyzed_id is not None else (existing[8] or 0)
+                new_pm_id = max(int(last_pm_analyzed_id), int(existing[7] or 0)) if last_pm_analyzed_id is not None else (existing[7] or 0)
+                new_grp_id = max(int(last_group_analyzed_id), int(existing[8] or 0)) if last_group_analyzed_id is not None else (existing[8] or 0)
                 new_un = username if username is not None else (existing[9] or "")
                 new_fn = first_name if first_name is not None else (existing[10] or "")
                 db.execute(
@@ -2710,6 +2715,10 @@ async def get_unprocessed_group_users(min_new_messages=3, limit=20, bot_id=None)
                 WHERE m.sender_id IS NOT NULL AND m.sender_id > 0
                   AND m.sender_id NOT IN ({ph_ids})
                   AND (? IS NULL OR m.sender_id != ?)
+                  AND LOWER(COALESCE(m.sender_username, '')) NOT LIKE '%\\_bot' ESCAPE '\\'
+                  AND LOWER(COALESCE(m.sender_username, '')) != 'bot'
+                  AND LOWER(COALESCE(m.sender_name, '')) NOT LIKE '%\\_bot' ESCAPE '\\'
+                  AND LOWER(COALESCE(m.sender_name, '')) != 'bot'
                   AND m.text IS NOT NULL AND LENGTH(TRIM(m.text)) > 15
                   AND m.msg_id > COALESCE(um.last_group_analyzed_id, 0)
                 GROUP BY m.sender_id

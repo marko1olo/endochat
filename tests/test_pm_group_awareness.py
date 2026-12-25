@@ -221,7 +221,7 @@ class TestPmGroupAwareness(unittest.IsolatedAsyncioTestCase):
         captured_prompts = []
         validator_contexts = []
 
-        async def fake_gemini(prompt, status_ctx=None, timeout=None):
+        async def fake_gemini(prompt, status_ctx=None, timeout=None, **kwargs):
             captured_prompts.append(prompt)
             return MagicMock(text="<b>Итог дискуссии в чате:</b> коллеги сошлись на необходимости феррула 1.5 мм (https://t.me/c/1820467444/102)."), None
 
@@ -290,7 +290,7 @@ class TestPmGroupAwareness(unittest.IsolatedAsyncioTestCase):
 
         captured_prompts = []
 
-        async def fake_gemini(prompt, status_ctx=None, timeout=None):
+        async def fake_gemini(prompt, status_ctx=None, timeout=None, **kwargs):
             captured_prompts.append(prompt)
             return MagicMock(text="<b>Рентген-оценка 3.6:</b> периапикально без очагов деструкции."), None
 
@@ -328,7 +328,7 @@ class TestPmGroupAwareness(unittest.IsolatedAsyncioTestCase):
         mock_client.action = MagicMock(return_value=action_cm)
         mock_client.send_message = AsyncMock(return_value=MagicMock(id=8009))
 
-        async def fake_gemini_ignore(prompt, status_ctx=None, timeout=None):
+        async def fake_gemini_ignore(prompt, status_ctx=None, timeout=None, **kwargs):
             return MagicMock(text="IGNORE"), None
 
         fallback_mock = AsyncMock(return_value=("На связи, доктор! Присылайте снимок или вопрос.", "fallback"))

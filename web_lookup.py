@@ -217,7 +217,38 @@ def _is_ssrf_host(host: str) -> bool:
         ip = ipaddress.ip_address(host_clean)
         return _is_unsafe_ip(ip)
     except ValueError:
-        return False
+        pass
+    # Pure-Python decimal / hex / octal / shorthand IPv4 check (no socket import at module level).
+    parts = host_clean.split(".")
+    if 1 <= len(parts) <= 4 and all(p for p in parts):
+        try:
+            nums = []
+            for p in parts:
+                if p.startswith(("0x", "0X")):
+                    nums.append(int(p, 16))
+                elif len(p) > 1 and p.startswith("0") and p.isdigit():
+                    nums.append(int(p, 8))
+                elif p.isdigit():
+                    nums.append(int(p, 10))
+                else:
+                    return False
+            if len(nums) == 1 and 0 <= nums[0] <= 0xFFFFFFFF:
+                return _is_unsafe_ip(ipaddress.IPv4Address(nums[0]))
+            if len(nums) == 4 and all(0 <= n <= 255 for n in nums):
+                val = (nums[0] << 24) | (nums[1] << 16) | (nums[2] << 8) | nums[3]
+                return _is_unsafe_ip(ipaddress.IPv4Address(val))
+            if len(nums) in (2, 3) and all(0 <= n <= 255 for n in nums[:-1]):
+                shift = 8 * (4 - len(nums))
+                max_last = (1 << (shift + 8)) - 1
+                if 0 <= nums[-1] <= max_last:
+                    val = 0
+                    for idx, n in enumerate(nums[:-1]):
+                        val |= n << (8 * (3 - idx))
+                    val |= nums[-1]
+                    return _is_unsafe_ip(ipaddress.IPv4Address(val))
+        except ValueError:
+            return False
+    return False
 
 
 def _is_valid_http_url(url: str) -> bool:
@@ -341,14 +372,15 @@ MANUFACTURER_IFU_DOMAINS = (
     "mis-implants.com", "osstem-implants.com", "dentiumimplant.com",
     "kuraraynoritake.com", "ultradent.com", "bisco.com", "tokuyama-dental.com",
     "dmg-dental.com", "shofu.com", "kulzer.com", "3shape.com", "angelus.ind.br",
-    "vladmiva.ru",
+    "vladmiva.ru", "neodent.com", "neodentimplants.com", "neodent.com.br",
+    "ifu.neodent.com.br", "megagenimplant.com",
 )
 
 SOURCE_TIERS = (
     # 1. Исследования, систематические обзоры и клинические регистры.
     (1, (
-        "pubmed.ncbi.nlm.nih.gov", "ncbi.nlm.nih.gov", "cochrane.org",
-        "cochranelibrary.com", "jada.ada.org", "nature.com", "thelancet.com",
+        "pubmed.ncbi.nlm.nih.gov", "ncbi.nlm.nih.gov", "europepmc.org", "jendodon.com",
+        "cochrane.org", "cochranelibrary.com", "jada.ada.org", "nature.com", "thelancet.com",
         "sciencedirect.com", "link.springer.com", "springer.com",
         "onlinelibrary.wiley.com", "wiley.com", "bmj.com", "jclinmed.com",
         "frontiersin.org", "mdpi.com", "clinicaltrials.gov",
@@ -395,10 +427,20 @@ JUNK_CONSUMER_DOMAINS = (
 # именно поиск слова внутри имени домена ("implant-moscow.ru"), а не сравнение
 # доменов между собой.
 JUNK_HOST_MARKERS = (
-    "stomatolog-", "-stomatolog", "implant", "implanty", "zubi", "zuby", "clinic",
-    "klinika", "dental-clinic", "prices", "price", "zapis", "vsevrachi", "doctor-",
+    "stomatolog-", "-stomatolog", "implanty", "zubi", "zuby",
+    "klinika", "dental-clinic", "zapis", "vsevrachi",
     "zoon", "prodoctorov", "napopravku", "docdoc", "sberhealth", "yandex",
-    "avito", "otzovik", "irecommend", "stom-", "-stom",
+    "avito", "otzovik", "irecommend",
+)
+_JUNK_HOST_TOKEN_RE = re.compile(
+    r"(?:^|[.-])(?:clinic|clinics|prices?|shop|store|market|sale)(?:[.-]|$)",
+    re.IGNORECASE,
+)
+_JUNK_IMPLANT_RE = re.compile(r"(?:^|[.-])implant(?:s|at|ats)?(?:[.-]|$)", re.IGNORECASE)
+_JUNK_STOM_RE = re.compile(r"(?:^|[.-])stom(?:at)?(?:[.-]|$)", re.IGNORECASE)
+_ACADEMIC_HOST_EXEMPT_RE = re.compile(
+    r"(?:journal|review|research|society|assoc|acad|univ|sci|archive|library|pubmed|news|info|edu|endo|perio|implantolog)",
+    re.IGNORECASE,
 )
 
 # Признаки рекламы в ТЕКСТЕ выдержки. Профессиональный материал не зовёт
@@ -442,9 +484,16 @@ def is_advertising(entry):
     for junk_domain in JUNK_CONSUMER_DOMAINS:
         if _host_matches(host, junk_domain):
             return True, f"домен неклинический/потребительский ({junk_domain})"
+    if host.startswith("shop.") or _JUNK_HOST_TOKEN_RE.search(host):
+        return True, f"домен рекламный/магазин ({host})"
     for marker in JUNK_HOST_MARKERS:
         if marker in host:
             return True, f"домен рекламный ({marker})"
+    if not _ACADEMIC_HOST_EXEMPT_RE.search(host):
+        if _JUNK_IMPLANT_RE.search(host):
+            return True, "домен рекламный (implant)"
+        if _JUNK_STOM_RE.search(host):
+            return True, "домен рекламный (stom)"
     low = (entry.get("text") or "").lower()
     hits = [marker for marker in AD_TEXT_MARKERS if marker in low]
     if len(hits) >= 2:
@@ -613,14 +662,15 @@ def build_lookup_prompt(question, sources):
     )
 
 
-def format_sources_footer(sources):
+def format_sources_footer(sources, lang="ru"):
     """Нумерованный список ссылок под ответом. Пусто -> пустая строка."""
     if not sources:
         return ""
-    lines = ["Источники:"]
+    header = "Джерела:" if str(lang or "ru").lower().startswith("uk") else "Источники:"
+    lines = [header]
     for number, entry in enumerate(sources, 1):
         url = entry.get("url") or ""
-        host = entry.get("host") or "источник"
+        host = entry.get("host") or ("джерело" if header == "Джерела:" else "источник")
         title = (entry.get("title") or "").strip()
         # Очистка от сырых внутренних редиректов Google Vertex AI Search
         if "vertexaisearch.cloud.google.com" in url or "vertexaisearch.cloud.google.com" in host:
@@ -787,24 +837,24 @@ INTENT_WEB_SEARCH = "INTENT_WEB_SEARCH"
 # Из запроса убираем только пунктуацию. Точка, дробь, процент и дефис остаются:
 # «0.5%», «мг/кг» и «синус-лифтинг» без них превращаются в другие слова, а доза,
 # потерявшая дробь, — это уже другая доза.
-_QUERY_JUNK_RE = re.compile(r"[^\w\s./%+-]", re.UNICODE)
+_QUERY_JUNK_RE = re.compile(r"(?<!\d):|:(?!\d)|[^\w\s./%+:-]", re.UNICODE)
 
 # Префиксы и фразы прямого поискового триггера
 _SEARCH_TRIGGER_PREFIXES = [
     # "найди..." / UK "знайди..."
-    r"^(?:найди|знайди)(?:\s+(?:мне|мені|пожалуйста|будь\s+ласка|инфу|информацию|інфу|інформацію|данные|дані|публикации|публікації|статьи|статті|исследования|дослідження|материалы|матеріали))?(?:\s+(?:по|про|о|об|щодо|в\s+сети|в\s+мережі|в\s+интернете|в\s+інтернеті|в\s+pubmed|в\s+пабмеде|в\s+пабмеді|в\s+гугле|в\s+гуглі))?\s+",
-    r"^(?:найти|знайти)(?:\s+(?:инфу|информацию|інформацію|данные|дані|публикации|публікації|статьи|статті|исследования|дослідження))?(?:\s+(?:по|про|о|об|щодо))?\s+",
-    r"^отыщи(?:\s+(?:статьи|информацию))?(?:\s+(?:по|про|о|об))?\s+",
+    r"^(?:найди|знайди)(?:\s+(?:мне|мені|пожалуйста|будь\s+ласка|инфу|информацию|інфу|інформацію|данные|дані|публикации|публікації|статью|статтю|исследование|дослідження|статьи|статті|исследования|дослідження|материалы|матеріали))?(?:\s+(?:по|про|о|об|щодо|в\s+сети|в\s+мережі|в\s+интернете|в\s+інтернеті|в\s+pubmed|в\s+пабмеде|в\s+пабмеді|в\s+гугле|в\s+гуглі))?\s*:?\s+",
+    r"^(?:найти|знайти)(?:\s+(?:инфу|информацию|інфу|інформацію|данные|дані|публикации|публікації|статью|статтю|исследование|дослідження|статьи|статті|исследования|дослідження))?(?:\s+(?:по|про|о|об|щодо))?\s*:?\s+",
+    r"^отыщи(?:\s+(?:статьи|статью|исследование|информацию))?(?:\s+(?:по|про|о|об))?\s*:?\s+",
     # "погугли / загугли / поищи / пошукай..."
-    r"^(?:погугли|загугли|прогугли|погуглить|загуглить|погуглити)(?:\s+(?:мне|мені|пожалуйста|будь\s+ласка))?(?:\s+(?:что\s+пишут\s+в\s+pubmed\s+про|що\s+пишуть\s+в\s+pubmed\s+про|что\s+пишут\s+про|що\s+пишуть\s+про|что\s+известно\s+про|про|по|о|об|щодо))?\s+",
-    r"^(?:поищи|пошукай)(?:\s+(?:мне|мені|пожалуйста|будь\s+ласка|инфу|информацию|інформацію|статьи|статті|исследования|дослідження|данные|дані))?(?:\s+(?:в\s+интернете|в\s+інтернеті|в\s+сети|в\s+мережі|в\s+гугле|в\s+гуглі|в\s+яндексе|в\s+pubmed|в\s+пабмеде|в\s+пабмеді|по|про|о|об|щодо))?\s+",
+    r"^(?:погугли|загугли|прогугли|погуглить|загуглить|погуглити)(?:\s+(?:мне|мені|пожалуйста|будь\s+ласка))?(?:\s+(?:что\s+пишут\s+в\s+pubmed\s+про|що\s+пишуть\s+в\s+pubmed\s+про|что\s+пишут\s+про|що\s+пишуть\s+про|что\s+известно\s+про|про|по|о|об|щодо))?\s*:?\s+",
+    r"^(?:поищи|пошукай)(?:\s+(?:мне|мені|пожалуйста|будь\s+ласка|инфу|информацию|інфу|інформацію|статью|статтю|исследование|дослідження|статьи|статті|исследования|дослідження|данные|дані))?(?:\s+(?:в\s+интернете|в\s+інтернеті|в\s+сети|в\s+мережі|в\s+гугле|в\s+гуглі|в\s+яндексе|в\s+pubmed|в\s+пабмеде|в\s+пабмеді|по|про|о|об|щодо))?\s*:?\s+",
     r"^(?:поиск|пошук)(?:\s+(?:в\s+сети|в\s+мережі|в\s+интернете|в\s+інтернеті|в\s+pubmed|статей|информации|інформації))?(?:\s+(?:по|про|о|об|щодо))?\s*:\s*",
     # "что пишут / говорит pubmed / пабмед..." / UK "що пише / пишуть / каже..."
-    r"^(?:что|що)\s+(?:пишут|пишет|пише|говорит|каже|кажуть|известно|відомо|найдено|знайдено|есть|є)\s+(?:в\s+|у\s+)?(?:pubmed|пабмед|пабмеде|пабмеді|cochrane|кокрейн|кохране|кохрані|научной\s+литературе|науковій\s+літературі|исследованиях|дослідженнях|науке|науці)\s+(?:про|по|о|об|щодо|насчет|относительно)\s+",
-    r"^(?:что|що)\s+(?:пишут|пишет|пише|говорит|каже)\s+наука\s+(?:про|по|о|об|щодо)\s+",
+    r"^(?:что|що)\s+(?:пишут|пишуть|пишет|пише|говорит|каже|кажуть|известно|відомо|найдено|знайдено|есть|є)\s+(?:в\s+|у\s+)?(?:pubmed|пабмед|пабмеде|пабмеді|cochrane|кокрейн|кохране|кохрані|научной\s+литературе|науковій\s+літературі|исследованиях|дослідженнях|науке|науці)\s+(?:про|по|о|об|щодо|насчет|относительно)\s+",
+    r"^(?:что|що)\s+(?:пишут|пишуть|пишет|пише|говорит|каже)\s+наука\s+(?:про|по|о|об|щодо)\s+",
     # "какие исследования / статьи есть..." / UK "які дослідження / статті..."
-    r"^(?:какие|які)\s+(?:есть\s+|є\s+)?(?:свежие\s+|свіжі\s+|новые\s+|нові\s+|актуальные\s+|актуальні\s+|последние\s+|останні\s+)?(?:исследования|дослідження|статьи|статті|публикации|публікації|данные|дані|мета-?анализы|мета-?аналізи|обзоры|огляди)\s+(?:есть\s+|є\s+)?(?:по|про|о|об|щодо)\s+",
-    r"^(?:какие|які)\s+(?:исследования|дослідження)\s+(?:по|про|о|об|щодо)\s+",
+    r"^(?:какие|какое|які|яке)\s+(?:есть\s+|є\s+)?(?:свежие\s+|свежее\s+|свіжі\s+|свіже\s+|новые\s+|новое\s+|нові\s+|нове\s+|актуальные\s+|актуальное\s+|актуальні\s+|актуальне\s+|последние\s+|последнее\s+|останні\s+|останнє\s+)?(?:исследования|исследование|дослідження|статьи|статью|статті|статтю|публикации|публікації|данные|дані|мета-?анализы|мета-?анализ|мета-?аналізи|мета-?аналіз|обзоры|обзор|огляди|огляд)\s+(?:есть\s+|є\s+)?(?:по|про|о|об|щодо)\s+",
+    r"^(?:какие|какое|які|яке)\s+(?:исследования|исследование|дослідження)\s+(?:по|про|о|об|щодо)\s+",
     # "покажи / дай статьи / пруфы..."
     r"^(?:покажи|дай|приведи|наведи)\s+(?:мне\s+|мені\s+)?(?:статьи|статті|исследования|дослідження|ссылки|посилання|пруфы|источники|джерела|публикации|публікації)\s+(?:по|про|о|об|щодо)\s+",
     # English patterns
@@ -818,9 +868,11 @@ _SEARCH_PREFIX_COMBINED_RE = re.compile(
 
 _FRESH_YEAR_RE = re.compile(r"\b(?:2025|2026|2027|2028)\b")
 _FRESH_CONTEXT_RE = re.compile(
-    r"\b(?:препарат\w*|материал\w*|протокол\w*|рекомендаци\w*|исследован\w*|стать\w*|"
+    r"\b(?:препарат\w*|материал\w*|протокол\w*|рекомендаци\w*|исследован\w*|досліджен\w*|стать\w*|статт\w*|"
     r"одобрен\w*|отзыв\w*|fda|минздрав\w*|клинрек\w*|нов\w+|свеж\w+|актуальн\w+|"
-    r"мета-?анализ\w*|обзор\w*|запрет\w*|разрешен\w*|зарегистрирован\w*)\b",
+    r"мета-?анализ\w*|мета-?аналіз\w*|обзор\w*|огляд\w*|запрет\w*|разрешен\w*|зарегистрирован\w*|"
+    r"reviews?|systematic|meta-?analysis|stud(?:y|ies)|guidelines?|trials?|survival|"
+    r"updated?|latest|recent|cohort|rct)\b",
     re.IGNORECASE | re.UNICODE
 )
 
@@ -903,8 +955,11 @@ def detect_web_search_intent(text):
 
 
 def clean_query(question):
-    """Запрос провайдеру: без пунктуации, без сдвоенных пробелов."""
-    return re.sub(r"\s+", " ", _QUERY_JUNK_RE.sub(" ", question or "")).strip()
+    """Запрос провайдеру: без пунктуации, без сдвоенных пробелов; сохраняет десятичные дроби и соотношения 1:100000."""
+    q = str(question or "")
+    q = re.sub(r"(\d),(\d)", r"\1.\2", q)
+    q = _QUERY_JUNK_RE.sub(" ", q)
+    return re.sub(r"\s+", " ", q).strip()
 
 
 # ---------------------------------------------------------------------------

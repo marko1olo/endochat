@@ -29,19 +29,17 @@
 
 Запуск: python test_trigger_discipline.py
 """
-import os
-import sys
-
-_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-if _REPO_ROOT not in sys.path:
-    sys.path.insert(0, _REPO_ROOT)
-
 import io
 import os
 import shutil
 import sys
 import tempfile
 from datetime import datetime, timedelta
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO_ROOT = os.path.dirname(HERE)
+if REPO_ROOT not in sys.path:
+    sys.path.insert(0, REPO_ROOT)
 
 for _stream in (sys.stdout, sys.stderr):
     try:
@@ -67,7 +65,7 @@ def check(name, cond, detail=""):
 
 
 SOURCE = io.open("assistant.py", encoding="utf-8").read()
-CODE = "\n".join(l for l in SOURCE.split("\n") if not l.lstrip().startswith("#"))
+CODE = "\n".join(line for line in SOURCE.split("\n") if not line.lstrip().startswith("#"))
 NOW = datetime.now()
 
 print("\n[1] Триаж проходят все незваные срабатывания")

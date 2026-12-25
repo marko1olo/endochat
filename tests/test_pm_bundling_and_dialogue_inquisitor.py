@@ -147,8 +147,8 @@ class TestPMBundlingDebounceInquisitor(unittest.IsolatedAsyncioTestCase):
         async def fake_single(bot_client, event):
             bundled_calls.append([event])
 
-        with patch("assistant.handle_private_message_bundle", side_effect=fake_bundle) as mock_bundle, \
-             patch("assistant.handle_private_message", side_effect=fake_single) as mock_single:
+        with patch("assistant.handle_private_message_bundle", side_effect=fake_bundle), \
+             patch("assistant.handle_private_message", side_effect=fake_single):
 
             # 1. Приходит первое сообщение
             await main.handle_private_message(ev_text)
@@ -269,7 +269,7 @@ class TestPMDialogueContextInquisitor(unittest.IsolatedAsyncioTestCase):
 
         captured_prompts = []
 
-        async def fake_gemini(prompt, status_ctx=None, timeout=None):
+        async def fake_gemini(prompt, status_ctx=None, timeout=None, **kwargs):
             captured_prompts.append(prompt)
             resp = MagicMock()
             resp.text = "<b>Отличный результат, коллега!</b> Извлечение фрагмента из МБ2 сохраняет анатомию корня. Контроль: RG со штифтом."

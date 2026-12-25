@@ -15,7 +15,7 @@ import os
 import shutil
 import tempfile
 import unittest
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -23,7 +23,6 @@ if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
 import assistant
-import clinical_cognitive_core
 
 _ORIG_STATE_PATH = None
 _TMP_STATE_DIR = None
@@ -177,7 +176,7 @@ class TestPMChairsideCompletenessAndEntities(unittest.IsolatedAsyncioTestCase):
 
         captured_prompts = []
 
-        async def fake_gemini(prompt, status_ctx=None, timeout=None):
+        async def fake_gemini(prompt, status_ctx=None, timeout=None, **kwargs):
             captured_prompts.append(prompt)
             resp = MagicMock()
             resp.text = "<b>Оцените остаточную толщину стенок дентина на 43, 44, 45 после снятия коронок.</b>"
@@ -245,7 +244,7 @@ class TestPMChairsideCompletenessAndEntities(unittest.IsolatedAsyncioTestCase):
 
         captured_prompts = []
 
-        async def fake_gemini(prompt, status_ctx=None, timeout=None):
+        async def fake_gemini(prompt, status_ctx=None, timeout=None, **kwargs):
             captured_prompts.append(prompt)
             resp = MagicMock()
             resp.text = "<b>Это подкожная эмфизема.</b> Верните пациента в клинику..."
@@ -378,7 +377,7 @@ class TestPMChairsideCompletenessAndEntities(unittest.IsolatedAsyncioTestCase):
 
         captured_prompts = []
 
-        async def fake_gemini(prompt, status_ctx=None, timeout=None):
+        async def fake_gemini(prompt, status_ctx=None, timeout=None, **kwargs):
             captured_prompts.append(prompt)
             resp = MagicMock()
             resp.text = "<b>REF 109.953 — Neodent Drive GM, Ø5,0 × 8 мм.</b> Трансфер GM подходит, отвертка Neo..."

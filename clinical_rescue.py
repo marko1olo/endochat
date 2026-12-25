@@ -680,9 +680,9 @@ async def generate_clinical_rescue_text(candidate: Dict[str, Any], db_path: str,
                 )
                 return None
 
-            # Токсические практики и ятрогения (детерминированная блокировка)
-            from assistant import _TOXIC_PRACTICE_RE
-            if _TOXIC_PRACTICE_RE.search(clean_resp):
+            # Токсические практики и ятрогения (детерминированная блокировка + рецензент)
+            from assistant import _has_toxic_practice, sanitize_clinical_pm_output, clean_html_formatting, check_response_quality
+            if _has_toxic_practice(clean_resp):
                 logger.error("🛑 Clinical rescue generated toxic practice taboo for msg_id=%s. Suppressing rescue forever.", msg_id)
                 await asyncio.to_thread(
                     mark_case_and_album_rescued,
@@ -700,9 +700,17 @@ async def generate_clinical_rescue_text(candidate: Dict[str, Any], db_path: str,
                 clean_resp = clean_resp[3:]
             if clean_resp.endswith("```"):
                 clean_resp = clean_resp[:-3]
-            from assistant import sanitize_clinical_pm_output, clean_html_formatting
             clean_resp = clean_html_formatting(clean_resp)
             clean_resp = sanitize_clinical_pm_output(clean_resp)
+            if not clean_resp:
+                return None
+            val_ctx = [f"Врач: {question_text}" if has_text else "[Клинический снимок без подписи]"]
+            if has_desc:
+                val_ctx.append(f"[Прикреплен снимок / данные визуализации: {clean_d[:1500]}]")
+            r_ok, r_reason = await check_response_quality(val_ctx, clean_resp, invited=False)
+            if not r_ok:
+                logger.warning("🛑 Clinical rescue rejected by validator msg_id=%s: %s", msg_id, r_reason)
+                return None
             return clean_resp.strip()
     except Exception as exc:
         logger.error("Error generating clinical rescue response: %s", exc)

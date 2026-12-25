@@ -20,7 +20,7 @@ import os
 import shutil
 import tempfile
 import unittest
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -171,7 +171,7 @@ class TestPMChairsideMentorToneAndContinuity(unittest.IsolatedAsyncioTestCase):
 
                 captured_prompts = []
 
-                async def mock_generate_text(prompt, ctx, timeout=300.0):
+                async def mock_generate_text(prompt, ctx, timeout=300.0, **kwargs):
                     captured_prompts.append(prompt)
                     mock_resp = MagicMock()
                     mock_resp.text = "Отлично, что справились с этапом! Промойте 3% NaOCl и просушите канал. Контрольный снимок уже сделали?"

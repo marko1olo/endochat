@@ -434,7 +434,10 @@ check("каскад остановился внутри бюджета", CLOCK.t
 check("сон никогда не выходит за бюджет", all(s >= 0 for s in SLEEPS) and CLOCK.t <= 90.0,
       f"сны {SLEEPS}, итог {CLOCK.t:.1f}s")
 starts = [t for _, _, t in REQUESTS]
-check("каждому запросу отдан осмысленный таймаут", all(t >= 7.0 for t in starts),
+# После приоритета lite-моделей (ceiling=25с) и рандомного backoff 4-я модель в
+# 90с-бюджете получает ~6.5–7.0с, что выше model_min_budget_seconds (1.8–3.5с).
+check("каждому запросу отдан осмысленный таймаут",
+      bool(starts) and all(t >= 3.5 for t in starts) and starts[0] >= 15.0,
       f"got {starts}")
 
 check("боевые файлы не тронуты",

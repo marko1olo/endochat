@@ -265,18 +265,25 @@ def parse_clinical_query_params(text: str) -> Dict[str, Any]:
 
     cleaned = text.lower().replace(',', '.')
 
-    # 1. Беременность и лактация
-    is_pregnant = bool(re.search(r'\b(?:беременн\w*|лактаци\w*|гв\b|кормящ\w*|триместр\w*|плод\w*|роды)\b', cleaned))
+    # 1. Беременность и лактация (RU + UK)
+    is_pregnant = bool(re.search(
+        r'\b(?:беременн\w*|вагітн\w*|лактаци\w*|лактаці\w*|гв\b|кормящ\w*|годуюч\w*|триместр\w*|плод\w*|плід|роды|полог\w*)\b',
+        cleaned,
+    ))
 
-    # 2. Сердечно-сосудистый статус и гипертонический криз
+    # 2. Сердечно-сосудистый статус и гипертонический криз (RU + UK)
     is_cardiac = bool(re.search(
-        r'\b(?:кардио\w*|сердечн\w*|гипертон\w*|давлен\w*|ибс\b|аритми\w*|стенокарди\w*|инфаркт\w*|'
-        r'стент\w*|тахикарди\w*|брадикарди\w*|бета-блокатор\w*|кардиопатолог\w*|сердц\w*|блокад\w*|'
-        r'(?:электро)?кардиостимулятор\w*|экс\b|пейсмейкер\w*|порок\w*)\b',
+        r'\b(?:кардио\w*|кардіо\w*|сердечн\w*|гипертон\w*|гіпертон\w*|гипертенз\w*|гіпертенз\w*|'
+        r'давлен\w*|тиск\w*|ибс\b|іхс\b|аритми\w*|аритмі\w*|стенокарди\w*|стенокарді\w*|'
+        r'инфаркт\w*|інфаркт\w*|стент\w*|тахикарди\w*|тахікарді\w*|брадикарди\w*|брадикарді\w*|'
+        r'бета-?блокатор\w*|кардиопатолог\w*|кардіопатолог\w*|сердц\w*|серц\w*|блокад\w*|'
+        r'(?:электро|електро)?кардиостимулятор\w*|(?:електро)?кардіостимулятор\w*|'
+        r'экс\b|екс\b|пейсмейкер\w*|порок\w*|вад\w*\s+серц\w*)\b',
         cleaned
     ))
     is_hypertensive_crisis = bool(re.search(
-        r'\b(?:гипертоническ\w*\s+криз\w*|криз\w*|гипертензивн\w*\s+криз\w*)\b',
+        r'\b(?:гипертоническ\w*\s+криз\w*|гіпертонічн\w*\s+криз\w*|криз\w*|'
+        r'гипертензивн\w*\s+криз\w*|гіпертензивн\w*\s+криз\w*)\b',
         cleaned
     ))
     if is_hypertensive_crisis:
@@ -300,8 +307,8 @@ def parse_clinical_query_params(text: str) -> Dict[str, Any]:
 
     sanitized = re.sub(r'\b(\d{2,3})\s*[/\\|\-]\s*(\d{2,3})\b', _mask_bp, cleaned)
 
-    # Детекция изолированного систолического АД >= 180 (давление 190, ад 180)
-    m_bp_single = re.search(r'\b(?:ад|давлен\w*)\s*(?:=|:|\s)\s*(\d{2,3})(?!\s*(?:кг|kg|кило))\b', sanitized)
+    # Детекция изолированного систолического АД >= 180 (давление 190, ад 180, тиск 180)
+    m_bp_single = re.search(r'\b(?:ад|ат|давлен\w*|тиск\w*)\s*(?:=|:|\s)\s*(\d{2,3})(?!\s*(?:кг|kg|кило))\b', sanitized)
     if m_bp_single:
         try:
             val_bp = int(m_bp_single.group(1))
@@ -323,29 +330,30 @@ def parse_clinical_query_params(text: str) -> Dict[str, Any]:
     sanitized = re.sub(r'(?<!\w)(?:#|fdi)\s*([1-8][\.,\-]?[1-8])\b', ' [TOOTH] ', sanitized, flags=re.IGNORECASE)
     sanitized = re.sub(r'(?<![\d\.])\b([1-8][\.,][1-8])\b(?![\d\.])', ' [TOOTH] ', sanitized)
 
-    # 3.1. Маскирование срока беременности и недель/месяцев (8 недель, 12 нед, 2 триместр, 5 месяцев)
-    sanitized = re.sub(r'\b\d+\s*(?:недел[а-яё]*|нед\b|месяц[а-яё]*|мес\b|триместр[а-яё]*)\b', ' [GESTATION] ', sanitized)
+    # 3.1. Маскирование срока беременности и недель/месяцев (8 недель, 12 нед, 2 триместр, 5 месяцев, 8 тижнів)
+    sanitized = re.sub(r'\b\d+\s*(?:недел[а-яё]*|нед\b|тижн\w*|тиж\b|месяц[а-яё]*|місяц\w*|мес\b|міс\b|триместр[а-яё]*)\b', ' [GESTATION] ', sanitized)
 
     # 3.2. Маскирование линейных/угловых измерений, торка и оборотов (3 мм, 21 мм, 35 нсм, 30000 об/мин)
-    sanitized = re.sub(r'\b\d+(?:\.\d+)?\s*(?:мм|mm|см|cm|нсм|н\s*[\*·]?\s*см|нм|nm|об/?мин|rpm|кпа|квт|ватт)\b', ' [MEASURE] ', sanitized)
+    sanitized = re.sub(r'\b\d+(?:\.\d+)?\s*(?:мм|mm|см|cm|нсм|н\s*[\*·]?\s*см|нм|nm|об/?мин|об/?хв|rpm|кпа|квт|ватт|хв\b|мин\b|сек\b|час\w*|°)(?!\w)', ' [MEASURE] ', sanitized)
 
     # 3.3. Маскирование клинических разведений и соотношений (1:100 000, 1:200 000, 1:100, 1:200, 1/100000)
     sanitized = re.sub(r'\b1\s*[:/]\s*(?:100\s*000|200\s*000|100000|200000|100|200)\b', ' [DILUTION] ', sanitized)
 
-    # 3.4. Маскирование витальных показателей (давление 180, ад 160, пульс 90, чсс 100, spo2 98)
-    sanitized = re.sub(r'\b(?:ад|давлен[а-яё]*|чсс|пульс[а-яё]*|сатураци[а-яё]*|spo2)\s*(?:=|:|\s)\s*\d{2,3}(?!\s*(?:кг|kg|кило))\b', ' [VITALS] ', sanitized)
+    # 3.4. Маскирование витальных показателей (давление 180, ад 160, тиск 180, пульс 90, чсс 100, spo2 98)
+    sanitized = re.sub(r'\b(?:ад|ат|давлен[а-яё]*|тиск[а-яіїєґ]*|чсс|пульс[а-яё]*|сатураци[а-яё]*|сатураці[а-яіїєґ]*|spo2)\s*(?:=|:|\s)\s*\d{2,3}(?!\s*(?:кг|kg|кило))\b', ' [VITALS] ', sanitized)
 
-    # 4. Маскирование карпул, ампул, миллилитров, процентов, каналов
-    sanitized = re.sub(r'\b\d+(?:\.\d+)?\s*(?:карпул[а-яё]*|карп[а-яё]*|ампул[а-яё]*|мл|ml|процент[а-яё]*|%)\b', ' [UNIT] ', sanitized)
-    sanitized = re.sub(r'\b\d+\s*(?:канал[а-яё]*|корн[яей]*)\b', ' [CANAL] ', sanitized)
+    # 4. Маскирование карпул, ампул, миллилитров, процентов, каналов (% не является \w, поэтому (?!\w)!)
+    sanitized = re.sub(r'\b\d+(?:\.\d+)?\s*(?:карпул[а-яё]*|карп[а-яё]*|ампул[а-яё]*|мл|ml|процент[а-яё]*|відсотк\w*)(?!\w)', ' [UNIT] ', sanitized)
+    sanitized = re.sub(r'\b\d+(?:\.\d+)?\s*%', ' [UNIT] ', sanitized)
+    sanitized = re.sub(r'\b\d+\s*(?:канал[а-яё]*|корн[яей]*|корен[іїв]*)\b', ' [CANAL] ', sanitized)
 
-    # 5. Возраст в годах
+    # 5. Возраст в годах (RU + UK)
     age_years = None
-    age_m = re.search(r'\b(\d{1,2})\s*(?:лет|год|года|годика)\b', sanitized)
+    age_m = re.search(r'\b(\d{1,2})\s*(?:лет|год|года|годика|рок(?:ів|и|у)?|рік)\b', sanitized)
     if age_m:
         try:
             age_years = float(age_m.group(1))
-            sanitized = re.sub(r'\b(\d{1,2})\s*(?:лет|год|года|годика)\b', ' [AGE] ', sanitized)
+            sanitized = re.sub(r'\b(\d{1,2})\s*(?:лет|год|года|годика|рок(?:ів|и|у)?|рік)\b', ' [AGE] ', sanitized)
         except Exception:
             pass
 
@@ -425,13 +433,13 @@ def detect_anesthetic_drug(text: str) -> str:
         return "articaine_100"
     low = text.lower()
 
-    if re.search(r'\b(?:мепивакаин|скандонест|мепивастезин|мепидонт|изокаин|mepivacaine)\w*', low):
+    if re.search(r'\b(?:мепивакаин|мепівакаїн|скандонест|мепивастезин|мепівастезін|мепидонт|мепідонт|изокаин|ізокаїн|mepivacaine|scandonest)\w*', low):
         return "mepivacaine_3"
-    elif re.search(r'\b(?:лидокаин|ксилокаин|ксилонор|lidocaine)\w*', low):
-        if re.search(r'\b(?:чист\w*|без\s+адреналин\w*|без\s+эпинефрин\w*|без\s+вазо\w*)\b', low):
+    elif re.search(r'\b(?:лидокаин|лідокаїн|ксилокаин|ксилокаїн|ксилонор|lidocaine|xylocaine)\w*', low):
+        if re.search(r'\b(?:чист\w*|без\s+адреналин\w*|без\s+адреналін\w*|без\s+эпинефрин\w*|без\s+епінефрин\w*|без\s+вазо\w*)\b', low):
             return "lidocaine_2_plain"
         return "lidocaine_2_epi"
-    elif re.search(r'\b(?:бупивакаин|маркаин|анекаин|bupivacaine)\w*', low):
+    elif re.search(r'\b(?:бупивакаин|бупівакаїн|маркаин|маркаїн|анекаин|анекаїн|bupivacaine)\w*', low):
         return "bupivacaine_05"
     elif re.search(r'\b(?:200|1:200|1:200000|1/200)\b', low):
         return "articaine_200"
@@ -450,21 +458,29 @@ def detect_pregnancy_context(text: str) -> bool:
 
 
 def detect_pediatric_context(text: str, weight: Optional[float] = None) -> bool:
-    """Определяет, относится ли запрос к ребенку (по маркерам или весу < 40 кг)."""
+    """Определяет, относится ли запрос к ребенку (по детским маркерам или весу < 40 кг; без голых 'года/лет')."""
     if not text:
         if weight is not None and weight < 40.0:
             return True
         return False
     low = text.lower()
-    # Если контекст беременности/лактации, вес взрослой беременной не должен триггерить педиатрию по числу недель
-    if re.search(r'\b(?:беременн\w*|лактаци\w*|триместр\w*|гв\b)\b', low) and not re.search(r'\b(?:ребен\w*|ребёнк\w*|детям\w*|детск\w*|малыш\w*)\b', low):
+    _child_marker_re = re.compile(
+        r'\b(?:ребен\w*|ребёнк\w*|дитин\w*|діт\w*|дітям|дітей|детям\w*|детск\w*|дитяч\w*|'
+        r'малыш\w*|малюк\w*|мальчик\w*|хлопчик\w*|девочк\w*|дівчинк\w*|педиатр\w*|педіатр\w*)\b'
+    )
+    # Если контекст беременности/лактации без детских маркеров, не триггерим педиатрию
+    if re.search(r'\b(?:беременн\w*|вагітн\w*|лактаци\w*|лактаці\w*|триместр\w*|гв\b)\b', low) and not _child_marker_re.search(low):
         return False
     if weight is not None and weight < 40.0:
         return True
-    return bool(re.search(
-        r'\b(?:ребен\w*|ребёнк\w*|детям\w*|детск\w*|малыш\w*|мальчик\w*|девочк\w*|педиатр\w*|года|лет)\b',
-        low
-    ))
+    age_m = re.search(r'\b(\d{1,2})\s*(?:лет|год|года|годика|рок(?:ів|и|у)?|рік)\b', low)
+    if age_m:
+        try:
+            if float(age_m.group(1)) < 14.0:
+                return True
+        except ValueError:
+            pass
+    return bool(_child_marker_re.search(low))
 
 
 # ==============================================================================
@@ -552,7 +568,10 @@ def calculate_anesthesia_dose(
 
     # ── ПЕДИАТРИЧЕСКИЙ СТОП-ФАКТОР (МЗ РФ) ──
     # Артикаин строго противопоказан детям < 4 лет / < 15 кг
-    if "articaine" in drug.key and weight < 15.0:
+    if "articaine" in drug.key and weight < 15.0 and not (pregnant and not pediatric):
+        mepi_max_mg = weight * 4.4
+        mepi_safe_carp = math.floor(mepi_max_mg / 54.0)
+        mepi_safe_ml = math.floor((mepi_max_mg / 30.0) * 10.0) / 10.0
         contra_msg = (
             f"⛔ <b>ПЕДИАТРИЧЕСКАЯ БЕЗОПАСНОСТЬ: АРТИКАИН КАТЕГОРИЧЕСКИ ПРОТИВОПОКАЗАН!</b>\n"
             f"━━━━━━━━━━━━━━━━━━━━━\n"
@@ -561,8 +580,8 @@ def calculate_anesthesia_dose(
             f"<b>противопоказан детям до 4 лет (масса тела менее 15 кг)</b>!\n"
             f"• Даже 1 стандартная карпула 1.7 мл (68 мг) превышает допустимый предел ({weight * 5.0:.1f} мг)!\n\n"
             f"💊 <b>Препараты выбора у детей раннего возраста:</b>\n"
-            f"• <b>Мепивакаин 3% без вазоконстриктора:</b> норма 4.4 мг/кг → предел <b>{weight * 4.4:.1f} мг</b> "
-            f"(максимум <b>{math.floor((weight * 4.4) / 54.0)} карпул</b>).\n"
+            f"• <b>Мепивакаин 3% без вазоконстриктора:</b> норма 4.4 мг/кг → предел <b>{mepi_max_mg:.1f} мг</b> "
+            f"(максимум <b>{mepi_safe_carp} полных карпул</b>, дробный предел <b>до {mepi_safe_ml:.1f} мл</b>).\n"
             f"⚠️ <i>Округление доз у детей — строго ВНИЗ к меньшему целому!</i>"
         )
         return AnesthesiaCalculationResult(
@@ -677,6 +696,8 @@ def calculate_anesthesia_dose(
         report_lines.append("• ⛔ <b>Прилокаин / Фелипрессин:</b> КАТЕГОРИЧЕСКИ ЗАПРЕЩЕН (тонус миометрия, метгемоглобинемия).")
         report_lines.append("• <b>Положение в кресле:</b> С легким наклоном на <b>левый бок</b> (профилактика сдавления v. cava inferior).")
 
+    if pregnant and weight < 40.0 and not pediatric:
+        report_lines.append("⚠️ <b>Проверьте массу тела:</b> указан низкий вес (&lt; 40 кг) для беременной пациентки — расчёт выполнен строго по массе тела, не превышайте указанный потолок!")
     if pediatric:
         report_lines.append("⚠️ <i>В педиатрии округление карпул строго ВНИЗ к меньшему целому!</i>")
     elif cardiac:
@@ -723,7 +744,7 @@ def calculate_anesthesia_quick_card(weight_kg: float, is_cardiac: bool = False) 
     res_mepi = calculate_anesthesia_dose(weight_kg, "mepivacaine_3", is_cardiac=is_cardiac)
     res_lido = calculate_anesthesia_dose(weight_kg, "lidocaine_2_epi", is_cardiac=is_cardiac)
 
-    cat_label = "Ребёнок" if res_art.is_pediatric else "Взрослый"
+    cat_label = "Ребёнок" if (res_art.is_pediatric or weight_kg < 40.0) else "Взрослый"
     cardio_label = ", ❤️ кардио-лимит" if is_cardiac else ""
     art_18_carp = math.floor(res_art.effective_max_mg / 72.0)
 

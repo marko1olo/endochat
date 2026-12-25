@@ -390,6 +390,7 @@ async def run():
     real_group = assistant.check_and_send_group_activity_pings
     real_quiet_hours = assistant.is_ping_quiet_hours
     saved_ping_timeout = main.PING_PHASE_TIMEOUT_SECONDS
+    saved_summon_mode = getattr(main.config, "SUMMON_ONLY_GROUP_MODE", False)
     pm_calls, group_calls, hour_sleeps = [], [], []
 
     async def hanging_pm(bot):
@@ -406,6 +407,7 @@ async def run():
         return await _REAL_SLEEP(0)
 
     try:
+        main.config.SUMMON_ONLY_GROUP_MODE = False
         main.PING_PHASE_TIMEOUT_SECONDS = 0.05
         assistant.is_ping_quiet_hours = lambda: False
         assistant.check_and_send_pm_pings = hanging_pm
@@ -439,6 +441,7 @@ async def run():
         check("зависшая групповая фаза тоже прерывается, цикл идёт дальше",
               len(pm_calls) >= 2, f"кругов всего {len(pm_calls)}")
     finally:
+        main.config.SUMMON_ONLY_GROUP_MODE = saved_summon_mode
         asyncio.sleep = _REAL_SLEEP
         main.PING_PHASE_TIMEOUT_SECONDS = saved_ping_timeout
         assistant.check_and_send_pm_pings = real_pm

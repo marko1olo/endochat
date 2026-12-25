@@ -196,7 +196,7 @@ def test_group_web_search_enforces_pediatric_guard_before_web_results():
          patch("web_lookup.run_lookup", AsyncMock()) as mock_run:
         asyncio.run(assistant.handle_group_web_search(_FakeBot(), ev_stop, "дитині 10 років німесулід"))
     mock_run.assert_not_awaited()
-    assert sent and "НИМЕСУЛИД" in sent[0].upper()
+    assert sent and ("НІМЕСУЛІД" in sent[0].upper() or "НИМЕСУЛИД" in sent[0].upper())
 
     sent.clear()
     ev_dose = SimpleNamespace(chat_id=-100555, id=2, sender_id=10, message=SimpleNamespace(id=2, reply_to_msg_id=None))
@@ -561,3 +561,137 @@ def test_keenable_multi_search_sync_filters_zh_pdf_and_ads():
     assert "condensation-cured C-silicone" in txt
     assert "sprache=ZH" not in txt
     assert "best-implant-clinic" not in txt
+
+
+def test_wave_abc_clinical_safety_and_parity_guards():
+    import anesthesia_calc as ac
+    import intent_router as ir
+    import html_safe
+    import web_lookup as wl
+    import blocking_tools as bt
+
+    # 1. Pediatric safety guard: Latin brands + UK + adult 6mo + 4% false weight
+    ped_uk = assistant.check_pediatric_anesthesia_safety("Дитині 10 років 30 кг, чи можна Ultracaine DS forte 1.7 мл?")
+    ped_ru = assistant.check_pediatric_anesthesia_safety("Ребёнку 10 лет 30 кг, можно ли Ultracaine DS forte 1.7 мл?")
+    assert ped_uk is not None and ped_uk.data["is_pediatric"] and ped_uk.data["drug"] == "articaine"
+    assert ped_ru is not None and ped_ru.data["is_pediatric"] and ped_ru.data["drug"] == "articaine"
+    assert assistant.check_pediatric_anesthesia_safety("Через 6 месяцев после имплантации, аспирин 100 мг") is None
+    assert assistant.check_pediatric_anesthesia_safety("артикаин 4% кардиопациент") is None
+    assert assistant.check_pediatric_anesthesia_safety("Дитині 8 років німесулід можна?").data["drug"] == "stopfactor"
+    assert "НЕ" in assistant.check_pediatric_anesthesia_safety("Дитині 8 років німесулід можна?").direct_response.upper()
+    assert assistant._check_draft_pediatric_safety(["Дитині 8 років німесулід"], "Німесулід дитині не призначати.") is None
+
+    # 2. anesthesia_calc: 4%/3%, UK cardiac, adult 50y, pregnant 38 kg
+    assert ac.parse_weight_from_text("артикаин 4% кардиопациент") is None
+    assert ac.parse_weight_from_text("мепивакаин 3% гипертония") is None
+    r_uk_card = ac.calculate_anesthesia_dose("артикаїн 70 кг гіпертонія серце")
+    assert r_uk_card.is_cardiac is True and r_uk_card.final_safe_carpules == 2
+    r_adult = ac.calculate_anesthesia_dose("мужчина 50 лет 70 кг артикаин")
+    assert r_adult.is_pediatric is False and r_adult.mg_per_kg_applied == 7.0
+    r_preg_lido = ac.calculate_anesthesia_dose("вагітна 60 кг лідокаїн")
+    assert r_preg_lido.is_pregnant is True and "lidocaine" in r_preg_lido.drug.key
+    r_preg_low = ac.calculate_anesthesia_dose("беременная 38 кг артикаин")
+    assert r_preg_low.is_valid is True and r_preg_low.contraindicated is False
+    r_child12 = ac.calculate_anesthesia_dose("ребенок 12 кг артикаин")
+    assert r_child12.contraindicated is True and "мл" in r_child12.html_report
+
+    # 3. clinical_anatomy_guard: decimal ranges (real Dec 25 FP), UK lingual, clause negation
+    assert cag.verify_and_guard_anatomy("На зубе 45 корень 1.2-1.5 мм, язычный канал")[0] is True
+    assert cag.verify_and_guard_anatomy("У зубі 16 лінгвальний канал")[0] is False
+    assert cag.verify_and_guard_anatomy("У зуба 36 нет кариеса, зато вскрыт язычный канал")[0] is True
+    assert cag.verify_and_guard_anatomy("У зуба 16 нет кариеса, зато найден язычный канал")[0] is False
+
+    # 4. _has_toxic_practice vs routine EDTA vs negation + mixed arch sanitization
+    assert assistant._has_toxic_practice("Мышьяк запрещён, используйте биокерамику") is False
+    assert assistant._has_toxic_practice("Промывание раствором ЭДТА 17% после NaOCl") is False
+    assert assistant._has_toxic_practice("При аварии NaOCl промыть ЭДТА 17%") is True
+    assert assistant._has_toxic_practice("При перелечивании резорцин-формалинового зуба") is False
+    edta_clean = assistant.sanitize_clinical_pm_output("Промывание раствором ЭДТА 17% после NaOCl.", target_lang="ru")
+    assert "ЭДТА 17%" in edta_clean and "физраствором" not in edta_clean
+    mix_clean = assistant.sanitize_clinical_pm_output("На зубі 1.6 небний канал, а на 3.6 — лінгвальний канал.", target_lang="uk")
+    assert "лінгвальний канал" in mix_clean
+    assert "<b>Коллега,</b>" not in assistant.sanitize_clinical_pm_output("<b>Коллега,</b> проверьте уступ.", target_lang="ru")
+    assert "<b></b>" not in assistant.sanitize_clinical_pm_output("<b>Коллега,</b> проверьте уступ.", target_lang="ru")
+
+    # 5. HTML, DSML, dev jargon, URL preservation, CAD/CAM server preservation, 043/у UK code block
+    assert "DeepSeek" not in gc.strip_reasoning("Ответ <|||DSML||| calls>leak")
+    assert "leak" not in gc.strip_reasoning("Ответ <‖DSML‖calls>leak")
+    assert "web_search_results" not in assistant.clean_html_formatting("Текст <web_search_results>raw</web_search_results>")
+    sp_html = assistant.clean_html_formatting("< b>OptiBond FL< /b> 2*3=6 [PubMed](https://pubmed.ncbi.nlm.nih.gov/1/)")
+    assert "<b>OptiBond FL</b>" in sp_html and "2*3=6" in sp_html and '<a href="https://pubmed.ncbi.nlm.nih.gov/1/">PubMed</a>' in sp_html
+    assert assistant._scrub_dev_jargon_from_output("Загрузите скан на сервер лаборатории Medit Cloud.") == "Загрузите скан на сервер лаборатории Medit Cloud."
+    assert "DeepSeek" not in assistant._scrub_dev_jargon_from_output("Я работаю на DeepSeek. Установите коффердам.")
+    assert "rag-study.org" in assistant._scrub_dev_jargon_from_output("См. https://rag-study.org/protocol — протокол.")
+    uk_code = assistant.clean_html_formatting("<code>Скарги: біль. Діагноз: пульпіт. Лікування: ендодонтія 36. МКХ-10 K04.0</code>")
+    assert "<code>" in uk_code
+    assert '<a href="https://pubmed.ncbi.nlm.nih.gov/1/">Ok</a>' in html_safe.sanitize_telegram_allowlist_html(
+        '<a href="https://pubmed.ncbi.nlm.nih.gov/1/" target="_blank" onclick="x()">Ok</a>'
+    )
+
+    # 6. Validator reference prioritizes web/tool evidence over fat wiki
+    ref = assistant._build_validator_reference("W" * 15000, "", "FRESH_IFU_DATA", max_chars=1000)
+    assert "FRESH_IFU_DATA" in ref
+
+    # 7. PM entity correction, somatic carry-over, anticipation, emergency, intent_router, group gate
+    ent_corr = assistant.extract_pm_case_entities([{"text": "У пациента болит зуб 16, пульпит"}], "нет, там 36, не 16")
+    assert "36" in ent_corr and "16" not in ent_corr
+    ent_som = assistant.extract_pm_case_entities([{"text": "Пациентка беременна 2 триместр, вес 65 кг, варфарин, зуб 36"}], "а сколько карпул?")
+    assert "65" in ent_som and "Беременность" in ent_som and "варфарин" in ent_som.lower()
+    assert assistant.is_pm_media_anticipating_text("когда нужен снимок при пульпите?") is False
+    assert assistant.detect_pm_emergency("что делать если вывел гипохлорит за апекс") is None
+    assert assistant.detect_pm_emergency("а если перфорация в канале?") is None
+    assert assistant.detect_pm_emergency("только что вывел гипохлорит за апекс отек") == "hypochlorite"
+    assert ir.detect_user_intent("артикаин 4% 20 кг").name == ir.INTENT_CALCULATOR
+    assert ir.detect_user_intent("12 кг сколько артикаина?").name == ir.INTENT_CALCULATOR
+    assert assistant.should_skip_group_dialogue_triage("Лега") is True
+    assert assistant.should_skip_group_dialogue_triage("дістав") is False
+    assert assistant.should_skip_group_dialogue_triage("а далі?") is False
+    assert assistant.should_skip_group_dialogue_triage("не кровить") is False
+    assert assistant.should_skip_group_dialogue_triage("12 кг") is False
+    assert assistant.should_skip_group_dialogue_triage("3.6") is False
+    assert assistant.should_skip_group_dialogue_triage("МТА?") is False
+
+    # 8. web_lookup + blocking_tools + user_memory
+    assert wl._is_ssrf_host("2130706433") is True
+    assert wl._is_ssrf_host("0x7f000001") is True
+    assert wl.is_fresh_scientific_data_query("Biodentine pulpotomy 2026 systematic review") is True
+    assert wl.format_sources_footer([{"url": "https://pubmed.ncbi.nlm.nih.gov/1/", "host": "pubmed.ncbi.nlm.nih.gov"}], lang="uk").startswith("Джерела:")
+    assert "1:100000" in wl.clean_query("артикаин 1:100000 1,7 мл")
+    assert "1.7" in wl.clean_query("артикаин 1:100000 1,7 мл")
+    assert wl.is_advertising({"host": "clinical-endodontics.org", "text": "study"})[0] is False
+    assert wl.is_advertising({"host": "shop.dental-market.ru", "text": "buy"})[0] is True
+    assert wl.tier_of("jendodon.com") == 1 and wl.tier_of("neodent.com") == 2
+    assert bt._is_exhaustion_error("budget exhausted", {"reason": "budget_exhausted"}) is False
+    assert "response_validator" in bt._INTERACTIVE_SUBPROCESS_KINDS
+    assert um._verify_fact_evidence("not-a-list", "Я использую OptiBond FL") == []
+    assert um._verify_fact_evidence([{"fact": "Использует OptiBond FL", "quote": "я работаю с OptiBond FL"}], "Я работаю с OptiBond FL 10 лет") == ["Использует OptiBond FL"]
+    assert um._verify_fact_evidence([{"fact": "Использует Impregum 99", "quote": "я работаю с OptiBond FL"}], "Я работаю с OptiBond FL") == []
+
+
+def test_keenable_multi_search_sync_unavailable_sentinel_and_xml_escape():
+    from unittest.mock import patch
+    import blocking_tools as bt
+
+    class _FailResp:
+        status_code = 503
+        text = "down"
+        def json(self):
+            return {}
+
+    class _FailClient:
+        def __init__(self, *a, **kw):
+            pass
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+        def post(self, *a, **kw):
+            return _FailResp()
+
+    bt._WEB_SEARCH_CACHE.clear()
+    bt._KEENABLE_KEY_COOLDOWNS.clear()
+    with patch("config.KEENABLE_API_KEYS", ["k1", "k2", "k3"]), \
+         patch("httpx.Client", _FailClient), \
+         patch.object(bt, "_web_search_sync", return_value=([], ["all down"])):
+        txt, urls = bt.keenable_multi_search_sync(["2025-01-15 Coltene Speedex t.me/test @dr_x"], max_results=3, max_fetch=1, timeout=10.0)
+    assert txt == "[SEARCH_UNAVAILABLE]" and urls == []

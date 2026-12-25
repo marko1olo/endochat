@@ -11,14 +11,12 @@ import inspect
 import os
 import re
 import sys
-import pytest
 
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
 import gemini_client
-import assistant
 
 
 def test_agentrouter_compute_call_timeout_budget_300():
@@ -142,10 +140,11 @@ def test_assistant_clinical_timeouts():
         "EBM media fallback must have timeout=180.0"
     )
 
-    # 3. PM бюджет (строка ~14453): PM_MAX_TOTAL_BUDGET = 650.0, attempt_timeout до 650.0
-    assert "PM_MAX_TOTAL_BUDGET = 650.0" in content, "PM_MAX_TOTAL_BUDGET must be 650.0"
-    assert re.search(r"attempt_timeout\s*=\s*max\(60\.0,\s*min\(rem_pm_budget\s*-\s*15\.0,\s*650\.0\)\)", content), (
-        "attempt_timeout ceiling must be 650.0"
+    # 3. PM бюджет: PM_MAX_TOTAL_BUDGET = 600.0 (< 650с внешнего wait_for в main.py, запас 50с на доставку)
+    # и attempt_timeout ограничен сверху 300с без опасного пола max(60.0, ...)
+    assert "PM_MAX_TOTAL_BUDGET = 600.0" in content, "PM_MAX_TOTAL_BUDGET must be 600.0 (< 650s outer timeout)"
+    assert re.search(r"attempt_timeout\s*=\s*min\(max\(15\.0,\s*rem_pm_budget\s*-\s*35\.0\),\s*300\.0\)", content), (
+        "attempt_timeout must reserve 35s and cap at 300.0s inside PM_MAX_TOTAL_BUDGET"
     )
 
     # 4. Консилиум ретрай (строка ~15219): timeout=240.0 (не 60)
