@@ -4495,6 +4495,37 @@ async def handle_edited_message(event):
         logger.exception("edited message handler failed")
 
 
+@bot_client.on(events.MessageEdited(func=lambda e: e.is_private))
+async def handle_edited_pm_message(event):
+    """Обновляет отредактированную реплику врача в pm_messages без повторной генерации ответа."""
+    try:
+        await _wait_until_startup_ready()
+        if getattr(event, "out", False):
+            return
+        chat_id = event.chat_id
+        msg_obj = getattr(event, "message", None)
+        msg_id = getattr(msg_obj, "id", None)
+        new_text = (getattr(msg_obj, "message", None) or "").strip()
+        if not chat_id or not isinstance(msg_id, int) or msg_id <= 0 or not new_text or new_text.startswith("/"):
+            return
+        if not hasattr(database, "update_pm_message_by_tg_id"):
+            return
+        updated = await asyncio.wait_for(
+            database.update_pm_message_by_tg_id(chat_id, msg_id, new_text), timeout=30
+        )
+        if not updated:
+            await asyncio.sleep(EDIT_RESAVE_RETRY_SECONDS)
+            updated = await asyncio.wait_for(
+                database.update_pm_message_by_tg_id(chat_id, msg_id, new_text), timeout=30
+            )
+        if updated:
+            logger.info("PM message edited chat_id=%s tg_msg_id=%s new_len=%s", chat_id, msg_id, len(new_text))
+        else:
+            logger.debug("PM edit ignored for unknown tg_msg_id=%s chat_id=%s", msg_id, chat_id)
+    except Exception:
+        logger.exception("edited PM message handler failed")
+
+
 @client.on(events.MessageDeleted(chats=SAVED_CHATS))
 @bot_client.on(events.MessageDeleted(chats=SAVED_CHATS))
 async def handle_deleted_messages(event):

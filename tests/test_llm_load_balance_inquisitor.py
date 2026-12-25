@@ -36,16 +36,18 @@ class TestLLMLoadBalanceInquisitor(unittest.TestCase):
         )
         self.assertGreaterEqual(len(cascade), 3)
         has_ar = bool(gemini_client.provider_pool("agentrouter"))
-        expected_ar = getattr(config, "AGENTROUTER_MODEL", "gpt-6.2-sol") or "gpt-6.2-sol"
+        expected_ar = getattr(config, "AGENTROUTER_MODEL", "deepseek-v4.1-flash") or "deepseek-v4.1-flash"
         if has_ar:
             self.assertEqual(cascade[0], (expected_ar, "agentrouter"))
-            self.assertEqual(cascade[1][0], "openai/gpt-oss-120b")
-            self.assertEqual(cascade[2][0], "gemini-3.6-flash")
-            self.assertEqual(cascade[3][0], "gemini-3.8-flash")
+            self.assertEqual(cascade[1][0], "gemini-3.1-flash-lite")
+            self.assertEqual(cascade[2][0], "gemini-3.5-flash-lite")
+            self.assertEqual(cascade[3][0], "openai/gpt-oss-120b")
+            self.assertEqual(cascade[4][0], "gemini-3.6-flash")
         else:
-            self.assertEqual(cascade[0][0], "openai/gpt-oss-120b")
-            self.assertEqual(cascade[1][0], "gemini-3.6-flash")
-            self.assertEqual(cascade[2][0], "gemini-3.8-flash")
+            self.assertEqual(cascade[0][0], "gemini-3.1-flash-lite")
+            self.assertEqual(cascade[1][0], "gemini-3.5-flash-lite")
+            self.assertEqual(cascade[2][0], "openai/gpt-oss-120b")
+            self.assertEqual(cascade[3][0], "gemini-3.6-flash")
 
     def test_chairside_chat_timeout_ceilings(self):
         """

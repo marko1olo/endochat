@@ -36,6 +36,7 @@ from dental_vocab import (
     DENTAL_SYNONYMS,
 )
 import html_safe
+import doc_extractor
 import intent_router
 import media_tools
 import protocol_extractor
@@ -3951,6 +3952,9 @@ def format_pm_history_timeline(history_rows, now_dt=None):
     for item in history_rows:
         if isinstance(item, dict):
             sender = item.get("sender_name") or "User"
+            kind_val = str(item.get("message_kind") or "").strip().lower()
+            if str(sender).strip().lower() == "proactive" or kind_val == "proactive":
+                continue
             text_val = (item.get("text") or "").strip()
             date_val = _parse_db_date(item.get("date"))
         elif isinstance(item, str):
@@ -14775,7 +14779,16 @@ async def handle_private_message(bot_client, event):
 
             if pm_user_entry:
                 try:
-                    user_pm_msg_id = await database.save_pm_message(chat_id, "User", pm_user_entry)
+                    _in_tg_id = getattr(getattr(event, "message", None), "id", None)
+                    _in_reply_id = getattr(getattr(event, "message", None), "reply_to_msg_id", None)
+                    user_pm_msg_id = await database.save_pm_message(
+                        chat_id,
+                        "User",
+                        pm_user_entry,
+                        tg_msg_id=_in_tg_id if isinstance(_in_tg_id, int) else None,
+                        reply_to_msg_id=_in_reply_id if isinstance(_in_reply_id, int) else None,
+                        message_kind="pm_user",
+                    )
                 except Exception as save_err:
                     logger.error(f"Failed to persist PM message in primary entrypoint for chat_id={chat_id}: {save_err}")
 
@@ -15498,7 +15511,7 @@ async def handle_private_message(bot_client, event):
                 "• /search &lt;запрос&gt; — быстрый прямой поиск по базе знаний стоматологии. Синонимы — /поиск, /find.\n"
                 "• /web &lt;запрос&gt; — поиск в открытых источниках со ссылками, которые "
                 "можно открыть и проверить (то, чего нет в базе чата: она заканчивается "
-                "февралём 2026). Синоним — /найди.\n"
+                "февралём 2026). Синонимы — /найди, /search_web.\n"
                 "• /case — запустить интерактивный клинический симулятор.\n"
                 "• /abort — сбросить текущий клинический симулятор. Синонимы — /exit, /stop, /cancel.\n"
                 "• /settings — открыть настройки стиля, специализации и профиля. Синоним — /настройки.\n"
@@ -16510,6 +16523,11 @@ async def handle_private_message(bot_client, event):
         # 35. Ограничение теперь не по числу реплик, а по символам (_fit_pm_history):
         # 8 сообщений — это и 200 символов, и 32 000, а важен именно объём.
         history = await database.get_last_pm_messages(chat_id, limit=PM_HISTORY_LIMIT)
+        history = [
+            m for m in (history or [])
+            if str(m.get("sender_name") or "").strip().lower() != "proactive"
+            and str(m.get("message_kind") or "").strip().lower() != "proactive"
+        ]
         now_dt = datetime.utcnow()
 
         # Выделяем текущее обращение врача и предшествующую историю.
@@ -16555,8 +16573,11 @@ async def handle_private_message(bot_client, event):
         history_context_text = " ".join([m['text'] for m in recent_session_history[-3:]]) if recent_session_history else ""
 
         # Ключевые слова для поиска справки берём ТОЛЬКО из недавних реплик врача (в пределах сессии)
-        doctor_msgs = [m['text'] for m in recent_session_history
-                       if m.get('text') and m.get('sender_name') != "Assistant"]
+        doctor_msgs = [
+            m['text'] for m in recent_session_history
+            if m.get('text') and str(m.get('sender_name') or '').strip().lower() not in ("assistant", "proactive", "bot", "бот")
+            and str(m.get('message_kind') or '').strip().lower() != "proactive"
+        ]
         search_context_text = " ".join(doctor_msgs[-3:]) if doctor_msgs else ""
 
         # Анализ роли реплики врача в диалоге (ответ на вопрос бота / follow-up / новый вопрос)
@@ -16601,12 +16622,93 @@ async def handle_private_message(bot_client, event):
             or image_document is not None
         )
 
-        # Нераспознаваемое вложение (PDF, архив, DICOM, стикер): если врач написал текстовый вопрос —
-        # уведомляем о непрочитанном файле и НЕ выбрасываем вопрос!
-        _has_unsupported_doc = not has_media and (doc is not None or getattr(event.message, "sticker", None) is not None)
+        # Извлечение текста из документов PDF / DOCX / TXT / MD (с лимитами размера и zip-bomb защитой)
+        attached_doc_block = ""
+        attached_doc_name = ""
+        _doc_handled_ok = False
+        _doc_failed_notice = ""
+        if not has_media and doc is not None and getattr(event.message, "sticker", None) is None:
+            _doc_fname = doc_extractor.extract_document_filename(doc)
+            _doc_mime = str(getattr(doc, "mime_type", "") or "")
+            _doc_size = int(getattr(doc, "size", 0) or 0)
+            _doc_kind = doc_extractor.detect_document_kind(_doc_fname, _doc_mime)
+            if _doc_kind:
+                _max_allowed = doc_extractor.MAX_TEXT_DOC_BYTES if _doc_kind == "text" else doc_extractor.MAX_DOC_BYTES
+                if _doc_size > _max_allowed:
+                    _doc_failed_notice = (
+                        f"📎 <i>Файл «{html.escape(_doc_fname or 'документ')}» перевищує ліміт {int(_max_allowed / (1024 * 1024))} МБ — надішліть коротший фрагмент або опишіть суть текстом.</i>"
+                        if target_lang == "uk" else
+                        f"📎 <i>Файл «{html.escape(_doc_fname or 'документ')}» превышает лимит {int(_max_allowed / (1024 * 1024))} МБ — пришлите более короткий фрагмент или опишите суть текстом.</i>"
+                    )
+                else:
+                    _doc_tmp_path = None
+                    try:
+                        _suffix = os.path.splitext(_doc_fname)[1] or (".pdf" if _doc_kind == "pdf" else ".docx" if _doc_kind == "docx" else ".txt")
+                        with tempfile.NamedTemporaryFile(prefix="stom_doc_", suffix=_suffix, delete=False) as _tf:
+                            _doc_tmp_path = _tf.name
+                        await asyncio.wait_for(bot_client.download_media(event.message, file=_doc_tmp_path), timeout=45.0)
+                        _doc_res = await asyncio.to_thread(
+                            doc_extractor.extract_document_text, _doc_tmp_path, _doc_fname, _doc_mime
+                        )
+                        if _doc_res.get("ok") and _doc_res.get("text"):
+                            attached_doc_name = _doc_fname or f"document{_suffix}"
+                            attached_doc_block = doc_extractor.format_document_prompt_block(
+                                attached_doc_name,
+                                str(_doc_res.get("text") or ""),
+                                truncated=bool(_doc_res.get("truncated")),
+                            )
+                            _doc_handled_ok = True
+                            if user_pm_msg_id:
+                                _doc_entry = f"[Прикреплён документ: {attached_doc_name}]"
+                                if (text or "").strip():
+                                    _doc_entry += f"\nВопрос врача: {(text or '').strip()}"
+                                await database.update_pm_message_text(user_pm_msg_id, _doc_entry)
+                            if not (text or "").strip():
+                                text = (
+                                    f"Проаналізуй прикріплений документ «{attached_doc_name}» і дай практичний клінічний висновок."
+                                    if target_lang == "uk" else
+                                    f"Проанализируй прикреплённый документ «{attached_doc_name}» и дай практическое клиническое заключение."
+                                )
+                        else:
+                            _d_err = str(_doc_res.get("error") or "")
+                            if _d_err == "pdf_no_text_layer":
+                                _doc_failed_notice = (
+                                    "📎 <i>У цьому PDF немає текстового шару (схоже на скан). Надішліть сторінки зображеннями (JPG/PNG) або опишіть питання текстом.</i>"
+                                    if target_lang == "uk" else
+                                    "📎 <i>В этом PDF нет текстового слоя (похоже на скан). Пришлите страницы изображениями (JPG/PNG) или опишите вопрос текстом.</i>"
+                                )
+                            elif _d_err == "encrypted_pdf":
+                                _doc_failed_notice = (
+                                    "📎 <i>PDF захищений паролем — не можу його прочитати.</i>"
+                                    if target_lang == "uk" else
+                                    "📎 <i>PDF защищён паролем — не могу его прочитать.</i>"
+                                )
+                            else:
+                                _doc_failed_notice = (
+                                    "📎 <i>Не вдалося витягнути текст із файлу. Спробуйте інший формат (TXT/PDF/DOCX) або надішліть скріншот (JPG/PNG).</i>"
+                                    if target_lang == "uk" else
+                                    "📎 <i>Не удалось извлечь текст из файла. Попробуйте другой формат (TXT/PDF/DOCX) или пришлите скриншот (JPG/PNG).</i>"
+                                )
+                    except Exception as _doc_exc:
+                        logger.warning("PM document extraction failed chat_id=%s fname=%s: %s", chat_id, _doc_fname, _doc_exc)
+                        _doc_failed_notice = (
+                            "📎 <i>Не вдалося завантажити або прочитати файл — спробуйте ще раз або надішліть суть текстом.</i>"
+                            if target_lang == "uk" else
+                            "📎 <i>Не удалось загрузить или прочитать файл — попробуйте ещё раз или пришлите суть текстом.</i>"
+                        )
+                    finally:
+                        if _doc_tmp_path and os.path.exists(_doc_tmp_path):
+                            try:
+                                os.remove(_doc_tmp_path)
+                            except OSError as _rm_err:
+                                logger.debug("Temp doc cleanup failed: %s", _rm_err)
+
+        # Нераспознаваемое вложение (архив, DICOM, .doc, стикер) или нечитаемый документ:
+        # если врач написал текстовый вопрос — уведомляем о непрочитанном файле и НЕ выбрасываем вопрос!
+        _has_unsupported_doc = (not has_media and not _doc_handled_ok) and (doc is not None or getattr(event.message, "sticker", None) is not None)
         _has_text_with_doc = bool((text or "").strip())
         if _has_unsupported_doc and not _has_text_with_doc:
-            _unsup_msg = (
+            _unsup_msg = _doc_failed_notice or (
                 "📎 <i>Такий формат файлу я розібрати не можу. Надішліть знімок зображенням (JPG/PNG) або опишіть питання текстом.</i>"
                 if target_lang == "uk" else
                 "📎 <i>Такой файл я разобрать не могу. Пришлите снимок картинкой (JPG/PNG) или опишите вопрос текстом.</i>"
@@ -16618,7 +16720,7 @@ async def handle_private_message(bot_client, event):
             )
             return
         if _has_unsupported_doc and doc is not None and _has_text_with_doc:
-            _unsup_note = (
+            _unsup_note = _doc_failed_notice or (
                 "📎 <i>Прикріплений файл цього формату не прочитаний — відповідаю на текстове питання. Для розбору знімка надішліть його як JPG/PNG.</i>"
                 if target_lang == "uk" else
                 "📎 <i>Прикреплённый файл этого формата не прочитан — отвечаю на текстовый вопрос. Для разбора снимка пришлите его как JPG/PNG.</i>"
@@ -16938,7 +17040,7 @@ async def handle_private_message(bot_client, event):
         # b) Если в текущей реплике уже есть клинические термины — ищем строго по ней (без каши из старых тем)
         # c) Прошлые реплики врача (search_context_text) подключаются ТОЛЬКО если текущая реплика — уточняющий вопрос (follow-up)
         current_text = (text or "").strip()
-        is_conversational_turn = bool(_CONVERSATIONAL_INTENT_RE.match(current_text)) and not has_media
+        is_conversational_turn = bool(_CONVERSATIONAL_INTENT_RE.match(current_text)) and not has_media and not attached_doc_block
         is_continuation_request = bool(_PM_CONTINUATION_RE.match(current_text)) and not has_media and bool(context_msgs)
         is_clinical_progress = bool(CLINICAL_PROGRESS_RE.search(current_text)) and not has_media
 
@@ -17062,7 +17164,7 @@ async def handle_private_message(bot_client, event):
         if _ped_pm is not None and _ped_pm.data.get("ground_truth_block"):
             _ped_pm_gt_block = f"\n{_ped_pm.data['ground_truth_block']}\n"
 
-        rag_prompt_section = format_rag_prompt_block(wiki_corpus, archive_corpus) + web_grounding_pm + _ped_pm_gt_block
+        rag_prompt_section = format_rag_prompt_block(wiki_corpus, archive_corpus) + web_grounding_pm + _ped_pm_gt_block + attached_doc_block
         _fwd_hint_val = str(getattr(event, "_fwd_hint", "") or getattr(getattr(event, "message", None), "_fwd_hint", "") or "").strip()
         fwd_hint_block = f"[ПЕРЕСЛАННОЕ СООБЩЕНИЕ]: {_fwd_hint_val}\n" if _fwd_hint_val else ""
 
@@ -17874,7 +17976,14 @@ async def handle_private_message(bot_client, event):
                 _pm_delivery_failed = True
                 return
             if not is_silence_or_service_output(reply_text):
-                await database.save_pm_message(chat_id, "Assistant", reply_text)
+                _reply_tg_id = getattr(getattr(send_res, "value", None), "id", None)
+                await database.save_pm_message(
+                    chat_id,
+                    "Assistant",
+                    reply_text,
+                    tg_msg_id=_reply_tg_id if isinstance(_reply_tg_id, int) else None,
+                    message_kind="pm_reply",
+                )
             _pm_record_hash_dedup = True
             logger.info(f"Successfully sent deep PM response to chat_id={chat_id}")
 

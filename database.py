@@ -473,6 +473,18 @@ async def init_db():
             db.execute("CREATE INDEX IF NOT EXISTS idx_bot_outbox_status ON bot_outbox(status, id)")
             db.execute("DROP INDEX IF EXISTS idx_pm_date")
             db.execute("CREATE INDEX IF NOT EXISTS idx_pm_date_user ON pm_messages(date, user_id)")
+            for col_def in (
+                "tg_msg_id INTEGER",
+                "reply_to_msg_id INTEGER",
+                "message_kind TEXT DEFAULT ''",
+            ):
+                try:
+                    db.execute(f"ALTER TABLE pm_messages ADD COLUMN {col_def}")
+                except sqlite3.OperationalError as exc:
+                    if "duplicate column" not in str(exc).lower():
+                        logger.warning("pm_messages migration %s НЕ применена: %s: %s",
+                                       col_def, type(exc).__name__, exc)
+            db.execute("CREATE INDEX IF NOT EXISTS idx_pm_user_tg_msg ON pm_messages(user_id, tg_msg_id)")
 
             db.execute(
                 """
@@ -2326,12 +2338,13 @@ async def get_recent_messages_for_dedup(chat_id=None, limit=50):
     return await _run_db(operation)
 
 
-async def save_pm_message(user_id, sender_name, text):
+async def save_pm_message(user_id, sender_name, text, tg_msg_id=None, reply_to_msg_id=None, message_kind=""):
     def operation():
         with _connection() as db:
             cur = db.execute(
-                "INSERT INTO pm_messages (user_id, sender_name, text) VALUES (?, ?, ?)",
-                (user_id, sender_name, text)
+                "INSERT INTO pm_messages (user_id, sender_name, text, tg_msg_id, reply_to_msg_id, message_kind) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (user_id, sender_name, text, tg_msg_id, reply_to_msg_id, message_kind or "")
             )
             return cur.lastrowid
     return await _run_db(operation)
@@ -2348,20 +2361,57 @@ async def update_pm_message_text(message_id, new_text):
     return await _run_db(operation)
 
 
-async def get_last_pm_messages(user_id, limit=25):
+async def update_pm_message_by_tg_id(user_id, tg_msg_id, new_text) -> bool:
+    """Обновляет текст существующей записи в pm_messages по паре (user_id, tg_msg_id)."""
+    if not user_id or not tg_msg_id:
+        return False
+
     def operation():
         with _connection() as db:
-            cursor = db.execute(
-                "SELECT sender_name, text, date FROM pm_messages WHERE user_id = ? ORDER BY id DESC LIMIT ?",
-                (user_id, limit)
+            cur = db.execute(
+                "UPDATE pm_messages SET text = ? WHERE user_id = ? AND tg_msg_id = ?",
+                (new_text, int(user_id), int(tg_msg_id)),
             )
+            return cur.rowcount > 0
+
+    return await _run_db(operation)
+
+
+async def get_last_pm_messages(user_id, limit=25, include_proactive=True):
+    def operation():
+        with _connection() as db:
+            if include_proactive:
+                cursor = db.execute(
+                    "SELECT sender_name, text, date, tg_msg_id, reply_to_msg_id, COALESCE(message_kind, '') "
+                    "FROM pm_messages WHERE user_id = ? ORDER BY id DESC LIMIT ?",
+                    (user_id, limit),
+                )
+            else:
+                cursor = db.execute(
+                    "SELECT sender_name, text, date, tg_msg_id, reply_to_msg_id, COALESCE(message_kind, '') "
+                    "FROM pm_messages WHERE user_id = ? "
+                    "AND LOWER(COALESCE(sender_name, '')) != 'proactive' "
+                    "AND LOWER(COALESCE(message_kind, '')) != 'proactive' "
+                    "ORDER BY id DESC LIMIT ?",
+                    (user_id, limit),
+                )
             rows = cursor.fetchall()
-            return [{"sender_name": row[0], "text": row[1], "date": str(row[2]) if row[2] else ""} for row in reversed(rows)]
+            return [
+                {
+                    "sender_name": row[0],
+                    "text": row[1],
+                    "date": str(row[2]) if row[2] else "",
+                    "tg_msg_id": row[3],
+                    "reply_to_msg_id": row[4],
+                    "message_kind": row[5] or "",
+                }
+                for row in reversed(rows)
+            ]
     return await _run_db(operation)
 
 
 async def get_pm_user_messages_since(user_id: int, after_id: int = 0, limit: int = 10):
-    """Возвращает последние реплики врача (не Assistant) из pm_messages с id > after_id в хронологическом порядке."""
+    """Возвращает последние реплики врача (не Assistant/Proactive) из pm_messages с id > after_id в хронологическом порядке."""
     if not user_id:
         return []
 
@@ -2369,7 +2419,9 @@ async def get_pm_user_messages_since(user_id: int, after_id: int = 0, limit: int
         with _connection() as db:
             rows = db.execute(
                 "SELECT id, sender_name, text, date FROM pm_messages "
-                "WHERE user_id = ? AND id > ? AND LOWER(COALESCE(sender_name, '')) NOT IN ('assistant', 'bot', 'бот') "
+                "WHERE user_id = ? AND id > ? "
+                "AND LOWER(COALESCE(sender_name, '')) NOT IN ('assistant', 'bot', 'бот', 'proactive') "
+                "AND LOWER(COALESCE(message_kind, '')) != 'proactive' "
                 "ORDER BY id DESC LIMIT ?",
                 (user_id, int(after_id or 0), max(1, min(int(limit or 10), 30))),
             ).fetchall()

@@ -137,7 +137,7 @@ def reset():
     assistant.USER_COOLDOWNS.clear()
 
 
-async def stub_llm(prompt, status_ctx=None, timeout=None):
+async def stub_llm(prompt, status_ctx=None, timeout=None, **kwargs):
     return type("R", (), {"text": "Клинический разбор доказательной стоматологии по вашему запросу."})(), None
 
 

@@ -1,11 +1,33 @@
+import os
+import tempfile
 from datetime import datetime, timedelta
+
+import pytest
 
 import assistant
 import clinical_anatomy_guard as cag
 import gemini_client as gc
 import group_pm_linker as gpl
 import proactive_outreach as po
+import runtime_guard
 import user_memory as um
+
+
+@pytest.fixture(autouse=True)
+def _isolate_cascade_and_status_files():
+    with tempfile.TemporaryDirectory(prefix="stomchat_real_dlg_") as tmpdir:
+        orig_status = runtime_guard.SUMMARY_STATUS_PATH
+        orig_banned = gc.BANNED_MODELS_FILE
+        orig_cool = gc.KEY_COOLDOWN_FILE
+        runtime_guard.SUMMARY_STATUS_PATH = os.path.join(tmpdir, "bot_summary_status.json")
+        gc.BANNED_MODELS_FILE = os.path.join(tmpdir, "banned_models.json")
+        gc.KEY_COOLDOWN_FILE = os.path.join(tmpdir, "key_cooldowns.json")
+        try:
+            yield
+        finally:
+            runtime_guard.SUMMARY_STATUS_PATH = orig_status
+            gc.BANNED_MODELS_FILE = orig_banned
+            gc.KEY_COOLDOWN_FILE = orig_cool
 
 
 def test_anatomy_guard_ignores_iso_file_sizes_but_blocks_real_teeth():

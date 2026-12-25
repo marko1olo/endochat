@@ -17,12 +17,17 @@ if _REPO_ROOT not in sys.path:
 
 
 def _patch_isolated_db(tmp_path: Path, monkeypatch, filename: str = "test_worker3.db") -> Path:
+    import assistant
     import config
     import database
 
     db_path = tmp_path / filename
+    state_path = tmp_path / "assistant_state.json"
     monkeypatch.setattr(config, "DB_PATH", str(db_path), raising=False)
     monkeypatch.setattr(database, "DB_PATH", str(db_path), raising=False)
+    monkeypatch.setattr(assistant, "STATE_PATH", str(state_path), raising=False)
+    monkeypatch.setattr(assistant, "STATE_TMP_PATH", str(state_path) + ".tmp", raising=False)
+    monkeypatch.setattr(assistant, "STATE_BAK_PATH", str(state_path) + ".bak", raising=False)
     return db_path
 
 

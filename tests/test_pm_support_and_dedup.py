@@ -47,6 +47,14 @@ def _make_pm_event(chat_id: int, msg_id: int, text: str, dt: datetime | None = N
     )
 
 
+@pytest.fixture(autouse=True)
+def _isolate_assistant_state(tmp_path, monkeypatch):
+    state_path = tmp_path / "assistant_state.json"
+    monkeypatch.setattr(assistant, "STATE_PATH", str(state_path), raising=False)
+    monkeypatch.setattr(assistant, "STATE_TMP_PATH", str(state_path) + ".tmp", raising=False)
+    monkeypatch.setattr(assistant, "STATE_BAK_PATH", str(state_path) + ".bak", raising=False)
+
+
 class _NoopTyping:
     async def __aenter__(self):
         return self

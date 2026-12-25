@@ -584,11 +584,16 @@ class TestDisputeAndHighlightPings(unittest.IsolatedAsyncioTestCase):
             data_str = data_val.decode("utf-8") if isinstance(data_val, bytes) else str(data_val)
             self.assertEqual(data_str, "ping:opt_out")
 
-        # Проверяем бесшовное сохранение в pm_messages для всех получателей
+        # Проверяем бесшовное сохранение в pm_messages с явной меткой Proactive
         for uid in (101, 201, 202):
             pm_hist = await database.get_last_pm_messages(uid, limit=5)
-            assistant_msgs = [m for m in pm_hist if m["sender_name"] == "Assistant"]
-            self.assertEqual(len(assistant_msgs), 1, f"Assistant PM not saved for {uid}")
+            proactive_msgs = [m for m in pm_hist if m["sender_name"] == "Proactive" and m.get("message_kind") == "proactive"]
+            self.assertEqual(len(proactive_msgs), 1, f"Proactive PM not saved for {uid}")
+            filtered_hist = await database.get_last_pm_messages(uid, limit=5, include_proactive=False)
+            self.assertTrue(
+                all(m["sender_name"] != "Proactive" and m.get("message_kind") != "proactive" for m in filtered_hist),
+                f"Proactive PM leaked into include_proactive=False for {uid}: {filtered_hist}",
+            )
 
         # Проверяем обновление кулдаунов и истории дедупликации
         saved_st = self._read_state()

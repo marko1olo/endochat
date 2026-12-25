@@ -13,7 +13,6 @@ test_llm_cascade_budget_audit.py — Комплексный стресс-тес�
 5. Изоляцию и отсутствие зомби-процессов в PDF-пайплайне при отмене задач.
 """
 
-import asyncio
 import os
 import sys
 import tempfile
@@ -148,6 +147,8 @@ class TestLlmCascadeBudgetAudit(unittest.TestCase):
         self.model_outcomes = {
             "deepseek-v4.1-flash": Exception("504 Gateway Timeout"),
             "gpt-6.2-sol": Exception("504 Gateway Timeout"),
+            "gemini-3.1-flash-lite": Exception("504 Gateway Timeout"),
+            "gemini-3.5-flash-lite": Exception("504 Gateway Timeout"),
             "openai/gpt-oss-120b": "Диагноз подтвержден: пульпит зуба 4.6",
         }
         self.spend_full_timeout = True
@@ -214,6 +215,8 @@ class TestLlmCascadeBudgetAudit(unittest.TestCase):
         self.spend_full_timeout = True
         self.model_outcomes = {
             "deepseek-v4.1-flash": Exception("Request timed out."),
+            "gemini-3.1-flash-lite": Exception("503 overloaded"),
+            "gemini-3.5-flash-lite": Exception("503 overloaded"),
             "openai/gpt-oss-120b": Exception("503 overloaded"),
             "gemini-3.6-flash": "Ответ Gemini после зависания DeepSeek.",
         }

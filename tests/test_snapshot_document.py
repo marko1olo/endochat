@@ -41,6 +41,8 @@ runtime_guard.SUMMARY_STATUS_PATH = os.path.join(_TMPDIR, "bot_summary_status.js
 
 TEST_CHAT_ID = -1001234567890
 config.SOURCE_CHAT_ID = TEST_CHAT_ID
+config.SUMMON_ONLY_GROUP_MODE = False
+config.ENABLE_PASSIVE_MEDIA = True
 
 import database
 import main
@@ -233,6 +235,22 @@ async def run():
     synced = doc_message(7106, "image/jpeg", caption="догруженный снимок")
     snapshot = media_tools.image_document(synced)
     check("sync-путь опознаёт тот же документ", snapshot is not None)
+
+    print("\n[9] В SUMMON_ONLY_GROUP_MODE фото не жжёт квоту Vision без запроса")
+    saved_summon = config.SUMMON_ONLY_GROUP_MODE
+    saved_passive = getattr(config, "ENABLE_PASSIVE_MEDIA", False)
+    try:
+        config.SUMMON_ONLY_GROUP_MODE = True
+        config.ENABLE_PASSIVE_MEDIA = False
+        main.PROCESSED_MSG_IDS.clear()
+        ENQUEUED.clear()
+        await main.handle_new_message(Event(doc_message(7107, "image/jpeg", caption="пассивный снимок"), Sender()))
+        check("при SUMMON_ONLY фото НЕ уходит в очередь Vision", ENQUEUED == [], f"got {ENQUEUED}")
+        pending_lazy = {m[0] for m in await database.get_pending_media_message_ids(limit=20)}
+        check("при SUMMON_ONLY фото НЕ остаётся вечно pending", 7107 not in pending_lazy, f"got {sorted(pending_lazy)}")
+    finally:
+        config.SUMMON_ONLY_GROUP_MODE = saved_summon
+        config.ENABLE_PASSIVE_MEDIA = saved_passive
 
 
 try:

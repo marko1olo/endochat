@@ -399,7 +399,7 @@ def _is_valid_http_url(url: str) -> bool:
         if not host or _wl._is_ssrf_host(host):
             return False
     except Exception as exc:
-        logger.debug("SSRF check import/eval fallback for URL %s: %s", u[:60], _describe_exception(exc))
+        logger.warning("SSRF check import/eval fallback for URL %s: %s", u[:60], _describe_exception(exc))
         from urllib.parse import urlsplit
         import ipaddress
         host = (urlsplit(u).hostname or "").strip().lower().rstrip(".")

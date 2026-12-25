@@ -1462,7 +1462,14 @@ async def _send_and_persist_pm(
 
     if send_outcome.ok:
         try:
-            await database.save_pm_message(uid, "Assistant", msg_text)
+            _sent_tg_id = getattr(getattr(send_outcome, "value", None), "id", None)
+            await database.save_pm_message(
+                uid,
+                "Proactive",
+                msg_text,
+                tg_msg_id=_sent_tg_id if isinstance(_sent_tg_id, int) else None,
+                message_kind="proactive",
+            )
         except Exception as db_err:
             logger.warning("Failed to save_pm_message after %s for %s: %s", op, uid, db_err)
         try:

@@ -1434,7 +1434,7 @@ async def _update_clinician_memory_locked(
             "имплант", "канал", "мв2", "mb2", "апекс", "силер", "обтурац", "протокол", "пульпит",
             "периодонтит", "кариес", "коронк", "винир", "эндокоронк", "зуб", "зуба", "зубе", "зубы"
         ))
-        is_first_time = not current_summary
+        is_first_time = not current_summary and not is_trivial_message(user_message)
         is_interval = (current_pm_count % PM_UPDATE_EVERY_N_MESSAGES == 0)
         is_explicit_case = any(w in user_message.lower() for w in ("клинический случай", "разбор кейса", "жалобы:", "анамнез:"))
         has_rich_case = (len(user_message) > 250 and (has_tooth_fdi or has_clinical_keywords)) or is_explicit_case
@@ -1443,12 +1443,12 @@ async def _update_clinician_memory_locked(
             # Счетчик сообщений уже атомарно обновлен в БД
             return
 
-        # Собираем все непрочитанные реплики врача с last_pm_analyzed_id (без ассистента),
-        # чтобы не терять промежуточные поправки материалов/протоколов между шагами % 4.
+        # Собираем все непрочитанные реплики врача с last_pm_analyzed_id (без ассистента/проактива),
+        # чтобы не терять промежуточные поправки материалов/протоколов и не запускать двойной анализ (msg 3 rich + msg 4 %4).
         unread_user_texts: List[str] = []
         analyzed_max_id = 0
         last_analyzed_id = int(mem.get("last_pm_analyzed_id") or 0)
-        if last_analyzed_id > 0 and hasattr(database, "get_pm_user_messages_since"):
+        if hasattr(database, "get_pm_user_messages_since"):
             try:
                 unread_rows = await asyncio.wait_for(
                     database.get_pm_user_messages_since(user_id, after_id=last_analyzed_id, limit=10),
@@ -1463,6 +1463,20 @@ async def _update_clinician_memory_locked(
                         unread_user_texts.append(rtxt[:800])
             except Exception as unread_err:
                 logger.warning("PM memory unread batch read skipped for %s: %s", user_id, unread_err)
+
+        # Анти-дубль: если rich_case на msg 3 уже сдвинул курсор, один тривиальный/одиночный ход на msg 4 (%4) не жжёт LLM.
+        if (
+            not is_first_time
+            and not has_rich_case
+            and is_interval
+            and last_analyzed_id > 0
+            and len(unread_user_texts) < 2
+        ):
+            logger.debug(
+                "PM memory skipped interval double-fire for user=%s (last_id=%d, unread_non_trivial=%d)",
+                user_id, last_analyzed_id, len(unread_user_texts),
+            )
+            return
         if user_message and user_message.strip():
             cur_clean = user_message.strip()
             if not unread_user_texts or cur_clean not in unread_user_texts[-1]:

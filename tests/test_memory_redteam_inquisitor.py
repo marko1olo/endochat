@@ -16,9 +16,8 @@ import re
 import json
 import shutil
 import tempfile
-import unittest
-from datetime import datetime, timezone, timedelta
-from unittest.mock import patch, MagicMock
+from datetime import datetime, timedelta
+from unittest.mock import patch
 
 for stream in (sys.stdout, sys.stderr):
     if hasattr(stream, "reconfigure"):
@@ -31,7 +30,6 @@ _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
-import config
 import assistant
 import user_memory
 
@@ -577,7 +575,7 @@ def run_anti_inversion_and_attribution_integrity_tests():
 
     # Test 9.3: Prompt inspection - ensures anti-inversion directives exist in source
     import inspect
-    um_src = inspect.getsource(user_memory.update_clinician_memory_async)
+    um_src = inspect.getsource(user_memory._update_clinician_memory_locked)
     check("Промпт ЛС: содержит директиву изоляции <assistant_utterance>",
           "СЛОВА ИИ-АССИСТЕНТА, А НЕ ВРАЧА" in um_src)
     check("Промпт ЛС: содержит запрет инверсии 'вопрос -> владение'",
@@ -639,7 +637,7 @@ def run_advanced_anti_inversion_suite():
 
     # Test 10.3: Few-shot anti-inversion prompt invariants
     import inspect
-    um_src = inspect.getsource(user_memory.update_clinician_memory_async)
+    um_src = inspect.getsource(user_memory._update_clinician_memory_locked)
     check("Промпт ЛС: Содержит few-shot контрастную пару 'BAD vs GOOD'",
           "FEW-SHOT КОНТРАСТНЫЕ ПАРЫ" in um_src)
     check("Промпт ЛС: Содержит запрет 'КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО писать, что врач владеет техникой'",

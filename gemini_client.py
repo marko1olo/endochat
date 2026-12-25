@@ -2010,6 +2010,11 @@ def generate_text(prompt, status_context=None, timeout=None):
                             break
 
                 call_prompt = prompt
+                if len(call_prompt) > 90000:
+                    logger.warning(
+                        "Oversized prompt detected before %s/%s: kind=%s chars=%d",
+                        provider, model_name, kind, len(call_prompt),
+                    )
                 if provider == "groq" and model_name == "openai/gpt-oss-120b":
                     est_gpt_oss_tok = _estimate_groq_tokens(call_prompt, model_name)
                     if est_gpt_oss_tok > 7200:

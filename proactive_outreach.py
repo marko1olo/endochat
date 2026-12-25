@@ -1465,8 +1465,15 @@ async def check_and_send_personalized_outreach(bot_client: Any) -> int:
                 logger.warning("Failed to deliver outreach to %s (failures=%d): %s", chat_id, failures, err_obj or send_outcome.reason)
                 continue
 
-            # Сохранение в историю ЛС
-            await database.save_pm_message(chat_id, "Assistant", msg_text)
+            # Сохранение в историю ЛС с явной меткой Proactive, чтобы тизеры не засоряли клинический контекст
+            _out_tg_id = getattr(getattr(send_outcome, "value", None), "id", None)
+            await database.save_pm_message(
+                chat_id,
+                "Proactive",
+                msg_text,
+                tg_msg_id=_out_tg_id if isinstance(_out_tg_id, int) else None,
+                message_kind="proactive",
+            )
 
             # Точечная фиксация состояния (включая актуальный bot_id и дедупликацию хешей тем)
             commit_kwargs: Dict[str, Any] = {
