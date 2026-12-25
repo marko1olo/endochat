@@ -290,7 +290,7 @@ async def test_pm_callback_fresh_message_logic():
 def test_clean_html_formatting_links_code_and_angles():
     single_quoted = "Источник: <a href='https://pubmed.ncbi.nlm.nih.gov/1/'>link</a>"
     cleaned_link = assistant.clean_html_formatting(single_quoted)
-    assert "<a href='https://pubmed.ncbi.nlm.nih.gov/1/'>link</a>" in cleaned_link
+    assert '<a href="https://pubmed.ncbi.nlm.nih.gov/1/">link</a>' in cleaned_link
 
     inline_code = "Пример: <code>**bold**</code>"
     cleaned_inline = assistant.clean_html_formatting(inline_code)

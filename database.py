@@ -2356,6 +2356,27 @@ async def get_last_pm_messages(user_id, limit=25):
     return await _run_db(operation)
 
 
+async def get_pm_user_messages_since(user_id: int, after_id: int = 0, limit: int = 10):
+    """Возвращает реплики врача (не Assistant) из pm_messages с id > after_id в хронологическом порядке."""
+    if not user_id:
+        return []
+
+    def operation():
+        with _connection() as db:
+            rows = db.execute(
+                "SELECT id, sender_name, text, date FROM pm_messages "
+                "WHERE user_id = ? AND id > ? AND LOWER(COALESCE(sender_name, '')) NOT IN ('assistant', 'bot', 'бот') "
+                "ORDER BY id ASC LIMIT ?",
+                (user_id, int(after_id or 0), max(1, min(int(limit or 10), 30))),
+            ).fetchall()
+            return [
+                {"id": row[0], "sender_name": row[1], "text": row[2], "date": str(row[3]) if row[3] else ""}
+                for row in rows
+            ]
+
+    return await _run_db(operation)
+
+
 async def get_latest_pm_message_id(user_id: int) -> int:
     """Возвращает максимальный id сообщения в pm_messages для пользователя (или 0)."""
     if not user_id:

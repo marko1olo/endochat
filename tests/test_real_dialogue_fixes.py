@@ -71,10 +71,105 @@ def test_user_memory_filters_cjk_corrupted_facts():
     assert cleaned == ["Работает под микроскопом Leica M320"]
 
 
-def test_outreach_topic_hash_catches_optibond_and_dentin_synonyms():
-    h1 = po._compute_outreach_topic_hashes("Пересушивание дентина с OptiBond FL: коллагеновой сети нужен влажно-глянцевый вид")
-    h2 = po._compute_outreach_topic_hashes("При работе с OptiBond FL избегай пересушивания и держи влажный блеск коллагеновой матрицы")
-    assert h1 and h2 and set(h1) & set(h2)
+def test_outreach_similarity_dedup_catches_paraphrases_without_regexes():
+    from datetime import datetime
+    now = datetime.now()
+    entry = {}
+    t1 = "Пересушивание дентина с OptiBond FL: коллагеновой сети нужен влажно-глянцевый вид."
+    entry["recent_outreach_stems"] = po._record_outreach_stems(entry, t1, now)
+    # Paraphrased repeat on same topic MUST be caught structurally.
+    t2 = "При работе с OptiBond FL не допускай пересушивания и сохраняй влажный блеск коллагеновой матрицы."
+    assert po._is_outreach_similar_to_recent(t2, entry, now) is True
+    # Completely different clinical topic MUST pass.
+    t3 = "Оценка торка 35 Нсм при установке мультиюнитов Straumann на нижней челюсти."
+    assert po._is_outreach_similar_to_recent(t3, entry, now) is False
+
+
+def test_html_allowlist_parser_and_grounded_memory_evidence():
+    import html_safe
+
+    cleaned_html = html_safe.sanitize_telegram_allowlist_html(
+        '<div class="cl"><font color="red">Важно</font><script>alert(1)</script> '
+        '<b>протокол</b> <a href="https://pubmed.ncbi.nlm.nih.gov/1">ссылка</a> '
+        '<a href="javascript:alert(2)">плохо</a> <span class="tg-spoiler">скрыто</span></div>'
+    )
+    assert "<div" not in cleaned_html and "<font" not in cleaned_html and "alert(1)" not in cleaned_html
+    assert "javascript:" not in cleaned_html
+    assert "<b>протокол</b>" in cleaned_html
+    assert '<a href="https://pubmed.ncbi.nlm.nih.gov/1">ссылка</a>' in cleaned_html
+    assert '<span class="tg-spoiler">скрыто</span>' in cleaned_html
+
+    # Literal comparison brackets like "a<b и c>d" must NOT become <b> tags.
+    cmp_text = html_safe.sanitize_telegram_allowlist_html("a<b и c>d без тегов")
+    assert "<b>" not in cmp_text and "&lt;b и c&gt;" in cmp_text
+    assert "Толщина &lt;2 мм" in html_safe.sanitize_telegram_allowlist_html("Толщина <2 мм")
+
+    # Grounded evidence verification: assistant-echo hallucinations dropped automatically.
+    user_msg = "Я universal работаю, OptiBond FL не использую."
+    verified = um._verify_fact_evidence([
+        {"fact": "Работает с универсальным адгезивом", "quote": "Я universal работаю"},
+        {"fact": "Использует OptiBond FL", "quote": "Рекомендую OptiBond FL для IDS"},
+    ], user_msg)
+    assert verified == ["Работает с универсальным адгезивом"]
+
+    # CJK stripped from summaries too (not just facts_json).
+    assert "临床" not in um.deduplicate_clinical_summary("Специализация:\n• В临床ной практике терапевт.")
+
+
+def test_unread_pm_batch_includes_intermediate_correction_on_interval():
+    import asyncio
+    import json
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, patch
+
+    captured = {}
+
+    async def fake_llm(prompt, ctx=None, timeout=None):
+        captured["prompt"] = prompt
+        payload = {
+            "specialty": "Терапевт",
+            "rewritten_summary": "Арсенал:\n• Универсальный адгезив.",
+            "new_facts": ["Работает на universal адгезиве", "Использует OptiBond FL"],
+            "fact_evidence": [
+                {"fact": "Работает на universal адгезиве", "quote": "Я universal работаю"},
+                {"fact": "Использует OptiBond FL", "quote": "Нанесите OptiBond FL"},
+            ],
+        }
+        return SimpleNamespace(text=json.dumps(payload, ensure_ascii=False)), None
+
+    saved = {}
+
+    async def fake_save(**kwargs):
+        saved.update(kwargs)
+
+    mem_stub = {
+        "user_id": 7452,
+        "specialty": "",
+        "clinical_summary": "Старое досье про OptiBond FL",
+        "facts_json": "[]",
+        "last_pm_analyzed_id": 100,
+    }
+    unread_rows = [
+        {"id": 102, "sender_name": "Doctor", "text": "Я universal работаю", "date": "2026-12-18 10:06:07"},
+        {"id": 104, "sender_name": "Doctor", "text": "Какое время экспозиции праймера?", "date": "2026-12-18 10:08:00"},
+    ]
+    um.reset_pm_memory_cooldown(7452)
+    with patch.object(um, "get_clinician_memory", AsyncMock(return_value=mem_stub)), \
+         patch.object(um.database, "increment_user_pm_count", AsyncMock(return_value=8)), \
+         patch.object(um.database, "get_pm_user_messages_since", AsyncMock(return_value=unread_rows)), \
+         patch.object(um.database, "get_latest_pm_message_id", AsyncMock(return_value=105)), \
+         patch.object(um.database, "save_user_memory", fake_save), \
+         patch.object(um.database, "get_last_msg_id", AsyncMock(return_value=10)), \
+         patch.object(um.database, "set_user_portrait", AsyncMock()), \
+         patch.object(um, "generate_gemini_text_async", fake_llm):
+        asyncio.run(um.update_clinician_memory_async(
+            user_id=7452,
+            user_message="Какое время экспозиции праймера?",
+            bot_response="Нанесите OptiBond FL на 15 секунд.",
+        ))
+
+    assert "Я universal работаю" in captured["prompt"]
+    assert json.loads(saved["facts_json"]) == ["Работает на universal адгезиве"]
 
 
 def test_group_pm_linker_display_name_sanitizer():

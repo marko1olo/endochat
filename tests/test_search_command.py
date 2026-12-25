@@ -664,8 +664,9 @@ def run_all() -> bool:
         _dirty = assistant.clean_html_formatting(
             "<b>Доза</b> <font>подчёркнутое</font> <script>alert(1)</script> 5 мг/кг [1]\n" + _footer
         )
-        check("неподдержанный тег экранирован, а не отдан Telegram",
-              "<font>" not in _dirty and "&lt;font&gt;" in _dirty)
+        check("неподдержанный тег удалён, script вырезан, текст сохранён",
+              "<font>" not in _dirty and "&lt;font&gt;" not in _dirty
+              and "подчёркнутое" in _dirty and "alert(1)" not in _dirty and "<script>" not in _dirty)
         check("поддержанный тег сохранён", "<b>Доза</b>" in _dirty)
         check("ссылка после экранирования цела", PUBMED_URL in _dirty)
         check("угловых скобок без пары не осталось", _dirty.count("<") == _dirty.count(">"),

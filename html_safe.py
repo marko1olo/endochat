@@ -1042,3 +1042,123 @@ def clean_markdown_to_html(text):
     return text.strip()
 
 
+
+
+# ---------------------------------------------------------------------------
+# Структурная санитария HTML под белый список Telegram (stdlib HTMLParser)
+# ---------------------------------------------------------------------------
+
+_DROP_CONTENT_TAGS = frozenset({"script", "style", "noscript", "template", "head"})
+_BLOCK_BREAK_TAGS = frozenset({"p", "div", "section", "article", "header", "footer", "h1", "h2", "h3", "h4", "h5", "h6", "tr", "ul", "ol"})
+_CELL_SPACE_TAGS = frozenset({"td", "th"})
+_VALID_START_TAG_RE = re.compile(
+    r"""^<[a-zA-Z][a-zA-Z0-9-]*(?:\s+(?:href|class|language|style|id|title|data-[a-z0-9-]+)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+)|\s+expandable)*\s*/?>$""",
+    re.IGNORECASE,
+)
+
+
+def sanitize_telegram_allowlist_html(fragment: str) -> str:
+    """
+    Парсит произвольный HTML через stdlib HTMLParser и оставляет только теги из
+    TELEGRAM_ALLOWED_TAGS (через _sanitized_open_tag). Блочные неподдерживаемые теги
+    (div, p, h1-h6, section, tr) превращаются в перенос строки, li — в маркер '• ',
+    td/th — в пробел, script/style вырезаются вместе с содержимым. Текст экранируется.
+    """
+    from html.parser import HTMLParser
+
+    if not fragment:
+        return ""
+
+    class _Allowlist(HTMLParser):
+        def __init__(self):
+            super().__init__(convert_charrefs=True)
+            self.out: list[str] = []
+            self.drop_depth: int = 0
+            self.kept_stack: list[tuple[str, str]] = []  # (orig_tag, emit_tag)
+
+        def handle_starttag(self, tag: str, attrs):
+            raw_tag = self.get_starttag_text() or ""
+            if raw_tag and not _VALID_START_TAG_RE.match(raw_tag):
+                if self.drop_depth == 0:
+                    self.out.append(html.escape(raw_tag, quote=False))
+                return
+            name = (tag or "").lower()
+            if name in _DROP_CONTENT_TAGS:
+                self.drop_depth += 1
+                return
+            if self.drop_depth > 0:
+                return
+            if name == "br":
+                self.out.append("\n")
+                return
+            if name == "li":
+                self.out.append("\n• ")
+                return
+            if name in _BLOCK_BREAK_TAGS:
+                if self.out and not self.out[-1].endswith("\n"):
+                    self.out.append("\n")
+                return
+            if name in _CELL_SPACE_TAGS:
+                if self.out and not self.out[-1].endswith((" ", "\n")):
+                    self.out.append(" ")
+                return
+            if name in TELEGRAM_ALLOWED_TAGS:
+                raw = self.get_starttag_text() or f"<{name}>"
+                sanitized = _sanitized_open_tag(name, raw)
+                if sanitized is not None:
+                    # Нормализуем имя закрывающего тега (например, <strong> -> <b>? оставляем как в raw)
+                    emit_name_m = re.match(r"<([a-zA-Z0-9-]+)", sanitized)
+                    emit_name = emit_name_m.group(1).lower() if emit_name_m else name
+                    self.kept_stack.append((name, emit_name))
+                    self.out.append(sanitized)
+
+        def handle_startendtag(self, tag: str, attrs):
+            name = (tag or "").lower()
+            if self.drop_depth > 0:
+                return
+            if name == "br":
+                self.out.append("\n")
+            elif name in _BLOCK_BREAK_TAGS and self.out and not self.out[-1].endswith("\n"):
+                self.out.append("\n")
+
+        def handle_endtag(self, tag: str):
+            name = (tag or "").lower()
+            if name in _DROP_CONTENT_TAGS:
+                if self.drop_depth > 0:
+                    self.drop_depth -= 1
+                return
+            if self.drop_depth > 0:
+                return
+            if name in _BLOCK_BREAK_TAGS:
+                if self.out and not self.out[-1].endswith("\n"):
+                    self.out.append("\n")
+                return
+            if name == "li":
+                return
+            if name in _CELL_SPACE_TAGS:
+                if self.out and not self.out[-1].endswith((" ", "\n")):
+                    self.out.append(" ")
+                return
+            if name in TELEGRAM_ALLOWED_TAGS:
+                for idx in range(len(self.kept_stack) - 1, -1, -1):
+                    if self.kept_stack[idx][0] == name:
+                        while len(self.kept_stack) > idx:
+                            _, emit_name = self.kept_stack.pop()
+                            self.out.append(f"</{emit_name}>")
+                        break
+
+        def handle_data(self, data: str):
+            if self.drop_depth > 0 or not data:
+                return
+            self.out.append(html.escape(data, quote=False))
+
+    parser = _Allowlist()
+    parser.feed(fragment)
+    parser.close()
+    while parser.kept_stack:
+        _, emit_name = parser.kept_stack.pop()
+        parser.out.append(f"</{emit_name}>")
+    result = "".join(parser.out)
+    result = re.sub(r"[ \t]+\n", "\n", result)
+    result = re.sub(r"\n{3,}", "\n\n", result)
+    return result

@@ -4754,15 +4754,8 @@ def clean_html_formatting(text, allow_long: bool = False):
     # Strip any remaining stray unmatched ** and restore escaped literal *
     text = re.sub(r'\*\*', '', text)
     text = text.replace('__ESC_AST__', '*')
-    # Convert unsupported HTML lists/blocks (ul/ol/li/div/span/p/br/h1-h6/tables) before tag escaping
-    text = re.sub(r'</(?:p|div|section|article|header|footer|h[1-6])\b\s*>', '\n\n', text, flags=re.IGNORECASE)
-    text = re.sub(r'<(?:p|div|section|article|header|footer|h[1-6])\b[^>]*>', '', text, flags=re.IGNORECASE)
-    text = re.sub(r'</?(?:span|table|thead|tbody|tr)\b[^>]*>', '', text, flags=re.IGNORECASE)
-    text = re.sub(r'</?(?:td|th)\b[^>]*>', ' ', text, flags=re.IGNORECASE)
-    text = re.sub(r'<br\b\s*/?>', '\n', text, flags=re.IGNORECASE)
-    text = re.sub(r'</?(?:ul|ol)\b[^>]*>', '', text, flags=re.IGNORECASE)
-    text = re.sub(r'[ \t]*<li\b[^>]*>\s*(?:[•\-\*]\s*)?', '\n• ', text, flags=re.IGNORECASE)
-    text = re.sub(r'\s*</li\b\s*>', '', text, flags=re.IGNORECASE)
+    # Convert unsupported HTML tags via stdlib HTMLParser allowlist (drops div/span/p/h1-h6/tables/script/etc.)
+    # Preserve stashed code placeholders cleanly (no angle brackets inside them).
     # Strip pseudo-wikipedia echo intro (<b>[Термин]</b> — это...) — не режем перед запятой («—, по сути»)
     _stripped_intro = re.sub(
         r'(?i)^\s*(?:<b>[^<]+?</b>|[a-zа-яё0-9_\-\s]{2,30})\s*[—–-]\s*это\s+(?![,;:])',
@@ -4771,31 +4764,7 @@ def clean_html_formatting(text, allow_long: bool = False):
     )
     if _stripped_intro != text and _stripped_intro:
         text = _stripped_intro[0].upper() + _stripped_intro[1:] if _stripped_intro[0].islower() else _stripped_intro
-    # Temporarily hide valid HTML tags we want to support in Telegram
-    valid_simple_tags = ["b", "i", "u", "s", "code", "pre", "blockquote", "tg-spoiler"]
-    for t in valid_simple_tags:
-        text = re.sub(rf'<{t}\b[^>]*>', f'__{t.upper()}_OPEN__', text, flags=re.IGNORECASE)
-        text = re.sub(rf'</{t}\s*>', f'__{t.upper()}_CLOSE__', text, flags=re.IGNORECASE)
-
-    # Preserve link tags <a href="..."> and <a href='...'>
-    link_map = {}
-    def _save_link(m):
-        key = f"__LINK_{len(link_map)}__"
-        link_map[key] = m.group(0)
-        return key
-    text = re.sub(r'''<a\s+href=(?:"[^"]+"|'[^']+')\s*>''', _save_link, text, flags=re.IGNORECASE)
-    text = re.sub(r'</a\s*>', '__A_CLOSE__', text, flags=re.IGNORECASE)
-
-    # Escape raw HTML syntax characters to prevent Telegram parse errors
-    text = _escape_html_text(text)
-
-    # Restore valid tags
-    for t in valid_simple_tags:
-        text = text.replace(f'__{t.upper()}_OPEN__', f'<{t}>')
-        text = text.replace(f'__{t.upper()}_CLOSE__', f'</{t}>')
-    for k, v in link_map.items():
-        text = text.replace(k, v)
-    text = text.replace('__A_CLOSE__', '</a>')
+    text = html_safe.sanitize_telegram_allowlist_html(text)
     for k, v in code_stash.items():
         text = text.replace(k, v)
 
@@ -17322,12 +17291,9 @@ async def handle_private_message(bot_client, event):
                 else:
                     current_query_str = f"Врач (сейчас): {media_desc_snippet.strip() or '[прикреплены медиа/снимки]'}"
 
-                if has_media and not recent_session_history and len(current_context_msgs) > 3:
-                    # Прошлая сессия была закрыта дни/недели назад, сейчас прислан новый снимок —
-                    # берем самые свежие реплики, чтобы не перегружать валидатор старыми нерелевантными зубами
-                    validator_history = current_context_msgs[-3:]
-                else:
-                    validator_history = current_context_msgs
+                # Изоляция сессии валидатора: берём ТОЛЬКО реплики текущей 3-часовой сессии,
+                # чтобы старые закрытые кейсы (например, ожог 2 дня назад) не протекали в новый запрос.
+                validator_history = format_pm_history_timeline(recent_session_history[-6:], now_dt=now_dt) if recent_session_history else []
                 validator_context_msgs = list(validator_history)
                 if is_group_chat_ref and live_group_pulse_str:
                     validator_context_msgs.append(live_group_pulse_str)
@@ -17374,7 +17340,13 @@ async def handle_private_message(bot_client, event):
                     cand_fb = sanitize_clinical_pm_output(fb_candidate, target_lang=target_lang)
                     if not _TOXIC_PRACTICE_RE.search(cand_fb) and not is_silence_or_service_output(cand_fb):
                         reply_text = cand_fb
-                if not reply_text and last_pm_candidate and not _TOXIC_PRACTICE_RE.search(last_pm_candidate) and not is_silence_or_service_output(last_pm_candidate):
+                if (
+                    not reply_text
+                    and last_pm_candidate
+                    and not _TOXIC_PRACTICE_RE.search(last_pm_candidate)
+                    and not is_silence_or_service_output(last_pm_candidate)
+                    and not _check_draft_language_parity(last_pm_candidate, target_lang)
+                ):
                     reply_text = last_pm_candidate
                 if not reply_text:
                     try:

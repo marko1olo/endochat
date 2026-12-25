@@ -21,7 +21,7 @@ import json
 import logging
 import re
 import time
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 import blocking_tools
 import database
@@ -737,6 +737,46 @@ def resolve_clinician_specialty(current_spec: str, new_spec: str, is_group_daemo
     return final_res
 
 
+_CJK_ARTIFACTS_RE = re.compile(r"[\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff]+")
+
+
+def _strip_cjk_text(value: str) -> str:
+    if not value:
+        return ""
+    cleaned = _CJK_ARTIFACTS_RE.sub("", str(value))
+    return re.sub(r"[ \t]{2,}", " ", cleaned).strip()
+
+
+def _verify_fact_evidence(fact_evidence: Any, user_message: str) -> List[str]:
+    """
+    Оставляет только факты с проверяемой опорой в тексте ВРАЧА (user_message):
+    цитата quote должна иметь >=50% совпадения значимых токенов с user_message.
+    Механически отсекает эхо-галлюцинации из ответов ассистента (Impregum, BJM и др.).
+    """
+    if not isinstance(fact_evidence, list) or not user_message:
+        return []
+    user_tokens = {
+        t[:6] for t in re.findall(r"[a-zа-яёіїєґ0-9]{3,}", user_message.lower().replace("ё", "е"))
+    }
+    if not user_tokens:
+        return []
+    verified: List[str] = []
+    for item in fact_evidence:
+        if not isinstance(item, dict):
+            continue
+        fact = _strip_cjk_text(str(item.get("fact") or "").strip())
+        quote = str(item.get("quote") or "").strip().lower().replace("ё", "е")
+        if not fact or not quote:
+            continue
+        q_tokens = [t[:6] for t in re.findall(r"[a-zа-яёіїєґ0-9]{3,}", quote)]
+        if not q_tokens:
+            continue
+        hits = sum(1 for qt in q_tokens if qt in user_tokens)
+        if hits / len(q_tokens) >= 0.5:
+            verified.append(fact)
+    return verified
+
+
 def deduplicate_clinical_summary(summary: str) -> str:
     """
     Программная дедупликация предложений и фактов в клиническом досье врача.
@@ -750,7 +790,10 @@ def deduplicate_clinical_summary(summary: str) -> str:
     if not summary or not summary.strip():
         return ""
 
-    lines = summary.strip().splitlines()
+    cleaned_raw = _strip_cjk_text(summary)
+    if not cleaned_raw:
+        return ""
+    lines = cleaned_raw.splitlines()
     sections = []
     current_header = None
     current_lines = []
@@ -1340,24 +1383,39 @@ async def update_clinician_memory_async(
             timeout=30.0,
         )
 
-        # Проверяем, наступил ли интервал обновления (раз в PM_UPDATE_EVERY_N_MESSAGES реплик)
-        # либо это первое сообщение или объемный/содержательный клинический кейс (FDI зубы, патологии, протоколы)
+        # Обновляем профиль по интервалу (% 4), на первом сообщении или на крупном клиническом кейсе.
+        # Поправки на промежуточных ходах (например, «Я universal работаю» на 6-м сообщении) НЕ теряются:
+        # при срабатывании мы читаем ВСЕ непрочитанные реплики врача с last_pm_analyzed_id.
         is_first_time = not current_summary
         is_interval = (current_pm_count % PM_UPDATE_EVERY_N_MESSAGES == 0)
         is_explicit_case = any(w in user_message.lower() for w in ("клинический случай", "разбор кейса", "жалобы:", "анамнез:"))
-        # Явная поправка врача о своих материалах/протоколах (инцидент doc_7452 «Я universal работаю», doc_3005 «Импрегум дорого»):
-        # обновляем профиль немедленно в обход интервала % 4.
-        is_correction = bool(re.search(
-            r"(?i)(?:я\s+(?:на\s+|с\s+)?[a-zа-яё0-9\-]+\s+работаю|работаю\s+(?:на|с)\s+[a-zа-яё0-9\-]+|"
-            r"не\s+(?:использую|применяю|работаю)|переш[её]л\s+на|отказалс\w*\s+от|"
-            r"слишком\s+дорог|тяжело\s+выдавливать|нет\s+в\s+продаже|разве\s+это\s+не)",
-            user_message or "",
-        ))
-        has_rich_case = (len(user_message) > 250 and (has_tooth_fdi or has_clinical_keywords)) or is_explicit_case or is_correction
+        has_rich_case = (len(user_message) > 250 and (has_tooth_fdi or has_clinical_keywords)) or is_explicit_case
 
         if not (is_first_time or is_interval or has_rich_case):
             # Счетчик сообщений уже атомарно обновлен в БД
             return
+
+        # Собираем все непрочитанные реплики врача с last_pm_analyzed_id (без ассистента),
+        # чтобы не терять промежуточные поправки материалов/протоколов между шагами % 4.
+        unread_user_texts: List[str] = []
+        last_analyzed_id = int(mem.get("last_pm_analyzed_id") or 0)
+        if last_analyzed_id > 0 and hasattr(database, "get_pm_user_messages_since"):
+            try:
+                unread_rows = await asyncio.wait_for(
+                    database.get_pm_user_messages_since(user_id, after_id=last_analyzed_id, limit=10),
+                    timeout=15.0,
+                )
+                for row in (unread_rows or []):
+                    rtxt = str((row or {}).get("text") or "").strip()
+                    if rtxt and not is_adversarial_injection_message(rtxt) and not is_trivial_message(rtxt):
+                        unread_user_texts.append(rtxt[:800])
+            except Exception as unread_err:
+                logger.debug("PM memory unread batch read skipped for %s: %s", user_id, unread_err)
+        if user_message and user_message.strip():
+            cur_clean = user_message.strip()
+            if not unread_user_texts or cur_clean not in unread_user_texts[-1]:
+                unread_user_texts.append(cur_clean[:2000])
+        evidence_corpus = "\n---\n".join(unread_user_texts) if unread_user_texts else user_message[:2000]
 
         current_facts = []
         try:
@@ -1377,7 +1435,7 @@ async def update_clinician_memory_async(
 {sanitize_user_input_xml(current_summary) or "профиль формируется"}
 
 <user_utterance>
-{sanitize_user_input_xml(user_message[:2000])}
+{sanitize_user_input_xml(evidence_corpus[:3600])}
 </user_utterance>
 
 <assistant_utterance>
@@ -1505,7 +1563,8 @@ async def update_clinician_memory_async(
 {{
   "specialty": "уточненная специализация (или пустая строка, если не подтверждена лично врачом)",
   "rewritten_summary": "полностью переписанный и актуализированный текст клинического профиля врача (до 64 КБ)",
-  "new_facts": ["факт 1", "факт 2"]
+  "new_facts": ["факт 1", "факт 2"],
+  "fact_evidence": [{{"fact": "факт 1", "quote": "дословная короткая цитата из user_utterance"}}]
 }}
 """
 
@@ -1526,9 +1585,12 @@ async def update_clinician_memory_async(
             )
             return
 
-        new_spec = parsed.get("specialty", "").strip()
-        rewritten_summary = parsed.get("rewritten_summary", "").strip()
+        new_spec = _strip_cjk_text(parsed.get("specialty", "").strip())
+        rewritten_summary = _strip_cjk_text(parsed.get("rewritten_summary", "").strip())
         new_facts = parsed.get("new_facts", [])
+        fact_evidence = parsed.get("fact_evidence")
+        if isinstance(fact_evidence, list):
+            new_facts = _verify_fact_evidence(fact_evidence, evidence_corpus)
 
         is_shrunk = bool(
             current_summary

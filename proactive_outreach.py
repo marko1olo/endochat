@@ -217,12 +217,82 @@ _OUTREACH_TOPIC_ANCHOR_PATTERNS: Tuple[Tuple[str, re.Pattern], ...] = (
     ("vertiprep", re.compile(r"(?i)\b(?:vertiprep|вертипреп\w*)\b")),
     ("low_mineral_bone", re.compile(r"(?i)низкоминерализ\w*\s+кост\w*")),
     ("bopt", re.compile(r"(?i)\bbopt\b")),
-    ("optibond_fl", re.compile(r"(?i)\boptibond\s*fl\b")),
-    ("dentin_overdry", re.compile(r"(?i)(?:пересуш\w*\s+дентин\w*|влажн\w*\s+(?:блеск|глян\w*)|коллагенов\w*\s+(?:сет\w*|матриц\w*))")),
-    ("tmj_mri", re.compile(r"(?i)(?:мрт\s+(?:внчс|височно)|внчс.{0,20}мрт)")),
-    ("trigeminal_mri", re.compile(r"(?i)(?:тройничн\w*|невралги\w*).{0,30}(?:мрт|fiesta|3d\s*tof)")),
-    ("impregum_heavy", re.compile(r"(?i)\b(?:impregum|импрегум\w*|heavy\s*body)\b")),
 )
+
+
+def _extract_outreach_stems(text: str) -> List[str]:
+    """Нормализованные основы клинических слов (>=4 симв., без стоп-слов) для нечёткого дедупа тем."""
+    if not text:
+        return []
+    plain = re.sub(r"<[^>]+>", " ", str(text))
+    plain = re.sub(r"\s+", " ", plain).strip().lower().replace("ё", "е")
+    stems = set()
+    for tok in re.findall(r"[a-zа-яіїєґ0-9]{4,}", plain):
+        if tok in _OUTREACH_STOP_WORDS or tok[:6] in _OUTREACH_STOP_WORDS:
+            continue
+        if tok.isdigit():
+            continue
+        stems.add(tok[:6])
+    return sorted(stems)
+
+
+def _is_outreach_similar_to_recent(
+    text: str,
+    state_entry: Optional[dict],
+    now_dt: datetime,
+    dice_threshold: float = 0.35,
+    min_shared: int = 3,
+    max_age_days: float = OUTREACH_TOPIC_DEDUP_DAYS,
+) -> bool:
+    """
+    Проверяет смысловое совпадение (Dice / overlap по основам слов) нового аутрича с
+    недавно отправленными этому же врачу — ловит перефразы на ЛЮБУЮ тему без костыльных регекспов.
+    """
+    cur_stems = set(_extract_outreach_stems(text))
+    if len(cur_stems) < min_shared or not isinstance(state_entry, dict):
+        return False
+    ref_dt = _safe_parse_dt(now_dt) or datetime.now().replace(tzinfo=None)
+    cutoff_sec = max_age_days * 86400.0
+    for rec in (state_entry.get("recent_outreach_stems") or []):
+        if not isinstance(rec, dict):
+            continue
+        ts_dt = _safe_parse_dt(rec.get("ts"))
+        if ts_dt is not None and (ref_dt - ts_dt).total_seconds() > cutoff_sec:
+            continue
+        prev_stems = set(rec.get("stems") or [])
+        if len(prev_stems) < min_shared:
+            continue
+        shared = len(cur_stems & prev_stems)
+        if shared < min_shared:
+            continue
+        dice = (2.0 * shared) / (len(cur_stems) + len(prev_stems))
+        overlap = shared / min(len(cur_stems), len(prev_stems))
+        if dice >= dice_threshold or overlap >= 0.50:
+            return True
+    return False
+
+
+def _record_outreach_stems(
+    state_entry: Optional[dict],
+    text: str,
+    now_dt: datetime,
+    max_items: int = 10,
+    max_age_days: float = OUTREACH_TOPIC_DEDUP_DAYS,
+) -> List[Dict[str, Any]]:
+    ref_dt = _safe_parse_dt(now_dt) or datetime.now().replace(tzinfo=None)
+    cutoff_sec = max_age_days * 86400.0
+    kept: List[Dict[str, Any]] = []
+    for rec in ((state_entry or {}).get("recent_outreach_stems") or []):
+        if not isinstance(rec, dict) or not rec.get("stems"):
+            continue
+        ts_dt = _safe_parse_dt(rec.get("ts"))
+        if ts_dt is not None and (ref_dt - ts_dt).total_seconds() > cutoff_sec:
+            continue
+        kept.append(rec)
+    stems = _extract_outreach_stems(text)
+    if stems:
+        kept.append({"stems": stems[:24], "ts": ref_dt.isoformat()})
+    return kept[-max_items:]
 
 _OUTREACH_STOP_WORDS = frozenset({
     "как", "что", "или", "для", "при", "под", "над", "без", "про", "это", "этот",
@@ -1343,7 +1413,7 @@ async def check_and_send_personalized_outreach(bot_client: Any) -> int:
 
             msg_text, markup = outreach_result
             msg_topic_hashes = _compute_outreach_topic_hashes(msg_text)
-            if _is_outreach_topic_duplicate(msg_topic_hashes, info, now):
+            if _is_outreach_topic_duplicate(msg_topic_hashes, info, now) or _is_outreach_similar_to_recent(msg_text, info, now):
                 logger.info(
                     "Outreach skipped for chat_id=%s (duplicate_topic_hash): topic already sent within %.0f days.",
                     chat_id, OUTREACH_TOPIC_DEDUP_DAYS,
@@ -1405,6 +1475,7 @@ async def check_and_send_personalized_outreach(bot_client: Any) -> int:
                 "unanswered_pings": info.get("unanswered_pings", 0) + 1,
                 "last_ping_time": now.isoformat(),
                 "recent_outreach_hashes": _record_outreach_hashes(info, msg_topic_hashes, now),
+                "recent_outreach_stems": _record_outreach_stems(info, msg_text, now),
             }
             if current_bot_id:
                 commit_kwargs["bot_id"] = current_bot_id
