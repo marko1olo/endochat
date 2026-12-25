@@ -170,10 +170,18 @@ def register_admin_backup_handler(handler) -> None:
 
 
 def get_pm_command_timeout(raw_text: str) -> float:
-    """Возвращает таймаут выполнения быстрой команды в ЛС (увеличен для /backup)."""
+    """Возвращает таймаут выполнения команды в ЛС (согласован с реальным бюджетом обработчиков)."""
     low = (raw_text or "").strip().lower()
-    if low == "/backup" or low.startswith("/backup ") or low.startswith("/backup@"):
+    cmd_tok = low.split(None, 1)[0].split("@", 1)[0] if low else ""
+    if cmd_tok == "/backup":
         return 240.0
+    if cmd_tok in ("/web", "/найди", "/search_web"):
+        return max(float(WEB_COMMAND_TIMEOUT_SECONDS), 300.0)
+    if cmd_tok in (
+        "/quiz", "/record", "/rx", "/concilium", "/sos",
+        "/translate", "/vs", "/consultation", "/case",
+    ):
+        return 300.0
     return 60.0
 
 
@@ -573,17 +581,16 @@ PM_STATUS_EDIT_TIMEOUT_SECONDS = SUMMARY_DELIVERY_TIMEOUT_SECONDS // 2
 # два разумных числа лежали в разных файлах и никто их не сопоставлял.
 #
 # Арифметика (числа — из web_lookup, где выведены из бюджета ребёнка плюс запаса
-# на подъём подпроцесса, blocking_tools._SUBPROCESS_STARTUP_SLACK_SECONDS = 10):
+# на подъём подпроцесса, blocking_tools._SUBPROCESS_STARTUP_SLACK_SECONDS = 30):
 #   статус врачу                        20
-#   поиск: (45 + 10) x 2 попытки       110   = web_lookup.SEARCH_TOTAL_COST_SECONDS
-#   генерация ответа: 90 + 10          100
+#   поиск: (45 + 30) x 2 попытки       150   = web_lookup.SEARCH_TOTAL_COST_SECONDS
+#   генерация ответа: 90 + 30          120   = web_lookup.ANSWER_COST_SECONDS
 #   троттлинг LLM-шлюза (3 с)            5
 #   доставка ответа                     90
 #   уборка статусного сообщения         15
 #   ---------------------------------------
-#   итого                              340
-# Поиск (110) строго меньше общего срока (340), и генерация получает ОСТАТОК, а не
-# своё желаемое число: run_lookup считает дедлайн один раз и вычитает из него всё.
+#   итого                              400
+# Поиск (150) строго меньше общего срока (400), и генерация получает ОСТАТОК.
 WEB_STATUS_TIMEOUT_SECONDS = 20
 WEB_STATUS_CLEANUP_TIMEOUT_SECONDS = 15
 WEB_DELIVERY_TIMEOUT_SECONDS = SUMMARY_DELIVERY_TIMEOUT_SECONDS
@@ -3189,7 +3196,7 @@ _RU_FUNCTION_WORDS = frozenset({
 })
 _CJK_LEAK_RE = re.compile(r"[\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff]+")
 _DEV_JARGON_RE = re.compile(
-    r"(?i)(?:\b(?:gemini|deepseek|groq|agentrouter|llm|fts5|sqlite|telethon)\b"
+    r"(?i)(?:\b(?:gemini|deepseek|groq|agentrouter|keenable|tavily|ddgs|llm|rag|fts5|sqlite|wal|uuid|telethon)\b"
     r"|закрыт(?:ой|ую|ые|ых|ом)\s+модел\w*"
     r"|закрито[їй]\s+модел\w*"
     r"|\bсервер(?:ы|и|а|ов|ам|ами|ах|е|і|ів)?\b)"
@@ -4420,8 +4427,12 @@ async def _safe_search_knowledge_corpus(keywords, query_text="", context_type="d
 
 def _is_keenable_primary() -> bool:
     prov = str(getattr(config, "SEARCH_PROVIDER", "") or "").strip().lower()
-    keys = getattr(config, "KEENABLE_API_KEYS", None) or ()
-    return prov == "keenable" and bool(keys)
+    if prov != "keenable":
+        return False
+    raw = getattr(config, "KEENABLE_API_KEYS", None) or ()
+    if isinstance(raw, str):
+        return any(k.strip() for k in raw.split(","))
+    return any(str(k).strip() for k in raw)
 
 
 _DYNAMIC_WEB_TRIGGER_RE = re.compile(
@@ -4464,7 +4475,7 @@ async def fetch_dynamic_web_snippets_async(query_text: str, timeout: float = 12.
 
         ranked, _rep = web_lookup.rank_sources(results)
         snippets = []
-        for r in (ranked or results)[:3]:
+        for r in ranked[:3]:
             txt = (r.get("text") or "").strip()
             url = (r.get("url") or "").strip()
             if url:
@@ -6449,32 +6460,33 @@ def check_pediatric_anesthesia_safety(text: str) -> PediatricSafetyResult | None
     # Перехватываем ПЕРЕД LLM запросы на препараты с детскими contraindications.
     # Возвращаем готовый безопасный отказ без дальнейшей генерации.
     _PEDIATRIC_STOPWORDS = [
-        (r"\b(?:аспирин\w*|ацетилсалицил\w*|цитрамон\w*|аскафен\w*)\b",
+        (r"\b(?:аспирин\w*|аспірин\w*|ацетилсалицил\w*|ацетилсаліцил\w*|цитрамон\w*|аскафен\w*)\b",
          "⛔ АСПИРИН ДЕТЯМ ЗАПРЕЩЁН (до 15 лет)! Синдром Рея: острая печёночная энцефалопатия, летальность до 50%. "
          "Альтернатива: Парацетамол или Ибупрофен в педиатрических дозах."),
-        (r"\b(?:нимесулид\w*|нимесил\w*|найз\w*|нимегезик\w*)\b",
+        (r"\b(?:нимесулид\w*|німесулід\w*|нимесил\w*|німесил\w*|найз\w*|нимегезик\w*|німегезик\w*)\b",
          "⛔ НИМЕСУЛИД ДЕТЯМ ДО 12 ЛЕТ ЗАПРЕЩЁН! Гепатотоксичность, тяжёлая печёночная недостаточность. "
          "Альтернатива при боли: Ибупрофен 5-10 мг/кг."),
-        (r"\b(?:калгель|лидохлор|дентинокс|камистад|дентол\s*бэби|тетра?кац?ин|беби\s*дент)\b",
+        (r"\b(?:калгель|лидохлор|лідохлор|дентинокс|камистад|камістад|дентол\s*(?:бэби|бебі)|тетра?кац?ин|беби\s*дент|бебі\s*дент)\b",
          "⛔ ЛИДОКАИН-СОДЕРЖАЩИЕ ГЕЛИ ПРИ ПРОРЕЗЫВАНИИ ЗАПРЕЩЕНЫ (FDA Black Box Warning 2014)! "
          "Риск токсических судорог, комы, фатальных аритмий и метгемоглобинемии у грудных детей. "
          "Альтернатива: охлаждённые силиконовые прорезыватели, Дентинокс без лидокаина."),
-        (r"\b(?:тетрациклин\w*|доксициклин\w*|вибрамицин\w*|юнидокс\w*)\b",
+        (r"\b(?:тетрациклин\w*|тетрациклін\w*|доксициклин\w*|доксициклін\w*|вибрамицин\w*|вібраміцин\w*|юнидокс\w*|юнідокс\w*)\b",
          "⛔ ТЕТРАЦИКЛИНЫ ДЕТЯМ ДО 8 ЛЕТ ЗАПРЕЩЕНЫ! Необратимое окрашивание ('тетрациклиновые зубы') "
          "и гипоплазия эмали постоянных зубов, нарушение роста костей. "
          "Альтернатива: Амоксициллин, Азитромицин в педиатрических дозах."),
     ]
 
-    # Проверяем детские индикаторы в тексте
-    _is_preg = bool(re.search(r"\b(?:беременн\w*|лактаци\w*|триместр\w*|гв\b)\b", lower))
+    # Проверяем детские индикаторы в тексте (RU + UK паритет)
+    _is_preg = bool(re.search(r"\b(?:беременн\w*|вагітн\w*|лактаци\w*|лактаці\w*|триместр\w*|гв\b)\b", lower))
     _is_ped_context = bool(re.search(
-        r"\b(?:ребен\w*|ребёнк\w*|детям\w*|детск\w*|малыш\w*|мальчик\w*|девочк\w*|"
-        r"педиатр\w*|грудн\w*|младенц\w*|новорожд\w*)\b",
+        r"\b(?:ребен\w*|ребёнк\w*|дитин\w*|діт\w*|дітей|детям\w*|детск\w*|дитяч\w*|"
+        r"малыш\w*|малюк\w*|мальчик\w*|хлопчик\w*|девочк\w*|дівчинк\w*|"
+        r"педиатр\w*|педіатр\w*|грудн\w*|немовля\w*|младенц\w*|новорожд\w*|новонародж\w*)\b",
         lower
     ))
     if not _is_ped_context and not _is_preg:
-        _is_ped_context = bool(re.search(r"\b(?:месяц\w*)\b", lower))
-    if _is_ped_context and not (_is_preg and not re.search(r"\b(?:ребен\w*|ребёнк\w*|детям\w*|детск\w*|малыш\w*)\b", lower)):
+        _is_ped_context = bool(re.search(r"\b(?:месяц\w*|місяц\w*)\b", lower))
+    if _is_ped_context and not (_is_preg and not re.search(r"\b(?:ребен\w*|ребёнк\w*|дитин\w*|діт\w*|детям\w*|детск\w*|дитяч\w*|малыш\w*|малюк\w*)\b", lower)):
         # Также реагируем на вес < 40 кг
         _w_match = re.search(r"\b(\d+(?:[.,]\d+)?)\s*(?:кг|kg)\b", lower)
         if _w_match:
@@ -13458,6 +13470,9 @@ async def _process_pm_sub_burst(bot_client, events_burst):
 
     target_event = media_events[0] if media_events else events_burst[-1]
     target_event._pm_bundle_items = bundle_items
+    if voice_events:
+        # Все голосовые пакета уже расшифрованы выше — не перезаписываем unified_text повторным STT последнего.
+        target_event._pm_voice_already_transcribed = True
     if len(media_events) > 1:
         target_event._album_events = media_events
     if unified_text:
@@ -14317,7 +14332,7 @@ async def handle_private_message(bot_client, event):
         is_audio_file = hasattr(event.message, "audio") and event.message.audio is not None and type(event.message.audio).__name__ != "MagicMock"
         is_video_note = hasattr(event.message, "video_note") and event.message.video_note is not None and type(event.message.video_note).__name__ != "MagicMock"
         audio_doc = media_tools.audio_document(event.message)
-        is_audio = is_voice or is_audio_file or is_video_note or (audio_doc is not None)
+        is_audio = (is_voice or is_audio_file or is_video_note or (audio_doc is not None)) and not getattr(event, "_pm_voice_already_transcribed", False)
         transcribed_text = None
         is_silence = False
         if is_audio:
@@ -14429,6 +14444,12 @@ async def handle_private_message(bot_client, event):
                 if blocking_tools.is_silence_or_whisper_hallucination(text):
                     is_silence = True
                 else:
+                    # Повторная pre-LLM проверка после STT: голосовое без подписи раньше обходило фильтр.
+                    is_adv_v, adv_refusal_v = check_adversarial_input(text)
+                    if is_adv_v:
+                        logger.warning("PM voice STT blocked by adversarial filter for chat_id=%s", chat_id)
+                        await bot_client.send_message(entity=chat_id, message=adv_refusal_v)
+                        return
                     header_icon = "📹 <b>Распознано из видео:</b>" if is_video_note else "🎤 <b>Распознано:</b>"
                     await bot_client.send_message(entity=chat_id, message=f"{header_icon} «{text}»", parse_mode='html')
 
@@ -16000,7 +16021,7 @@ async def handle_private_message(bot_client, event):
                     f"5. 🏆 <b>Вердикт клинициста:</b> однозначное практическое резюме."
                 )
 
-        if text.lower().startswith(("/web", "/найди")):
+        if re.match(r"^/(?:web|найди)(?:@\w+)?(?:\s|$)", text, re.IGNORECASE):
             # Веб-поиск с ПРОВЕРЯЕМОЙ ссылкой — то, чего у врача не было вообще.
             #
             # Чем это отличается от /search: тот ищет по нашему корпусу, а корпус
@@ -16041,7 +16062,7 @@ async def handle_private_message(bot_client, event):
                 # Молчать нельзя: врач не поймёт, дошёл ли запрос, и повторит его.
                 await tg_safety.send_message(
                     bot_client, chat_id,
-                    f"⏳ <i>Веб-поиск поднимает внешний сервис — подождите "
+                    f"⏳ <i>Поиск по открытым источникам запускается — подождите "
                     f"{cooldown_left} с.</i>",
                     timeout=WEB_STATUS_TIMEOUT_SECONDS, op="send_message:web_cooldown",
                     logger=logger, parse_mode='html',
@@ -16083,13 +16104,17 @@ async def handle_private_message(bot_client, event):
                 return (getattr(web_response, "text", None) or "").strip(), web_error
 
             async def _web_grounding_call(query, timeout):
-                """Google Search Grounding: gemini-2.0-flash с Google Search tool."""
+                """Google Search Grounding (резерв при полном отказе провайдеров поиска)."""
                 return await blocking_tools.google_grounding_async(query, timeout=timeout)
 
             import inspect
             lookup_kwargs = {}
             sig = inspect.signature(web_lookup.run_lookup)
-            if not _is_keenable_primary() and ("grounding_call" in sig.parameters or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())):
+            has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+            if _is_keenable_primary():
+                if "fallback_grounding_call" in sig.parameters or has_varkw:
+                    lookup_kwargs["fallback_grounding_call"] = _web_grounding_call
+            elif "grounding_call" in sig.parameters or has_varkw:
                 lookup_kwargs["grounding_call"] = _web_grounding_call
 
             async with _safe_typing_action(bot_client, chat_id):
@@ -16113,44 +16138,17 @@ async def handle_private_message(bot_client, event):
             # Разметка проходит через clean_html_formatting: он оставляет ровно
             # <b>, <i>, <code> и экранирует остальное. Битый тег от модели Telegram
             # отклоняет ЦЕЛИКОМ — врач не увидел бы ни ответа, ни ссылок.
-            has_no_sources = (
-                lookup.get("outcome") in (
-                    web_lookup.OUTCOME_NOTHING_FOUND,
-                    web_lookup.OUTCOME_NOTHING_USABLE,
-                    web_lookup.OUTCOME_SEARCH_FAILED,
-                    web_lookup.OUTCOME_ANSWER_FAILED,
-                    web_lookup.OUTCOME_NO_BUDGET,
-                    web_lookup.OUTCOME_EMPTY_QUERY,
+            answer_text = clean_html_formatting(WEB_ANSWER_HEADER + lookup["text"], allow_long=True)
+            answer_text = sanitize_clinical_pm_output(answer_text)
+            if len(answer_text) > 4000:
+                await send_message_chunks_async(bot_client, chat_id, answer_text, parse_mode='html')
+                logger.info(
+                    "Веб-поиск доставлен чанками chat_id=%s исход=%s источников=%d попыток=%d "
+                    "%.1f с %d символов",
+                    chat_id, lookup["outcome"], len(lookup["sources"]), lookup["attempts"],
+                    lookup["elapsed"], len(answer_text),
                 )
-                or any(phrase in (lookup.get("text") or "").lower() for phrase in (
-                    "в найденных источниках этого нет",
-                    "профессиональных материалов нет",
-                    "только реклама клиник",
-                    "поиск не отработал",
-                    "в этих выдержках конкретики нет"
-                ))
-            )
-            if has_no_sources and not text.startswith(("/web", "/найди")) and has_dental_term(query_param):
-                logger.info("Web lookup yielded no usable sources for clinical question %r. Synthesizing evidence-based clinical answer.", query_param)
-                fb_web_prompt = f"""Ты — опытный врач-стоматолог, эксперт сообщества «{_get_community_title()}». Коллега задал клинический вопрос:
-"{query_param}"
-
-В открытом интернет-поиске прямых статей не найдено. Дай глубокий, доказательный, структурированный клинический ответ по стандартам современной доказательной стоматологии (EBM).
-Требования:
-1. Четкая структура, дозировки, протоколы.
-2. Chairside-стиль опытного коллеги. Без академической духоты и лекторской зауми.
-3. Разметка HTML (<b>жирный</b>, <i>курсив</i>). Без Markdown. Без эмодзи.
-4. В начале кратко укажи: "<i>В открытых поисковых источниках прямых ссылок не найдено. Разбор на основе доказательных клинических протоколов:</i>\n\n".
-5. Категорически запрещены любые клише («в данном клиническом случае», «следует отметить», «важно подчеркнуть», «давайте разберем») и сослагательное «я бы». Только безличный императив EBM.
-"""
-                web_fb_ctx = {"kind": "pm_chat", "chat_id": chat_id, "thinking_level": "HIGH"}
-                web_fb_resp, web_fb_err = await generate_gemini_text_async(fb_web_prompt, web_fb_ctx, timeout=120)
-                if web_fb_resp and getattr(web_fb_resp, "text", "").strip():
-                    answer_text = clean_html_formatting(web_fb_resp.text.strip())
-                else:
-                    answer_text = clean_html_formatting(WEB_ANSWER_HEADER + lookup["text"])
-            else:
-                answer_text = clean_html_formatting(WEB_ANSWER_HEADER + lookup["text"])
+                return
             delivered = await tg_safety.send_message(
                 bot_client, chat_id, answer_text,
                 timeout=WEB_DELIVERY_TIMEOUT_SECONDS, op="send_message:web_answer",
@@ -17308,8 +17306,9 @@ async def handle_private_message(bot_client, event):
                 if is_group_chat_ref and live_group_pulse_str:
                     validator_context_msgs.append(live_group_pulse_str)
                 validator_context_msgs.append(current_query_str)
+                pm_reference_text = "\n".join(x for x in (wiki_corpus, web_grounding_pm) if x)
                 pm_ok, pm_reason = await check_response_quality(
-                    validator_context_msgs, candidate_text, invited=True, reference=wiki_corpus, target_lang=target_lang
+                    validator_context_msgs, candidate_text, invited=True, reference=pm_reference_text, target_lang=target_lang
                 )
                 last_pm_reason = pm_reason or ""
 
@@ -17331,13 +17330,14 @@ async def handle_private_message(bot_client, event):
 
             if not reply_text:
                 logger.warning("PM reflection rejected chat_id=%s (%s attempts). Generating cautious LLM response.", chat_id, max_retries + 1)
+                pm_reference_text = "\n".join(x for x in (wiki_corpus, web_grounding_pm) if x)
                 c_ctx = dict(status_ctx) if isinstance(status_ctx, dict) else {}
                 c_ctx["kind"] = "pm_cautious_ebm"
                 c_timeout = max(30.0, min(PM_MAX_TOTAL_BUDGET - (time.time() - pm_start_time) - 5.0, 300.0))
                 fb_candidate, fb_reason = await generate_dialogue_fallback_async(
                     context_msgs=validator_context_msgs,
                     draft_reply=last_pm_candidate,
-                    reference=wiki_corpus,
+                    reference=pm_reference_text,
                     quality_reason=last_pm_reason,
                     current_text=text,
                     status_ctx=c_ctx,
@@ -20298,9 +20298,13 @@ async def handle_nba_callback(bot_client, event, data_str):
 
             lookup_kwargs = {}
             sig = inspect.signature(web_lookup.run_lookup)
-            if not _is_keenable_primary() and ("grounding_call" in sig.parameters or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())):
-                async def _nba_grounding(query, timeout):
-                    return await blocking_tools.google_grounding_async(query, timeout=timeout)
+            has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+            async def _nba_grounding(query, timeout):
+                return await blocking_tools.google_grounding_async(query, timeout=timeout)
+            if _is_keenable_primary():
+                if "fallback_grounding_call" in sig.parameters or has_varkw:
+                    lookup_kwargs["fallback_grounding_call"] = _nba_grounding
+            elif "grounding_call" in sig.parameters or has_varkw:
                 lookup_kwargs["grounding_call"] = _nba_grounding
 
             lookup = await web_lookup.run_lookup(
@@ -23069,12 +23073,16 @@ async def handle_group_web_search(bot_client, event, query: str = ""):
     lookup_kwargs = {}
     try:
         sig = inspect.signature(web_lookup.run_lookup)
-        if not _is_keenable_primary() and ("grounding_call" in sig.parameters or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())):
-            async def _grp_grounding(q, timeout):
-                return await blocking_tools.google_grounding_async(q, timeout=timeout)
+        has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        async def _grp_grounding(q, timeout):
+            return await blocking_tools.google_grounding_async(q, timeout=timeout)
+        if _is_keenable_primary():
+            if "fallback_grounding_call" in sig.parameters or has_varkw:
+                lookup_kwargs["fallback_grounding_call"] = _grp_grounding
+        elif "grounding_call" in sig.parameters or has_varkw:
             lookup_kwargs["grounding_call"] = _grp_grounding
-    except Exception:
-        pass
+    except Exception as sig_err:
+        logger.debug("Group web search signature check skipped: %s", sig_err)
 
     try:
         lookup = await web_lookup.run_lookup(
@@ -23103,6 +23111,7 @@ async def handle_group_web_search(bot_client, event, query: str = ""):
 
         if outcome == web_lookup.OUTCOME_OK and raw_txt:
             final_msg = clean_html_formatting(WEB_ANSWER_HEADER + raw_txt, allow_long=False)
+            final_msg = sanitize_clinical_pm_output(final_msg)
         elif raw_txt:
             final_msg = clean_html_formatting(raw_txt, allow_long=False)
         elif outcome in (web_lookup.OUTCOME_NOTHING_FOUND, web_lookup.OUTCOME_NOTHING_USABLE, web_lookup.OUTCOME_EMPTY_QUERY):
@@ -23119,7 +23128,7 @@ async def handle_group_web_search(bot_client, event, query: str = ""):
             bot_client, chat_id, status_msg.id, final_msg,
             timeout=SUMMARY_DELIVERY_TIMEOUT_SECONDS,
             op="edit_message:group_web_lookup", logger=logger,
-            parse_mode='html',
+            parse_mode='html', link_preview=False,
         )
     except Exception as grp_web_err:
         logger.warning("Group web search failed for query=%r: %s", clean_q[:60], grp_web_err)

@@ -127,23 +127,35 @@ class TestMentionCritiqueSuppression(unittest.IsolatedAsyncioTestCase):
             mock_client.send_message.assert_called_once()
 
     async def test_validator_rule_14_rejects_self_deprecation(self):
-        """Рецензент check_response_quality отклоняет самобичевание и спор с врачом о софте."""
-        bad_drafts = [
+        """Рецензент check_response_quality отклоняет дев-жаргон детерминированно и самобичевание через LLM."""
+        jargon_drafts = [
             "Обычная история при пиковой нагрузке на серверы или раздутых запросах. У кресла, когда решение нужно за секунды, рассчитывать на зависающий софт — слишком рискованная тактика.",
             "К сожалению, наши серверы перегружены, и софт сильно лагает. Врачу у кресла лучше не надеяться на такую ненадежную систему.",
+        ]
+        subtle_self_deprecation = [
             "Серверная инфраструктура не справляется с нагрузкой, поэтому бот тупит. Приносим извинения за зависания.",
+            "У кресла, когда решение нужно за секунды, рассчитывать на меня не стоит — я часто ошибаюсь и слишком медленный.",
+            "Простите, я плохо справляюсь с такими задачами, лучше не надейтесь на мою помощь.",
         ]
 
         with patch("assistant.generate_gemini_text_async") as mock_llm:
-            for draft in bad_drafts:
-                resp = MagicMock()
-                resp.text = '{"ok": false, "reason": "САМОБИЧЕВАНИЕ И СПОР О СОФТЕ: критика надежности серверов"}'
-                mock_llm.return_value = (resp, None)
-
+            for draft in jargon_drafts:
                 ok, reason = await assistant.check_response_quality(
                     context_msgs=["Врач: Сильно тупит бот"],
                     draft_reply=draft,
-                    invited=True
+                    invited=True,
+                )
+                self.assertFalse(ok)
+                self.assertIn("dev_jargon_leak", reason)
+
+            resp = MagicMock()
+            resp.text = '{"ok": false, "reason": "САМОБИЧЕВАНИЕ И СПОР О СОФТЕ: критика собственной надежности"}'
+            mock_llm.return_value = (resp, None)
+            for draft in subtle_self_deprecation:
+                ok, reason = await assistant.check_response_quality(
+                    context_msgs=["Врач: Долго отвечает"],
+                    draft_reply=draft,
+                    invited=True,
                 )
                 self.assertFalse(ok)
                 self.assertIn("САМОБИЧЕВАНИЕ", reason)

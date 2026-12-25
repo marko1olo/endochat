@@ -465,14 +465,16 @@ if _saved_gemini is None:
 else:
     sys.modules["gemini_client"] = _saved_gemini
 
-_real_gen = B._generate_gemini_text_sync
-B._generate_gemini_text_sync = lambda prompt, context, timeout=None: None
-collapsed, _ = run_main("gemini-text", {"prompt": "p", "context": {}})
-B._generate_gemini_text_sync = lambda prompt, context, timeout=None: ""
-empty, _ = run_main("gemini-text", {"prompt": "p", "context": {}})
-B._generate_gemini_text_sync = lambda prompt, context, timeout=None: "готовый текст"
-good, _ = run_main("gemini-text", {"prompt": "p", "context": {}})
-B._generate_gemini_text_sync = _real_gen
+_real_gen_with_model = B._generate_gemini_text_with_model_sync
+try:
+    B._generate_gemini_text_with_model_sync = lambda prompt, context, timeout=None: (None, None)
+    collapsed, _ = run_main("gemini-text", {"prompt": "p", "context": {}})
+    B._generate_gemini_text_with_model_sync = lambda prompt, context, timeout=None: ("", None)
+    empty, _ = run_main("gemini-text", {"prompt": "p", "context": {}})
+    B._generate_gemini_text_with_model_sync = lambda prompt, context, timeout=None: ("готовый текст", "m-test")
+    good, _ = run_main("gemini-text", {"prompt": "p", "context": {}})
+finally:
+    B._generate_gemini_text_with_model_sync = _real_gen_with_model
 check("оба отказа — не успех", collapsed.get("ok") is False and empty.get("ok") is False,
       f"{collapsed} {empty}")
 check("отказы РАЗЛИЧИМЫ по причине",
@@ -482,7 +484,9 @@ check("отказы РАЗЛИЧИМЫ по причине",
       f"{collapsed} {empty}")
 check("отказы различимы и словами", (collapsed.get("error") or "") != (empty.get("error") or ""),
       f"{collapsed} {empty}")
-check("успех не задет", good.get("ok") is True and good.get("text") == "готовый текст", str(good))
+check("успех не задет",
+      good.get("ok") is True and good.get("text") == "готовый текст" and good.get("model") == "m-test",
+      str(good))
 
 print("\n[7] Отметка идущей сводки переживает короткий вызов")
 

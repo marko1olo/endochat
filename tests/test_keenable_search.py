@@ -27,6 +27,7 @@ def test_redact_masks_keenable_and_aq_gemini_keys():
 
 
 def test_keenable_primary_parses_results_and_rotates_on_429():
+    bt._KEENABLE_KEY_COOLDOWNS.clear()
     seen_keys = []
 
     class FakeResp:
@@ -97,6 +98,7 @@ def test_keenable_primary_parses_results_and_rotates_on_429():
 
 
 def test_keenable_falls_back_to_tavily_then_ddgs():
+    bt._KEENABLE_KEY_COOLDOWNS.clear()
     class FakeResp500:
         status_code = 500
         text = "boom keen_fake_key_alpha_11111"
@@ -144,6 +146,7 @@ def test_keenable_falls_back_to_tavily_then_ddgs():
 
 
 def test_keenable_empty_results_falls_through_to_ddgs():
+    bt._KEENABLE_KEY_COOLDOWNS.clear()
     class FakeRespEmpty:
         status_code = 200
         text = '{"results":[]}'
@@ -193,6 +196,7 @@ def test_keenable_empty_results_falls_through_to_ddgs():
 
 
 def test_keenable_ru_query_merges_en_variant_and_reads_pages_with_www_and_noinfo_filter():
+    bt._KEENABLE_KEY_COOLDOWNS.clear()
     search_queries = []
     fetch_calls = []
 
@@ -258,3 +262,185 @@ def test_keenable_ru_query_merges_en_variant_and_reads_pages_with_www_and_noinfo
     assert "hydrofluoric" in by_url["https://ivoclar.com/en_us/eifu/download/67313"]
     # PubMed без релевантного содержимого остаётся со своим исходным текстом.
     assert by_url["https://pubmed.ncbi.nlm.nih.gov/111"].endswith("Short abstract.")
+
+
+def test_keenable_no_cross_host_misattribution_and_keeps_longer_snippet_and_clinical_negations():
+    bt._KEENABLE_KEY_COOLDOWNS.clear()
+    long_snippet = "Rich existing clinical abstract with exact dosing 4.4 mg/kg and 12-month survival 96%. " * 19
+
+    class FakeResp:
+        status_code = 200
+
+        def __init__(self, payload):
+            self._payload = payload
+            self.text = str(payload)
+
+        def json(self):
+            return self._payload
+
+    class FakeClient:
+        def __init__(self, *a, **kw):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def post(self, url, headers=None, json=None, timeout=None):
+            if url == "https://api.keenable.ai/v1/search":
+                return FakeResp({"results": [
+                    {"title": "Alpha", "url": "https://a.example/page", "snippet": "Alpha short."},
+                    {"title": "Beta", "url": "https://b.example/page", "snippet": "Beta short."},
+                    {"title": "Long", "url": "https://pubmed.ncbi.nlm.nih.gov/9001", "snippet": long_snippet},
+                    {"title": "Local", "url": "http://127.0.0.1:8080/secret", "snippet": "SSRF"},
+                    {"title": "Meta", "url": "http://169.254.169.254/latest/meta-data/", "snippet": "SSRF2"},
+                ]})
+            assert url == "https://api.keenable.ai/v1/fetch"
+            assert all("127.0.0.1" not in u and "169.254.169.254" not in u for u in json["urls"])
+            # Cross-host swapped redirect responses must NEVER misattribute Beta facts onto Alpha.
+            return FakeResp({"results": [
+                {"url": "https://other-b.example/redirect", "content": "BETA_WRONG_HOST_CONTENT " * 10},
+                {"url": "https://other-a.example/redirect", "content": "ALPHA_WRONG_HOST_CONTENT " * 10},
+                {"url": "https://pubmed.ncbi.nlm.nih.gov/9001",
+                 "content": "This composite does not contain Bis-GMA and does not mention pediatric dosing. " * 2},
+            ]})
+
+    with patch.dict("sys.modules", {"config": _fake_config()}), patch.object(httpx, "Client", FakeClient):
+        results, errors = bt._web_search_sync("composite resin properties", 5, timeout=20.0)
+
+    assert errors == []
+    by_url = {r["url"]: r["text"] for r in results}
+    assert "http://127.0.0.1:8080/secret" not in by_url
+    assert "http://169.254.169.254/latest/meta-data/" not in by_url
+    assert "BETA_WRONG_HOST_CONTENT" not in by_url["https://a.example/page"]
+    assert "ALPHA_WRONG_HOST_CONTENT" not in by_url["https://b.example/page"]
+    assert len(by_url["https://pubmed.ncbi.nlm.nih.gov/9001"]) >= len(long_snippet)
+
+
+def test_keenable_preserves_clinical_does_not_contain_and_402_cooldown():
+    bt._KEENABLE_KEY_COOLDOWNS.clear()
+    called_keys = []
+
+    class FakeResp:
+        def __init__(self, status_code, payload):
+            self.status_code = status_code
+            self._payload = payload
+            self.text = str(payload)
+
+        def json(self):
+            return self._payload
+
+    class FakeClient:
+        def __init__(self, *a, **kw):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def post(self, url, headers=None, json=None, timeout=None):
+            if url == "https://api.keenable.ai/v1/search":
+                key = headers["X-API-Key"]
+                called_keys.append(key)
+                if key == "keen_fake_key_alpha_11111":
+                    return FakeResp(402, {"error": "quota"})
+                return FakeResp(200, {"results": [
+                    {"title": "IFU", "url": "https://ivoclar.com/ifu/resin", "snippet": "Short."}
+                ]})
+            return FakeResp(200, {"results": [{
+                "url": "https://ivoclar.com/ifu/resin",
+                "title": "IFU",
+                "content": (
+                    "This guideline specifies torque 35 Ncm and 20s HF etch, though it does not mention "
+                    "pediatric dosing under 6 years. Follow-up at 12 months showed 94% survival across 120 crowns."
+                ),
+            }]})
+
+    with patch.dict("sys.modules", {"config": _fake_config()}), \
+         patch("random.shuffle", lambda xs: None), \
+         patch.object(httpx, "Client", FakeClient):
+        res1, err1 = bt._web_search_sync("resin IFU", 5, timeout=20.0)
+        called_keys.clear()
+        res2, err2 = bt._web_search_sync("resin IFU", 5, timeout=20.0)
+
+    assert err1 == [] and err2 == []
+    assert "35 Ncm" in res1[0]["text"]
+    assert res1[0]["title"] == "IFU"
+    # Cooled-down 402 key must be skipped on the next call.
+    assert called_keys == ["keen_fake_key_beta_22222"]
+    assert "35 Ncm" in res2[0]["text"]
+
+
+def test_web_search_async_ttl_cache_and_fresh_bypass():
+    import asyncio
+    bt._WEB_SEARCH_CACHE.clear()
+    calls = []
+
+    async def fake_run(action, payload, timeout=None):
+        calls.append((action, payload, timeout))
+        return {"results": [{"text": "Cached PubMed excerpt", "url": "https://pubmed.ncbi.nlm.nih.gov/42", "title": "PM"}]}, None
+
+    with patch.object(bt, "_run_json_tool", fake_run):
+        r1, e1 = asyncio.run(bt.web_search_async("Biodentine pulpotomy", 5, timeout=18.0))
+        r2, e2 = asyncio.run(bt.web_search_async("  biodentine   pulpotomy ", 5, timeout=18.0))
+        r3, e3 = asyncio.run(bt.web_search_async("новий препарат 2026 дослідження", 5, timeout=18.0))
+
+    assert e1 is None and e2 is None and e3 is None
+    assert len(r1) == 1 and r1[0]["title"] == "PM"
+    assert r2[0]["url"] == "https://pubmed.ncbi.nlm.nih.gov/42"
+    # Repeat hits cache (only 1 call for first two), fresh 2026 query bypasses cache.
+    assert len(calls) == 2
+    assert calls[0][1]["timeout"] == 18.0
+
+
+def test_web_lookup_prefix_fdi_uk_tiers_and_fast_cascade_and_pm_guards():
+    import web_lookup as wl
+    import gemini_client as gc
+    import assistant
+
+    # H3: prefixes must not chew words like "протокол" or "обезболивание".
+    assert wl.detect_web_search_intent("погугли протокол BOPT")[1] == "протокол BOPT"
+    assert wl.detect_web_search_intent("найди протокол BOPT")[1] == "протокол BOPT"
+    assert wl.detect_web_search_intent("погугли обезболивание при пульпите")[1] == "обезболивание при пульпите"
+
+    # H4: weights/torques/weeks must not become FDI tooth numbers.
+    assert "tooth 15" not in wl.build_scientific_query("артикаин ребенку 15 кг")
+    assert "tooth 35" not in wl.build_scientific_query("торк мультиюнита 35 нсм")
+    assert "tooth 12" not in wl.build_scientific_query("имплант 16 через 12 недель")
+    assert "tooth 16" in wl.build_scientific_query("имплант 16 через 12 недель")
+
+    # H8: Ukrainian triggers, translations, and pediatric stopwords.
+    ok_uk, q_uk, _ = wl.detect_web_search_intent("знайди статті про біодентин")
+    assert ok_uk is True and "біодентин" in q_uk
+    assert "Biodentine" in wl.build_scientific_query("дослідження біодентин")
+    assert "cementation" in wl.build_scientific_query("протокол цементування вінірів")
+    ped_uk = assistant.check_pediatric_anesthesia_safety("дитині 10 років німесулід")
+    assert ped_uk is not None and ped_uk.get("contraindicated") is True
+
+    # Tiers & query_variants order.
+    assert wl.tier_of("ivoclar.com") == 2
+    assert wl.tier_of("esendo.org") == 2
+    assert "who.int.wikipedia.org" not in wl.SOURCE_TIERS[3][1]
+    assert wl.tier_of("pwho.int") == wl.UNKNOWN_TIER
+    vars_long = wl.query_variants("артикаин дозировка ребенку при пульпите зуба 36")
+    assert len(vars_long) == 2 and "articaine" in vars_long[1]
+
+    # Fast grounded cascade: DeepSeek/AgentRouter must NOT sit first for web lookup.
+    web_cascade = gc.cascade_for_context({"kind": "pm_web_lookup", "thinking_level": "MEDIUM"}, prompt="x" * 2000)
+    assert web_cascade[0][1] in ("groq", "gemini")
+    assert "pm_web_lookup" in bt._INTERACTIVE_SUBPROCESS_KINDS
+    assert "pm_web_lookup" not in bt.EXHAUSTION_RETRY_KINDS
+    assert "group_web_lookup" not in bt.EXHAUSTION_RETRY_KINDS
+
+    # PM command timeout & dev-jargon & _is_keenable_primary guards.
+    assert assistant.get_pm_command_timeout("/web biodentine") >= assistant.WEB_COMMAND_TIMEOUT_SECONDS
+    assert assistant.get_pm_command_timeout("/quiz") >= 300.0
+    assert assistant.get_pm_command_timeout("/ping") == 60.0
+    for term in ("Keenable", "Tavily", "DDGS", "WAL", "UUID", "RAG"):
+        assert assistant._DEV_JARGON_RE.search(term), f"missed dev jargon: {term}"
+    with patch.object(assistant, "config", _fake_config(KEENABLE_API_KEYS="  ,  ")):
+        assert assistant._is_keenable_primary() is False

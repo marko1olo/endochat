@@ -249,7 +249,7 @@ else:
     check("единица измерения не отрезана от числа", True)
 
 bulk = [{"host": f"h{i}.example", "url": f"https://h{i}.example/", "tier": 5,
-         "text": "Т" * 800} for i in range(10)]
+         "text": "Т" * 1200} for i in range(10)]
 fitted, dropped = W.fit_budget(bulk)
 total = sum(len(e["text"]) for e in fitted)
 check("блок влезает в потолок", total <= W.WEB_MAX_CHARS, f"got {total}")

@@ -1510,6 +1510,21 @@ def cascade_for_context(status_context=None, prompt=None):
         or bool(prompt and is_quick_reference_query(prompt, has_media=is_media_task(status_context, prompt)))
     )
 
+    if is_chatbot and kind in ("pm_web_lookup", "group_web_lookup"):
+        # Ответ по уже найденным и прочитанным выдержкам: нужна скорость (5–15 с) и точный перенос цифр,
+        # а не долгие размышления DeepSeek с temperature=0.95. DeepSeek остаётся резервом в хвосте.
+        cascade = [
+            ("openai/gpt-oss-120b", "groq"),
+            ("gemini-3.6-flash", "gemini"),
+            ("gemini-3.5-flash-lite", "gemini"),
+            ("gemini-3.8-flash", "gemini"),
+            ("gemini-3.7-flash", "gemini"),
+            ("gemini-3.1-flash-lite", "gemini"),
+            (groq_primary, "groq"),
+        ]
+        if has_agentrouter:
+            cascade.append((agentrouter_model, "agentrouter"))
+        return cascade
     if is_chatbot and is_quick_ref:
         # Лаконичные справочные вопросы (дозировки, артикулы, торки, клампы) у кресла:
         # Быстрый отклик за 3-8 секунд через Groq (openai/gpt-oss-120b) или gemini-3.6-flash!
@@ -2041,7 +2056,7 @@ def generate_text(prompt, status_context=None, timeout=None):
                     ctx_temp = status_context.get("temperature") if isinstance(status_context, dict) else None
                     if ctx_temp is not None:
                         eff_temp = float(ctx_temp)
-                    elif is_triage or is_clinical_review:
+                    elif is_triage or is_clinical_review or kind in ("pm_web_lookup", "group_web_lookup"):
                         eff_temp = 0.2
                     elif kind in ("poll_content_gen", "pm_nba_rec", "pm_nba_memo"):
                         eff_temp = 0.25
@@ -2058,6 +2073,8 @@ def generate_text(prompt, status_context=None, timeout=None):
                         create_kwargs["max_tokens"] = int(ctx_max_tokens)
                     if kind == "daemon_memory":
                         create_kwargs["max_tokens"] = 2048
+                    elif kind in ("pm_web_lookup", "group_web_lookup") and provider == "groq":
+                        create_kwargs["max_tokens"] = 3072
 
                     # Лимит OTPM для Groq (особенно бесплатные квоты Qwen): потолок 1000 токенов/мин
                     # Лимит токенов для Groq (учитываем reasoning-модели типа Qwen-32B / DeepSeek):

@@ -388,11 +388,59 @@ def _generate_gemini_text_sync(prompt, context, timeout=None):
 
 
 def _is_valid_http_url(url: str) -> bool:
-    u = str(url or "").strip().lower()
-    return u.startswith(("http://", "https://")) and len(u) > 10
+    u = str(url or "").strip()
+    low = u.lower()
+    if not low.startswith(("http://", "https://")) or len(low) <= 10:
+        return False
+    try:
+        import web_lookup as _wl
+        host = _wl._host_of(u)
+        if not host or _wl._is_ssrf_host(host):
+            return False
+    except Exception as exc:
+        logger.debug("SSRF check import/eval fallback for URL %s: %s", u[:60], _describe_exception(exc))
+        from urllib.parse import urlsplit
+        import ipaddress
+        host = (urlsplit(u).hostname or "").strip().lower().rstrip(".")
+        if not host or host in ("localhost", "localhost.localdomain") or host.endswith((".local", ".internal")):
+            return False
+        try:
+            ip = ipaddress.ip_address(host.strip("[]"))
+            if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
+                return False
+        except ValueError:
+            pass
+    return True
 
 
-def _web_search_sync(query, max_results):
+_KEENABLE_KEY_COOLDOWNS = {}
+_WEB_SEARCH_CACHE = {}
+_WEB_SEARCH_CACHE_MAX_ENTRIES = 64
+_WEB_SEARCH_CACHE_TTL_SECONDS = 1800.0
+_KEENABLE_SKIP_EXACT_DOMAINS = (
+    "vk.com", "t.me", "youtube.com", "rutube.ru", "instagram.com",
+    "facebook.com", "avito.ru", "ozon.ru", "wildberries.ru",
+)
+_KEENABLE_SKIP_HOST_RE = re.compile(
+    r"^(?:[^.]+\.)*(?:2gis|yandex|prodoctorov|zoon|napopravku)\.[a-z.]+$",
+    re.IGNORECASE,
+)
+
+
+def _is_keenable_skipped_url(url: str) -> bool:
+    try:
+        import web_lookup as _wl
+        host = _wl._host_of(url)
+        if not host:
+            return True
+        if _KEENABLE_SKIP_HOST_RE.match(host):
+            return True
+        return any(_wl._host_matches(host, bad) for bad in _KEENABLE_SKIP_EXACT_DOMAINS)
+    except Exception:
+        return False
+
+
+def _web_search_sync(query, max_results, timeout=None):
     """
     Ищет и ОТДЕЛЬНО возвращает список отказов провайдеров.
 
@@ -419,41 +467,64 @@ def _web_search_sync(query, max_results):
     prefer_keenable = search_provider == "keenable"
     prefer_tavily = search_provider == "tavily"
 
-    _KEENABLE_FETCH_HOSTS = (
-        "pubmed.ncbi.nlm.nih.gov", "ncbi.nlm.nih.gov", "pmc.ncbi.nlm.nih.gov",
-        "cochranelibrary.com", "aae.org", "esendo.org", "ada.org",
-        "sciencedirect.com", "onlinelibrary.wiley.com", "springer.com", "nature.com",
-        "ivoclar.com", "dentsplysirona.com", "kerrdental.com", "3m.com",
-        "straumann.com", "nobelbiocare.com", "voco.dental", "coltene.com",
-        "zhermack.com", "gc-dental.com", "geistlich.com", "septodont.com", "fkg.ch",
-    )
+    try:
+        import web_lookup as _wl_hosts
+        _KEENABLE_FETCH_HOSTS = (
+            "pubmed.ncbi.nlm.nih.gov", "ncbi.nlm.nih.gov", "pmc.ncbi.nlm.nih.gov",
+            "cochranelibrary.com", "aae.org", "e-s-e.org", "ese-endo.eu", "esendo.org", "ada.org",
+            "sciencedirect.com", "onlinelibrary.wiley.com", "springer.com", "nature.com",
+        ) + tuple(_wl_hosts.MANUFACTURER_IFU_DOMAINS)
+    except Exception:
+        _KEENABLE_FETCH_HOSTS = (
+            "pubmed.ncbi.nlm.nih.gov", "ncbi.nlm.nih.gov", "pmc.ncbi.nlm.nih.gov",
+            "cochranelibrary.com", "aae.org", "e-s-e.org", "ese-endo.eu", "esendo.org", "ada.org",
+            "sciencedirect.com", "onlinelibrary.wiley.com", "springer.com", "nature.com",
+            "ivoclar.com", "dentsplysirona.com", "kerrdental.com", "3m.com",
+            "straumann.com", "nobelbiocare.com", "voco.dental", "coltene.com",
+            "zhermack.com", "gc-dental.com", "geistlich.com", "septodont.com", "fkg.ch",
+        )
 
-    _KEENABLE_SKIP_HOSTS = (
-        "2gis.", "zoon.", "prodoctorov.", "napopravku.", "yandex.", "vk.com",
-        "t.me", "youtube.com", "rutube.ru", "instagram.com", "facebook.com",
-        "avito.ru", "ozon.ru", "wildberries.ru", "market.yandex.",
-    )
+    _deadline_budget = float(timeout) if (timeout and float(timeout) > 0) else 45.0
+    _search_deadline = time.monotonic() + max(4.0, _deadline_budget)
+    _telemetry = {
+        "provider": "none", "mode": keenable_mode, "ru": 0, "en_new": 0,
+        "fetch_req": 0, "fetch_ok": 0, "fetch_no_info": 0,
+        "search_ms": 0, "fetch_ms": 0, "rotations": 0,
+    }
+
+    def _time_left():
+        return _search_deadline - time.monotonic()
 
     def _wl_norm(u):
         u = re.sub(r"^https?://(?:www\.)?", "", str(u or "").strip().lower())
         return u.split("#", 1)[0].rstrip("/")
 
+    def _host_of_safe(u):
+        try:
+            import web_lookup as _wl
+            return _wl._host_of(u)
+        except Exception:
+            from urllib.parse import urlsplit
+            return (urlsplit(str(u or "")).hostname or "").strip().lower().removeprefix("www.")
+
     def _enrich_keenable_top_pages(client, api_key, items):
+        # Строго заякоренный шаблон отказа: обычные клинические фразы вроде
+        # "does not contain Bis-GMA" или "does not mention pediatric dosing"
+        # НЕ должны отбрасывать валидные исследования и инструкции.
         _no_info_re = re.compile(
-            r"NO_RELEVANT_INFO|does not (?:contain|include|provide|mention)|do(?:es)? not specif|"
-            r"no (?:relevant|specific) (?:information|content)|not (?:found|available) in the (?:provided|page)",
+            r"^\s*NO_RELEVANT_INFO\b|"
+            r"^\s*(?:the\s+provided\s+page(?:\s+content)?|this\s+page(?:\s+content)?)\s+"
+            r"does\s+not\s+(?:contain|include|provide|mention|specify)\b",
             re.IGNORECASE,
         )
         priority_urls = []
         fallback_urls = []
         for it in items:
             u = str(it.get("url") or "")
-            if _no_info_re.search(it.get("text") or "") and len(it.get("text") or "") < 200:
+            if not _is_valid_http_url(u) or _is_keenable_skipped_url(u):
                 continue
-            ul = u.lower()
-            if any(bad in ul for bad in _KEENABLE_SKIP_HOSTS):
-                continue
-            if any(h in ul for h in _KEENABLE_FETCH_HOSTS):
+            host = _host_of_safe(u)
+            if any(host == h or host.endswith("." + h) for h in _KEENABLE_FETCH_HOSTS):
                 priority_urls.append(u)
             else:
                 fallback_urls.append(u)
@@ -461,8 +532,11 @@ def _web_search_sync(query, max_results):
         _best_re = re.compile(r"eifu|/ifu|instructions?[-_ ]for[-_ ]use|\.pdf|pubmed|/pmc|cochrane", re.IGNORECASE)
         priority_urls.sort(key=lambda x: 0 if _best_re.search(x) else 1)
         fetch_urls = (priority_urls + fallback_urls)[:4]
-        if not fetch_urls:
+        rem = _time_left()
+        if not fetch_urls or rem < 3.5:
             return items
+        _telemetry["fetch_req"] = len(fetch_urls)
+        fetch_t0 = time.monotonic()
         extract_prompt = (
             f"User question: {query[:240]}. "
             "From this page extract ONLY facts that answer the question: exact clinical findings, step-by-step "
@@ -471,11 +545,6 @@ def _web_search_sync(query, max_results):
             "Skip affiliations, menus, cookie banners and ads. "
             "If the page has nothing relevant, reply with exactly: NO_RELEVANT_INFO"
         )
-
-        def _norm_url(u):
-            u = re.sub(r"^https?://(?:www\.)?", "", str(u or "").strip().lower())
-            return u.split("#", 1)[0].rstrip("/")
-
         try:
             fresp = client.post(
                 "https://api.keenable.ai/v1/fetch",
@@ -484,39 +553,65 @@ def _web_search_sync(query, max_results):
                     "urls": fetch_urls,
                     "content": {"max_chars": 2000, "prompt": extract_prompt},
                 },
-                timeout=12.0,
+                timeout=min(12.0, max(3.0, rem - 0.5)),
             )
+            _telemetry["fetch_ms"] = int((time.monotonic() - fetch_t0) * 1000)
             if fresp.status_code != 200:
+                logger.info("web search: keenable fetch returned HTTP %s (req=%d)", fresp.status_code, len(fetch_urls))
                 return items
             fdata = fresp.json()
-            fetched = []
-            for fr in (fdata.get("results") or []):
-                if not isinstance(fr, dict):
-                    continue
+            raw_results = [r for r in (fdata.get("results") or []) if isinstance(r, dict)]
+            by_url = {}
+            matched_no_info = set()
+            unmatched_res = []
+            req_norm_set = {_wl_norm(u) for u in fetch_urls}
+            for fr in raw_results:
                 fu = str(fr.get("url") or "").strip()
                 ft = str(fr.get("content") or "").strip()
                 ftitle = str(fr.get("title") or "").strip()
-                if not fu or len(ft) < 120 or _no_info_re.search(ft[:400]):
+                matched_key = None
+                for cand_field in (fr.get("requested_url"), fr.get("original_url"), fr.get("source_url"), fr.get("input_url"), fu):
+                    ck = _wl_norm(cand_field)
+                    if ck and ck in req_norm_set:
+                        matched_key = ck
+                        break
+                if _no_info_re.search(ft[:400]):
+                    _telemetry["fetch_no_info"] += 1
+                    if matched_key:
+                        matched_no_info.add(matched_key)
                     continue
-                fetched.append((fu, f"{ftitle}\n{ft[:1850]}" if (ftitle and ftitle not in ft[:200]) else ft[:1950]))
-            by_url = {_norm_url(fu): ftxt for fu, ftxt in fetched}
-            # Keenable отдаёт канонический/редиректнутый адрес (www., eifu-download -> страница
-            # продукта), поэтому точное совпадение URL теряет лучшие страницы. Если адреса не
-            # совпали, а число прочитанных страниц равно числу запрошенных — берём по порядку.
-            by_index = {}
-            raw_results = [r for r in (fdata.get("results") or []) if isinstance(r, dict)]
-            if len(raw_results) == len(fetch_urls):
-                for req_url, fr in zip(fetch_urls, raw_results):
-                    ft = str(fr.get("content") or "").strip()
-                    if len(ft) >= 120 and not _no_info_re.search(ft[:400]):
-                        by_index[_norm_url(req_url)] = ft[:1950]
+                if not fu or not _is_valid_http_url(fu) or len(ft) < 120:
+                    continue
+                formatted = f"{ftitle}\n{ft[:1850]}" if (ftitle and ftitle not in ft[:200]) else ft[:1950]
+                if matched_key and matched_key not in by_url:
+                    by_url[matched_key] = formatted
+                else:
+                    unmatched_res.append((fu, _host_of_safe(fu), formatted))
+            # Безопасный фолбэк для редиректов (например, ivoclar.com/en_us/eifu/download/67313 -> www.ivoclar.com/en_us):
+            # сопоставляем ТОЛЬКО если на ОДНОМ И ТОМ ЖЕ домене остался ровно 1 несопоставленный запрос и 1 ответ.
+            # Никакого слепого zip() по позиции — чужие дозировки/цифры к чужому URL не попадут.
+            unmatched_req = [u for u in fetch_urls if _wl_norm(u) not in by_url and _wl_norm(u) not in matched_no_info]
+            if unmatched_req and unmatched_res:
+                req_by_host = {}
+                for ru in unmatched_req:
+                    req_by_host.setdefault(_host_of_safe(ru), []).append(ru)
+                res_by_host = {}
+                for fu, fhost, ftxt in unmatched_res:
+                    res_by_host.setdefault(fhost, []).append(ftxt)
+                for h, reqs in req_by_host.items():
+                    ress = res_by_host.get(h) or []
+                    if h and len(reqs) == 1 and len(ress) == 1:
+                        by_url[_wl_norm(reqs[0])] = ress[0]
             for it in items:
-                key = _norm_url(it.get("url"))
-                new_text = by_url.get(key) or by_index.get(key)
-                if new_text and (len(new_text) > len(it.get("text") or "") or len(it.get("text") or "") >= 1500):
+                key = _wl_norm(it.get("url"))
+                new_text = by_url.get(key)
+                cur_text = it.get("text") or ""
+                if new_text and len(new_text) > len(cur_text):
                     it["text"] = new_text
+                    _telemetry["fetch_ok"] += 1
         except Exception as fetch_exc:
-            logger.debug("web search: keenable fetch enrichment skipped: %s", _describe_exception(fetch_exc))
+            _telemetry["fetch_ms"] = int((time.monotonic() - fetch_t0) * 1000)
+            logger.info("web search: keenable fetch skipped: %s", _describe_exception(fetch_exc))
         return items
 
     def _try_keenable(record_error=True):
@@ -526,7 +621,14 @@ def _web_search_sync(query, max_results):
         import random
         import httpx
 
-        rotated_keys = list(keenable_keys)
+        now_mono = time.monotonic()
+        alive_keys = [k for k in keenable_keys if _KEENABLE_KEY_COOLDOWNS.get(k, 0.0) <= now_mono]
+        if not alive_keys:
+            # Все ключи на кулдауне — не бьёмся в стену, сразу уходим на Tavily/DDGS.
+            if record_error:
+                errors.append("keenable: all keys on cooldown")
+            return out
+        rotated_keys = list(alive_keys)
         random.shuffle(rotated_keys)
         payload = {
             "query": query,
@@ -540,8 +642,14 @@ def _web_search_sync(query, max_results):
         }
         last_err = None
         for idx, api_key in enumerate(rotated_keys):
+            rem = _time_left()
+            if rem < 2.5:
+                last_err = last_err or "deadline exhausted before keenable call"
+                break
+            req_timeout = min(12.0, max(2.5, rem - 0.5))
+            s_t0 = time.monotonic()
             try:
-                with httpx.Client(timeout=15.0, trust_env=False) as client:
+                with httpx.Client(timeout=req_timeout, trust_env=False) as client:
                     resp = client.post(
                         "https://api.keenable.ai/v1/search",
                         headers={
@@ -553,9 +661,12 @@ def _web_search_sync(query, max_results):
                     if resp.status_code != 200:
                         last_err = f"HTTP {resp.status_code}: {_redact(resp.text)[:160]}"
                         if resp.status_code in (401, 402, 403, 429) or resp.status_code >= 500:
+                            cd = 3600.0 if resp.status_code == 402 else (1800.0 if resp.status_code in (401, 403) else (120.0 if resp.status_code == 429 else 45.0))
+                            _KEENABLE_KEY_COOLDOWNS[api_key] = time.monotonic() + cd
+                            _telemetry["rotations"] += 1
                             logger.warning(
-                                "web search: keenable key #%d/%d returned HTTP %s; rotating.",
-                                idx + 1, len(rotated_keys), resp.status_code,
+                                "web search: keenable key #%d/%d returned HTTP %s (cooldown %.0fs); rotating.",
+                                idx + 1, len(rotated_keys), resp.status_code, cd,
                             )
                             continue
                         break
@@ -572,39 +683,50 @@ def _web_search_sync(query, max_results):
                             if not url or not _is_valid_http_url(url) or not (snippet or title):
                                 continue
                             text = f"{title}\n{snippet}" if (title and snippet and title not in snippet) else (snippet or title)
-                            parsed_items.append({"text": text, "url": url})
+                            parsed_items.append({"text": text, "url": url, "title": title})
                         return parsed_items
 
                     out.extend(_parse_keenable_items(data))
-                    # Русский запрос пропадает в рекламные лендинги производителей; английский вариант
-                    # вытаскивает eIFU, PubMed и руководства. Поисков у Keenable хватает, сливаем оба.
-                    if out and re.search(r"[а-яёА-ЯЁ]", query):
+                    _telemetry["ru"] = len(out)
+                    # Кириллический запрос (RU/UK) часто уходит в рекламные лендинги; английский вариант
+                    # вытаскивает eIFU, PubMed и руководства. Сливаем оба, если хватает времени.
+                    if out and re.search(r"[а-яёА-ЯЁіїєґІЇЄҐ]", query) and _time_left() >= 4.0:
                         try:
                             import web_lookup as _wl
                             en_query = (_wl.build_scientific_query(query) or "").strip()
-                        except Exception:
+                        except Exception as en_build_exc:
+                            logger.warning("web search: build_scientific_query failed: %s", _describe_exception(en_build_exc))
                             en_query = ""
-                        if en_query and en_query.lower() != query.lower() and not re.search(r"[а-яёА-ЯЁ]", en_query):
+                        if en_query and en_query.lower() != query.lower() and not re.search(r"[а-яёА-ЯЁіїєґІЇЄҐ]", en_query):
                             try:
+                                en_timeout = min(10.0, max(2.5, _time_left() - 0.5))
                                 resp2 = client.post(
                                     "https://api.keenable.ai/v1/search",
                                     headers={"X-API-Key": api_key, "Content-Type": "application/json"},
                                     json=dict(payload, query=en_query),
+                                    timeout=en_timeout,
                                 )
                                 if resp2.status_code == 200:
                                     seen_urls = {_wl_norm(o["url"]) for o in out}
+                                    en_added = 0
                                     for extra in _parse_keenable_items(resp2.json()):
                                         if _wl_norm(extra["url"]) not in seen_urls:
                                             seen_urls.add(_wl_norm(extra["url"]))
                                             out.append(extra)
+                                            en_added += 1
+                                    _telemetry["en_new"] = en_added
                             except Exception as en_exc:
-                                logger.debug("web search: keenable EN variant skipped: %s", _describe_exception(en_exc))
+                                logger.info("web search: keenable EN variant skipped: %s", _describe_exception(en_exc))
+                    _telemetry["search_ms"] = int((time.monotonic() - s_t0) * 1000)
                     if out:
+                        _telemetry["provider"] = "keenable"
                         return _enrich_keenable_top_pages(client, api_key, out)
                     last_err = None
                     break
             except Exception as exc:
+                _telemetry["search_ms"] = int((time.monotonic() - s_t0) * 1000)
                 last_err = f"{type(exc).__name__}: {_redact(str(exc))[:200]}"
+                _telemetry["rotations"] += 1
                 logger.warning("web search: провайдер keenable отказал: %s", _describe_exception(exc))
                 continue
         if not out and last_err and record_error:
@@ -682,21 +804,41 @@ def _web_search_sync(query, max_results):
         results = _try_keenable(record_error=True)
         if not results and tavily_key:
             results = _try_tavily(record_error=True)
+            if results:
+                _telemetry["provider"] = "tavily"
         if not results:
             results = _try_ddgs()
+            if results:
+                _telemetry["provider"] = "ddgs"
     elif prefer_tavily and tavily_key:
         results = _try_tavily(record_error=True)
+        if results:
+            _telemetry["provider"] = "tavily"
         if not results and keenable_keys:
             results = _try_keenable(record_error=True)
         if not results:
             results = _try_ddgs()
+            if results:
+                _telemetry["provider"] = "ddgs"
     else:
         results = _try_ddgs()
+        if results:
+            _telemetry["provider"] = "ddgs"
         if not results and keenable_keys:
             results = _try_keenable(record_error=ddgs_failed)
         if not results and tavily_key:
             results = _try_tavily(record_error=ddgs_failed)
+            if results:
+                _telemetry["provider"] = "tavily"
 
+    logger.info(
+        "web search: provider=%s mode=%s ru=%d en_new=%d fetch_req=%d fetch_ok=%d "
+        "fetch_no_info=%d total=%d search_ms=%d fetch_ms=%d rotations=%d errs=%d",
+        _telemetry["provider"], _telemetry["mode"], _telemetry["ru"], _telemetry["en_new"],
+        _telemetry["fetch_req"], _telemetry["fetch_ok"], _telemetry["fetch_no_info"],
+        len(results), _telemetry["search_ms"], _telemetry["fetch_ms"],
+        _telemetry["rotations"], len(errors),
+    )
     return results, errors
 
 
@@ -880,6 +1022,7 @@ _INTERACTIVE_SUBPROCESS_KINDS = frozenset({
     "assistant_media",
     "clinical_rescue",
     "group_web_lookup",
+    "pm_web_lookup",
 })
 _BACKGROUND_SUBPROCESS_KINDS = frozenset({
     "daemon_memory",
@@ -1387,7 +1530,6 @@ EXHAUSTION_RETRY_KINDS = frozenset({
     "group_referee",
     "pm_chat",
     "pm_ping",
-    "pm_web_lookup",
     "dialogue_fallback",
     "media_fallback",
     "transcription_corrector",
@@ -1397,7 +1539,6 @@ EXHAUSTION_RETRY_KINDS = frozenset({
     "clinical_rescue",
     "pm-supplement",
     "media_ebm_fallback",
-    "group_web_lookup",
     "bot_mention_ebm_fallback",
 })
 
@@ -1646,6 +1787,7 @@ def _as_search_entry(item):
         return {
             "text": (item.get("text") or item.get("content") or item.get("body") or "").strip(),
             "url": (item.get("url") or item.get("href") or "").strip(),
+            "title": (item.get("title") or "").strip() if isinstance(item.get("title"), str) else "",
         }
     if not isinstance(item, str):
         # Ни структура, ни строка — порченая нагрузка, а не находка: показывать
@@ -1678,10 +1820,28 @@ def _as_search_entry(item):
     return {"text": text.strip(), "url": ""}
 
 
+def _web_cache_key(query, max_results):
+    return (re.sub(r"\s+", " ", str(query or "").strip().lower()), int(max_results or 0), id(_run_json_tool))
+
+
 async def web_search_async(query, max_results, timeout):
+    bypass_cache = False
+    try:
+        import web_lookup as _wl_cache
+        bypass_cache = bool(_wl_cache.is_fresh_scientific_data_query(query))
+    except Exception:
+        bypass_cache = False
+
+    ck = _web_cache_key(query, max_results)
+    if not bypass_cache:
+        hit = _WEB_SEARCH_CACHE.get(ck)
+        if hit and (time.monotonic() - hit[0]) < _WEB_SEARCH_CACHE_TTL_SECONDS:
+            logger.info("web search: cache hit query=%r results=%d", str(query)[:60], len(hit[1]))
+            return [dict(e) for e in hit[1]], None
+
     payload, error = await _run_json_tool(
         "web-search",
-        {"query": query, "max_results": max_results},
+        {"query": query, "max_results": max_results, "timeout": timeout},
         timeout=timeout,
     )
     if error:
@@ -1689,7 +1849,13 @@ async def web_search_async(query, max_results, timeout):
     entries = [_as_search_entry(item) for item in (payload.get("results") or [])]
     # Пустышка (ни текста, ни ссылки) врачу не показывается и в счёт находок не
     # идёт: иначе поиск отчитается «нашлось 3», а показать будет нечего.
-    return [entry for entry in entries if entry["text"] or entry["url"]], None
+    cleaned = [entry for entry in entries if entry["text"] or entry["url"]]
+    if cleaned and not bypass_cache:
+        if len(_WEB_SEARCH_CACHE) >= _WEB_SEARCH_CACHE_MAX_ENTRIES:
+            oldest_key = min(_WEB_SEARCH_CACHE, key=lambda k: _WEB_SEARCH_CACHE[k][0])
+            _WEB_SEARCH_CACHE.pop(oldest_key, None)
+        _WEB_SEARCH_CACHE[ck] = (time.monotonic(), [dict(e) for e in cleaned])
+    return cleaned, None
 
 
 _GROUNDING_PARENT_COOLDOWN_SECONDS = 1800.0
@@ -2362,10 +2528,13 @@ def _main():
             _json_exit({"ok": True, "text": text, "model": model_name})
 
         if action == "web-search":
-            results, errors = _web_search_sync(
-                payload.get("query") or "",
-                int(payload.get("max_results") or 2),
-            )
+            _q = payload.get("query") or ""
+            _mr = int(payload.get("max_results") or 2)
+            _to = payload.get("timeout")
+            try:
+                results, errors = _web_search_sync(_q, _mr, timeout=_to)
+            except TypeError:
+                results, errors = _web_search_sync(_q, _mr)
             # Пусто без ошибок — это честное «ничего не найдено», ok: True.
             # Пусто, когда все провайдеры упали, — отказ поиска, и он обязан
             # доехать до вызывающего с причиной.

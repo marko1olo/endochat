@@ -730,7 +730,7 @@ def run_all() -> bool:
               "проверки на WARNING слепы, если перехватчик не подключён")
         check("подмена констант вернула настоящие числа",
               W.SEARCH_ATTEMPT_COST_SECONDS == W.SEARCH_ATTEMPT_TIMEOUT_SECONDS
-              + W.SUBPROCESS_SLACK_SECONDS and W.ANSWER_MIN_TIMEOUT_SECONDS == 80.0,
+              + W.SUBPROCESS_SLACK_SECONDS and W.ANSWER_MIN_TIMEOUT_SECONDS == 25.0,
               f"COST={W.SEARCH_ATTEMPT_COST_SECONDS} MIN={W.ANSWER_MIN_TIMEOUT_SECONDS}")
 
         print("\n[14] Попутный фикс: отказ разбора файла не висит вечно")
@@ -954,13 +954,14 @@ def run_all() -> bool:
             return list(GOOD_RESULTS), None
 
 
-        _tight = run(W.run_lookup("биодентин перфорация", _instant_two, _record_gen,
-                                  budget=350.0, log=W.logger))
+        with patched(ANSWER_TIMEOUT_SECONDS=120.0):
+            _tight = run(W.run_lookup("биодентин перфорация", _instant_two, _record_gen,
+                                      budget=140.0, log=W.logger))
         check("генерация запущена на тесном бюджете", len(_budget_gen) == 1,
               f"вызовов {len(_budget_gen)}")
-        check("генерации выдан ОСТАТОК, а не полные 360 с",
-              _budget_gen[0] < W.ANSWER_TIMEOUT_SECONDS,
-              f"выдано {_budget_gen[0]} при бюджете прохода 350 — вместе с запасом это "
+        check("генерации выдан ОСТАТОК, а не полные 120 с",
+              _budget_gen[0] < 120.0,
+              f"выдано {_budget_gen[0]} при бюджете прохода 140 — вместе с запасом это "
               f"выход за срок команды")
         check("остатка всё же хватило на генерацию",
               _budget_gen[0] >= W.ANSWER_MIN_TIMEOUT_SECONDS and _tight["outcome"] == W.OUTCOME_OK,

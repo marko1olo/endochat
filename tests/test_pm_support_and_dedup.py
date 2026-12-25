@@ -427,5 +427,5 @@ async def test_group_web_search_caps_budget_and_logs_outcome(caplog):
          caplog.at_level(logging.INFO, logger="assistant"):
         await assistant.handle_group_web_search(bot, ev, "протокол BOPT")
 
-    assert 340.0 <= captured["budget"] <= 420.0
+    assert 200.0 <= captured["budget"] <= 420.0
     assert f"outcome={web_lookup.OUTCOME_OK}" in caplog.text

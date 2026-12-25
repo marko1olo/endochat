@@ -274,7 +274,7 @@ def parse_result(raw):
                 # сослаться: [1] будет стоять под утверждением, которого в
                 # источнике нет.
                 return None
-            return {"text": excerpt, "url": url, "host": host}
+            return {"text": excerpt, "url": url, "host": host, "title": sanitize_excerpt(raw.get("title") or "") if isinstance(raw.get("title"), str) else ""}
         # Поля со ссылкой нет — полуструктурная нагрузка старой версии, ссылка
         # может лежать внутри текста. Не поискать её значит показать врачу
         # утверждение без источника, то есть ровно тот отказ, ради которого этот
@@ -332,6 +332,14 @@ def parse_result(raw):
 # "who.int" — в "pwho.int". Совпадение подстрокой на доменах и на русском тексте
 # в этом проекте ловилось уже восемь раз, так что здесь только суффиксное
 # сравнение с точкой.
+# Официальные производители стоматологических материалов и имплантов (IFU / eIFU / тех. спецификации).
+# Единый источник правды для SOURCE_TIERS (уровень 2) и приоритетного чтения страниц в blocking_tools.
+MANUFACTURER_IFU_DOMAINS = (
+    "ivoclar.com", "dentsplysirona.com", "kerrdental.com", "3m.com",
+    "straumann.com", "nobelbiocare.com", "voco.dental", "coltene.com",
+    "zhermack.com", "gc-dental.com", "geistlich.com", "septodont.com", "fkg.ch",
+)
+
 SOURCE_TIERS = (
     # 1. Исследования, систематические обзоры и клинические регистры.
     (1, (
@@ -346,14 +354,14 @@ SOURCE_TIERS = (
     )),
     # 2. Профессиональные организации, регуляторы, инструкции к препаратам и ведущие академические центры.
     (2, (
-        "ada.org", "efp.org", "aae.org", "e-s-e.org", "ese-endo.eu", "aaoms.org", "aaid-implant.org",
+        "ada.org", "efp.org", "aae.org", "e-s-e.org", "ese-endo.eu", "esendo.org", "aaoms.org", "aaid-implant.org",
         "who.int", "fdiworlddental.org", "fda.gov", "cdc.gov", "ema.europa.eu",
         "mayoclinic.org", "clevelandclinic.org", "clinicalkey.com",
         "grls.rosminzdrav.ru", "rlsnet.ru", "drugs.com", "dailymed.nlm.nih.gov",
         "e-lactancia.org", "medscape.com", "minzdrav.gov.ru", "cr.minzdrav.gov.ru",
-        "e-stomatology.ru", "straumann.com", "dentsplysirona.com",
+        "e-stomatology.ru",
         "endocrine.org", "thyroid.org", "diabetes.org", "easd.org", "aace.com",
-    )),
+    ) + MANUFACTURER_IFU_DOMAINS),
     # 3. Русскоязычная профессиональная периодика и научные архивы.
     (3, (
         "cyberleninka.ru", "elibrary.ru", "mediasphera.ru", "dentalmagazine.ru",
@@ -361,7 +369,7 @@ SOURCE_TIERS = (
         "endoexperience.com",
     )),
     # 4. Энциклопедии: годятся как определение термина, не как основание решения.
-    (4, ("wikipedia.org", "who.int.wikipedia.org", "britannica.com")),
+    (4, ("wikipedia.org", "britannica.com")),
 )
 
 # Уровень для всего остального. Не «мусор» — просто без известной репутации:
@@ -449,10 +457,11 @@ def is_advertising(entry):
 # Потолок на весь блок выдержек. Тот же порядок, что у корпуса знаний в
 # assistant.py (_CORPUS_MAX_CHARS = 6000): выдержки идут в тот же промпт и в тот
 # же справочный материал валидатора, а окно у них общее.
-WEB_MAX_CHARS = 7000
+WEB_MAX_CHARS = 9200
 # Потолок на одну выдержку. Провайдер иногда отдаёт полстраницы, и одна такая
 # выдержка съедала бы весь блок, оставив остальные источники за бортом.
-WEB_ENTRY_MAX_CHARS = 1900
+# 5 * 1800 = 9000 <= WEB_MAX_CHARS, чтобы 4–5 прочитанных страниц влезали целиком.
+WEB_ENTRY_MAX_CHARS = 1800
 # Сколько источников максимум показываем врачу. Больше пяти ссылок в сообщении
 # Telegram — это стена, которую никто не открывает.
 WEB_MAX_SOURCES = 5
@@ -586,15 +595,17 @@ def build_lookup_prompt(question, sources):
         f"ВОПРОС: {question}\n\n"
         f"ВЫДЕРЖКИ:\n{excerpts}\n\n"
         "ПРАВИЛА ОТВЕТА:\n"
-        "1. Опирайся ТОЛЬКО на выдержки выше. Ничего не добавляй по памяти.\n"
-        "2. После каждого утверждения ставь номер источника в квадратных скобках.\n"
-        "3. Если выдержки на вопрос не отвечают — скажи это прямо и не выдумывай. "
+        "1. Начни сразу с прямого клинического вывода (1–2 фразы), затем кратко раскрой детали.\n"
+        "2. Опирайся ТОЛЬКО на выдержки выше. Ничего не добавляй по памяти.\n"
+        "3. После каждого утверждения ставь номер источника в квадратных скобках.\n"
+        "4. Если выдержки на вопрос не отвечают — скажи это прямо и не выдумывай. "
         "Ответ «в найденных источниках этого нет» — правильный ответ.\n"
-        "4. Дозировки, концентрации, сроки и противопоказания переноси дословно. "
-        "Если в выдержке числа нет — не называй его.\n"
-        "5. Если источники противоречат друг другу, покажи расхождение, а не "
+        "5. Дозировки, концентрации, сроки, противопоказания, статистику (RR/CI/p/%/n) "
+        "и журнал/год/DOI (если есть в выдержке) переноси дословно. Если числа нет — не называй его.\n"
+        "6. Если источники противоречат друг другу, покажи расхождение, а не "
         "выбирай одну сторону молча.\n"
-        "6. Пиши как коллега коллеге: по делу, без вводных и без рекламы."
+        "7. Отвечай строго на том же языке, на котором задан вопрос (украинский или русский), "
+        "как коллега коллеге: по делу, без вводных, без рекламы и без сырых URL внутри текста."
     )
 
 
@@ -691,15 +702,12 @@ def prepare(question, raw_results, error=None):
 # попыток» стоит вызывающему не 90 с, а 110 с. Прежний вызывающий, посчитавший
 # 90, вылетел бы по своему таймауту на 20 с раньше, чем поиск успел бы честно
 # отказаться, — и врач не получил бы даже причины.
-SUBPROCESS_SLACK_SECONDS = 40.0
+SUBPROCESS_SLACK_SECONDS = 30.0
 
-# Бюджет РЕБЁНКА на одну попытку поиска. Число из search_engine_safe.perform_search:
-# второе число рядом разъедется, а поведение провайдера от места вызова не зависит.
-SEARCH_ATTEMPT_TIMEOUT_SECONDS = 180.0
+# Бюджет РЕБЁНКА на одну попытку поиска (синхронизировано с blocking_tools._web_search_sync).
+SEARCH_ATTEMPT_TIMEOUT_SECONDS = 45.0
 
-# Две попытки: полный запрос, затем укороченный. Так делает perform_search, и это
-# не украшение — общий поиск по длинной клинической фразе часто отдаёт пусто, а по
-# четырём словам находит.
+# Две попытки: исходный запрос, затем международный научный вариант (или укороченный для EN).
 SEARCH_ATTEMPTS = 2
 SEARCH_SHORT_WORDS = 4
 
@@ -712,20 +720,20 @@ SEARCH_MAX_RESULTS = 8
 SEARCH_ATTEMPT_COST_SECONDS = SEARCH_ATTEMPT_TIMEOUT_SECONDS + SUBPROCESS_SLACK_SECONDS
 SEARCH_TOTAL_COST_SECONDS = SEARCH_ATTEMPT_COST_SECONDS * SEARCH_ATTEMPTS
 
-# Бюджет РЕБЁНКА на генерацию ответа.
-ANSWER_TIMEOUT_SECONDS = 360.0
+# Бюджет РЕБЁНКА на генерацию ответа по уже прочитанным выдержкам.
+ANSWER_TIMEOUT_SECONDS = 90.0
 ANSWER_COST_SECONDS = ANSWER_TIMEOUT_SECONDS + SUBPROCESS_SLACK_SECONDS
 
 # Меньше этого генерацию не начинаем. Запрос, которому не хватит времени даже
 # соединиться, только сожжёт остаток бюджета: лучше отдать врачу найденные ссылки.
-ANSWER_MIN_TIMEOUT_SECONDS = 80.0
+ANSWER_MIN_TIMEOUT_SECONDS = 25.0
 
 # Троттлинг LLM-шлюза разносит СТАРТЫ запросов на 3 с
 # (blocking_tools._GEMINI_MIN_INTERVAL_SECONDS). Ждать под этой блокировкой —
 # время из нашего бюджета, и не учтённое оно съедало бы конец генерации.
 LLM_PACE_SLACK_SECONDS = 5.0
 
-# Полная цена прохода для вызывающего: SEARCH_TOTAL_COST_SECONDS (440) + ANSWER_COST_SECONDS (400) + LLM_PACE_SLACK_SECONDS (5) = 845 с.
+# Полная цена прохода: SEARCH_TOTAL_COST_SECONDS (150) + ANSWER_COST_SECONDS (120) + LLM_PACE_SLACK_SECONDS (5) = 275 с.
 LOOKUP_TOTAL_COST_SECONDS = (
     SEARCH_TOTAL_COST_SECONDS + ANSWER_COST_SECONDS + LLM_PACE_SLACK_SECONDS
 )
@@ -779,24 +787,24 @@ _QUERY_JUNK_RE = re.compile(r"[^\w\s./%+-]", re.UNICODE)
 
 # Префиксы и фразы прямого поискового триггера
 _SEARCH_TRIGGER_PREFIXES = [
-    # "найди..."
-    r"^найди(?:\s+(?:мне|пожалуйста|инфу|информацию|данные|публикации|статьи|исследования|материалы))?\s+(?:по|про|о|об|в\s+сети|в\s+интернете|в\s+pubmed|в\s+пабмеде|в\s+гугле)?\s*",
-    r"^найти(?:\s+(?:инфу|информацию|данные|публикации|статьи|исследования))?\s+(?:по|про|о|об)?\s*",
-    r"^отыщи(?:\s+(?:статьи|информацию))?\s+(?:по|про|о|об)?\s*",
-    # "погугли / загугли / поищи..."
-    r"^(?:погугли|загугли|прогугли|погуглить|загуглить)(?:\s+(?:мне|пожалуйста))?\s*(?:что\s+пишут\s+в\s+pubmed\s+про|что\s+пишут\s+про|что\s+известно\s+про|про|по|о|об)?\s*",
-    r"^поищи(?:\s+(?:мне|пожалуйста|инфу|информацию|статьи|исследования|данные))?\s+(?:в\s+интернете|в\s+сети|в\s+гугле|в\s+яндексе|в\s+pubmed|в\s+пабмеде|по|про|о|об)?\s*",
-    r"^поиск(?:\s+(?:в\s+сети|в\s+интернете|в\s+pubmed|статей|информации))?\s+(?:по|про|о|об)?\s*:\s*",
-    # "что пишут / говорит pubmed / пабмед..."
-    r"^что\s+(?:пишут|пишет|говорит|известно|найдено|есть)\s+(?:в\s+)?(?:pubmed|пабмед|пабмеде|cochrane|кокрейн|кохране|научной\s+литературе|исследованиях|науке)\s+(?:про|по|о|об|насчет|относительно)\s*",
-    r"^что\s+(?:пишут|пишет|говорит)\s+наука\s+(?:про|по|о|об)\s*",
-    # "какие исследования / статьи есть..."
-    r"^какие\s+(?:есть\s+)?(?:свежие\s+|новые\s+|актуальные\s+|последние\s+)?(?:исследования|статьи|публикации|данные|мета-?анализы|обзоры)\s+(?:есть\s+)?(?:по|про|о|об)\s*",
-    r"^какие\s+исследования\s+(?:по|про|о|об)\s*",
+    # "найди..." / UK "знайди..."
+    r"^(?:найди|знайди)(?:\s+(?:мне|мені|пожалуйста|будь\s+ласка|инфу|информацию|інфу|інформацію|данные|дані|публикации|публікації|статьи|статті|исследования|дослідження|материалы|матеріали))?(?:\s+(?:по|про|о|об|щодо|в\s+сети|в\s+мережі|в\s+интернете|в\s+інтернеті|в\s+pubmed|в\s+пабмеде|в\s+пабмеді|в\s+гугле|в\s+гуглі))?\s+",
+    r"^(?:найти|знайти)(?:\s+(?:инфу|информацию|інформацію|данные|дані|публикации|публікації|статьи|статті|исследования|дослідження))?(?:\s+(?:по|про|о|об|щодо))?\s+",
+    r"^отыщи(?:\s+(?:статьи|информацию))?(?:\s+(?:по|про|о|об))?\s+",
+    # "погугли / загугли / поищи / пошукай..."
+    r"^(?:погугли|загугли|прогугли|погуглить|загуглить|погуглити)(?:\s+(?:мне|мені|пожалуйста|будь\s+ласка))?(?:\s+(?:что\s+пишут\s+в\s+pubmed\s+про|що\s+пишуть\s+в\s+pubmed\s+про|что\s+пишут\s+про|що\s+пишуть\s+про|что\s+известно\s+про|про|по|о|об|щодо))?\s+",
+    r"^(?:поищи|пошукай)(?:\s+(?:мне|мені|пожалуйста|будь\s+ласка|инфу|информацию|інформацію|статьи|статті|исследования|дослідження|данные|дані))?(?:\s+(?:в\s+интернете|в\s+інтернеті|в\s+сети|в\s+мережі|в\s+гугле|в\s+гуглі|в\s+яндексе|в\s+pubmed|в\s+пабмеде|в\s+пабмеді|по|про|о|об|щодо))?\s+",
+    r"^(?:поиск|пошук)(?:\s+(?:в\s+сети|в\s+мережі|в\s+интернете|в\s+інтернеті|в\s+pubmed|статей|информации|інформації))?(?:\s+(?:по|про|о|об|щодо))?\s*:\s*",
+    # "что пишут / говорит pubmed / пабмед..." / UK "що пише / пишуть / каже..."
+    r"^(?:что|що)\s+(?:пишут|пишет|пише|говорит|каже|кажуть|известно|відомо|найдено|знайдено|есть|є)\s+(?:в\s+|у\s+)?(?:pubmed|пабмед|пабмеде|пабмеді|cochrane|кокрейн|кохране|кохрані|научной\s+литературе|науковій\s+літературі|исследованиях|дослідженнях|науке|науці)\s+(?:про|по|о|об|щодо|насчет|относительно)\s+",
+    r"^(?:что|що)\s+(?:пишут|пишет|пише|говорит|каже)\s+наука\s+(?:про|по|о|об|щодо)\s+",
+    # "какие исследования / статьи есть..." / UK "які дослідження / статті..."
+    r"^(?:какие|які)\s+(?:есть\s+|є\s+)?(?:свежие\s+|свіжі\s+|новые\s+|нові\s+|актуальные\s+|актуальні\s+|последние\s+|останні\s+)?(?:исследования|дослідження|статьи|статті|публикации|публікації|данные|дані|мета-?анализы|мета-?аналізи|обзоры|огляди)\s+(?:есть\s+|є\s+)?(?:по|про|о|об|щодо)\s+",
+    r"^(?:какие|які)\s+(?:исследования|дослідження)\s+(?:по|про|о|об|щодо)\s+",
     # "покажи / дай статьи / пруфы..."
-    r"^(?:покажи|дай|приведи)\s+(?:мне\s+)?(?:статьи|исследования|ссылки|пруфы|источники|публикации)\s+(?:по|про|о|об)\s*",
+    r"^(?:покажи|дай|приведи|наведи)\s+(?:мне\s+|мені\s+)?(?:статьи|статті|исследования|дослідження|ссылки|посилання|пруфы|источники|джерела|публикации|публікації)\s+(?:по|про|о|об|щодо)\s+",
     # English patterns
-    r"^(?:search\s+for|google|look\s+up(?:\s+in\s+pubmed)?|what\s+does\s+pubmed\s+say\s+about|find\s+articles\s+(?:on|about))\s*",
+    r"^(?:search\s+for|google|look\s+up(?:\s+in\s+pubmed)?|what\s+does\s+pubmed\s+say\s+about|find\s+articles\s+(?:on|about))\s+",
 ]
 
 _SEARCH_PREFIX_COMBINED_RE = re.compile(
@@ -826,7 +834,10 @@ _EXPLICIT_FRESH_PHRASES = (
 _DIRECT_SEARCH_KEYWORDS = (
     "погугли", "загугли", "прогугли", "поищи в сети", "поищи в интернете",
     "найди в сети", "найди в интернете", "найди статьи", "найди исследования",
+    "пошукай в мережі", "пошукай в інтернеті", "пошукай дослідження", "пошукай статті",
+    "знайди в мережі", "знайди в інтернеті", "знайди статті", "знайди дослідження",
     "что пишут в pubmed", "что пишет pubmed", "что говорит pubmed",
+    "що пишуть в pubmed", "що пише pubmed", "що каже pubmed",
     "что пишут в пабмед", "что говорит пабмед", "что в pubmed",
     "pubmed", "пабмед", "cochrane", "кокрейн", "кохран",
 )
@@ -1051,9 +1062,55 @@ _CLINICAL_STEM_EN = (
     ("диабет", "diabetes mellitus"),
     ("тирео", "thyroid"),
     ("инсулин", "insulin"),
+    # Украинские морфологические стемы (паритет UK/RU для PubMed-запросов)
+    ("перелікув", "endodontic retreatment"),
+    ("розпломб", "root canal retreatment"),
+    ("періапік", "periapical"),
+    ("періодон", "periodontitis"),
+    ("пародон", "periodontal"),
+    ("періімпл", "peri-implantitis"),
+    ("пульпіт", "pulpitis"),
+    ("пульп", "dental pulp"),
+    ("відлом", "separated instrument"),
+    ("іригац", "root canal irrigation"),
+    ("обтурац", "root canal obturation"),
+    ("гіпохлор", "sodium hypochlorite"),
+    ("хлоргекс", "chlorhexidine"),
+    ("артикаїн", "articaine"),
+    ("мепівакаїн", "mepivacaine"),
+    ("лідокаїн", "lidocaine"),
+    ("біодентин", "Biodentine"),
+    ("циркон", "zirconia"),
+    ("композит", "composite resin"),
+    ("адгезив", "dental adhesive"),
+    ("вінір", "porcelain veneer"),
+    ("цементув", "cementation"),
+    ("імплант", "dental implant"),
+    ("остеоінтегр", "osseointegration"),
+    ("рецесі", "gingival recession"),
+    ("кіст", "radicular cyst"),
+    ("карієс", "dental caries"),
+    ("гінгів", "gingivitis"),
+    ("ендодонт", "endodontics"),
+    ("дитяч", "pediatric children"),
+    ("дитин", "pediatric children"),
+    ("вагітн", "pregnancy"),
+    ("діабет", "diabetes mellitus"),
+    ("інсулін", "insulin"),
+    ("тиреоїд", "thyroiditis"),
+    ("дозуван", "dosage maximum dose"),
+    ("протокол", "protocol"),
+    ("сумісн", "compatibility"),
+    ("рекомендац", "guidelines recommendations"),
 )
-_CLINICAL_STEM_EN_SORTED = tuple(sorted(_CLINICAL_STEM_EN, key=lambda x: len(x[0]), reverse=True))
+_CLINICAL_STEM_EN_SORTED = tuple(sorted(((s, e) for s, e in _CLINICAL_STEM_EN if e), key=lambda x: len(x[0]), reverse=True))
 _FDI_DOT_RE = re.compile(r"^([1-8])\.([1-8])$")
+_NON_FDI_NEXT_UNIT_RE = re.compile(
+    r"^(?:кг|kg|лет|год|года|рок\w*|міс\w*|мес\w*|тиж\w*|нед\w*|дн\w*|час\w*|мин\w*|хв\w*|сек\w*|sec|"
+    r"мм|mm|см|cm|мл|ml|мг|mg|мкг|mcg|нсм|ncm|%|°|град\w*|мвт|mw|вт|бар|bar|ч|м)\b",
+    re.IGNORECASE | re.UNICODE,
+)
+_FDI_TOOTH_CONTEXT_RE = re.compile(r"^(?:зуб\w*|tooth|teeth|моляр\w*|премоляр\w*|резец|різец|клык|ікло|fdi)$", re.IGNORECASE | re.UNICODE)
 
 
 def _translate_ru_token(token: str) -> str:
@@ -1108,7 +1165,17 @@ def build_scientific_query(query: str) -> str:
         w = tokens[i]
         m_dot = _FDI_DOT_RE.match(w)
         fdi_key = f"{m_dot.group(1)}{m_dot.group(2)}" if m_dot else w
-        if fdi_key in _FDI_TOOTH_MAP:
+        prev_tok = tokens[i - 1] if i > 0 else ""
+        next_tok = tokens[i + 1] if i + 1 < len(tokens) else ""
+        is_fdi_match = fdi_key in _FDI_TOOTH_MAP and (
+            bool(m_dot)
+            or bool(_FDI_TOOTH_CONTEXT_RE.match(prev_tok))
+            or bool(_FDI_TOOTH_CONTEXT_RE.match(next_tok))
+            or not bool(_NON_FDI_NEXT_UNIT_RE.match(next_tok))
+        )
+        # Если число (например, "15" в "артикаин ребенку 15 кг" или "35 нсм") стоит перед единицей измерения —
+        # это НЕ номер зуба FDI.
+        if is_fdi_match:
             translated_tokens.append(_FDI_TOOTH_MAP[fdi_key])
         else:
             en_term = _translate_ru_token(w)
@@ -1139,8 +1206,8 @@ def query_variants(query):
     variants = []
     candidates = [
         query,
-        " ".join(query.split()[:SEARCH_SHORT_WORDS]),
         build_scientific_query(query),
+        " ".join(query.split()[:SEARCH_SHORT_WORDS]),
     ]
     for candidate in candidates:
         cand_clean = clean_query(candidate)
@@ -1186,7 +1253,7 @@ def _refusal(text, outcome, report=None, sources=None, attempts=0, elapsed=0.0):
 
 async def run_lookup(question, search_call, generate_call,
                      budget=LOOKUP_TOTAL_COST_SECONDS, log=None,
-                     grounding_call=None):
+                     grounding_call=None, fallback_grounding_call=None):
     """
     Полный живой проход. Возвращает словарь; ключ text НИКОГДА не пустой.
 
@@ -1300,6 +1367,39 @@ async def run_lookup(question, search_call, generate_call,
             break
 
     if not results and error:
+        # Последний рубеж, когда основной поиск (Keenable/Tavily/DDGS) полностью отказал.
+        if fallback_grounding_call is not None and left() >= 10.0:
+            try:
+                fb_budget = min(45.0, max(6.0, left() - SUBPROCESS_SLACK_SECONDS))
+                ground_res, ground_err = await asyncio.wait_for(
+                    fallback_grounding_call(query, fb_budget),
+                    timeout=fb_budget + SUBPROCESS_SLACK_SECONDS,
+                )
+                if ground_res and ground_res.get("text"):
+                    raw_src = ground_res.get("sources") or []
+                    ranked, report = rank_sources(raw_src)
+                    sources, dropped = fit_budget(ranked)
+                    report["budget_dropped"] = dropped
+                    footer = format_sources_footer(sources)
+                    log.info(
+                        "web lookup: резервный поиск по модели сработал после отказа провайдеров (источников=%d)",
+                        len(sources),
+                    )
+                    return {
+                        "text": compose_answer(ground_res["text"], footer),
+                        "outcome": OUTCOME_OK,
+                        "sources": sources,
+                        "report": report,
+                        "grounding_provider": "google_search_fallback",
+                        "attempts": attempts,
+                        "elapsed": time.monotonic() - started,
+                    }
+                if ground_err:
+                    log.info("web lookup: резервный поиск недоступен (%s)", str(ground_err)[:100])
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log.info("web lookup: ошибка резервного поиска (%s)", str(exc)[:100])
         # prepare() напишет свой WARNING с причиной и вернёт SEARCH_FAILED.
         ready = prepare(question, [], error=error)
         return _refusal(ready["message"], OUTCOME_SEARCH_FAILED,

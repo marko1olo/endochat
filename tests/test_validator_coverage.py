@@ -116,7 +116,11 @@ for name, human in (("handle_private_message", "в личных сообщени
     tail = seg.split("check_response_quality(", 1)[1] if "check_response_quality(" in seg else ""
     tail = tail[:5000]
     check(f"отказ {human} сопровождается сообщением",
-          "send_message" in tail and ("не прошёл" in tail or "недостаточно" in tail),
+          "send_message" in tail and (
+              "не прошёл" in tail
+              or "недостаточно" in tail
+              or "временная техническая задержка" in tail
+          ),
           "врач не поймёт, дошёл ли его вопрос вообще")
 
 print("\n[5] Ссылки на переменные в новых вызовах существуют")
