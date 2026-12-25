@@ -1627,12 +1627,13 @@ def keenable_multi_search_sync(queries, max_results=4, max_fetch=2, timeout=14.0
         for it in out_items:
             txt = (_wl_san.sanitize_excerpt(it["text"]) if _wl_san is not None else it["text"]).strip()
             txt = _xml_break_re.sub(" ", txt)
-            url = it["url"]
-            lines.append(f"• URL: {url}\n{txt[:2000]}")
-            nu = _norm_u(url)
+            raw_url = str(it["url"] or "")
+            safe_url = _xml_break_re.sub("", raw_url).replace("<", "%3C").replace(">", "%3E").replace("\r", "").replace("\n", "")
+            lines.append(f"• URL: {safe_url}\n{txt[:2000]}")
+            nu = _norm_u(raw_url)
             if nu not in seen_all_urls:
                 seen_all_urls.add(nu)
-                all_urls.append(url)
+                all_urls.append(safe_url)
         blocks.append("\n".join(lines))
 
     unavailable = (not blocks) and (total_errs == len(clean_queries))

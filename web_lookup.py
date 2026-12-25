@@ -125,9 +125,10 @@ def _strip_urls(text):
 
 
 def _host_of(url):
-    """Хост в нижнем регистре без www. Пустая строка, если ссылка не разобралась."""
+    """Хост в нижнем регистре без www. и без конечной точки. Пустая строка, если ссылка не разобралась."""
     try:
-        host = (urlsplit(url).hostname or "").lower()
+        from urllib.parse import unquote
+        host = unquote(urlsplit(url).hostname or "").strip().lower().rstrip(".")
     except Exception:
         return ""
     return host[4:] if host.startswith("www.") else host
@@ -202,13 +203,15 @@ def _is_ssrf_host(host: str) -> bool:
     """
     if not host:
         return False
-    host_clean = host.strip().lower()
+    from urllib.parse import unquote
+    host_clean = unquote(host).strip().lower().rstrip(".")
     if host_clean.startswith("[") and host_clean.endswith("]"):
         host_clean = host_clean[1:-1]
     elif ":" in host_clean:
         parts = host_clean.split(":")
         if len(parts) == 2 and parts[1].isdigit():
             host_clean = parts[0]
+    host_clean = host_clean.rstrip(".")
     if host_clean in ("localhost", "0.0.0.0", "127.0.0.1", "::1", "::"):
         return True
     if any(host_clean.endswith("." + bad) for bad in ("local", "internal", "lan", "corp", "home.arpa", "localdomain")):

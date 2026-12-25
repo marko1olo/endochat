@@ -847,7 +847,7 @@ class TestDisputeAndHighlightPings(unittest.IsolatedAsyncioTestCase):
             "603": {"bot_id": 7971556097, "last_activity": (now_msk - timedelta(days=2)).isoformat()},
         }
 
-        async def fake_last_pm(uid, limit=10):
+        async def fake_last_pm(uid, limit=10, **kwargs):
             if uid == 601:
                 return [{"sender_name": "Assistant", "text": "Старый тизер", "date": (now_utc - timedelta(days=2)).strftime("%Y-%m-%d %H:%M:%S")}]
             if uid == 602:

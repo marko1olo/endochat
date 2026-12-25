@@ -1540,7 +1540,8 @@ def _is_meaningful_pm_history(recent_pm: Optional[List[dict]]) -> bool:
         if not isinstance(msg, dict):
             continue
         sender = str(msg.get("sender_name") or msg.get("role") or "").strip().lower()
-        if sender in ("assistant", "bot", "stomchat", "endochat") or sender.endswith("_bot"):
+        kind = str(msg.get("message_kind") or "").strip().lower()
+        if kind == "proactive" or sender in ("assistant", "bot", "stomchat", "endochat", "proactive") or sender.endswith("_bot"):
             continue
         text = str(msg.get("text") or "").strip()
         if not text or text.startswith("/"):
@@ -1696,7 +1697,7 @@ async def _select_highlight_peers(
 
         has_real_pm = False
         try:
-            recent_pm = await database.get_last_pm_messages(uid, limit=10)
+            recent_pm = await database.get_last_pm_messages(uid, limit=10, include_proactive=False)
             if recent_pm and isinstance(recent_pm, list):
                 pm_age_sec = _pm_age_seconds(recent_pm[-1].get("date"), now_msk)
                 if pm_age_sec is not None and 0.0 <= pm_age_sec < 12.0 * 3600.0:

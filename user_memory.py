@@ -1447,6 +1447,8 @@ async def _update_clinician_memory_locked(
         # чтобы не терять промежуточные поправки материалов/протоколов и не запускать двойной анализ (msg 3 rich + msg 4 %4).
         unread_user_texts: List[str] = []
         analyzed_max_id = 0
+        unread_read_ok = False
+        pre_call_max_id = 0
         last_analyzed_id = int(mem.get("last_pm_analyzed_id") or 0)
         if hasattr(database, "get_pm_user_messages_since"):
             try:
@@ -1454,6 +1456,7 @@ async def _update_clinician_memory_locked(
                     database.get_pm_user_messages_since(user_id, after_id=last_analyzed_id, limit=10),
                     timeout=15.0,
                 )
+                unread_read_ok = True
                 for row in (unread_rows or []):
                     rid = int((row or {}).get("id") or 0)
                     if rid > analyzed_max_id:
@@ -1464,19 +1467,30 @@ async def _update_clinician_memory_locked(
             except Exception as unread_err:
                 logger.warning("PM memory unread batch read skipped for %s: %s", user_id, unread_err)
 
-        # Анти-дубль: если rich_case на msg 3 уже сдвинул курсор, один тривиальный/одиночный ход на msg 4 (%4) не жжёт LLM.
+        # Анти-дубль: на % 4 пропускаем LLM только если нет НИ ОДНОЙ нетривиальной новой реплики
+        # (ни в БД, ни в текущем user_message), чтобы не терять одиночные поправки материалов.
+        cur_is_trivial = is_trivial_message(user_message)
         if (
             not is_first_time
             and not has_rich_case
             and is_interval
             and last_analyzed_id > 0
-            and len(unread_user_texts) < 2
+            and unread_read_ok
+            and len(unread_user_texts) == 0
+            and cur_is_trivial
         ):
             logger.debug(
-                "PM memory skipped interval double-fire for user=%s (last_id=%d, unread_non_trivial=%d)",
-                user_id, last_analyzed_id, len(unread_user_texts),
+                "PM memory skipped interval double-fire for user=%s (last_id=%d, trivial=%s)",
+                user_id, last_analyzed_id, cur_is_trivial,
             )
             return
+        if analyzed_max_id == 0 and hasattr(database, "get_latest_pm_message_id"):
+            try:
+                _pre_id = await asyncio.wait_for(database.get_latest_pm_message_id(user_id), timeout=10.0)
+                if isinstance(_pre_id, int) and _pre_id > 0:
+                    pre_call_max_id = _pre_id
+            except Exception as _pre_err:
+                logger.debug("PM pre-call latest message id lookup failed for %s: %s", user_id, _pre_err)
         if user_message and user_message.strip():
             cur_clean = user_message.strip()
             if not unread_user_texts or cur_clean not in unread_user_texts[-1]:
@@ -1699,17 +1713,7 @@ async def _update_clinician_memory_locked(
         # Сохраняем актуализированную память в БД; двигаем курсор СТРОГО до фактически проанализированного ID
         latest_pm_id = None
         if not (was_truncated or is_shrunk):
-            latest_pm_id = max(int(mem.get("last_pm_analyzed_id") or 0), int(analyzed_max_id or 0))
-            if latest_pm_id == 0:
-                try:
-                    db_latest_pm_id = await asyncio.wait_for(
-                        database.get_latest_pm_message_id(user_id),
-                        timeout=10.0,
-                    )
-                    if isinstance(db_latest_pm_id, int) and db_latest_pm_id > 0:
-                        latest_pm_id = db_latest_pm_id
-                except Exception as latest_err:
-                    logger.debug("PM latest message id lookup failed for %s: %s", user_id, latest_err)
+            latest_pm_id = max(int(mem.get("last_pm_analyzed_id") or 0), int(analyzed_max_id or 0), int(pre_call_max_id or 0))
 
         await asyncio.wait_for(
             database.save_user_memory(

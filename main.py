@@ -4010,11 +4010,22 @@ async def handle_new_message(event):
 
             if event.photo or event.video or snapshot_document is not None:
                 _summon_only_media = bool(getattr(config, "SUMMON_ONLY_GROUP_MODE", False)) and not bool(getattr(config, "ENABLE_PASSIVE_MEDIA", False))
+                _reply_to_bot_media = False
+                if getattr(event, "is_reply", False) and reply_to_msg_id:
+                    try:
+                        _p_row = await database.get_message_by_id(reply_to_msg_id)
+                        if _p_row and tg_safety.is_bot_sender(sender_id=_p_row[1] if len(_p_row) > 1 else None):
+                            _reply_to_bot_media = True
+                    except Exception:
+                        _reply_to_bot_media = False
                 _caption_has_urgent = bool(
-                    text and (
-                        is_media_command
-                        or (hasattr(assistant, "detect_pm_emergency") and assistant.detect_pm_emergency(text))
-                        or bool(getattr(event, "is_reply", False))
+                    event.video
+                    or (
+                        text and (
+                            is_media_command
+                            or (hasattr(assistant, "detect_pm_emergency") and assistant.detect_pm_emergency(text))
+                            or _reply_to_bot_media
+                        )
                     )
                 )
                 if _summon_only_media and not _caption_has_urgent:

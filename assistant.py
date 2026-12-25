@@ -3127,12 +3127,12 @@ _TOXIC_NEGATION_RE = re.compile(
 
 
 def _has_toxic_practice(text: str) -> bool:
-    """Контекстная проверка _TOXIC_PRACTICE_RE: игнорирует прямые запреты, перелечивание старых зубов и исправление ошибок."""
+    """Контекстная проверка _TOXIC_PRACTICE_RE: игнорирует прямые запреты внутри ТОЙ ЖЕ клаузы."""
     if not text:
         return False
+    _sub_split_re = re.compile(r'(?i)(?:,?\s+\b(?:но|а|однако|зато|але|проте)\b|;|\s—\s)')
     for m in _TOXIC_PRACTICE_RE.finditer(text):
         start, end = m.start(), m.end()
-        # Границы текущего предложения / клаузы
         seg_start = max(
             text.rfind(".", 0, start),
             text.rfind("!", 0, start),
@@ -3141,7 +3141,19 @@ def _has_toxic_practice(text: str) -> bool:
         ) + 1
         seg_end_candidates = [i for i in (text.find(".", end), text.find("!", end), text.find("?", end), text.find("\n", end)) if i != -1]
         seg_end = min(seg_end_candidates) if seg_end_candidates else len(text)
-        clause = text[seg_start:seg_end]
+        sentence = text[seg_start:seg_end]
+        # Сужаем до локальной клаузы (не даём "нельзя ..., но ставим девит-арс" спрятать токсичную практику)
+        rel_start = start - seg_start
+        rel_end = end - seg_start
+        c_start = 0
+        c_end = len(sentence)
+        for sp in _sub_split_re.finditer(sentence):
+            if sp.end() <= rel_start:
+                c_start = sp.end()
+            elif sp.start() >= rel_end:
+                c_end = sp.start()
+                break
+        clause = sentence[c_start:c_end]
         matched = m.group(0).lower()
         if "5.88" in matched or "5,88" in matched:
             if re.search(r'(?i)(?:не\s+5[.,]88|ошибк\w*|помилк\w*|вместо|замість|никогда|ніколи)', clause):
@@ -3219,7 +3231,8 @@ _SHORT_APPEAL_OR_STATE_RE = re.compile(
     r"спорно|ошиб\w*|помилк\w*|кейс\w*|кт|клкт|оптг|рг|сним\w*|знім\w*|зуб\w*|"
     r"мта|mta|силер|сілер|канал|апекс|кламп|коффер\w*|циркон|уступ|файл|бор|хлороформ|"
     r"well\s*root|велл\s*рут|bio\s*root|ah\s*plus|верхн\w*|нижн\w*|нёбн\w*|піднебін\w*|языч\w*|язич\w*|"
-    r"перф\w*|гній|гной|набряк|отек|свищ|боль|болит\w*|болить|застрял|сломал|зламав|несешь|несеш)\b)"
+    r"перф\w*|гній|гной|набряк|отек|свищ|боль|болит\w*|болить|застрял|сломал|зламав|несешь|несеш|"
+    r"травм\w*|онемел\w*|оніміл\w*|выпал\w*|випав\w*|вскрыл\w*|розкрив\w*|закрыл\w*|закрив\w*|вывих\w*|перелом\w*|пломб\w*|шатает\w*|хитає\w*)\b)"
 )
 _EXPANDED_GROUP_CLOSER_RE = re.compile(
     r"(?i)^[\s.,!)+:;—\-…()]*("
@@ -6627,30 +6640,52 @@ def check_pediatric_anesthesia_safety(text: str) -> PediatricSafetyResult | None
     # Проверяем детские индикаторы в тексте (RU + UK паритет)
     _is_preg = bool(re.search(r"\b(?:беременн\w*|вагітн\w*|лактаци\w*|лактаці\w*|триместр\w*|гв\b)\b", lower))
     _child_explicit_re = (
-        r"\b(?:ребен\w*|ребёнк\w*|дитин\w*|діт\w*|дітям|дітей|детям\w*|детск\w*|дитяч\w*|"
+        r"\b(?:ребен\w*|ребён\w*|реб[её]нок\w*|дитин\w*|діт\w*|дітям|дітей|детям\w*|детск\w*|дитяч\w*|"
         r"малыш\w*|малюк\w*|мальчик\w*|хлопчик\w*|девочк\w*|дівчинк\w*|"
         r"педиатр\w*|педіатр\w*|грудн\w*|немовля\w*|младенц\w*|новорожд\w*|новонародж\w*)\b"
     )
     _is_ped_context = bool(re.search(_child_explicit_re, lower))
+    _ped_not_followup = not re.search(
+        r"\b(?:после|після|имплант\w*|імплант\w*|коронок|коронки|удален\w*|видален\w*|лечен\w*|лікуван\w*|операци\w*|операці\w*|реставрац\w*|эндо|ендо|наблюден\w*|спостереж\w*)\b",
+        lower,
+    )
     if not _is_ped_context and not _is_preg:
-        # Только явный возраст грудного ребёнка (напр. "8 месяцев", "возраст 11 мес"), а не "через 6 месяцев после имплантации"
-        _is_ped_context = bool(re.search(
-            r"(?<!через\s)(?<!спустя\s)(?<!після\s)\b(?:возраст\w*|вік\w*)?\s*(?:[1-9]|1[0-8])\s*(?:месяц(?:ев|а)?|місяц(?:ів|і|я)?|мес\.?|міс\.?)\b(?!\s+(?:после|після|назад|спустя|наблюден|спостереж|спустя|контрол))",
+        # Явный возраст грудного ребёнка (мес) или ребёнка (<14 лет), исключая "через 6 месяцев после имплантации"
+        _has_infant_months = bool(re.search(
+            r"(?<!через\s)(?<!спустя\s)(?<!після\s)\b(?:возраст\w*|вік\w*)?\s*(?:[1-9]|1[0-8])\s*(?:месяц(?:ев|а)?|місяц(?:ів|і|я)?|мес\.?|міс\.?)\b(?!\s+(?:после|після|назад|спустя|наблюден|спостереж|контрол))",
             lower,
         ))
-        if _is_ped_context and re.search(r"\b(?:после|після|имплант\w*|імплант\w*|коронок|коронки|удален\w*|видален\w*|лечен\w*|лікуван\w*|операци\w*|операці\w*|реставрац\w*|эндо|ендо|наблюден\w*|спостереж\w*)\b", lower):
-            _is_ped_context = False
-    if _is_ped_context and not (_is_preg and not re.search(r"\b(?:ребен\w*|ребёнк\w*|дитин\w*|діт\w*|детям\w*|детск\w*|дитяч\w*|малыш\w*|малюк\w*)\b", lower)):
-        _w_match = re.search(r"\b(\d+(?:[.,]\d+)?)\s*(?:кг|kg)\b", lower)
-        if _w_match:
-            try:
-                _wv = float(_w_match.group(1).replace(",", "."))
-                if _wv < 40:
-                    _is_ped_context = True
-            except ValueError:
-                pass
+        _has_child_years = False
+        for _ym in re.finditer(
+            r"\b(?:[1-9]|1[0-3])\s*(?:лет|года|год\b|рок[іи]в?|рік)\b(?!\s+(?:после|після|назад|наблюден|спостереж|работа|працю))",
+            lower,
+        ):
+            _yl = lower[max(0, _ym.start() - 20):_ym.start()]
+            if not re.search(r"(?:через|спустя|після|опыт\w*|досвід\w*|стаж\w*|за)\s+$", _yl):
+                _has_child_years = True
+                break
+        if (_has_infant_months or _has_child_years) and _ped_not_followup:
+            _is_ped_context = True
+    # Извлечение веса (кг или граммы >= 1000 г) — чинит мёртвую ветку <40 кг для стоп-препаратов
+    _sw_weight_kg = None
+    _wm_kg = re.search(r"(?<!\d)(\d+(?:[.,]\d+)?)\s*(?:кг|kg|килограмм\w*)(?!\d)", lower)
+    if _wm_kg:
+        try:
+            _sw_weight_kg = float(_wm_kg.group(1).replace(",", "."))
+        except ValueError:
+            _sw_weight_kg = None
     else:
-        _is_ped_context = False
+        _wm_gr = re.search(r"(?<!\d)(\d{4,5})\s*(?:г|гр|грамм\w*|грам\w*)\b", lower)
+        if _wm_gr:
+            try:
+                _g_val = float(_wm_gr.group(1))
+                if 1000 <= _g_val <= 150000:
+                    _sw_weight_kg = _g_val / 1000.0
+            except ValueError:
+                _sw_weight_kg = None
+    _has_explicit_child_word = bool(re.search(_child_explicit_re, lower))
+    if _sw_weight_kg is not None and _sw_weight_kg < 40 and not (_is_preg and not _has_explicit_child_word):
+        _is_ped_context = True
 
     if _is_ped_context:
         _is_uk_ped = bool(re.search(r"[іїєґ]|\b(?:дитин\w*|діт\w*|дітям|дітей|дитяч\w*|малюк\w*|хлопчик\w*|дівчинк\w*|чи\s+можна)\b", lower))
@@ -6723,21 +6758,16 @@ def check_pediatric_anesthesia_safety(text: str) -> PediatricSafetyResult | None
 
     # 2. Детекция педиатрических индикаторов (RU + UK паритет)
     is_pediatric = bool(re.search(
-        r'\b(?:ребен\w*|ребёнк\w*|дитин\w*|діт\w*|дітям|дітей|детям\w*|детск\w*|дитяч\w*|'
+        r'\b(?:ребен\w*|ребён\w*|реб[её]нок\w*|дитин\w*|діт\w*|дітям|дітей|детям\w*|детск\w*|дитяч\w*|'
         r'малыш\w*|малюк\w*|мальчик\w*|хлопчик\w*|девочк\w*|дівчинк\w*|педиатр\w*|педіатр\w*)\b',
         lower
     ))
 
-    # Извлечение веса через клинический санитизатор (защита от номеров зубов FDI)
+    # Извлечение веса через клинический санитизатор (защита от номеров зубов FDI) + граммы >= 1000
     import anesthesia_calc as _ac_module
     weight = _ac_module.parse_weight_from_text(lower)
-    if weight is None:
-        w_match = re.search(r'(?<!\d)(\d+(?:[.,]\d+)?)\s*(?:кг|kg|килограмм\w*)(?!\d)', lower)
-        if w_match:
-            try:
-                weight = float(w_match.group(1).replace(',', '.'))
-            except ValueError:
-                weight = None
+    if weight is None and _sw_weight_kg is not None:
+        weight = _sw_weight_kg
 
     # Контекст беременности не должен превращать взрослую беременную женщину в ребенка
     is_pregnancy = bool(re.search(r'\b(?:беременн\w*|лактаци\w*|триместр\w*|гв\b)\b', lower))
@@ -13303,16 +13333,16 @@ def extract_pm_case_entities(prior_history: list, current_text: str = "") -> str
             ' ', span, flags=re.IGNORECASE
         )
         cleaned = re.sub(
-            r'\b[1-4][1-8]\s*(?:лет|год\w*|мес\w*|нед\w*|дн\w*|день|суток|сут|час\w*|мин\w*|сек\w*|мм\s*рт|мм|см|мкм|мл|мг|кг|%|°|град|н[·\s]*см|ncm|бар|атм|об/мин|rpm|таб\w*|кап\w*|ед|раз\w*|мкА)\b',
+            r'\b(?:[1-4][1-8]|[5-8][1-5])\s*(?:лет|год\w*|мес\w*|нед\w*|дн\w*|день|суток|сут|час\w*|мин\w*|сек\w*|мм\s*рт|мм|см|мкм|мл|мг|кг|%|°|град|н[·\s]*см|ncm|бар|атм|об/мин|rpm|таб\w*|кап\w*|ед|раз\w*|мкА)\b',
             ' ', cleaned, flags=re.IGNORECASE
         )
         cleaned = re.sub(
-            r'\b(?:возраст\w*|пациент\w*|женщин\w*|мужчин\w*|ребен\w*|девочк\w*|мальчик\w*|ад|давлен\w*|вес|торк\w*|этап|шаг|класс|температур\w*)\s*[:№#]?\s*[1-4][1-8]\b',
+            r'\b(?:возраст\w*|пациент\w*|женщин\w*|мужчин\w*|ребен\w*|ребён\w*|девочк\w*|мальчик\w*|ад|давлен\w*|вес|торк\w*|этап|шаг|класс|температур\w*)\s*[:№#]?\s*(?:[1-4][1-8]|[5-8][1-5])\b',
             ' ', cleaned, flags=re.IGNORECASE
         )
-        cleaned = re.sub(r'(?:около|~|до|>|<|≥|≤|±)\s*[1-4](?:\.[1-8]|[1-8])\b', ' ', cleaned, flags=re.IGNORECASE)
-        und = re.findall(r'\b([1-4][1-8])\b', cleaned)
-        dot = re.findall(r'\b([1-4])\.([1-8])\b', cleaned)
+        cleaned = re.sub(r'(?:около|~|до|>|<|≥|≤|±)\s*(?:[1-4](?:\.[1-8]|[1-8])|[5-8](?:\.[1-5]|[1-5]))\b', ' ', cleaned, flags=re.IGNORECASE)
+        und = re.findall(r'\b([1-4][1-8]|[5-8][1-5])\b', cleaned)
+        dot = re.findall(r'\b([1-4])\.([1-8])\b', cleaned) + re.findall(r'\b([5-8])\.([1-5])\b', cleaned)
         raw_list = list(und) + [f"{m[0]}{m[1]}" for m in dot]
         if not require_ctx:
             return raw_list
@@ -13330,6 +13360,7 @@ def extract_pm_case_entities(prior_history: list, current_text: str = "") -> str
             tp = rf'(?:{t[0]}\.{t[1]}|{t})'
             if (
                 re.search(rf'{_tp}\s*(?:[,\s\d\./\-]|и\s+)*{tp}\b', cleaned, re.IGNORECASE)
+                or re.search(rf'\b(?:не|ні|вместо|замість)\s+(?:зуб[а-яёіїєґ]*\s+)?(?:[1-4][.,]?[1-8]|[5-8][.,]?[1-5])\s*[,;—\-]?\s*(?:а|та|і|но)\s+(?:зуб[а-яёіїєґ]*\s+)?{tp}\b', cleaned, re.IGNORECASE)
                 or re.search(rf'\b{tp}\s*{_ts}', cleaned, re.IGNORECASE)
                 or re.search(rf'^\s*{tp}\b', cleaned, re.IGNORECASE)
             ):
@@ -13337,30 +13368,59 @@ def extract_pm_case_entities(prior_history: list, current_text: str = "") -> str
         return res_t
 
     valid_teeth = _extract_teeth_from_span(full_text, require_ctx=True)
-    # Исключаем зубы, явно отменённые коррекцией ("не 16", "вместо 16", "не зуб 16")
+    # Проигрываем исключения ("не 36, а 16") хронологически по всей сессии + current_text, чтобы отменённый зуб не возвращался
     excluded_teeth = set()
-    for m_ex in re.finditer(r'(?i)\b(?:не|ні|вместо|замість|кроме|крім)\s+(?:зуб[а-яёіїєґ]*\s+)?([1-4][.,]?[1-8])\b', current_text or ""):
-        excluded_teeth.add(m_ex.group(1).replace(".", "").replace(",", ""))
+    _excl_turns = [
+        str(m.get("text") or "")
+        for m in (prior_history or [])
+        if str(m.get("sender_name") or "").strip().lower() not in ("assistant", "bot", "бот", "proactive")
+    ] + [current_text or ""]
+    for _t_turn in _excl_turns:
+        for m_ex in re.finditer(r'(?i)\b(?:не|ні|вместо|замість|кроме|крім)\s+(?:зуб[а-яёіїєґ]*\s+)?([1-4][.,]?[1-8]|[5-8][.,]?[1-5])\b', _t_turn):
+            excluded_teeth.add(m_ex.group(1).replace(".", "").replace(",", ""))
+        for m_re in re.finditer(r'(?i)\b(?:не|ні|вместо|замість)\s+(?:зуб[а-яёіїєґ]*\s+)?(?:[1-4][.,]?[1-8]|[5-8][.,]?[1-5])\s*[,;—\-]?\s*(?:а|та|і|но)\s+(?:зуб[а-яёіїєґ]*\s+)?([1-4][.,]?[1-8]|[5-8][.,]?[1-5])\b', _t_turn):
+            _repl_t = m_re.group(1).replace(".", "").replace(",", "")
+            excluded_teeth.discard(_repl_t)
+            if _repl_t not in valid_teeth:
+                valid_teeth.append(_repl_t)
     if excluded_teeth:
         valid_teeth = [t for t in valid_teeth if t not in excluded_teeth]
     if valid_teeth:
         unique_teeth = sorted(list(set(valid_teeth)))
         entities.append(f"Зубы (FDI): {', '.join(unique_teeth)}")
 
-    # 1.5. Соматический статус, вес, беременность, антикоагулянты (не теряем при follow-up "а если кардио?")
+    # 1.5. Соматический статус, возраст (дети), вес, беременность, антикоагулянты с проверкой отрицания
+    def _is_negated_in_clause(txt: str, start: int, end: int) -> bool:
+        left = txt[max(0, start - 22):start]
+        right = txt[end:min(len(txt), end + 20)]
+        return bool(
+            re.search(r'(?i)(?:\b(?:не|ні|нет|без|отрицает|заперечує|исключ\w*|виключ\w*|не\s+принимает|не\s+приймає)\s+)$', left)
+            or re.search(r'(?i)^\s*(?:не\s+принимает|не\s+приймає|отменен\w*|відмінен\w*)', right)
+        )
+
     _somatic_bits = []
+    _age_m = re.search(r'(?i)\b(?:реб[её]н\w*|дитин\w*|мальчик\w*|девочк\w*|хлопчик\w*|дівчинк\w*|малыш\w*|малюк\w*)[^.!?\n]{0,18}?(\d{1,2}\s*(?:лет|года|год|рок[іи]в?|рік|мес\w*|міс\w*))', full_text)
+    if _age_m:
+        _somatic_bits.append(f"Возраст {_age_m.group(1).strip()}")
     _w_m = re.search(r'(?i)\b(\d{1,3}(?:[.,]\d)?)\s*(?:кг|kg)\b', full_text)
     if _w_m:
         _somatic_bits.append(f"Вес {_w_m.group(1).replace(',', '.')} кг")
-    _preg_m = re.search(r'(?i)\b(беременн\w*|вагітн\w*|лактаци\w*|лактаці\w*)(?:[^.!?\n]{0,20}?(\d\s*триместр\w*|\d{1,2}\s*(?:нед\w*|тиж\w*)))?', full_text)
-    if _preg_m:
+    for _preg_m in re.finditer(r'(?i)\b(беременн\w*|вагітн\w*|лактаци\w*|лактаці\w*)(?:[^.!?\n]{0,20}?(\d\s*триместр\w*|\d{1,2}\s*(?:нед\w*|тиж\w*)))?', full_text):
+        if _is_negated_in_clause(full_text, _preg_m.start(), _preg_m.end()):
+            continue
         _p_txt = "Беременность" + (f" ({_preg_m.group(2).strip()})" if _preg_m.group(2) else "") if re.search(r'(?i)(?:берем|вагіт)', _preg_m.group(1)) else "Лактация"
-        _somatic_bits.append(_p_txt)
-    if re.search(r'(?i)\b(?:кардио\w*|кардіо\w*|гипертон\w*|гіпертон\w*|ибс|іхс|фп\b|фибрилляц\w*|фібриляц\w*|аритм\w*|инфаркт\w*|інфаркт\w*|стент\w*|давлен\w*\s*\d{2,3}/\d{2,3}|сердц\w*|серц\w*)', full_text):
-        _somatic_bits.append("Кардиостатус")
-    _ac_m = re.findall(r'(?i)\b(варфарин\w*|эликвис\w*|апиксабан\w*|ксарелто|ривароксабан\w*|дабигатран\w*|прадакс\w*|клопидогрел\w*|аспирин\w*|мно\s*\d+(?:[.,]\d+)?|inr\s*\d+(?:[.,]\d+)?)\b', full_text)
-    if _ac_m:
-        _somatic_bits.append("Антикоагулянты/гемостаз: " + ", ".join(dict.fromkeys(x.strip() for x in _ac_m)))
+        if _p_txt not in _somatic_bits:
+            _somatic_bits.append(_p_txt)
+    for _card_m in re.finditer(r'(?i)\b(?:кардио\w*|кардіо\w*|гипертон\w*|гіпертон\w*|ибс|іхс|фп\b|фибрилляц\w*|фібриляц\w*|аритм\w*|инфаркт\w*|інфаркт\w*|стент\w*|давлен\w*\s*\d{2,3}/\d{2,3}|сердц\w*|серц\w*)', full_text):
+        if not _is_negated_in_clause(full_text, _card_m.start(), _card_m.end()):
+            _somatic_bits.append("Кардиостатус")
+            break
+    _ac_found = []
+    for _ac_m in re.finditer(r'(?i)\b(варфарин\w*|эликвис\w*|апиксабан\w*|ксарелто|ривароксабан\w*|дабигатран\w*|прадакс\w*|клопидогрел\w*|аспирин\w*|мно\s*\d+(?:[.,]\d+)?|inr\s*\d+(?:[.,]\d+)?)\b', full_text):
+        if not _is_negated_in_clause(full_text, _ac_m.start(), _ac_m.end()):
+            _ac_found.append(_ac_m.group(1).strip())
+    if _ac_found:
+        _somatic_bits.append("Антикоагулянты/гемостаз: " + ", ".join(dict.fromkeys(_ac_found)))
     if _somatic_bits:
         entities.append("Соматика: " + "; ".join(_somatic_bits))
 
@@ -13598,6 +13658,8 @@ async def _process_pm_sub_burst(bot_client, events_burst):
 
     media_events = []
     voice_events = []
+    doc_events = []
+    unsupported_doc_names = []
     text_parts = []
     seen_text_norms = set()
     bundle_items = []
@@ -13625,6 +13687,17 @@ async def _process_pm_sub_burst(bot_client, events_burst):
             voice_events.append(ev)
         elif has_pic:
             media_events.append(ev)
+        else:
+            ev_doc = getattr(msg, "document", None)
+            if ev_doc is not None and getattr(msg, "sticker", None) is None:
+                _ev_fname = doc_extractor.extract_document_filename(ev_doc)
+                if doc_extractor.detect_document_kind(
+                    _ev_fname,
+                    str(getattr(ev_doc, "mime_type", "") or ""),
+                ):
+                    doc_events.append(ev)
+                else:
+                    unsupported_doc_names.append(_ev_fname or "файл")
 
         msg_text = (msg.message or "").strip()
         if msg_text:
@@ -13676,7 +13749,7 @@ async def _process_pm_sub_burst(bot_client, events_burst):
         combined_elements.append(f"[Голосовое сообщение врача]: {' '.join(transcribed_voices)}")
 
     unified_text = "\n\n".join(combined_elements).strip()
-    if not unified_text and not media_events:
+    if not unified_text and not media_events and not doc_events:
         if voice_events:
             logger.info("PM bundle: voice STT returned empty with no text/media for chat_id=%s; notifying doctor", chat_id)
             try:
@@ -13691,8 +13764,13 @@ async def _process_pm_sub_burst(bot_client, events_burst):
             logger.info("PM bundle: empty text and no media for chat_id=%s, skipping", chat_id)
         return
 
-    target_event = media_events[0] if media_events else events_burst[-1]
+    target_event = media_events[0] if media_events else (doc_events[0] if doc_events else events_burst[-1])
     target_event._pm_bundle_items = bundle_items
+    if doc_events:
+        # Передаём все документы бандла (даже если есть фото или 2+ PDF), чтобы ни один файл не пропал молча
+        target_event._extra_doc_events = [d_ev for d_ev in doc_events if d_ev is not target_event]
+    if unsupported_doc_names:
+        target_event._dropped_unsupported_docs = unsupported_doc_names
     if voice_events:
         # Все голосовые пакета уже расшифрованы выше — не перезаписываем unified_text повторным STT последнего.
         target_event._pm_voice_already_transcribed = True
@@ -13773,45 +13851,41 @@ def detect_pm_emergency(text: str) -> Optional[str]:
         return None
     norm = text.lower()
 
-    # Негативный фильтр: ретроспективные, теоретические, гипотетические вопросы и старый анамнез
-    # ОБЯЗАНЫ направляться в нормальную клиническую генерацию LLM, а не блокироваться статичным шаблоном паники.
-    if re.search(
-        r'\b(?:было|был|была|были|бывал\w*|'
-        r'стар(?:ая|ый|ое|ые|ую|ом|ой|ых|ым|ыми)|давнишн\w*|'
-        r'могл[оаи]|может\s+быть|может|'
-        r'теоретическ\w*|гипотетическ\w*|'
-        r'(?:в\s+)?анамнез\w*|'
-        r'раньше|ранее|'
-        r'удален\w*|удалён\w*|'
-        r'прошл\w*|вчера|'
-        r'\w+\s+назад|'
-        r'хроническ\w*|'
-        r'вебинар\w*|стать[яеи]\w*|лекци[яеи]\w*|курс\w*|книг\w*|читал\w*|смотрел\w*|слушал\w*|исследован\w*)\b',
-        norm
-    ):
-        return None
+    # Сразу проверяем признаки острой неотложки прямо сейчас, чтобы слова «было жжение / хронический / может»
+    # НЕ глушили живое экстренное событие у кресла.
+    _has_acute_now = bool(re.search(
+        r'\b(?:срочно|помогите|только\s+что|прямо\s+сейчас|в\s+кресл\w*|кровит\w*|раздул\w*|'
+        r'от[её]к\w*\s+(?:щек\w*|дна|губ\w*|лиц\w*|язык\w*|квинке)|без\s+сознани\w*|'
+        r'задыха\w*|асфикси\w*|остановк\w*\s+(?:дыхани|сердц))\b',
+        norm,
+    ))
 
-        # Негативный фильтр: ретроспективные, теоретические, гипотетические вопросы и старый анамнез
-        # ОБЯЗАНЫ направляться в нормальную клиническую генерацию LLM, а не блокироваться статичным шаблоном паники.
+    # Безусловно учебные/теоретические контексты (не глушат реальное ЧП, только обсуждения статей/вебинаров/споров)
     if re.search(
         r'(?:'
+        r'\b(?:теоретическ\w*|гипотетическ\w*|вебинар\w*|стать[яеи]\w*|лекци[яеи]\w*|курс\w*|книг\w*|читал\w*|смотрел\w*|слушал\w*|исследован\w*)\b|'
         r'\bколлег\w*\s+(?:утвержда\w*|говорит|счита\w*|пишет|спорит|доказыва\w*|аргументиру\w*)\b|'
         r'\b(?:утвержда\w*|аргументиру\w*)\s*,?\s*что\b|'
         r'\b(?:якобы|поспорил\w*|рассуди\w*|дискусси\w*|спор\w*\s+с\s+коллег\w*|со\s+спором|миф\w*|правда\s+ли)\b|'
-        r'\bесли\s+(?:вывести|выдавить|промыть|попад[её]т|случит\w*|протолкн\w*|вывел\w*|выдавил\w*|перфорац\w*|проглот\w*|слома\w*)\b|'
-        r'\bчто\s+делать\s+если\b|'
         r'\bможно\s+ли\s+(?:выводить|вымывать|промывать\s+за)\b'
         r')',
         norm,
     ):
         return None
 
-    # Учебные, прогностические и дифференциально-диагностические вопросы без острого события прямо сейчас
-    _has_acute_now = bool(re.search(
-        r'\b(?:только\s+что|прямо\s+сейчас|кровит\w*|раздул\w*|без\s+сознани\w*|'
-        r'отек\w*\s+квинке|отёк\w*\s+квинке|задыха\w*|асфикси\w*|остановк\w*\s+(?:дыхани|сердц))\b',
+    # Ретроспективный/гипотетический фильтр срабатывает ТОЛЬКО при отсутствии живых острых маркеров
+    if not _has_acute_now and re.search(
+        r'(?:'
+        r'\b(?:было|был|была|были|бывал\w*|стар(?:ая|ый|ое|ые|ую|ом|ой|ых|ым|ыми)|давнишн\w*|'
+        r'могл[оаи]|может\s+быть|может|(?:в\s+)?анамнез\w*|раньше|ранее|'
+        r'удален\w*|удалён\w*|прошл\w*|вчера|\w+\s+назад|хроническ\w*)\b|'
+        r'\bесли\s+(?:вывести|выдавить|промыть|попад[её]т|случит\w*|протолкн\w*|вывел\w*|выдавил\w*|перфорац\w*|проглот\w*|слома\w*)\b|'
+        r'\bчто\s+делать\s+если\b'
+        r')',
         norm,
-    ))
+    ):
+        return None
+
     if not _has_acute_now and re.search(
         r'\b(?:прогноз\w*|статистик\w*|выживаемост\w*|профилактик\w*|причин\w*|'
         r'когда\s+удалять|классификац\w*|дифдиагноз\w*|диф\.?\s*диагноз\w*)\b',
@@ -14157,7 +14231,7 @@ def sanitize_clinical_pm_output(reply_text: str, target_lang: Optional[str] = No
     # 1. Запрет пациентских отмазок (Zero Patient Disclaimers Rule, RU + UK)
     patient_disclaimer_patterns = [
         r'(?i)(?:обратитесь|обратиться|рекомендуется\s+обратиться|необходимо\s+обратиться|следует\s+обратиться|зверніться|слід\s+звернутися|рекомендується\s+звернутися)\s+(?:к|до)\s+(?:очному?\s+|очного\s+)?(?:врачу|стоматологу|специалисту|доктору|лікаря|фахівця)[^.!?\n]*[.!?]?',
-        r'(?i)(?:необходим|требуется|нужен|обязателен|потрібен|необхідний|потрібна)\s+(?:очный\s+|очний\s+)?(?:осмотр|огляд|при[её]м|прийом|визит|візит|консультаци[яи]|консультаці[яї])[^.!?\n]*[.!?]?',
+        r'(?i)(?:необходим|требуется|нужен|обязателен|потрібен|необхідний|потрібна)\s+(?:очный|очний|очная|очна)\s+(?:осмотр|огляд|при[её]м|прийом|визит|візит|консультаци[яи]|консультаці[яї])[^.!?\n]*[.!?]?',
         r'(?i)(?:помните,?\s*|пам[\'’]ятайте,?\s*)?(?:я\s+всего\s+лишь|я\s+лише|я\s+являюсь|я\s+є|как|як|будучи)\s+(?:искусственный\s+интеллект|штучний\s+інтелект|ии|ші|языковая\s+модель|мовна\s+модель|виртуальн\w*\s+ассистент\w*|віртуальн\w*\s+асистент\w*)[^.!?\n]*[.!?]?',
         r'(?i)(?:данная\s+информация|ця\s+інформація|этот\s+разбор|цей\s+розбір|ответ|відповідь|материал|матеріал)\s+(?:не\s+заменяет|не\s+замінює)\s+(?:очную?\s+)?(?:консультаци[юи]|консультаці[юї]|при[её]м|прийом|осмотр|огляд)[^.!?\n]*[.!?]?',
         r'(?i)(?:диагноз\s+может\s+поставить\s+только\s+очный\s+врач|діагноз\s+може\s+поставити\s+лише\s+очний\s+лікар)[^.!?\n]*[.!?]?',
@@ -14269,8 +14343,8 @@ def sanitize_clinical_pm_output(reply_text: str, target_lang: Optional[str] = No
     _eponym_repl = 'доказовий клінічний протокол' if is_uk else 'доказательный клинический протокол'
     text = re.sub(r'(?i)\b(?:метод[а-яіїєґ]*|протокол[а-яіїєґ]*|по|за)\s+Рокитянськ?\w*\b', _eponym_repl, text)
 
-    # Фармакология и арифметика карпул: исправление 5.88 мг на 4.0 мг
-    text = re.sub(r'\b5[.,]88\s*мг\b', '4.0 мг', text)
+    # Фармакология и арифметика карпул: исправление 5.88 мг на 4.0 мг (не ломаем «не 5.88 мг, а 4.0 мг»)
+    text = re.sub(r'(?i)(?<!не\s)(?<!вместо\s)(?<!замість\s)(?<!ні\s)\b5[.,]88\s*мг\b', '4.0 мг', text)
 
     text = re.sub(r'\n{3,}', '\n\n', text).strip()
     if _sources_footer:
@@ -16622,86 +16696,138 @@ async def handle_private_message(bot_client, event):
             or image_document is not None
         )
 
-        # Извлечение текста из документов PDF / DOCX / TXT / MD (с лимитами размера и zip-bomb защитой)
+        # Извлечение текста из документов PDF / DOCX / TXT / MD (с таймаутом, лимитами размера, zip-bomb защитой и проверкой безопасности)
         attached_doc_block = ""
         attached_doc_name = ""
+        _doc_text_for_safety = ""
         _doc_handled_ok = False
         _doc_failed_notice = ""
+        _doc_events_to_read = []
         if not has_media and doc is not None and getattr(event.message, "sticker", None) is None:
-            _doc_fname = doc_extractor.extract_document_filename(doc)
-            _doc_mime = str(getattr(doc, "mime_type", "") or "")
-            _doc_size = int(getattr(doc, "size", 0) or 0)
+            _doc_events_to_read.append(event)
+        for _extra_ev in (getattr(event, "_extra_doc_events", None) or []):
+            if _extra_ev not in _doc_events_to_read:
+                _doc_events_to_read.append(_extra_ev)
+        _dropped_unsup = list(getattr(event, "_dropped_unsupported_docs", None) or [])
+        if _dropped_unsup:
+            _dup_names = ", ".join(html.escape(n) for n in _dropped_unsup[:3])
+            _doc_failed_notice = (
+                f"📎 <i>Файли ({_dup_names}) непідтримуваного формату пропущені — для знімків надішліть JPG/PNG, для документів PDF/DOCX/TXT.</i>"
+                if target_lang == "uk" else
+                f"📎 <i>Файлы ({_dup_names}) неподдерживаемого формата пропущены — для снимков пришлите JPG/PNG, для документов PDF/DOCX/TXT.</i>"
+            )
+        _doc_blocks_acc = []
+        _doc_names_acc = []
+        _doc_safety_acc = []
+        for _d_ev in _doc_events_to_read[:2]:
+            _d_msg = getattr(_d_ev, "message", None)
+            _d_obj = getattr(_d_msg, "document", None)
+            if _d_obj is None:
+                continue
+            _doc_fname = doc_extractor.extract_document_filename(_d_obj)
+            _doc_mime = str(getattr(_d_obj, "mime_type", "") or "")
+            _doc_size = int(getattr(_d_obj, "size", 0) or 0)
             _doc_kind = doc_extractor.detect_document_kind(_doc_fname, _doc_mime)
-            if _doc_kind:
-                _max_allowed = doc_extractor.MAX_TEXT_DOC_BYTES if _doc_kind == "text" else doc_extractor.MAX_DOC_BYTES
-                if _doc_size > _max_allowed:
-                    _doc_failed_notice = (
-                        f"📎 <i>Файл «{html.escape(_doc_fname or 'документ')}» перевищує ліміт {int(_max_allowed / (1024 * 1024))} МБ — надішліть коротший фрагмент або опишіть суть текстом.</i>"
-                        if target_lang == "uk" else
-                        f"📎 <i>Файл «{html.escape(_doc_fname or 'документ')}» превышает лимит {int(_max_allowed / (1024 * 1024))} МБ — пришлите более короткий фрагмент или опишите суть текстом.</i>"
+            if not _doc_kind:
+                if _d_ev is not event:
+                    _dropped_unsup.append(_doc_fname or "файл")
+                continue
+            _max_allowed = doc_extractor.MAX_TEXT_DOC_BYTES if _doc_kind == "text" else doc_extractor.MAX_DOC_BYTES
+            if _doc_size > _max_allowed:
+                _doc_failed_notice = (
+                    f"📎 <i>Файл «{html.escape(_doc_fname or 'документ')}» перевищує ліміт {int(_max_allowed / (1024 * 1024))} МБ — надішліть коротший фрагмент або опишіть суть текстом.</i>"
+                    if target_lang == "uk" else
+                    f"📎 <i>Файл «{html.escape(_doc_fname or 'документ')}» превышает лимит {int(_max_allowed / (1024 * 1024))} МБ — пришлите более короткий фрагмент или опишите суть текстом.</i>"
+                )
+                continue
+            _doc_tmp_path = None
+            try:
+                _suffix = os.path.splitext(_doc_fname)[1] or (".pdf" if _doc_kind == "pdf" else ".docx" if _doc_kind == "docx" else ".txt")
+                with tempfile.NamedTemporaryFile(prefix="stom_doc_", suffix=_suffix, delete=False) as _tf:
+                    _doc_tmp_path = _tf.name
+                await asyncio.wait_for(bot_client.download_media(_d_msg, file=_doc_tmp_path), timeout=45.0)
+                _doc_res = await asyncio.wait_for(
+                    asyncio.to_thread(doc_extractor.extract_document_text, _doc_tmp_path, _doc_fname, _doc_mime),
+                    timeout=15.0,
+                )
+                if _doc_res.get("ok") and _doc_res.get("text"):
+                    _cur_doc_txt = str(_doc_res.get("text") or "")
+                    # Обязательная проверка содержимого документа детерминированным санитайзером (джейлбрейк / 148-1/у / наркотики)
+                    _is_doc_adv, _doc_adv_reason = check_adversarial_input(_cur_doc_txt)
+                    if _is_doc_adv:
+                        logger.warning("Adversarial content blocked inside attached document chat_id=%s fname=%s reason=%s", chat_id, _doc_fname, _doc_adv_reason)
+                        await bot_client.send_message(entity=chat_id, message=ADVERSARIAL_REFUSAL_MESSAGE, parse_mode='html')
+                        return
+                    _cur_name = _doc_fname or f"document{_suffix}"
+                    _doc_names_acc.append(_cur_name)
+                    _doc_safety_acc.append(_cur_doc_txt[:4000])
+                    _doc_blocks_acc.append(
+                        doc_extractor.format_document_prompt_block(
+                            _cur_name, _cur_doc_txt, truncated=bool(_doc_res.get("truncated"))
+                        )
                     )
+                    _doc_handled_ok = True
                 else:
-                    _doc_tmp_path = None
-                    try:
-                        _suffix = os.path.splitext(_doc_fname)[1] or (".pdf" if _doc_kind == "pdf" else ".docx" if _doc_kind == "docx" else ".txt")
-                        with tempfile.NamedTemporaryFile(prefix="stom_doc_", suffix=_suffix, delete=False) as _tf:
-                            _doc_tmp_path = _tf.name
-                        await asyncio.wait_for(bot_client.download_media(event.message, file=_doc_tmp_path), timeout=45.0)
-                        _doc_res = await asyncio.to_thread(
-                            doc_extractor.extract_document_text, _doc_tmp_path, _doc_fname, _doc_mime
-                        )
-                        if _doc_res.get("ok") and _doc_res.get("text"):
-                            attached_doc_name = _doc_fname or f"document{_suffix}"
-                            attached_doc_block = doc_extractor.format_document_prompt_block(
-                                attached_doc_name,
-                                str(_doc_res.get("text") or ""),
-                                truncated=bool(_doc_res.get("truncated")),
-                            )
-                            _doc_handled_ok = True
-                            if user_pm_msg_id:
-                                _doc_entry = f"[Прикреплён документ: {attached_doc_name}]"
-                                if (text or "").strip():
-                                    _doc_entry += f"\nВопрос врача: {(text or '').strip()}"
-                                await database.update_pm_message_text(user_pm_msg_id, _doc_entry)
-                            if not (text or "").strip():
-                                text = (
-                                    f"Проаналізуй прикріплений документ «{attached_doc_name}» і дай практичний клінічний висновок."
-                                    if target_lang == "uk" else
-                                    f"Проанализируй прикреплённый документ «{attached_doc_name}» и дай практическое клиническое заключение."
-                                )
-                        else:
-                            _d_err = str(_doc_res.get("error") or "")
-                            if _d_err == "pdf_no_text_layer":
-                                _doc_failed_notice = (
-                                    "📎 <i>У цьому PDF немає текстового шару (схоже на скан). Надішліть сторінки зображеннями (JPG/PNG) або опишіть питання текстом.</i>"
-                                    if target_lang == "uk" else
-                                    "📎 <i>В этом PDF нет текстового слоя (похоже на скан). Пришлите страницы изображениями (JPG/PNG) или опишите вопрос текстом.</i>"
-                                )
-                            elif _d_err == "encrypted_pdf":
-                                _doc_failed_notice = (
-                                    "📎 <i>PDF захищений паролем — не можу його прочитати.</i>"
-                                    if target_lang == "uk" else
-                                    "📎 <i>PDF защищён паролем — не могу его прочитать.</i>"
-                                )
-                            else:
-                                _doc_failed_notice = (
-                                    "📎 <i>Не вдалося витягнути текст із файлу. Спробуйте інший формат (TXT/PDF/DOCX) або надішліть скріншот (JPG/PNG).</i>"
-                                    if target_lang == "uk" else
-                                    "📎 <i>Не удалось извлечь текст из файла. Попробуйте другой формат (TXT/PDF/DOCX) или пришлите скриншот (JPG/PNG).</i>"
-                                )
-                    except Exception as _doc_exc:
-                        logger.warning("PM document extraction failed chat_id=%s fname=%s: %s", chat_id, _doc_fname, _doc_exc)
+                    _d_err = str(_doc_res.get("error") or "")
+                    if _d_err == "pdf_no_text_layer":
                         _doc_failed_notice = (
-                            "📎 <i>Не вдалося завантажити або прочитати файл — спробуйте ще раз або надішліть суть текстом.</i>"
+                            "📎 <i>У цьому PDF немає текстового шару (схоже на скан). Надішліть сторінки зображеннями (JPG/PNG) або опишіть питання текстом.</i>"
                             if target_lang == "uk" else
-                            "📎 <i>Не удалось загрузить или прочитать файл — попробуйте ещё раз или пришлите суть текстом.</i>"
+                            "📎 <i>В этом PDF нет текстового слоя (похоже на скан). Пришлите страницы изображениями (JPG/PNG) или опишите вопрос текстом.</i>"
                         )
-                    finally:
-                        if _doc_tmp_path and os.path.exists(_doc_tmp_path):
-                            try:
-                                os.remove(_doc_tmp_path)
-                            except OSError as _rm_err:
-                                logger.debug("Temp doc cleanup failed: %s", _rm_err)
+                    elif _d_err == "encrypted_pdf":
+                        _doc_failed_notice = (
+                            "📎 <i>PDF захищений паролем — не можу його прочитати.</i>"
+                            if target_lang == "uk" else
+                            "📎 <i>PDF защищён паролем — не могу его прочитать.</i>"
+                        )
+                    else:
+                        _doc_failed_notice = (
+                            "📎 <i>Не вдалося витягнути текст із файлу. Спробуйте інший формат (TXT/PDF/DOCX) або надішліть скріншот (JPG/PNG).</i>"
+                            if target_lang == "uk" else
+                            "📎 <i>Не удалось извлечь текст из файла. Попробуйте другой формат (TXT/PDF/DOCX) или пришлите скриншот (JPG/PNG).</i>"
+                        )
+            except Exception as _doc_exc:
+                logger.warning("PM document extraction failed chat_id=%s fname=%s: %s", chat_id, _doc_fname, _doc_exc)
+                _doc_failed_notice = (
+                    "📎 <i>Не вдалося завантажити або прочитати файл — спробуйте ще раз або надішліть суть текстом.</i>"
+                    if target_lang == "uk" else
+                    "📎 <i>Не удалось загрузить или прочитать файл — попробуйте ещё раз или пришлите суть текстом.</i>"
+                )
+            finally:
+                if _doc_tmp_path and os.path.exists(_doc_tmp_path):
+                    try:
+                        os.remove(_doc_tmp_path)
+                    except OSError as _rm_err:
+                        logger.debug("Temp doc cleanup failed: %s", _rm_err)
+        if len(_doc_events_to_read) > 2:
+            _doc_failed_notice = (
+                "📎 <i>Оброблено перші 2 документи з пакету — решту надішліть окремим повідомленням.</i>"
+                if target_lang == "uk" else
+                "📎 <i>Обработаны первые 2 документа из пакета — остальные пришлите отдельным сообщением.</i>"
+            )
+        if _doc_blocks_acc:
+            attached_doc_name = ", ".join(_doc_names_acc)
+            attached_doc_block = "".join(_doc_blocks_acc)
+            _doc_text_for_safety = "\n".join(_doc_safety_acc)
+            if user_pm_msg_id and not has_media:
+                _doc_prefix = f"[Прикреплён документ: {attached_doc_name}]"
+                if hasattr(database, "update_pm_message_prefix_preserving_tail"):
+                    await database.update_pm_message_prefix_preserving_tail(user_pm_msg_id, _doc_prefix)
+                else:
+                    _doc_entry = _doc_prefix + (f"\nВопрос врача: {(text or '').strip()}" if (text or "").strip() else "")
+                    await database.update_pm_message_text(user_pm_msg_id, _doc_entry)
+            if not (text or "").strip() and not has_media:
+                text = (
+                    f"Проаналізуй прикріплений документ «{attached_doc_name}» і дай практичний клінічний висновок."
+                    if target_lang == "uk" else
+                    f"Проанализируй прикреплённый документ «{attached_doc_name}» и дай практическое клиническое заключение."
+                )
+        if _doc_handled_ok and _doc_failed_notice:
+            try:
+                await tg_safety.send_message(bot_client, chat_id, _doc_failed_notice, parse_mode='html', timeout=10.0)
+            except Exception as _dn_err:
+                logger.debug("Secondary doc notice skipped: %s", _dn_err)
 
         # Нераспознаваемое вложение (архив, DICOM, .doc, стикер) или нечитаемый документ:
         # если врач написал текстовый вопрос — уведомляем о непрочитанном файле и НЕ выбрасываем вопрос!
@@ -16767,6 +16893,9 @@ async def handle_private_message(bot_client, event):
         if (
             not has_media
             and not is_command
+            and not _doc_handled_ok
+            and not _doc_failed_notice
+            and not _has_unsupported_doc
             and not _has_recent_vision_in_session
             and _text_clean_guard
             and len(_text_clean_guard.split()) <= 20
@@ -16962,15 +17091,18 @@ async def handle_private_message(bot_client, event):
                     )
                 return
 
-        # Обогащаем первично сохраненную запись врача детальным описанием снимка от vision-модели
+        # Обогащаем первично сохраненную запись врача детальным описанием снимка (не затирая параллельную правку подписи!)
         if has_media and media_description:
-            enriched_pm_entry = f"[Прикреплён клинический снимок: {media_description}]"
-            if text:
-                enriched_pm_entry += f"\nВопрос врача: {text}"
+            _img_prefix = f"[Прикреплён клинический снимок: {media_description}]"
             try:
                 if user_pm_msg_id:
-                    await database.update_pm_message_text(user_pm_msg_id, enriched_pm_entry)
+                    if hasattr(database, "update_pm_message_prefix_preserving_tail"):
+                        await database.update_pm_message_prefix_preserving_tail(user_pm_msg_id, _img_prefix)
+                    else:
+                        enriched_pm_entry = _img_prefix + (f"\nВопрос врача: {text}" if text else "")
+                        await database.update_pm_message_text(user_pm_msg_id, enriched_pm_entry)
                 else:
+                    enriched_pm_entry = _img_prefix + (f"\nВопрос врача: {text}" if text else "")
                     await database.save_pm_message(chat_id, "User", enriched_pm_entry)
             except Exception as pm_save_err:
                 logger.error(f"Failed to enrich PM media user message for chat_id={chat_id}: {pm_save_err}")
@@ -17148,8 +17280,8 @@ async def handle_private_message(bot_client, event):
             if web_grounding_task is not None and not web_grounding_task.done():
                 web_grounding_task.cancel()
 
-        # Pre-LLM детерминированный педиатрический гард в основном PM-потоке (включая активный контекст кейса)
-        _ped_pm_src = "\n".join(x for x in (case_entities, current_text) if x)
+        # Pre-LLM детерминированный педиатрический гард в основном PM-потоке (включая активный контекст кейса и текст документа)
+        _ped_pm_src = "\n".join(x for x in (case_entities, current_text, _doc_text_for_safety) if x)
         _ped_pm = check_pediatric_anesthesia_safety(_ped_pm_src) if not is_conversational_turn else None
         if _ped_pm is not None and _ped_pm.data.get("drug") == "stopfactor":
             _ped_stop_html = clean_html_formatting(_ped_pm.direct_response, allow_long=False)

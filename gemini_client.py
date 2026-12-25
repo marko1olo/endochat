@@ -2485,7 +2485,7 @@ def generate_text(prompt, status_context=None, timeout=None):
                                             _t2_to = max(MIN_REQUEST_SECONDS, min(call_timeout, deadline - time.monotonic()))
                                             client = get_provider_client(provider, api_key, timeout=_t2_to)
                                         response = client.chat.completions.create(**create_kwargs)
-                                    elif _tcs and not _tool_queries:
+                                    elif _tcs:
                                         if _orig_messages_no_tool_note is not None:
                                             create_kwargs["messages"] = [dict(m) for m in _orig_messages_no_tool_note]
                                         create_kwargs.pop("tools", None)

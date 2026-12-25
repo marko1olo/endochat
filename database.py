@@ -473,6 +473,7 @@ async def init_db():
             db.execute("CREATE INDEX IF NOT EXISTS idx_bot_outbox_status ON bot_outbox(status, id)")
             db.execute("DROP INDEX IF EXISTS idx_pm_date")
             db.execute("CREATE INDEX IF NOT EXISTS idx_pm_date_user ON pm_messages(date, user_id)")
+            pm_tg_id_ok = True
             for col_def in (
                 "tg_msg_id INTEGER",
                 "reply_to_msg_id INTEGER",
@@ -482,9 +483,12 @@ async def init_db():
                     db.execute(f"ALTER TABLE pm_messages ADD COLUMN {col_def}")
                 except sqlite3.OperationalError as exc:
                     if "duplicate column" not in str(exc).lower():
+                        if col_def.startswith("tg_msg_id"):
+                            pm_tg_id_ok = False
                         logger.warning("pm_messages migration %s НЕ применена: %s: %s",
                                        col_def, type(exc).__name__, exc)
-            db.execute("CREATE INDEX IF NOT EXISTS idx_pm_user_tg_msg ON pm_messages(user_id, tg_msg_id)")
+            if pm_tg_id_ok:
+                db.execute("CREATE INDEX IF NOT EXISTS idx_pm_user_tg_msg ON pm_messages(user_id, tg_msg_id)")
 
             db.execute(
                 """
@@ -2361,17 +2365,56 @@ async def update_pm_message_text(message_id, new_text):
     return await _run_db(operation)
 
 
+async def update_pm_message_prefix_preserving_tail(message_id, new_prefix: str) -> bool:
+    """Атомарно обновляет префикс ([Прикреплён снимок/документ...]) в pm_messages, сохраняя актуальный хвост 'Вопрос врача: ...'."""
+    if not message_id or not new_prefix:
+        return False
+
+    def operation():
+        with _connection() as db:
+            row = db.execute("SELECT text FROM pm_messages WHERE id = ?", (int(message_id),)).fetchone()
+            if not row:
+                return False
+            cur_text = str(row[0] or "")
+            marker = "\nВопрос врача:"
+            if marker in cur_text:
+                tail = cur_text.split(marker, 1)[1]
+                merged = f"{new_prefix}{marker}{tail}"
+            elif cur_text.startswith("[Прикреплён "):
+                merged = new_prefix
+            elif cur_text.strip():
+                merged = f"{new_prefix}\nВопрос врача: {cur_text.strip()}"
+            else:
+                merged = new_prefix
+            cur = db.execute("UPDATE pm_messages SET text = ? WHERE id = ?", (merged, int(message_id)))
+            return cur.rowcount > 0
+
+    return await _run_db(operation)
+
+
 async def update_pm_message_by_tg_id(user_id, tg_msg_id, new_text) -> bool:
-    """Обновляет текст существующей записи в pm_messages по паре (user_id, tg_msg_id)."""
+    """Обновляет реплику врача в pm_messages по (user_id, tg_msg_id), сохраняя описание снимка/документа."""
     if not user_id or not tg_msg_id:
         return False
 
     def operation():
         with _connection() as db:
-            cur = db.execute(
-                "UPDATE pm_messages SET text = ? WHERE user_id = ? AND tg_msg_id = ?",
-                (new_text, int(user_id), int(tg_msg_id)),
-            )
+            row = db.execute(
+                "SELECT id, text FROM pm_messages "
+                "WHERE user_id = ? AND tg_msg_id = ? "
+                "AND LOWER(COALESCE(sender_name, '')) IN ('user', 'врач') "
+                "ORDER BY id DESC LIMIT 1",
+                (int(user_id), int(tg_msg_id)),
+            ).fetchone()
+            if not row:
+                return False
+            row_id, cur_text = int(row[0]), str(row[1] or "")
+            if cur_text.startswith(("[Прикреплён клинический снимок", "[Прикреплён документ:")):
+                prefix = cur_text.split("\nВопрос врача:", 1)[0]
+                merged = f"{prefix}\nВопрос врача: {new_text}" if (new_text or "").strip() else prefix
+            else:
+                merged = new_text
+            cur = db.execute("UPDATE pm_messages SET text = ? WHERE id = ?", (merged, row_id))
             return cur.rowcount > 0
 
     return await _run_db(operation)

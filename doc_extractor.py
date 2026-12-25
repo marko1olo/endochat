@@ -66,7 +66,7 @@ def extract_document_filename(tg_doc) -> str:
     for attr in attrs:
         fname = getattr(attr, "file_name", None)
         if isinstance(fname, str) and fname.strip():
-            return os.path.basename(fname.strip())
+            return re.split(r"[\\/]", fname.strip())[-1]
     return ""
 
 
@@ -91,6 +91,8 @@ def _extract_docx_text(path: str) -> Dict[str, object]:
         info = zf.getinfo("word/document.xml")
         if info.file_size > MAX_DOCX_XML_BYTES:
             return {"ok": False, "kind": "docx", "text": "", "pages": 0, "truncated": False, "error": "doc_too_large"}
+        if info.file_size > 0 and info.compress_size <= 0:
+            return {"ok": False, "kind": "docx", "text": "", "pages": 0, "truncated": False, "error": "zip_bomb_rejected"}
         if info.compress_size > 0 and (info.file_size / info.compress_size) > MAX_DOCX_COMPRESSION_RATIO:
             return {"ok": False, "kind": "docx", "text": "", "pages": 0, "truncated": False, "error": "zip_bomb_rejected"}
 
@@ -100,23 +102,57 @@ def _extract_docx_text(path: str) -> Dict[str, object]:
         if total_xml_read > MAX_DOCX_XML_BYTES:
             return {"ok": False, "kind": "docx", "text": "", "pages": 0, "truncated": False, "error": "doc_too_large"}
 
-    if b"<!DOCTYPE" in raw_xml[:4096].upper() or b"<!ENTITY" in raw_xml[:4096].upper():
+    # Защита от DTD/entity expansion в любой кодировке (вкл. UTF-16 BOM и DTD после комментариев)
+    import xml.parsers.expat as _expat
+    try:
+        _chk_parser = _expat.ParserCreate()
+        def _reject_doctype(*_args):
+            raise ValueError("doctype_disallowed")
+        _chk_parser.StartDoctypeDeclHandler = _reject_doctype
+        _chk_parser.EntityDeclHandler = _reject_doctype
+        _chk_parser.Parse(raw_xml, True)
+    except ValueError:
         return {"ok": False, "kind": "docx", "text": "", "pages": 0, "truncated": False, "error": "unsafe_xml"}
+    except _expat.ExpatError:
+        return {"ok": False, "kind": "docx", "text": "", "pages": 0, "truncated": False, "error": "invalid_docx"}
 
-    root = ET.fromstring(raw_xml)
+    # Однопроходный O(N) обход вместо O(N^2) на вложенных <w:p>
     ns_w = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
-    for p in root.iter(f"{ns_w}p"):
-        runs = []
-        for elem in p.iter():
-            if elem.tag == f"{ns_w}t" and elem.text:
-                runs.append(elem.text)
-            elif elem.tag == f"{ns_w}tab":
-                runs.append("\t")
-            elif elem.tag == f"{ns_w}br":
-                runs.append("\n")
-        line = "".join(runs).strip()
-        if line:
-            parts.append(line)
+    tag_p = f"{ns_w}p"
+    tag_t = f"{ns_w}t"
+    tag_tab = f"{ns_w}tab"
+    tag_br = f"{ns_w}br"
+    root = ET.fromstring(raw_xml)
+    p_depth = 0
+    cur_runs = []
+    # Используем явный стек для O(N) обхода с закрытием параграфов
+    stack = [(root, False)]
+    while stack:
+        elem, exiting = stack.pop()
+        if exiting:
+            if elem.tag == tag_p:
+                p_depth -= 1
+                if p_depth == 0:
+                    line = "".join(cur_runs).strip()
+                    if line:
+                        parts.append(line)
+                    cur_runs = []
+            continue
+        if elem.tag == tag_p:
+            if p_depth > 0 and cur_runs:
+                cur_runs.append("\n")
+            p_depth += 1
+        elif p_depth > 0:
+            if elem.tag == tag_t and elem.text:
+                cur_runs.append(elem.text)
+            elif elem.tag == tag_tab:
+                cur_runs.append("\t")
+            elif elem.tag == tag_br:
+                cur_runs.append("\n")
+        stack.append((elem, True))
+        children = list(elem)
+        for child in reversed(children):
+            stack.append((child, False))
 
     text = _normalize_whitespace("\n".join(parts))
     if not text:
@@ -125,10 +161,16 @@ def _extract_docx_text(path: str) -> Dict[str, object]:
 
 
 def _extract_pdf_text(path: str) -> Dict[str, object]:
+    with open(path, "rb") as _fh:
+        _head = _fh.read(1024)
+    if b"%PDF-" not in _head:
+        return {"ok": False, "kind": "pdf", "text": "", "pages": 0, "truncated": False, "error": "invalid_pdf"}
+
     pages_text = []
     total_pages = 0
     truncated = False
     used_backend = False
+    backend_error = False
 
     try:
         import pypdf  # type: ignore
@@ -146,13 +188,14 @@ def _extract_pdf_text(path: str) -> Dict[str, object]:
     except ImportError:
         pass
     except Exception as pypdf_err:
+        backend_error = True
         logger.warning("pypdf extraction failed for %s: %s", os.path.basename(path), pypdf_err)
 
     if not pages_text:
         try:
             import fitz  # type: ignore
             used_backend = True
-            with fitz.open(path) as doc:
+            with fitz.open(path, filetype="pdf") as doc:
                 if getattr(doc, "needs_pass", False):
                     return {"ok": False, "kind": "pdf", "text": "", "pages": 0, "truncated": False, "error": "encrypted_pdf"}
                 total_pages = len(doc)
@@ -162,9 +205,11 @@ def _extract_pdf_text(path: str) -> Dict[str, object]:
                     page_txt = (doc[idx].get_text("text") or "").strip()
                     if page_txt:
                         pages_text.append(f"[Стр. {idx + 1}]\n{page_txt}")
+            backend_error = False
         except ImportError:
             pass
         except Exception as fitz_err:
+            backend_error = True
             logger.warning("fitz extraction failed for %s: %s", os.path.basename(path), fitz_err)
 
     if not used_backend:
@@ -172,7 +217,8 @@ def _extract_pdf_text(path: str) -> Dict[str, object]:
 
     text = _normalize_whitespace("\n\n".join(pages_text))
     if not text:
-        return {"ok": False, "kind": "pdf", "text": "", "pages": total_pages, "truncated": truncated, "error": "pdf_no_text_layer"}
+        err_code = "invalid_pdf" if backend_error else "pdf_no_text_layer"
+        return {"ok": False, "kind": "pdf", "text": "", "pages": total_pages, "truncated": truncated, "error": err_code}
     return {"ok": True, "kind": "pdf", "text": text, "pages": total_pages, "truncated": truncated, "error": ""}
 
 

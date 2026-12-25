@@ -326,9 +326,10 @@ class ClinicianOutreachProfile:
 
 
 def _is_assistant_or_bot_pm_message(msg: dict) -> bool:
-    """Возвращает True, если сообщение в ЛС отправлено ботом/ассистентом."""
+    """Возвращает True, если сообщение в ЛС отправлено ботом/ассистентом/проактивным триггером."""
     sender = str(msg.get("sender_name") or msg.get("role") or "").strip().lower()
-    if sender in ("assistant", "bot", "stomchat", "endochat"):
+    kind = str(msg.get("message_kind") or "").strip().lower()
+    if kind == "proactive" or sender in ("assistant", "bot", "stomchat", "endochat", "proactive"):
         return True
     if sender.endswith("_bot"):
         return True
@@ -891,7 +892,7 @@ async def _fetch_recent_group_discussions(
 
         s_low = sender.lower()
         u_low = username.lower()
-        if s_low in ("assistant", "bot", "stomchat", "endochat") or u_low.endswith("bot"):
+        if s_low in ("assistant", "bot", "stomchat", "endochat", "proactive") or u_low.endswith("bot"):
             continue
 
         if text.startswith("/"):
