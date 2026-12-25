@@ -593,6 +593,9 @@ def clean_clinician_facts(facts: list) -> list:
         lower_f = f_str.lower().strip("!.,?:;)'\"«» \t")
         if lower_f in _JUNK_FACT_WORDS:
             continue
+        # Отсекаем CJK-артефакты моделей (в проде было 5 заражённых досье в stomat_bot.db)
+        if re.search(r"[\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff]", f_str):
+            continue
         if is_negative_meta_sentence(f_str) or is_meta_or_offtopic_sentence(f_str):
             continue
         if is_quackery_or_pseudoscience_sentence(f_str):
@@ -940,11 +943,11 @@ def clean_profile_portrait(portrait: str, specialty: str = "", summary: str = ""
         if spec_cleaned and spec_cleaned.lower() not in _GENERIC_SPECIALTY_PATTERNS and spec_cleaned.lower() not in _INVALID_PORTRAIT_VALUES:
             p = spec_cleaned
         elif summary:
-            lines = [l.strip() for l in summary.splitlines() if l.strip()]
-            for l in lines:
-                if re.match(r'^(?:#+\s*|\*+\s*|[•\-*]\s*|\d+[\.\)]\s*)?(?:специализация|клинический\s+профиль)\s*[:*—\-\s]*$', l, re.IGNORECASE):
+            lines = [ln.strip() for ln in summary.splitlines() if ln.strip()]
+            for ln in lines:
+                if re.match(r'^(?:#+\s*|\*+\s*|[•\-*]\s*|\d+[\.\)]\s*)?(?:специализация|клинический\s+профиль)\s*[:*—\-\s]*$', ln, re.IGNORECASE):
                     continue
-                sub_l = _PORTRAIT_SECTION_STRIP_RE.sub('', l).strip()
+                sub_l = _PORTRAIT_SECTION_STRIP_RE.sub('', ln).strip()
                 sub_l_norm = sub_l.strip(".,;:—- 	").lower()
                 if (
                     sub_l
@@ -1342,7 +1345,15 @@ async def update_clinician_memory_async(
         is_first_time = not current_summary
         is_interval = (current_pm_count % PM_UPDATE_EVERY_N_MESSAGES == 0)
         is_explicit_case = any(w in user_message.lower() for w in ("клинический случай", "разбор кейса", "жалобы:", "анамнез:"))
-        has_rich_case = (len(user_message) > 250 and (has_tooth_fdi or has_clinical_keywords)) or is_explicit_case
+        # Явная поправка врача о своих материалах/протоколах (инцидент doc_7452 «Я universal работаю», doc_3005 «Импрегум дорого»):
+        # обновляем профиль немедленно в обход интервала % 4.
+        is_correction = bool(re.search(
+            r"(?i)(?:я\s+(?:на\s+|с\s+)?[a-zа-яё0-9\-]+\s+работаю|работаю\s+(?:на|с)\s+[a-zа-яё0-9\-]+|"
+            r"не\s+(?:использую|применяю|работаю)|переш[её]л\s+на|отказалс\w*\s+от|"
+            r"слишком\s+дорог|тяжело\s+выдавливать|нет\s+в\s+продаже|разве\s+это\s+не)",
+            user_message or "",
+        ))
+        has_rich_case = (len(user_message) > 250 and (has_tooth_fdi or has_clinical_keywords)) or is_explicit_case or is_correction
 
         if not (is_first_time or is_interval or has_rich_case):
             # Счетчик сообщений уже атомарно обновлен в БД
@@ -1399,6 +1410,9 @@ async def update_clinician_memory_async(
 
      КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО:
      - Фиксировать отрицательные псевдо-факты («не называет бренды», «нет данных о микроскопе», «не упоминал стаж», «не раскрывает материалы»). Если сведений о параметре нет — НЕ ПИШИ НИЧЕГО!
+     - Записывать раскритикованные/отвергнутые материалы («слишком дорого», «тяжело выдавливать», «нет в продаже», «не использую») как «Использует/Применяет»! Если врач поправил прошлый материал (например, «я universal работаю») — УДАЛИ противоречащий старый бренд (например, OptiBond FL) из досье и фактов!
+     - Заносить детали разового пациента («в этом кейсе...», «у пациента сохранены зубы...») как постоянную привычку врача!
+     - Выводить китайские/иероглифические символы или путать бренд (для EndoChat запрещено писать «StomChat»)!
      - Заносить в new_facts и досье любой бытовой, гастрономический или неклинический шум (еда, напитки, кофе, перерывы, погода, настроение, усталость, поздравления, праздники, шутки).
      - Галлюцинировать предпочтения врача (не приписывай фанатичной привязанности к бренду или методике, если врач просто упомянул факт работы с ним).
 
@@ -1581,11 +1595,11 @@ async def update_clinician_memory_async(
         # Синхронизируем profile_portrait в user_profiles без заикания заголовков
         clean_first = ""
         if final_summary:
-            lines = [l.strip() for l in final_summary.splitlines() if l.strip()]
-            for l in lines:
-                if re.match(r'^(?:#+\s*|\*+\s*|[•\-*]\s*|\d+[\.\)]\s*)?(?:специализация|клинический\s+профиль)\s*:?\*?\s*$', l, re.IGNORECASE):
+            lines = [ln.strip() for ln in final_summary.splitlines() if ln.strip()]
+            for ln in lines:
+                if re.match(r'^(?:#+\s*|\*+\s*|[•\-*]\s*|\d+[\.\)]\s*)?(?:специализация|клинический\s+профиль)\s*:?\*?\s*$', ln, re.IGNORECASE):
                     continue
-                sub_l = _PORTRAIT_SECTION_STRIP_RE.sub('', l).strip()
+                sub_l = _PORTRAIT_SECTION_STRIP_RE.sub('', ln).strip()
                 if sub_l:
                     clean_first = sub_l
                     break

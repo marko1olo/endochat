@@ -1779,7 +1779,9 @@ def generate_text(prompt, status_context=None, timeout=None):
             is_reasoning_cascade = (thinking_level == "HIGH") or has_agentrouter_cascade
             if has_agentrouter_cascade:
                 if len(active_cascade) > 1 and usable >= 120.0:
-                    chat_ceiling = min(180.0, usable * 0.40)
+                    # Ограничиваем попытку AgentRouter, чтобы два таймаута не съедали весь 635s-бюджет
+                    # и не оставляли резервные модели (Groq/Gemini) без шанса (инцидент doc_7452 #3267).
+                    chat_ceiling = min(85.0, usable * 0.30)
                 else:
                     chat_ceiling = min(480.0, usable)
             elif is_reasoning_cascade:

@@ -217,6 +217,11 @@ _OUTREACH_TOPIC_ANCHOR_PATTERNS: Tuple[Tuple[str, re.Pattern], ...] = (
     ("vertiprep", re.compile(r"(?i)\b(?:vertiprep|вертипреп\w*)\b")),
     ("low_mineral_bone", re.compile(r"(?i)низкоминерализ\w*\s+кост\w*")),
     ("bopt", re.compile(r"(?i)\bbopt\b")),
+    ("optibond_fl", re.compile(r"(?i)\boptibond\s*fl\b")),
+    ("dentin_overdry", re.compile(r"(?i)(?:пересуш\w*\s+дентин\w*|влажн\w*\s+(?:блеск|глян\w*)|коллагенов\w*\s+(?:сет\w*|матриц\w*))")),
+    ("tmj_mri", re.compile(r"(?i)(?:мрт\s+(?:внчс|височно)|внчс.{0,20}мрт)")),
+    ("trigeminal_mri", re.compile(r"(?i)(?:тройничн\w*|невралги\w*).{0,30}(?:мрт|fiesta|3d\s*tof)")),
+    ("impregum_heavy", re.compile(r"(?i)\b(?:impregum|импрегум\w*|heavy\s*body)\b")),
 )
 
 _OUTREACH_STOP_WORDS = frozenset({

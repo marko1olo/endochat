@@ -2315,7 +2315,11 @@ def _prune_pm_pings(state):
         # default=now: если метки нет (например, новая запись или тестовый стейт), сохраняем её
         last_act = _parse_state_dt(last_act_str, default=now)
 
-        if (info.get("ping_sent") or info.get("pings_opted_out") or info.get("unanswered_pings", 0) >= 1):
+        # Отказ врача (pings_opted_out) — абсолютный пожизненный запрет, НИКОГДА не удаляем запись.
+        if info.get("pings_opted_out"):
+            continue
+
+        if (info.get("ping_sent") or info.get("unanswered_pings", 0) >= 1):
             if last_act < cutoff_completed:
                 to_drop.append(uid_str)
                 continue
@@ -4739,23 +4743,34 @@ def clean_html_formatting(text, allow_long: bool = False):
 
     # 4. Convert markdown bullet points '* item', '- item', '+ item' to '• item'
     text = re.sub(r'(?m)^\s*[\*\-\+]\s+', '• ', text)
-    # Convert Markdown bold-italic ***text*** to HTML <b><i>text</i></b>
-    text = re.sub(r'\*\*\*([^\n*]+?)\*\*\*', r'<b><i>\1</i></b>', text)
-    # Convert Markdown bold **text** to HTML bold <b>text</b>
-    text = re.sub(r'\*\*([^\n*]+?)\*\*', r'<b>\1</b>', text)
+    # Маскируем экранированные звёздочки (\* как в HLA-B\*1502), иначе непарный ** переворачивает <b> на весь абзац.
+    text = text.replace(r'\*', '__ESC_AST__')
+    # Convert Markdown bold-italic ***text*** to HTML <b><i>text</i></b> (CommonMark: без пробела сразу после/перед ***)
+    text = re.sub(r'\*\*\*([^\s*\n](?:[^\n*]*?[^\s*\n])?)\*\*\*', r'<b><i>\1</i></b>', text)
+    # Convert Markdown bold **text** to HTML bold <b>text</b> (CommonMark: защищает от инверсии <b> при непарном **)
+    text = re.sub(r'\*\*([^\s*\n](?:[^\n*]*?[^\s*\n])?)\*\*', r'<b>\1</b>', text)
     # Convert Markdown italic *text* (when not preceded or followed by *) to HTML italic <i>text</i>
     text = re.sub(r'(?<!\*)\*([^\s*\n](?:[^*\n]{0,300}?[^\s*\n])?)\*(?!\*)', r'<i>\1</i>', text)
-    # Strip any remaining stray unmatched **
+    # Strip any remaining stray unmatched ** and restore escaped literal *
     text = re.sub(r'\*\*', '', text)
-    # Convert unsupported HTML lists (ul/ol/li) and paragraphs/breaks before tag escaping
-    text = re.sub(r'</p\b\s*>', '\n\n', text, flags=re.IGNORECASE)
-    text = re.sub(r'<p\b[^>]*>', '', text, flags=re.IGNORECASE)
+    text = text.replace('__ESC_AST__', '*')
+    # Convert unsupported HTML lists/blocks (ul/ol/li/div/span/p/br/h1-h6/tables) before tag escaping
+    text = re.sub(r'</(?:p|div|section|article|header|footer|h[1-6])\b\s*>', '\n\n', text, flags=re.IGNORECASE)
+    text = re.sub(r'<(?:p|div|section|article|header|footer|h[1-6])\b[^>]*>', '', text, flags=re.IGNORECASE)
+    text = re.sub(r'</?(?:span|table|thead|tbody|tr)\b[^>]*>', '', text, flags=re.IGNORECASE)
+    text = re.sub(r'</?(?:td|th)\b[^>]*>', ' ', text, flags=re.IGNORECASE)
     text = re.sub(r'<br\b\s*/?>', '\n', text, flags=re.IGNORECASE)
     text = re.sub(r'</?(?:ul|ol)\b[^>]*>', '', text, flags=re.IGNORECASE)
     text = re.sub(r'[ \t]*<li\b[^>]*>\s*(?:[•\-\*]\s*)?', '\n• ', text, flags=re.IGNORECASE)
     text = re.sub(r'\s*</li\b\s*>', '', text, flags=re.IGNORECASE)
-    # Strip pseudo-wikipedia echo intro (<b>[Термин]</b> — это...)
-    text = re.sub(r'(?i)^\s*(?:<b>[^<]+?</b>|[a-zа-яё0-9_\-\s]{2,30})\s*[—–-]\s*это\s*', '', text)
+    # Strip pseudo-wikipedia echo intro (<b>[Термин]</b> — это...) — не режем перед запятой («—, по сути»)
+    _stripped_intro = re.sub(
+        r'(?i)^\s*(?:<b>[^<]+?</b>|[a-zа-яё0-9_\-\s]{2,30})\s*[—–-]\s*это\s+(?![,;:])',
+        '',
+        text,
+    )
+    if _stripped_intro != text and _stripped_intro:
+        text = _stripped_intro[0].upper() + _stripped_intro[1:] if _stripped_intro[0].islower() else _stripped_intro
     # Temporarily hide valid HTML tags we want to support in Telegram
     valid_simple_tags = ["b", "i", "u", "s", "code", "pre", "blockquote", "tg-spoiler"]
     for t in valid_simple_tags:
@@ -13941,6 +13956,17 @@ def sanitize_clinical_pm_output(reply_text: str, target_lang: Optional[str] = No
         _solc_repl = "Асепта (адгезивний бальзам) або Холісал (гель)" if is_uk else "Асепта (адгезивный бальзам) или Холисал (гель)"
         text = solcoseryl_pat.sub(_solc_repl, text)
 
+    # 3.1. Исправление англоязычной кальки mucosa-профиль -> десневой профиль / профіль прорізування
+    _mucosa_ru = {
+        "ь": "десневой профиль", "я": "десневого профиля",
+        "ю": "десневому профилю", "ем": "десневым профилем", "е": "десневом профиле",
+    }
+    text = re.sub(
+        r'(?i)\bmucosa[- ]профил(я|ю|ем|е|ь)\b',
+        lambda m: ("профіль прорізування" if is_uk else _mucosa_ru.get(m.group(1).lower(), "десневой профиль")),
+        text,
+    )
+
     # 4. Удаление паразитного и менторского «Коллега» / «Колего»
     text = re.sub(r'(?i)\b(?:уважаемые\s+коллеги|шановні\s+колеги),?\s*', '', text)
     text = re.sub(r'(?i)\b(?:коллега|колего),?\s*', '', text)
@@ -20319,14 +20345,20 @@ async def handle_nba_callback(bot_client, event, data_str):
                     is_valid = True
                     val_reason = ""
                     if lookup.get("sources"):
+                        nba_lang = detect_turn_language(effective_query)
                         is_valid, val_reason = await check_response_quality(
                             [effective_query],
                             answer_text,
                             invited=True,
                             reference=lookup.get("text") or "",
+                            target_lang=nba_lang,
                         )
                     if is_valid:
                         await send_message_chunks_async(bot_client, chat_id, answer_text, parse_mode='html')
+                        try:
+                            await database.save_pm_message(chat_id, "Assistant", answer_text)
+                        except Exception as save_nba_err:
+                            logger.debug("Failed to persist NBA web answer for chat_id=%s: %s", chat_id, save_nba_err)
                         return
                     logger.warning("NBA web lookup rejected by check_response_quality for chat_id=%s: %s", chat_id, val_reason)
                 else:

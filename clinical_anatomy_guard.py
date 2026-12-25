@@ -178,7 +178,7 @@ FDI_ANATOMY_INVARIANTS: Dict[int, ToothAnatomyInvariant] = _build_fdi_invariants
 
 _FDI_EXTRACT_RE = re.compile(
     r'(?:'
-    r'(?:\b(?:зуб[а-яёіїєґ]*|fdi|tooth|област[ьи]|сегмент[а-яёіїєґ]*)\s*|#\s*)([1-4][.,\-]?[1-8]|[5-8][.,\-]?[1-5])\b'
+    r'(?:\b(?:зуб[а-яёіїєґ]*|fdi|tooth|област[ьи]|сегмент[а-яёіїєґ]*)\s*#?\s*)([1-4][.,\-]?[1-8]|[5-8][.,\-]?[1-5])\b'
     r'|'
     r'\b([1-4][.,\-][1-8]|[5-8][.,\-][1-5]|[1-4][1-8]|[5-8][1-5])\s*(?:зуб[а-яёіїєґ]*|fdi|tooth)\b'
     r'|'
@@ -374,8 +374,9 @@ def verify_and_guard_anatomy(
                 for m in _MANDIBLE_FORBIDDEN_ROOT_RE.finditer(seg_text):
                     if not _is_negated_match(seg_text, m.start(), m.end()):
                         matched_term = m.group(0).strip()
+                        ctx_win = seg_text[max(0, m.start() - 30):min(len(seg_text), m.end() + 30)].replace("\n", " ")
                         violations.append(
-                            f"Зуб {fdi} ({inv.name_ru}): анатомическая галлюцинация '{matched_term}'. "
+                            f"Зуб {fdi} ({inv.name_ru}): анатомическая галлюцинация '{matched_term}' [фрагмент: {ctx_win}]. "
                             f"У зубов нижней челюсти (31-48) НЕ БЫВАЕТ небных корней/каналов! "
                             f"Корни нижних моляров: медиальный (MB, ML), дистальный (D, DB, DL), либо Radix Entomolaris/Paramolaris."
                         )
@@ -391,8 +392,9 @@ def verify_and_guard_anatomy(
                 for m in _MAXILLA_FORBIDDEN_ROOT_RE.finditer(seg_text):
                     if not _is_negated_match(seg_text, m.start(), m.end()):
                         matched_term = m.group(0).strip()
+                        ctx_win = seg_text[max(0, m.start() - 30):min(len(seg_text), m.end() + 30)].replace("\n", " ")
                         violations.append(
-                            f"Зуб {fdi} ({inv.name_ru}): анатомическая галлюцинация '{matched_term}'. "
+                            f"Зуб {fdi} ({inv.name_ru}): анатомическая галлюцинация '{matched_term}' [фрагмент: {ctx_win}]. "
                             f"У зубов верхней челюсти (11-28) корень/канал НЕБНЫЙ (palatal), язычного корня/канала не существует."
                         )
                 for m in _MAXILLA_FORBIDDEN_SURFACE_RE.finditer(seg_text):

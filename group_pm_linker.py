@@ -1380,6 +1380,21 @@ async def _generate_dispute_commentary(
     return _validate_linker_text(resp.text, min_len=40, max_len=1400)
 
 
+def _sanitize_colleague_display_name(raw_name: Any) -> str:
+    """Убирает эмодзи-имена, одиночные буквы и дубли вроде 'Даниил Даниил' в тизерах."""
+    s = re.sub(r"[^\w\s\-'.]", " ", str(raw_name or ""), flags=re.UNICODE)
+    s = re.sub(r"\s+", " ", s).strip()
+    if len(s) < 2:
+        return ""
+    parts = s.split()
+    dedup = []
+    for p in parts:
+        if not dedup or dedup[-1].lower() != p.lower():
+            dedup.append(p)
+    cleaned = " ".join(dedup[:2]).strip()
+    return cleaned if len(cleaned) >= 2 else ""
+
+
 async def _generate_highlight_teaser(
     llm_fn: Any,
     triage: Dict[str, Any],
@@ -1387,7 +1402,8 @@ async def _generate_highlight_teaser(
     sample_uid: int,
 ) -> Optional[str]:
     """Механика Б: генерирует живой тизер «годноты» с фактурой и участниками (kind='pm_ping')."""
-    who = ", ".join(triage.get("participant_names", [])[:4]) or "коллеги"
+    clean_names = [n for n in (_sanitize_colleague_display_name(x) for x in triage.get("participant_names", [])[:4]) if n]
+    who = ", ".join(clean_names) or "коллеги"
     thread_lines = "\n".join(
         f"- {m['sender_name']}: {m['text']}"
         for m in recent_msgs[-14:]
@@ -1645,6 +1661,23 @@ async def _select_highlight_peers(
         if last_pm_ping and (now_msk - last_pm_ping).total_seconds() < CROSS_CHANNEL_COOLDOWN_HOURS * 3600.0:
             continue
 
+        # Защита от спама: после >=2 неотвеченных проактивных сообщений ставим паузу 30 дней,
+        # пока врач сам не выйдет на связь (в декабре было по 5–7 пингов при 0–1 ответе).
+        unanswered_cnt = int(info.get("unanswered_pings", 0) or 0)
+        if unanswered_cnt >= 2:
+            last_any_ping = max(
+                (dt for dt in (
+                    _safe_parse_dt(info.get("last_group_ping")),
+                    _safe_parse_dt(info.get("last_dispute_ping")),
+                    _safe_parse_dt(info.get("last_ping_time")),
+                ) if dt is not None),
+                default=None,
+            )
+            last_act_dt = _safe_parse_dt(info.get("last_activity"))
+            doctor_spoke_after = bool(last_act_dt and last_any_ping and last_act_dt > last_any_ping)
+            if not doctor_spoke_after and last_any_ping and (now_msk - last_any_ping).total_seconds() < 30.0 * 86400.0:
+                continue
+
         last_act = _safe_parse_dt(info.get("last_activity"))
         if last_act:
             act_age_sec = (now_msk - last_act).total_seconds()
@@ -1884,29 +1917,32 @@ async def evaluate_and_send_dispute_and_highlight_pings(
                 max_recipients=max_highlight_recipients,
             )
         if highlight_peers:
-            teaser_text = await _generate_highlight_teaser(
-                llm_fn,
-                triage,
-                fresh_msgs,
-                sample_uid=highlight_peers[0],
-            )
-            if teaser_text:
-                for uid in highlight_peers:
-                    outcome_st = await _send_and_persist_pm(
-                        bot_client=bot_client,
-                        uid=uid,
-                        msg_text=teaser_text,
-                        buttons=buttons,
-                        op="group_pm_linker:highlight_teaser",
-                        state_field="last_group_ping",
-                        now_msk=now_msk,
-                        current_bot_id=current_bot_id,
-                    )
-                    if outcome_st == "sent":
-                        result["highlight_sent"] += 1
-                        result["highlight_recipients"].append(uid)
-                    elif outcome_st == "flood":
-                        break
+            # Ограничиваем волну максимум 2 релевантными коллегами и генерируем персональный тизер
+            # на каждого, чтобы не рассылать копипаст одинакового текста в одну секунду.
+            for uid in highlight_peers[:2]:
+                teaser_text = await _generate_highlight_teaser(
+                    llm_fn,
+                    triage,
+                    fresh_msgs,
+                    sample_uid=uid,
+                )
+                if not teaser_text:
+                    continue
+                outcome_st = await _send_and_persist_pm(
+                    bot_client=bot_client,
+                    uid=uid,
+                    msg_text=teaser_text,
+                    buttons=buttons,
+                    op="group_pm_linker:highlight_teaser",
+                    state_field="last_group_ping",
+                    now_msk=now_msk,
+                    current_bot_id=current_bot_id,
+                )
+                if outcome_st == "sent":
+                    result["highlight_sent"] += 1
+                    result["highlight_recipients"].append(uid)
+                elif outcome_st == "flood":
+                    break
 
         total_sent = result["dispute_sent"] + result["highlight_sent"]
         result["sent_total"] = total_sent
