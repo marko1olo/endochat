@@ -427,8 +427,13 @@ _KEENABLE_SKIP_HOST_RE = re.compile(
 )
 
 
+_KEENABLE_NON_LATIN_PDF_RE = re.compile(r"[?&](?:sprache|lang)=(?:zh|ja|jp|ko|cn)\b", re.IGNORECASE)
+
+
 def _is_keenable_skipped_url(url: str) -> bool:
     try:
+        if _KEENABLE_NON_LATIN_PDF_RE.search(str(url or "")):
+            return True
         import web_lookup as _wl
         host = _wl._host_of(url)
         if not host:
@@ -1334,10 +1339,262 @@ async def create_telegraph_page_async(title, html_content, timeout):
     return payload.get("url"), None
 
 
+def keenable_multi_search_sync(queries, max_results=4, max_fetch=2, timeout=14.0):
+    """
+    Прямой параллельный поиск Keenable (/v1/search + /v1/fetch) для нативного tool-calling
+    внутри текущего LLM-вызова (БЕЗ спавна отдельных подпроцессов и БЕЗ конкуренции за
+    глобальный семафор MAX_CONCURRENT_SUBPROCESSES).
+    Возвращает (formatted_text, clean_urls).
+    """
+    import concurrent.futures
+    import random
+    import config
+    import httpx
+
+    raw_keys = getattr(config, "KEENABLE_API_KEYS", None) or ()
+    if isinstance(raw_keys, str):
+        keenable_keys = [k.strip() for k in raw_keys.split(",") if k.strip()]
+    else:
+        keenable_keys = [str(k).strip() for k in raw_keys if str(k).strip()]
+    if not keenable_keys:
+        return "", []
+
+    keenable_mode = str(getattr(config, "KEENABLE_SEARCH_MODE", "pro") or "pro").strip().lower()
+    if keenable_mode not in ("pro", "realtime"):
+        keenable_mode = "pro"
+
+    clean_queries = []
+    seen_q = set()
+    for raw_q in (queries or ()):
+        q = re.sub(r"https?://\S+", " ", str(raw_q or ""))
+        q = re.sub(r"<[^>]+>", " ", q)
+        q = re.sub(r"\b[\w.+-]+@[\w-]+\.[\w.-]+\b", " ", q)
+        q = re.sub(r"\+?\d[\d\s\-()]{8,}\d", " ", q)
+        q = re.sub(r"\s+", " ", q).strip()[:180]
+        if len(q) >= 3 and q.lower() not in seen_q:
+            seen_q.add(q.lower())
+            clean_queries.append(q)
+        if len(clean_queries) >= 3:
+            break
+    if not clean_queries:
+        return "", []
+
+    deadline = time.monotonic() + max(4.0, float(timeout or 14.0))
+    _no_info_re = re.compile(
+        r"^\s*NO_RELEVANT_INFO\b|"
+        r"^\s*(?:the\s+provided\s+page(?:\s+content)?|this\s+page(?:\s+content)?)\s+"
+        r"does\s+not\s+(?:contain|include|provide|mention|specify)\b",
+        re.IGNORECASE,
+    )
+    _best_re = re.compile(r"eifu|/ifu|instructions?[-_ ]for[-_ ]use|\.pdf|pubmed|/pmc|cochrane", re.IGNORECASE)
+
+    def _norm_u(u):
+        return re.sub(r"^https?://(?:www\.)?", "", str(u or "").strip().lower()).split("#", 1)[0].rstrip("/")
+
+    def _single_query(q_str):
+        t0 = time.monotonic()
+        bypass_cache = False
+        try:
+            import web_lookup as _wl_c
+            bypass_cache = bool(_wl_c.is_fresh_scientific_data_query(q_str))
+        except Exception:
+            bypass_cache = False
+        cache_key = ("keen_tool", q_str.lower(), int(max_results), int(max_fetch))
+        if not bypass_cache:
+            hit = _WEB_SEARCH_CACHE.get(cache_key)
+            if hit and (time.monotonic() - hit[0]) < _WEB_SEARCH_CACHE_TTL_SECONDS:
+                return q_str, [dict(e) for e in hit[1]], 0, 0
+
+        now_mono = time.monotonic()
+        alive = [k for k in keenable_keys if _KEENABLE_KEY_COOLDOWNS.get(k, 0.0) <= now_mono]
+        if not alive:
+            return q_str, [], 0, 0
+        random.shuffle(alive)
+
+        for idx, api_key in enumerate(alive[:2]):
+            rem = deadline - time.monotonic()
+            if rem < 2.0:
+                break
+            req_to = min(10.0, max(2.5, rem - 0.5))
+            try:
+                with httpx.Client(timeout=req_to, trust_env=False) as client:
+                    s_resp = client.post(
+                        "https://api.keenable.ai/v1/search",
+                        headers={"X-API-Key": api_key, "Content-Type": "application/json"},
+                        json={
+                            "query": q_str,
+                            "objective": (
+                                "Dental/medical evidence (PubMed, PMC, Cochrane, ESE/AAE), official manufacturer "
+                                "IFU/PDF specifications, exact material class, composition, pour/storage times, "
+                                "torques, and dosages. Avoid clinic ads and SEO landing pages."
+                            ),
+                            "max_results": max(1, min(int(max_results or 4), 8)),
+                            "mode": keenable_mode,
+                        },
+                    )
+                    if s_resp.status_code != 200:
+                        if s_resp.status_code in (401, 402, 403, 429) or s_resp.status_code >= 500:
+                            cd = 3600.0 if s_resp.status_code == 402 else (1800.0 if s_resp.status_code in (401, 403) else (120.0 if s_resp.status_code == 429 else 45.0))
+                            _KEENABLE_KEY_COOLDOWNS[api_key] = time.monotonic() + cd
+                            logger.warning("keenable tool search key #%d HTTP %s (cd %.0fs)", idx + 1, s_resp.status_code, cd)
+                            continue
+                        return q_str, [], 0, int((time.monotonic() - t0) * 1000)
+
+                    items = []
+                    seen_u = set()
+                    try:
+                        import web_lookup as _wl
+                    except Exception:
+                        _wl = None
+                    for raw in (s_resp.json().get("results") or []):
+                        if not isinstance(raw, dict):
+                            continue
+                        url = str(raw.get("url") or "").strip()
+                        if not url or not _is_valid_http_url(url) or _is_keenable_skipped_url(url):
+                            continue
+                        nu = _norm_u(url)
+                        if nu in seen_u:
+                            continue
+                        title = str(raw.get("title") or "").strip()
+                        snippet = str(raw.get("snippet") or raw.get("content") or raw.get("body") or "").strip()
+                        if not (title or snippet):
+                            continue
+                        txt = f"{title}\n{snippet}" if (title and snippet and title not in snippet) else (snippet or title)
+                        entry = {"url": url, "title": title, "text": txt, "host": (_wl._host_of(url) if _wl else "")}
+                        if _wl is not None:
+                            is_ad, _ad_why = _wl.is_advertising(entry)
+                            if is_ad:
+                                continue
+                        seen_u.add(nu)
+                        items.append(entry)
+
+                    if not items:
+                        return q_str, [], 0, int((time.monotonic() - t0) * 1000)
+
+                    if _wl is not None:
+                        items.sort(key=lambda it: (_wl.tier_of(it.get("host") or ""), 0 if _best_re.search(it.get("url") or "") else 1))
+                    else:
+                        items.sort(key=lambda it: 0 if _best_re.search(it.get("url") or "") else 1)
+
+                    fetched_ok = 0
+                    f_rem = deadline - time.monotonic()
+                    f_urls = [it["url"] for it in items[: max(0, int(max_fetch or 2))]]
+                    if f_urls and f_rem >= 3.0:
+                        f_prompt = (
+                            f"Query: {q_str}. Extract ONLY verbatim facts answering this query: exact material class "
+                            "(e.g. condensation C-silicone vs addition A-silicone/VPS vs polyether), chemical composition, "
+                            "pour/storage/setting times, shelf life after opening, torques, dosages, contraindications, "
+                            "clinical outcomes (RR/CI/%), and DOI/year. Skip menus/ads. Reply NO_RELEVANT_INFO if irrelevant."
+                        )
+                        try:
+                            f_resp = client.post(
+                                "https://api.keenable.ai/v1/fetch",
+                                headers={"X-API-Key": api_key, "Content-Type": "application/json"},
+                                json={"urls": f_urls, "content": {"max_chars": 2400, "prompt": f_prompt}},
+                                timeout=min(10.0, max(2.5, f_rem - 0.5)),
+                            )
+                            if f_resp.status_code == 200:
+                                req_norm = {_norm_u(u) for u in f_urls}
+                                by_norm = {}
+                                no_info = set()
+                                unmatched = []
+                                for fr in (f_resp.json().get("results") or []):
+                                    if not isinstance(fr, dict):
+                                        continue
+                                    fu = str(fr.get("url") or "").strip()
+                                    ft = str(fr.get("content") or "").strip()
+                                    ftitle = str(fr.get("title") or "").strip()
+                                    m_key = None
+                                    for cf in (fr.get("requested_url"), fr.get("original_url"), fr.get("source_url"), fr.get("input_url"), fu):
+                                        nk = _norm_u(cf)
+                                        if nk and nk in req_norm:
+                                            m_key = nk
+                                            break
+                                    if _no_info_re.search(ft[:400]):
+                                        if m_key:
+                                            no_info.add(m_key)
+                                        continue
+                                    if not fu or not _is_valid_http_url(fu) or len(ft) < 100:
+                                        continue
+                                    fmt = f"{ftitle}\n{ft[:2250]}" if (ftitle and ftitle not in ft[:200]) else ft[:2350]
+                                    if m_key and m_key not in by_norm:
+                                        by_norm[m_key] = fmt
+                                    elif _wl is not None:
+                                        unmatched.append((_wl._host_of(fu), fmt))
+                                if unmatched and _wl is not None:
+                                    u_req = [u for u in f_urls if _norm_u(u) not in by_norm and _norm_u(u) not in no_info]
+                                    req_h, res_h = {}, {}
+                                    for ru in u_req:
+                                        req_h.setdefault(_wl._host_of(ru), []).append(ru)
+                                    for fh, ftxt in unmatched:
+                                        res_h.setdefault(fh, []).append(ftxt)
+                                    for fh, rlist in req_h.items():
+                                        flist = res_h.get(fh) or []
+                                        if fh and len(rlist) == 1 and len(flist) == 1:
+                                            by_norm[_norm_u(rlist[0])] = flist[0]
+                                for it in items:
+                                    nt = by_norm.get(_norm_u(it["url"]))
+                                    if nt and len(nt) > len(it.get("text") or ""):
+                                        it["text"] = nt
+                                        fetched_ok += 1
+                        except Exception as f_exc:
+                            logger.info("keenable tool fetch skipped for %r: %s", q_str[:60], _describe_exception(f_exc))
+
+                    out_items = [
+                        {"url": it["url"], "title": it.get("title") or "", "text": it["text"][:2350]}
+                        for it in items[:3]
+                    ]
+                    if out_items and not bypass_cache:
+                        if len(_WEB_SEARCH_CACHE) >= _WEB_SEARCH_CACHE_MAX_ENTRIES:
+                            oldest_k = min(_WEB_SEARCH_CACHE, key=lambda k: _WEB_SEARCH_CACHE[k][0])
+                            _WEB_SEARCH_CACHE.pop(oldest_k, None)
+                        _WEB_SEARCH_CACHE[cache_key] = (time.monotonic(), [dict(e) for e in out_items])
+                    return q_str, out_items, fetched_ok, int((time.monotonic() - t0) * 1000)
+            except Exception as exc:
+                logger.warning("keenable tool search failed key #%d query=%r: %s", idx + 1, q_str[:60], _describe_exception(exc))
+                continue
+        return q_str, [], 0, int((time.monotonic() - t0) * 1000)
+
+    blocks = []
+    all_urls = []
+    seen_all_urls = set()
+    total_fetched = 0
+    wall_t0 = time.monotonic()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(clean_queries)) as pool:
+        results = list(pool.map(_single_query, clean_queries))
+
+    try:
+        import web_lookup as _wl_san
+    except Exception:
+        _wl_san = None
+
+    for q_str, out_items, f_ok, _ms in results:
+        total_fetched += f_ok
+        if not out_items:
+            continue
+        lines = [f"=== QUERY: {q_str} ==="]
+        for it in out_items:
+            txt = (_wl_san.sanitize_excerpt(it["text"]) if _wl_san is not None else it["text"]).strip()
+            url = it["url"]
+            lines.append(f"• URL: {url}\n{txt[:2000]}")
+            nu = _norm_u(url)
+            if nu not in seen_all_urls:
+                seen_all_urls.add(nu)
+                all_urls.append(url)
+        blocks.append("\n".join(lines))
+
+    logger.info(
+        "keenable tool telemetry: queries=%d urls=%d fetched=%d wall_ms=%d",
+        len(clean_queries), len(all_urls), total_fetched, int((time.monotonic() - wall_t0) * 1000),
+    )
+    return "\n\n".join(blocks), all_urls
+
+
 class TextResponse:
-    def __init__(self, text, model=None):
+    def __init__(self, text, model=None, grounding_text=""):
         self.text = text
         self.model = model
+        self.grounding_text = grounding_text or ""
 
 
 _GEMINI_MIN_INTERVAL_SECONDS = 3.0
@@ -1697,7 +1954,11 @@ async def generate_gemini_text_async(prompt, context, timeout=None, total_budget
                             "Cascade successfully recovered on retry chance %d (after %.0fs pause) for kind=%s!",
                             chance_idx, backoff_delays[chance_idx - 1], kind
                         )
-                    return TextResponse(text, model=payload.get("model")), None
+                    return TextResponse(
+                        text,
+                        model=payload.get("model"),
+                        grounding_text=payload.get("grounding_text") or "",
+                    ), None
 
             last_error = error or (payload.get("error") if isinstance(payload, dict) else None) or "empty response"
 
@@ -2525,7 +2786,12 @@ def _main():
                     "reason": "empty_text",
                     "error": "gemini model returned empty text",
                 })
-            _json_exit({"ok": True, "text": text, "model": model_name})
+            import gemini_client as _gc_out
+            out_payload = {"ok": True, "text": text, "model": model_name}
+            _gt = getattr(_gc_out, "get_last_grounding_text", lambda: "")()
+            if _gt:
+                out_payload["grounding_text"] = _gt
+            _json_exit(out_payload)
 
         if action == "web-search":
             _q = payload.get("query") or ""

@@ -335,9 +335,13 @@ def parse_result(raw):
 # Официальные производители стоматологических материалов и имплантов (IFU / eIFU / тех. спецификации).
 # Единый источник правды для SOURCE_TIERS (уровень 2) и приоритетного чтения страниц в blocking_tools.
 MANUFACTURER_IFU_DOMAINS = (
-    "ivoclar.com", "dentsplysirona.com", "kerrdental.com", "3m.com",
+    "ivoclar.com", "dentsplysirona.com", "kerrdental.com", "3m.com", "solventum.com",
     "straumann.com", "nobelbiocare.com", "voco.dental", "coltene.com",
     "zhermack.com", "gc-dental.com", "geistlich.com", "septodont.com", "fkg.ch",
+    "mis-implants.com", "osstem-implants.com", "dentiumimplant.com",
+    "kuraraynoritake.com", "ultradent.com", "bisco.com", "tokuyama-dental.com",
+    "dmg-dental.com", "shofu.com", "kulzer.com", "3shape.com", "angelus.ind.br",
+    "vladmiva.ru",
 )
 
 SOURCE_TIERS = (
@@ -1106,8 +1110,8 @@ _CLINICAL_STEM_EN = (
 _CLINICAL_STEM_EN_SORTED = tuple(sorted(((s, e) for s, e in _CLINICAL_STEM_EN if e), key=lambda x: len(x[0]), reverse=True))
 _FDI_DOT_RE = re.compile(r"^([1-8])\.([1-8])$")
 _NON_FDI_NEXT_UNIT_RE = re.compile(
-    r"^(?:кг|kg|лет|год|года|рок\w*|міс\w*|мес\w*|тиж\w*|нед\w*|дн\w*|час\w*|мин\w*|хв\w*|сек\w*|sec|"
-    r"мм|mm|см|cm|мл|ml|мг|mg|мкг|mcg|нсм|ncm|%|°|град\w*|мвт|mw|вт|бар|bar|ч|м)\b",
+    r"^(?:(?:кг|kg|лет|год|года|рок\w*|міс\w*|мес\w*|тиж\w*|нед\w*|дн\w*|час\w*|мин\w*|хв\w*|сек\w*|sec|"
+    r"мм|mm|см|cm|мл|ml|мг|mg|мкг|mcg|нсм|ncm|град\w*|мвт|mw|вт|бар|bar|ч|м)\b|[%°](?![\w%]))",
     re.IGNORECASE | re.UNICODE,
 )
 _FDI_TOOTH_CONTEXT_RE = re.compile(r"^(?:зуб\w*|tooth|teeth|моляр\w*|премоляр\w*|резец|різец|клык|ікло|fdi)$", re.IGNORECASE | re.UNICODE)
@@ -1167,11 +1171,12 @@ def build_scientific_query(query: str) -> str:
         fdi_key = f"{m_dot.group(1)}{m_dot.group(2)}" if m_dot else w
         prev_tok = tokens[i - 1] if i > 0 else ""
         next_tok = tokens[i + 1] if i + 1 < len(tokens) else ""
+        has_tooth_ctx = bool(_FDI_TOOTH_CONTEXT_RE.match(prev_tok)) or bool(_FDI_TOOTH_CONTEXT_RE.match(next_tok))
+        has_unit_after = bool(_NON_FDI_NEXT_UNIT_RE.match(next_tok))
         is_fdi_match = fdi_key in _FDI_TOOTH_MAP and (
-            bool(m_dot)
-            or bool(_FDI_TOOTH_CONTEXT_RE.match(prev_tok))
-            or bool(_FDI_TOOTH_CONTEXT_RE.match(next_tok))
-            or not bool(_NON_FDI_NEXT_UNIT_RE.match(next_tok))
+            has_tooth_ctx
+            or (bool(m_dot) and not has_unit_after)
+            or (not m_dot and not has_unit_after)
         )
         # Если число (например, "15" в "артикаин ребенку 15 кг" или "35 нсм") стоит перед единицей измерения —
         # это НЕ номер зуба FDI.

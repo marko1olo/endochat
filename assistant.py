@@ -4454,32 +4454,58 @@ _DYNAMIC_WEB_TRIGGER_RE = re.compile(
 )
 
 
-async def fetch_dynamic_web_snippets_async(query_text: str, timeout: float = 12.0) -> str:
+_GREETING_PREFIX_RE = re.compile(
+    r"^(?:привет|здравствуй(?:те)?|добрый\s+(?:день|вечер)|доброе\s+утро|подскажите(?:\s+пожалуйста)?|"
+    r"вітаю|привіт|добрий\s+(?:день|вечір)|доброго\s+ранку|підкажіть(?:\s+будь\s+ласка)?|коллеги|колеги)[,\s!.:—–\-]*",
+    re.IGNORECASE,
+)
+
+
+def _clean_web_grounding_query(query_text: str, max_len: int = 200) -> str:
+    clean_q = re.sub(r"https?://\S+", " ", query_text or "")
+    clean_q = re.sub(r"<[^>]+>", " ", clean_q)
+    clean_q = re.sub(r"@[A-Za-z0-9_]+", " ", clean_q)
+    clean_q = re.sub(r"\b[\w.+-]+@[\w-]+\.[\w.-]+\b", " ", clean_q)
+    clean_q = re.sub(r"\+?\d[\d\s\-()]{8,}\d", " ", clean_q)
+    # Очистка Telegram-метаданных сообщений: [2 ч назад | Сообщение #183869] Имя:
+    clean_q = re.sub(r"\[[^\]]+\]\s*[^:\n]+:\s*", " ", clean_q)
+    for _ in range(3):
+        stripped = _GREETING_PREFIX_RE.sub("", clean_q).strip()
+        if stripped == clean_q:
+            break
+        clean_q = stripped
+    clean_q = re.sub(r"\s+", " ", clean_q).strip()
+    return clean_q[:max_len].strip()
+
+
+async def fetch_dynamic_web_snippets_async(
+    query_text: str,
+    timeout: float = 12.0,
+    *,
+    require_trigger: bool = True,
+    max_results: int = 3,
+    max_entries: int = 3,
+    entry_max_chars: int = 1400,
+) -> str:
     """
     Динамический сбор свежих технических/клинических данных из открытых источников.
-    Запускается ТОЛЬКО если запрос содержит технические или фармакологические маркеры.
+    При require_trigger=True запускается по _DYNAMIC_WEB_TRIGGER_RE (чат и фоллбек без tool-calling).
     Работает через изолированный подпроцесс blocking_tools.web_search_async с жестким таймаутом.
     """
-    if not query_text or not _DYNAMIC_WEB_TRIGGER_RE.search(query_text):
+    if not query_text or (require_trigger and not _DYNAMIC_WEB_TRIGGER_RE.search(query_text)):
         return ""
     try:
-        clean_q = re.sub(r"@[A-Za-z0-9_]+", "", query_text)
-        # Очистка Telegram-метаданных сообщений: [2 ч назад | Сообщение #183869] Имя:
-        clean_q = re.sub(r"\[[^\]]+\]\s*[^:\n]+:\s*", " ", clean_q)
-        clean_q = re.sub(r"(?i)^(?:привет|здравствуйте|добрый день|подскажите(?: пожалуйста)?|коллеги)[,\s!]*", "", clean_q).strip()
-        if len(clean_q) < 5:
-            clean_q = query_text.strip()
-            clean_q = re.sub(r"\[[^\]]+\]\s*[^:\n]+:\s*", " ", clean_q)
-        clean_q = re.sub(r"\s+", " ", clean_q)
-        clean_q = clean_q[:120].strip()
+        clean_q = _clean_web_grounding_query(query_text, max_len=200)
+        if len(clean_q) < 4:
+            return ""
 
-        results, err = await blocking_tools.web_search_async(clean_q, max_results=3, timeout=timeout)
+        results, err = await blocking_tools.web_search_async(clean_q, max_results=max_results, timeout=timeout)
         if err or not results:
             return ""
 
         ranked, _rep = web_lookup.rank_sources(results)
         snippets = []
-        for r in ranked[:3]:
+        for r in (ranked or [])[:max_entries]:
             txt = (r.get("text") or "").strip()
             url = (r.get("url") or "").strip()
             if url:
@@ -4491,8 +4517,8 @@ async def fetch_dynamic_web_snippets_async(query_text: str, timeout: float = 12.
                         url = ""
             txt = web_lookup.sanitize_excerpt(txt)
             if txt:
-                if len(txt) > 1400:
-                    txt = txt[:1400].rsplit(" ", 1)[0] + "..."
+                if len(txt) > entry_max_chars:
+                    txt = txt[:entry_max_chars].rsplit(" ", 1)[0] + "..."
                 snippets.append(f"• {txt}\n  ({url})" if url else f"• {txt}")
 
         return "\n".join(snippets)
@@ -5169,7 +5195,8 @@ async def check_response_quality(context_msgs: list, draft_reply: str, invited: 
         logger.warning("VALIDATOR BLOCKED META LEAK in draft")
         return False, "meta_leak"
 
-    if _DEV_JARGON_RE.search(_plain_draft):
+    _plain_no_urls = re.sub(r"https?://\S+", " ", _plain_draft)
+    if _DEV_JARGON_RE.search(_plain_no_urls):
         logger.warning("VALIDATOR BLOCKED DEV JARGON LEAK in draft")
         return False, "dev_jargon_leak"
 
@@ -5193,7 +5220,7 @@ async def check_response_quality(context_msgs: list, draft_reply: str, invited: 
                 return False, f"validator_unavailable: cjk_leak ({detail})"
             if _META_DROP_RE.search(draft_reply):
                 return False, f"validator_unavailable: meta_leak ({detail})"
-            if _DEV_JARGON_RE.search(_plain_draft):
+            if _DEV_JARGON_RE.search(re.sub(r"https?://\S+", " ", _plain_draft)):
                 return False, f"validator_unavailable: dev_jargon_leak ({detail})"
             _ped_fail = _check_draft_pediatric_safety(context_msgs, draft_reply)
             if _ped_fail:
@@ -13855,7 +13882,7 @@ def _scrub_dev_jargon_from_output(text: str) -> str:
         r'(?:^|(?<=[.!?\n]\s))[^.!?\n]*?(?:'
         r'закрыт(?:ой|ую|ые|ых|ом)\s+модел\w*|закрито[їй]\s+модел\w*|'
         r'\bсервер(?:ы|и|а|ов|ам|ами|ах|е|і|ів)?\b|'
-        r'\b(?:gemini|deepseek|groq|agentrouter|llm|fts5|sqlite|telethon)\b'
+        r'\b(?:gemini|deepseek|groq|agentrouter|keenable|tavily|ddgs|llm|rag|fts5|sqlite|wal|uuid|telethon)\b'
         r')[^.!?\n]*[.!?]?',
         '',
         text,
@@ -16653,37 +16680,18 @@ async def handle_private_message(bot_client, event):
 
         wiki_corpus, archive_corpus = "", ""
         has_dental_topic = False
-
-        if not is_conversational_turn:
-            if current_has_dental or has_media or has_search_or_link_intent:
-                # Первичный клинический запрос или снимок — ищем строго по текущему вопросу без загрязнения старыми темами
-                has_dental_topic = current_has_dental or has_media
-                rag_query_str = current_clinical_str
-                keywords = extract_keywords(rag_query_str)
-                search_keywords = select_search_keywords(keywords)
-                if search_keywords:
-                    wiki_corpus, archive_corpus = await _safe_search_knowledge_corpus(search_keywords, query_text=rag_query_str, context_type="pm")
-            elif search_context_text and has_dental_term(search_context_text):
-                # Проверяем, является ли реплика уточняющим вопросом, запросом продолжения или ответом в диалоге (follow-up / answer)
-                is_followup = bool(
-                    re.search(r'\?|\b(?:а\s+|сколько|почему|как|если|можно(?:\s+ли)?|что|куда|зачем)\b', current_text, re.IGNORECASE)
-                ) or (dialogue_turn in ("DIALOGUE_ANSWER", "DIALOGUE_FOLLOWUP")) or is_clinical_progress or is_continuation_request
-                if is_followup:
-                    has_dental_topic = True
-                    rag_query_str = current_clinical_str + " " + search_context_text
-                    keywords = extract_keywords(rag_query_str)
-                    search_keywords = select_search_keywords(keywords)
-                    if search_keywords:
-                        wiki_corpus, archive_corpus = await _safe_search_knowledge_corpus(search_keywords, query_text=rag_query_str, context_type="pm")
-
         web_grounding_pm = ""
-        if not is_conversational_turn and not is_command:
+
+        async def _collect_pm_web_grounding() -> str:
+            if is_conversational_turn or is_command:
+                return ""
             try:
                 import blocking_tools as _pm_bt
                 import web_lookup as _pm_wl
+                import gemini_client as _pm_gc
                 is_pm_web_search, clean_pm_web_q, _ = _pm_wl.detect_web_search_intent(current_text)
                 if is_pm_web_search and current_text:
-                    clean_pm_web_q = clean_pm_web_q or _pm_wl.clean_query(current_text) or current_text[:120]
+                    clean_pm_web_q = _clean_web_grounding_query(clean_pm_web_q or current_text, max_len=200)
                     w_results, w_err = await _pm_bt.web_search_async(clean_pm_web_q, max_results=5, timeout=18.0)
                     if not w_err and w_results:
                         ranked_pm, _rep_pm = _pm_wl.rank_sources(w_results)
@@ -16700,24 +16708,74 @@ async def handle_private_message(bot_client, event):
                                     txt = txt[:1800].rsplit(" ", 1)[0] + "..."
                                 lines_pm.append(f"• {txt}\n  ({url})")
                         if lines_pm:
-                            web_grounding_pm = (
+                            return (
                                 "\n<web_grounding>\n"
                                 + "\n".join(lines_pm)
                                 + "\n</web_grounding>\n"
-                                + "Ниже выдержки из прочитанных страниц источников. Синтезируй из них конкретную пользу для врача "
-                                "(цифры, протоколы, выводы исследований, RR/CI, сроки, характеристики, год/DOI) прямо в ответе. "
+                                + "Ниже выдержки из прочитанных страниц источников (PubMed/PMC/Cochrane, официальные IFU/PDF производителей и др.). "
+                                "Обязательно сверяй по ним класс/тип материала, состав, сроки отливки/экспозиции, торки, дозировки и выводы исследований (RR/CI, год/DOI). "
+                                "При расхождении с памятью приоритет — у рецензируемых публикаций и официальных PDF/IFU производителя из блока выше; рекламные блоги не перевешивают безопасность. "
                                 "Не засоряй текст URL-адресами — если источники уместны, дай максимум 1–2 чистые ссылки в самом конце строкой «Источники:»."
                             )
-                elif _DYNAMIC_WEB_TRIGGER_RE.search(current_clinical_str):
-                    dyn_snippets = await fetch_dynamic_web_snippets_async(current_clinical_str, timeout=16.0)
+                elif (
+                    not (_is_keenable_primary() and bool(_pm_gc.provider_pool("agentrouter")))
+                    and _DYNAMIC_WEB_TRIGGER_RE.search(current_text)
+                ):
+                    # Когда доступен DeepSeek + Keenable, он сам решает, что искать, через нативный web_search tool
+                    # (без регулярок-костылей и без лишних подпроцессов). Префетч остаётся только для явного «найди» или фоллбека.
+                    dyn_snippets = await fetch_dynamic_web_snippets_async(
+                        current_text,
+                        timeout=14.0,
+                        require_trigger=True,
+                        max_results=5,
+                        max_entries=4,
+                        entry_max_chars=1600,
+                    )
                     if dyn_snippets:
-                        web_grounding_pm = (
+                        return (
                             f"\n<web_grounding>\n{dyn_snippets}\n</web_grounding>\n"
-                            "Используй факты, цифры и спецификации из прочитанных страниц выше для точного ответа врачу; "
-                            "не спамь ссылками внутри текста (при необходимости 1–2 чистые ссылки в конце)."
+                            "Обязательно сверяй по <web_grounding> класс/тип каждого упомянутого материала, состав, сроки отливки/экспозиции, торки и дозировки. "
+                            "При расхождении с памятью приоритет — у официальных IFU/PDF производителя, PubMed, PMC и Cochrane выше; рекламные блоги не перевешивают безопасность. "
+                            "Не спамь ссылками внутри текста (при необходимости 1–2 чистые ссылки в конце строкой «Источники:»)."
                         )
             except Exception as pm_web_err:
                 logger.debug("PM web grounding skipped: %s", pm_web_err)
+            return ""
+
+        web_grounding_task = None
+        if not is_conversational_turn and not is_command:
+            web_grounding_task = asyncio.create_task(_collect_pm_web_grounding())
+        try:
+            if not is_conversational_turn:
+                if current_has_dental or has_media or has_search_or_link_intent:
+                    # Первичный клинический запрос или снимок — ищем строго по текущему вопросу без загрязнения старыми темами
+                    has_dental_topic = current_has_dental or has_media
+                    rag_query_str = current_clinical_str
+                    keywords = extract_keywords(rag_query_str)
+                    search_keywords = select_search_keywords(keywords)
+                    if search_keywords:
+                        wiki_corpus, archive_corpus = await _safe_search_knowledge_corpus(search_keywords, query_text=rag_query_str, context_type="pm")
+                elif search_context_text and has_dental_term(search_context_text):
+                    # Проверяем, является ли реплика уточняющим вопросом, запросом продолжения или ответом в диалоге (follow-up / answer)
+                    is_followup = bool(
+                        re.search(r'\?|\b(?:а\s+|сколько|почему|как|если|можно(?:\s+ли)?|что|куда|зачем)\b', current_text, re.IGNORECASE)
+                    ) or (dialogue_turn in ("DIALOGUE_ANSWER", "DIALOGUE_FOLLOWUP")) or is_clinical_progress or is_continuation_request
+                    if is_followup:
+                        has_dental_topic = True
+                        rag_query_str = current_clinical_str + " " + search_context_text
+                        keywords = extract_keywords(rag_query_str)
+                        search_keywords = select_search_keywords(keywords)
+                        if search_keywords:
+                            wiki_corpus, archive_corpus = await _safe_search_knowledge_corpus(search_keywords, query_text=rag_query_str, context_type="pm")
+            if web_grounding_task is not None:
+                try:
+                    web_grounding_pm = await asyncio.wait_for(web_grounding_task, timeout=20.0)
+                except asyncio.TimeoutError:
+                    logger.warning("PM web grounding timed out (>20s); continuing without prefetched grounding")
+                    web_grounding_pm = ""
+        finally:
+            if web_grounding_task is not None and not web_grounding_task.done():
+                web_grounding_task.cancel()
 
         rag_prompt_section = format_rag_prompt_block(wiki_corpus, archive_corpus) + web_grounding_pm
         _fwd_hint_val = str(getattr(event, "_fwd_hint", "") or getattr(getattr(event, "message", None), "_fwd_hint", "") or "").strip()
@@ -17195,6 +17253,7 @@ async def handle_private_message(bot_client, event):
 
         async with _safe_typing_action(bot_client, chat_id):
             last_pm_candidate = ""
+            tool_grounding_ref = ""
             pm_start_time = time.time()
             PM_MAX_TOTAL_BUDGET = 650.0
             validator_context_msgs = list(
@@ -17258,6 +17317,13 @@ async def handle_private_message(bot_client, event):
                     "chat_id": chat_id,
                     "thinking_level": "HIGH",
                     "has_media": bool(has_media or media_description),
+                    "enable_web_tools": bool(
+                        _is_keenable_primary()
+                        and not is_conversational_turn
+                        and not is_command
+                        and not is_continuation_request
+                        and not web_grounding_pm
+                    ),
                 }
                 if media_description:
                     status_ctx["media_description"] = str(media_description).strip()
@@ -17324,7 +17390,11 @@ async def handle_private_message(bot_client, event):
                 if is_group_chat_ref and live_group_pulse_str:
                     validator_context_msgs.append(live_group_pulse_str)
                 validator_context_msgs.append(current_query_str)
-                pm_reference_text = "\n".join(x for x in (wiki_corpus, web_grounding_pm) if x)
+                _raw_gt = getattr(response, "grounding_text", None)
+                _cur_gt = _raw_gt.strip() if isinstance(_raw_gt, str) else ""
+                if _cur_gt:
+                    tool_grounding_ref = _cur_gt
+                pm_reference_text = "\n".join(x for x in (wiki_corpus, web_grounding_pm, tool_grounding_ref) if isinstance(x, str) and x)
                 pm_ok, pm_reason = await check_response_quality(
                     validator_context_msgs, candidate_text, invited=True, reference=pm_reference_text, target_lang=target_lang
                 )
@@ -17348,7 +17418,7 @@ async def handle_private_message(bot_client, event):
 
             if not reply_text:
                 logger.warning("PM reflection rejected chat_id=%s (%s attempts). Generating cautious LLM response.", chat_id, max_retries + 1)
-                pm_reference_text = "\n".join(x for x in (wiki_corpus, web_grounding_pm) if x)
+                pm_reference_text = "\n".join(x for x in (wiki_corpus, web_grounding_pm, tool_grounding_ref) if isinstance(x, str) and x)
                 c_ctx = dict(status_ctx) if isinstance(status_ctx, dict) else {}
                 c_ctx["kind"] = "pm_cautious_ebm"
                 c_timeout = max(30.0, min(PM_MAX_TOTAL_BUDGET - (time.time() - pm_start_time) - 5.0, 300.0))
@@ -17495,11 +17565,12 @@ async def handle_private_message(bot_client, event):
                 else:
                     user_msg_summary = text or ""
                 import runtime_guard
+                _mem_bot_reply = re.sub(r"\n{1,2}(?:<b>)?(?:Источники|Джерела):(?:</b>)?[\s\S]*$", "", reply_text, flags=re.IGNORECASE).strip() or reply_text
                 runtime_guard.create_task(
                     user_memory.update_clinician_memory_async(
                         user_id=chat_id,
                         user_message=user_msg_summary,
-                        bot_response=reply_text,
+                        bot_response=_mem_bot_reply,
                         username=sender_username,
                         first_name=sender_first_name,
                     ),

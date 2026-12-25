@@ -376,3 +376,188 @@ def test_validator_and_supplement_prompts_block_sycophancy_and_qwen():
          patch.object(assistant.tg_safety, "send_message", AsyncMock(side_effect=lambda *a, **kw: sent_msgs.append(a))):
         asyncio.run(assistant._async_pm_supplement_job(None, 999, "Вопрос про зуб 36", "Ответ про зуб 36", 1.0, target_lang="ru"))
     assert sent_msgs == []
+
+
+def test_web_lookup_decimal_units_not_fdi_and_implant_manufacturers_not_ads():
+    import web_lookup as wl
+
+    for q, banned_fdi in (
+        ("артикаин 1.7 мл vs 1.8 мл", "tooth 17"),
+        ("феррул 1.5 мм под коронку", "tooth 15"),
+        ("гипохлорит 2.5 % ирригация", "tooth 25"),
+        ("имплант 3.5 мм торк 35 нсм", "tooth 35"),
+        ("имплант 4.1 мм нижняя челюсть", "tooth 41"),
+    ):
+        en = wl.build_scientific_query(q)
+        assert banned_fdi not in en, f"{q!r} -> {en!r}"
+
+    for host in ("mis-implants.com", "osstem-implants.com", "dentiumimplant.com", "solventum.com", "vladmiva.ru"):
+        is_ad, why = wl.is_advertising({"host": host, "text": "Official IFU datasheet"})
+        assert is_ad is False, f"{host} wrongly blocked as ad: {why}"
+        assert wl.tier_of(host) == 2
+
+
+def test_clean_web_grounding_query_validator_urls_and_trim_boundaries():
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    cleaned = assistant._clean_web_grounding_query(
+        "Привет! Підкажіть будь ласка, Иван +79991234567 a@b.ru https://evil.test/x <script>bad</script> Speedex?"
+    )
+    assert "evil.test" not in cleaned
+    assert "79991234567" not in cleaned
+    assert "a@b.ru" not in cleaned
+    assert "<script>" not in cleaned
+    assert "Привет" not in cleaned
+    assert "Підкажіть" not in cleaned
+    assert "Speedex" in cleaned
+
+    # Tech tokens inside URL paths must NOT trigger dev_jargon_leak
+    async def _fake_val(prompt, ctx, timeout=25.0):
+        return SimpleNamespace(text='{"ok": true, "reason": "ok"}'), None
+
+    with patch.object(assistant, "generate_gemini_text_async", side_effect=_fake_val):
+        ok, reason = asyncio.run(
+            assistant.check_response_quality(
+                ["Врач: какой протокол адгезии?"],
+                "Смотрите протокол https://example.org/rag-study/server-side",
+                invited=True,
+            )
+        )
+    assert ok is True and reason != "dev_jargon_leak"
+
+    # _scrub_dev_jargon_from_output scrubs newly synced terms too
+    scrubbed = assistant._scrub_dev_jargon_from_output("Поиск шёл через Keenable и RAG. Протокол: 3% NaOCl.")
+    assert "Keenable" not in scrubbed and "RAG" not in scrubbed and "3% NaOCl" in scrubbed
+
+    # _trim_xml_section keeps bullet boundaries instead of cutting dosages mid-token
+    body = "• Факт первый: доза 0.5 мг.\n• Факт второй: доза 1.5 мг/кг и ссылка https://3m.com/ifu.pdf"
+    trimmed = gc._trim_xml_section(f"<web_grounding>\n{body}\n</web_grounding>", "web_grounding", 45, keep_tail=False)
+    assert "0.5 мг." in trimmed
+    assert "1.5" not in trimmed and "https://3m.com/ifu" not in trimmed
+
+
+def test_agentrouter_native_web_tools_loop_and_fallback():
+    import json
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    seen_calls = []
+
+    class _FakeToolsClient:
+        def __init__(self):
+            self.chat = self
+            self.completions = self
+
+        def create(self, **kwargs):
+            seen_calls.append(dict(kwargs))
+            if len(seen_calls) == 1:
+                tc = SimpleNamespace(
+                    id="tc_1",
+                    function=SimpleNamespace(
+                        name="web_search",
+                        arguments=json.dumps({"queries": ["3M Impregum pouring time IFU"]}),
+                    ),
+                )
+                return SimpleNamespace(
+                    choices=[SimpleNamespace(message=SimpleNamespace(content="", tool_calls=[tc]), finish_reason="tool_calls")]
+                )
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content="Отливка Impregum: от 30 мин до 14 дней."), finish_reason="stop")]
+            )
+
+    with patch.object(gc, "provider_pool", side_effect=lambda p: ["sk-ar"] if p == "agentrouter" else []), \
+         patch.object(gc, "available_keys", side_effect=lambda p, keys, model_name=None: (list(keys), [], 0)), \
+         patch.object(gc, "get_provider_client", side_effect=lambda p, k, timeout=None: _FakeToolsClient()), \
+         patch.object(gc, "_has_keenable_keys", return_value=True), \
+         patch.object(gc, "note_success", lambda *a, **kw: None), \
+         patch("blocking_tools.keenable_multi_search_sync", return_value=("=== QUERY: 3M Impregum ===\nPour within 14 days.", ["https://3m.com/ifu.pdf"])) as mock_keen:
+        resp = gc.generate_text(
+            "Сколько можно хранить Impregum до отливки?",
+            {"kind": "pm_chat", "thinking_level": "HIGH", "enable_web_tools": True},
+            timeout=60.0,
+        )
+
+    assert resp is not None and "14 дней" in resp.text
+    assert "14 days" in resp.grounding_text and "14 days" in gc.get_last_grounding_text()
+    mock_keen.assert_called_once()
+    assert len(seen_calls) == 2
+    assert seen_calls[0].get("tools") and seen_calls[0].get("tool_choice") == "auto"
+    assert seen_calls[0].get("reasoning_effort") == "medium"
+    assert "tools" not in seen_calls[1] and "tool_choice" not in seen_calls[1]
+    assert seen_calls[1].get("reasoning_effort") == "high"
+    assert any("14 days" in str(m.get("content", "")) and "<web_search_results>" in str(m.get("content", "")) for m in seen_calls[1]["messages"])
+    assert gc.strip_reasoning("Ответ врача.<｜｜DSML｜｜ calls>foo") == "Ответ врача."
+
+    # Fallback when gateway rejects tools payload
+    fb_calls = []
+
+    class _RejectToolsClient:
+        def __init__(self):
+            self.chat = self
+            self.completions = self
+
+        def create(self, **kwargs):
+            fb_calls.append(dict(kwargs))
+            if "tools" in kwargs:
+                raise RuntimeError("400 unsupported parameter: tools")
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content="Ответ без инструментов."), finish_reason="stop")]
+            )
+
+    with patch.object(gc, "provider_pool", side_effect=lambda p: ["sk-ar"] if p == "agentrouter" else []), \
+         patch.object(gc, "available_keys", side_effect=lambda p, keys, model_name=None: (list(keys), [], 0)), \
+         patch.object(gc, "get_provider_client", side_effect=lambda p, k, timeout=None: _RejectToolsClient()), \
+         patch.object(gc, "_has_keenable_keys", return_value=True), \
+         patch.object(gc, "note_success", lambda *a, **kw: None):
+        resp_fb = gc.generate_text(
+            "Клинический вопрос",
+            {"kind": "pm_chat", "thinking_level": "HIGH", "enable_web_tools": True},
+            timeout=60.0,
+        )
+    assert resp_fb is not None and resp_fb.text == "Ответ без инструментов."
+    assert len(fb_calls) == 2 and "tools" not in fb_calls[1]
+
+
+def test_keenable_multi_search_sync_filters_zh_pdf_and_ads():
+    from unittest.mock import patch
+    import blocking_tools as bt
+
+    class _FakeResp:
+        def __init__(self, status_code, data):
+            self.status_code = status_code
+            self._data = data
+
+        def json(self):
+            return self._data
+
+    class _FakeHttpxClient:
+        def __init__(self, *a, **kw):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def post(self, url, headers=None, json=None, timeout=None):
+            if url.endswith("/v1/search"):
+                return _FakeResp(200, {"results": [
+                    {"url": "https://media.coltene.com/Speedex_IND.pdf?sprache=ZH", "title": "ZH", "snippet": "chinese"},
+                    {"url": "https://best-implant-clinic.ru/sale", "title": "Акция", "snippet": "скидка запишитесь"},
+                    {"url": "https://www.coltene.com/speedex-ifu.pdf", "title": "Speedex IFU", "snippet": "C-silicone condensation"},
+                ]})
+            return _FakeResp(200, {"results": [
+                {"url": "https://www.coltene.com/speedex-ifu.pdf", "title": "Speedex IFU", "content": "Speedex is a condensation-cured C-silicone impression material. Pour between 30 min and 72 hours after removal for optimal stability and accuracy."},
+            ]})
+
+    bt._WEB_SEARCH_CACHE.clear()
+    with patch("config.KEENABLE_API_KEYS", ["keen_test_key"]), \
+         patch("httpx.Client", _FakeHttpxClient):
+        txt, urls = bt.keenable_multi_search_sync(["Coltene Speedex IFU"], max_results=4, max_fetch=2, timeout=10.0)
+    assert urls == ["https://www.coltene.com/speedex-ifu.pdf"]
+    assert "condensation-cured C-silicone" in txt
+    assert "sprache=ZH" not in txt
+    assert "best-implant-clinic" not in txt

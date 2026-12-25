@@ -21,9 +21,61 @@ from openai import OpenAI  # noqa: E402
 logger = logging.getLogger(__name__)
 
 class DummyResponse:
-    def __init__(self, text, model=None):
+    def __init__(self, text, model=None, grounding_text=""):
         self.text = text
         self.model = model
+        self.grounding_text = grounding_text or ""
+
+
+_LAST_GROUNDING_TEXT = ""
+
+
+def get_last_grounding_text() -> str:
+    return _LAST_GROUNDING_TEXT
+
+
+def _has_keenable_keys() -> bool:
+    raw = getattr(config, "KEENABLE_API_KEYS", None) or ()
+    if isinstance(raw, str):
+        return any(k.strip() for k in raw.split(","))
+    return any(str(k).strip() for k in raw)
+
+
+WEB_SEARCH_TOOL_SCHEMA = {
+    "type": "function",
+    "function": {
+        "name": "web_search",
+        "description": (
+            "Search dental PubMed/PMC/Cochrane and official manufacturer IFU/PDF documentation. "
+            "Pass 1-3 short, focused single-topic queries. NEVER include patient names, phone numbers, "
+            "or emails. Fix obvious brand typos (e.g. Impregun -> Impregum). For international brands "
+            "prefer English with IFU/PDF/PubMed terms; for regional/Cyrillic brands (e.g. Девит-АРС, "
+            "Апексдент, Холисал) keep the exact original brand name to verify real composition—never guess."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "queries": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "1-3 focused single-topic search queries with zero patient PII.",
+                }
+            },
+            "required": ["queries"],
+        },
+    },
+}
+
+_TOOL_WEB_GROUNDING_SYSTEM_NOTE = (
+    "\n\n[ВСТРОЕННЫЙ ПОИСК И ПРОВЕРКА ФАКТОВ]:\n"
+    "Если вопрос врача касается конкретных брендов, материалов, класса/состава, сроков отливки или хранения, "
+    "срока годности после вскрытия, торков, артикулов, совместимости, дозировок или свежих гайдлайнов — "
+    "СНАЧАЛА вызови web_search (по 1 короткому запросу на каждую сущность/тему, строго БЕЗ ФИО/телефонов/почты). "
+    "Для незнакомых или кириллических брендов ищи точное название и не угадывай состав. "
+    "На короткие процедурные отчёты у кресла («достал», «обошёл», «спилил») и чистую базовую логику отвечай сразу без поиска. "
+    "После получения результатов приоритет у официальных IFU/PDF производителя, PubMed, PMC и Cochrane; "
+    "не спамь URL внутри текста (при опоре на внешние факты можно добавить в конце строку «Источники:» с 1–2 чистыми ссылками)."
+)
 
 def _env_int(name, default):
     alt_name = name.replace("STOMCHAT_", "ENDOCHAT_") if name.startswith("STOMCHAT_") else name.replace("ENDOCHAT_", "STOMCHAT_")
@@ -78,6 +130,10 @@ def strip_reasoning(text):
     m_close = re.search(r"(?i)</(think|thought|reasoning)>", cleaned)
     if m_close:
         cleaned = cleaned[m_close.end():]
+    # 4. Срезаем утечки внутренней DSML-разметки tool-call (напр. DeepSeek <｜DSML｜...>)
+    m_dsml = re.search(r"<[|｜]{1,2}\s*DSML\s*[|｜]{1,2}", cleaned, flags=re.IGNORECASE)
+    if m_dsml:
+        cleaned = cleaned[:m_dsml.start()]
     return cleaned.strip()
 
 
@@ -1021,7 +1077,7 @@ def compute_call_timeout(
         # Lite-модели в интерактивном чате обычно отвечают за 3–10с: не даём зависшей
         # попытке сжигать 45–150с при наличии резервов в хвосте каскада.
         if provider == "gemini" and "lite" in model_name.lower() and not is_last_model:
-            ceiling = min(ceiling, 30.0)
+            ceiling = min(ceiling, 25.0)
         # Если общий бюджет запроса невелик (<= 45с) и это не последняя модель,
         # первая модель не может съесть более 60% общего бюджета
         if timeout and timeout <= 45.0 and not is_last_model:
@@ -1267,9 +1323,15 @@ def _trim_xml_section(text: str, tag: str, max_chars: int, keep_tail: bool = Fal
                 clipped = clipped[nl + 1:]
             return f"{open_t}\n[...ранний контекст сокращён...]\n{clipped.strip()}\n{close_t}"
         clipped = body[:max_chars]
-        nl = clipped.rfind("\n")
-        if nl >= max_chars // 2:
-            clipped = clipped[:nl]
+        # Режем по границам буллетов/абзацев/предложений, чтобы не рубить дозировки и URL пополам.
+        cut_pos = -1
+        for sep in ("\n• ", "\n\n", "\n", ". "):
+            pos = clipped.rfind(sep)
+            if pos >= max_chars // 2:
+                cut_pos = pos + (1 if sep == ". " else 0)
+                break
+        if cut_pos > 0:
+            clipped = clipped[:cut_pos]
         return f"{open_t}\n{clipped.strip()}\n[...хвост блока сокращён...]\n{close_t}"
 
     return pat.sub(_repl, text)
@@ -1700,6 +1762,8 @@ def _is_safe_truncated_draft(text: str) -> bool:
 
 def generate_text(prompt, status_context=None, timeout=None):
     """Generate summary text through Gemini with Groq fallback."""
+    global _LAST_GROUNDING_TEXT
+    _LAST_GROUNDING_TEXT = ""
     _reset_failure()
     kind = status_context.get("kind") if status_context else None
     # is_pm здесь больше нет намеренно: он остался от ПРЕЖНЕЙ таблицы
@@ -2130,6 +2194,36 @@ def generate_text(prompt, status_context=None, timeout=None):
                         create_kwargs["reasoning_effort"] = _resolve_agentrouter_reasoning_effort(status_context, prompt=call_prompt)
 
                     use_responses_api = (provider == "agentrouter" and is_gpt_sol)
+                    use_web_tools = (
+                        provider == "agentrouter"
+                        and not use_responses_api
+                        and not is_triage
+                        and not is_validator
+                        and not is_poll_gen
+                        and isinstance(status_context, dict)
+                        and bool(status_context.get("enable_web_tools"))
+                        and _has_keenable_keys()
+                        and (deadline is None or (deadline - time.monotonic()) >= 22.0)
+                    )
+                    tool_turn1_effort = None
+                    if use_web_tools:
+                        tool_turn1_effort = create_kwargs.get("reasoning_effort")
+                        create_kwargs["tools"] = [WEB_SEARCH_TOOL_SCHEMA]
+                        create_kwargs["tool_choice"] = "auto"
+                        if tool_turn1_effort == "high":
+                            create_kwargs["reasoning_effort"] = "medium"
+                        msgs_for_tools = list(create_kwargs.get("messages") or [])
+                        if msgs_for_tools and msgs_for_tools[0].get("role") == "system":
+                            msgs_for_tools[0] = {
+                                **msgs_for_tools[0],
+                                "content": msgs_for_tools[0]["content"] + _sanitize_agentrouter_text(_TOOL_WEB_GROUNDING_SYSTEM_NOTE),
+                            }
+                        else:
+                            msgs_for_tools = [
+                                {"role": "system", "content": _sanitize_agentrouter_text(_TOOL_WEB_GROUNDING_SYSTEM_NOTE.strip())}
+                            ] + msgs_for_tools
+                        create_kwargs["messages"] = msgs_for_tools
+                    tool_grounding_ref = ""
                     while True:
                         try:
                             if use_responses_api:
@@ -2260,20 +2354,95 @@ def generate_text(prompt, status_context=None, timeout=None):
                                         except Exception:
                                             pass
                             response = client.chat.completions.create(**create_kwargs)
+                            if use_web_tools and response and getattr(response, "choices", None):
+                                _t1_msg = response.choices[0].message
+                                _tcs = list(getattr(_t1_msg, "tool_calls", None) or [])
+                                if _tcs:
+                                    _tool_queries = []
+                                    for _tc in _tcs:
+                                        try:
+                                            _t_args = json.loads(getattr(_tc.function, "arguments", "") or "{}")
+                                            for _qq in (_t_args.get("queries") or []):
+                                                if isinstance(_qq, str) and _qq.strip():
+                                                    _tool_queries.append(_qq.strip())
+                                        except Exception as _arg_err:
+                                            logger.warning("web_search tool args parse failed: %s", _arg_err)
+                                    _rem_tool = (deadline - time.monotonic()) if deadline is not None else 45.0
+                                    if _tool_queries and _rem_tool >= 12.0:
+                                        import blocking_tools as _bt_tool
+                                        _search_to = min(14.0, max(5.0, _rem_tool - 10.0))
+                                        _found_text, _found_urls = _bt_tool.keenable_multi_search_sync(
+                                            _tool_queries,
+                                            max_results=4,
+                                            max_fetch=2,
+                                            timeout=_search_to,
+                                        )
+                                        if _found_text:
+                                            tool_grounding_ref = _sanitize_agentrouter_text(_found_text)[:9000]
+                                        _t2_msgs = []
+                                        if create_kwargs["messages"] and create_kwargs["messages"][0].get("role") == "system":
+                                            _sys_clean = create_kwargs["messages"][0]["content"].replace(
+                                                _sanitize_agentrouter_text(_TOOL_WEB_GROUNDING_SYSTEM_NOTE), ""
+                                            )
+                                            _t2_msgs.append({"role": "system", "content": _sys_clean})
+                                        _t2_user_orig = next(
+                                            (m.get("content") for m in create_kwargs["messages"] if m.get("role") == "user"),
+                                            "",
+                                        )
+                                        _tool_payload = _sanitize_agentrouter_text(
+                                            _found_text or "По запросу ничего релевантного не найдено."
+                                        )
+                                        _synth_note = (
+                                            "\n\n<web_search_results>\n"
+                                            + _tool_payload
+                                            + "\n</web_search_results>\n"
+                                            "Отвечай сразу врачу на основе найденных данных (повторный поиск не нужен). "
+                                            "При расхождении с памятью приоритет — у официальных IFU/PDF производителя, PubMed, PMC и Cochrane. "
+                                            "Если запрошенный бренд отсутствует в результатах — прямо скажи, что спецификации не найдено, не выдумывай. "
+                                            "Не спамь URL в теле ответа (при опоре на внешние факты можно добавить в конце «Источники:» с 1–2 чистыми ссылками)."
+                                        )
+                                        if isinstance(_t2_user_orig, list):
+                                            _t2_user_content = list(_t2_user_orig) + [{"type": "text", "text": _sanitize_agentrouter_text(_synth_note)}]
+                                        else:
+                                            _t2_user_content = str(_t2_user_orig) + _sanitize_agentrouter_text(_synth_note)
+                                        _t2_msgs.append({"role": "user", "content": _t2_user_content})
+                                        # Убираем tools/tool_choice/role=tool на шаге 2: шлюзы DeepSeek иначе
+                                        # иногда протекают сырым <｜DSML｜calls> вместо ответа врачу.
+                                        create_kwargs["messages"] = _t2_msgs
+                                        create_kwargs.pop("tools", None)
+                                        create_kwargs.pop("tool_choice", None)
+                                        if tool_turn1_effort:
+                                            create_kwargs["reasoning_effort"] = tool_turn1_effort
+                                        use_web_tools = False
+                                        response = client.chat.completions.create(**create_kwargs)
+                                    elif _tcs and not _tool_queries:
+                                        create_kwargs.pop("tools", None)
+                                        create_kwargs.pop("tool_choice", None)
+                                        use_web_tools = False
+                                        response = client.chat.completions.create(**create_kwargs)
                             break
                         except TypeError as err:
                             err_str = str(err).lower()
                             if "unexpected keyword" in err_str:
                                 popped = False
-                                for bad_kw in ("reasoning_effort", "max_tokens", "temperature"):
+                                for bad_kw in ("reasoning_effort", "max_tokens", "temperature", "tools", "tool_choice"):
                                     if bad_kw in create_kwargs and bad_kw in err_str:
                                         create_kwargs.pop(bad_kw, None)
                                         popped = True
                                 if popped:
+                                    use_web_tools = False
                                     continue
                             raise
                         except Exception as err:
                             err_str = str(err).lower()
+                            if ("tool" in err_str or "function" in err_str) and "tools" in create_kwargs:
+                                logger.warning("AgentRouter %s rejected tools payload (%s); retrying without tools", model_name, err_str[:120])
+                                create_kwargs.pop("tools", None)
+                                create_kwargs.pop("tool_choice", None)
+                                use_web_tools = False
+                                if tool_turn1_effort:
+                                    create_kwargs["reasoning_effort"] = tool_turn1_effort
+                                continue
                             if ("reasoning_effort" in err_str or "invalid argument" in err_str) and "reasoning_effort" in create_kwargs:
                                 create_kwargs.pop("reasoning_effort", None)
                                 continue
@@ -2359,7 +2528,9 @@ def generate_text(prompt, status_context=None, timeout=None):
                         )
                         _release_generation_status(status_context)
                         _reset_failure()
-                        return DummyResponse(text_result, model=model_name)
+                        if tool_grounding_ref:
+                            _LAST_GROUNDING_TEXT = tool_grounding_ref
+                        return DummyResponse(text_result, model=model_name, grounding_text=tool_grounding_ref)
 
                     logger.warning(f"{provider.capitalize()} returned empty response attempt={attempt + 1}/{max_attempts} key={key_id}")
                     _write_generation_status(
