@@ -470,11 +470,11 @@ async def test_vision_error_classification_groq_413_ar_tuning_and_passive_order(
     assert "deepseek-v4.1-flash" not in gc.get_banned_models()
     fit_mock.assert_not_called()
 
-    # Check AR outbound prompt sanitized, effort=medium, max_tokens=8192
+    # Check AR outbound prompt sanitized, effort=high, max_tokens=32768
     ar_calls = [kw for m, kw in calls if m == "deepseek-v4.1-flash"]
     assert ar_calls
-    assert ar_calls[0]["reasoning_effort"] == "medium"
-    assert ar_calls[0]["max_tokens"] == 8192
+    assert ar_calls[0]["reasoning_effort"] == "high"
+    assert ar_calls[0]["max_tokens"] == 32768
     ar_text = ar_calls[0]["messages"][0]["content"][0]["text"]
     assert "ключевое" not in ar_text.lower()
     assert "главное" in ar_text.lower()

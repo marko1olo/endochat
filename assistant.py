@@ -5638,7 +5638,7 @@ async def generate_dialogue_fallback_async(
         if "kind" not in ctx:
             ctx["kind"] = "dialogue_fallback"
         ctx["enable_web_tools"] = False
-        ctx["thinking_level"] = "MEDIUM"
+        ctx["thinking_level"] = "HIGH"
         response, err = await generate_gemini_text_async(fallback_prompt, ctx, timeout=timeout)
         fb_text = getattr(response, "text", "") if response else ""
         fb_text = clean_html_formatting(fb_text.strip()) if fb_text else ""
@@ -16544,7 +16544,7 @@ async def handle_private_message(bot_client, event):
             async def _web_answer_call(prompt, timeout):
                 """Генерация по выдержкам. Бюджет приходит СВЕРХУ, а не берётся свой."""
                 web_ctx = {"kind": "pm_web_lookup", "chat_id": chat_id,
-                           "thinking_level": "MEDIUM"}
+                           "thinking_level": "HIGH"}
                 web_response, web_error = await generate_gemini_text_async(
                     prompt, web_ctx, timeout=timeout
                 )
@@ -18629,7 +18629,7 @@ NO — если это:
 
         if not reply_text:
             logger.warning("Bot mention all %s reflection attempts rejected msg_id=%s. Generating cautious fallback.", max_retries + 1, msg_id)
-            ebm_ctx = {"kind": "bot_mention_ebm_fallback", "chat_id": chat_id, "thinking_level": "MEDIUM"}
+            ebm_ctx = {"kind": "bot_mention_ebm_fallback", "chat_id": chat_id, "thinking_level": "HIGH"}
             _mnt_ref_fb = _build_validator_reference(mention_wiki if 'mention_wiki' in locals() else "", web_ctx, tool_grounding_mnt)
             fb_candidate, _fb_reason = await generate_dialogue_fallback_async(
                 context_msgs=marked_ctx_lines[-6:] if 'marked_ctx_lines' in locals() else [],
@@ -20987,7 +20987,7 @@ async def _generate_pm_case_derived_doc(bot_client, event, chat_id: int, mode: s
         )
         fallback_msg = "🗣 <i>Не удалось подготовить памятку по текущему диалогу. Напишите пару слов о рекомендациях, и я оформлю текст для пациента.</i>"
 
-    resp, err = await generate_gemini_text_async(doc_prompt, {"kind": f"pm_nba_{mode}", "chat_id": chat_id, "thinking_level": "MEDIUM"}, timeout=90.0)
+    resp, err = await generate_gemini_text_async(doc_prompt, {"kind": f"pm_nba_{mode}", "chat_id": chat_id, "thinking_level": "HIGH"}, timeout=150.0)
     out_text = getattr(resp, "text", None) if not err else None
     if out_text and out_text.strip():
         out_text = clean_html_formatting(out_text.strip(), allow_long=True, keep_code_blocks=(mode == "memo"))
@@ -21095,7 +21095,7 @@ async def handle_nba_callback(bot_client, event, data_str):
                 return await blocking_tools.web_search_async(query, web_lookup.SEARCH_MAX_RESULTS, timeout=timeout)
 
             async def _nba_answer(prompt, timeout):
-                web_ctx = {"kind": "pm_web_lookup", "chat_id": chat_id, "thinking_level": "MEDIUM"}
+                web_ctx = {"kind": "pm_web_lookup", "chat_id": chat_id, "thinking_level": "HIGH"}
                 resp, err = await generate_gemini_text_async(prompt, web_ctx, timeout=timeout)
                 return (getattr(resp, "text", None) or "").strip(), err
 

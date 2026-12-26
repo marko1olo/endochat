@@ -54,7 +54,7 @@ VISION_CONCURRENCY = max(1, _env_int("STOMCHAT_VISION_CONCURRENCY", 1))
 GROQ_HTTP_TIMEOUT_SECONDS = max(5, _env_int("STOMCHAT_GROQ_HTTP_TIMEOUT_SECONDS", 30))
 AGENTROUTER_VISION_HTTP_TIMEOUT_SECONDS = max(
     GROQ_HTTP_TIMEOUT_SECONDS,
-    _env_int("STOMCHAT_AGENTROUTER_VISION_TIMEOUT_SECONDS", 95),
+    _env_int("STOMCHAT_AGENTROUTER_VISION_TIMEOUT_SECONDS", 150),
 )
 VISION_IMAGE_PREP_TIMEOUT_SECONDS = max(5, _env_int("STOMCHAT_VISION_IMAGE_PREP_TIMEOUT_SECONDS", 45))
 VISION_MIN_CALL_INTERVAL_SECONDS = 3.0
@@ -1021,7 +1021,7 @@ async def _describe_bytes_cascade(
                             "messages": [{"role": "user", "content": content_arr}],
                         }
                         if provider == "agentrouter":
-                            chat_kwargs["reasoning_effort"] = "medium"
+                            chat_kwargs["reasoning_effort"] = "high"
                             chat_kwargs["max_tokens"] = 32768
                         else:
                             chat_kwargs["max_tokens"] = 3072 if provider == "groq" else 4096

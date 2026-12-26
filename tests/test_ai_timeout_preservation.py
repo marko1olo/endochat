@@ -129,8 +129,8 @@ def test_assistant_clinical_timeouts():
     with open(assistant_path, "r", encoding="utf-8") as f:
         content = f.read()
 
-    # 1. Рецензентский ретрай (строка ~6600): timeout=300.0 (не 45.0)
-    assert "timeout=45.0" not in content, "Found obsolete timeout=45.0 in assistant.py!"
+    # 1. Рецензентский ретрай (строка ~6600): timeout=300.0 (не LLM timeout=45.0; download_media отдельно)
+    assert not re.search(r"generate_gemini_text_async\([^\n]*timeout=45\.0\)", content), "Found obsolete LLM timeout=45.0 in assistant.py!"
     assert re.search(r"generate_gemini_text_async\(current_prompt,\s*status_ctx,\s*timeout=300\.0\)", content), (
         "Clinical reviewer retry must have timeout=300.0"
     )
@@ -141,10 +141,10 @@ def test_assistant_clinical_timeouts():
     )
 
     # 3. PM бюджет: PM_MAX_TOTAL_BUDGET = 600.0 (< 650с внешнего wait_for в main.py, запас 50с на доставку)
-    # и attempt_timeout ограничен сверху 300с без опасного пола max(60.0, ...)
+    # и attempt_timeout ограничен сверху 360с с резервом 85с под HIGH-валидатор
     assert "PM_MAX_TOTAL_BUDGET = 600.0" in content, "PM_MAX_TOTAL_BUDGET must be 600.0 (< 650s outer timeout)"
-    assert re.search(r"attempt_timeout\s*=\s*min\(max\(15\.0,\s*rem_pm_budget\s*-\s*35\.0\),\s*300\.0\)", content), (
-        "attempt_timeout must reserve 35s and cap at 300.0s inside PM_MAX_TOTAL_BUDGET"
+    assert re.search(r"attempt_timeout\s*=\s*min\(max\(15\.0,\s*rem_pm_budget\s*-\s*85\.0\),\s*360\.0\)", content), (
+        "attempt_timeout must reserve 85s and cap at 360.0s inside PM_MAX_TOTAL_BUDGET"
     )
 
     # 4. Консилиум ретрай (строка ~15219): timeout=240.0 (не 60)

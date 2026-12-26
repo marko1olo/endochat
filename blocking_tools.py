@@ -615,12 +615,11 @@ def _web_search_sync(query, max_results, timeout=None):
         fetch_t0 = time.monotonic()
         extract_prompt = (
             f"User question: {query[:240]}. "
-            "From this page extract ALL relevant verbatim clinical facts, complete step-by-step "
-            "protocol parameters, tables, material class/composition, concentrations, dosages, etching/curing/setting/storage times, "
-            "compatibility/torque/specs, success rates (RR/CI/%), sample sizes, follow-up, contraindications, "
-            "and journal/DOI/year. Keep every number and unit verbatim; do NOT over-summarize into 1-2 lines. "
-            "Skip only affiliations, navigation menus, cookie banners, and ads. "
-            "If the page has nothing relevant, reply with exactly: NO_RELEVANT_INFO"
+            "Extract ALL relevant verbatim clinical facts from this page that help answer this query, keeping numbers, "
+            "units, step-by-step protocols, materials/composition, concentrations/dosages/times/torques if mentioned, "
+            "indications, contraindications, clinical outcomes (RR/CI/%), sample sizes, follow-up, and journal/DOI/year verbatim. "
+            "Do NOT over-summarize into 1-2 lines. Skip only affiliations, navigation menus, cookie banners, and ads. "
+            "Reply NO_RELEVANT_INFO only if the page is unrelated to the query."
         )
         try:
             fresp = client.post(
@@ -1589,11 +1588,12 @@ def keenable_multi_search_sync(queries, max_results=4, max_fetch=2, timeout=28.0
                     if f_urls and f_rem >= 3.0:
                         q_fetch_req = len(f_urls)
                         f_prompt = (
-                            f"Query: {q_str}. Extract ALL relevant verbatim facts answering this query: exact material class "
-                            "(e.g. condensation C-silicone vs addition A-silicone/VPS vs polyether), chemical composition, "
-                            "complete step-by-step protocol, pour/storage/etching/curing/setting times, shelf life after opening, "
-                            "torques, dosages, contraindications, clinical outcomes (RR/CI/%), and DOI/year. "
-                            "Keep every number/unit verbatim; do NOT over-summarize into 1-2 lines. Skip only menus/ads. Reply NO_RELEVANT_INFO if irrelevant."
+                            f"Query: {q_str}. Extract ALL relevant verbatim clinical facts from this page that help answer "
+                            "this query, keeping numbers, units, step-by-step protocols, materials/composition, "
+                            "concentrations/dosages/times/torques if mentioned, indications, contraindications, "
+                            "clinical outcomes (RR/CI/%), and journal/DOI/year verbatim. "
+                            "Do NOT over-summarize into 1-2 lines. Skip only navigation menus, cookie banners, and ads. "
+                            "Reply NO_RELEVANT_INFO only if the page is unrelated to the query."
                         )
                         _fetch_keys = [api_key] + [k for k in alive if k != api_key][:1]
                         for _f_idx, _f_key in enumerate(_fetch_keys):
