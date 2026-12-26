@@ -1368,9 +1368,9 @@ async def _generate_dispute_commentary(
 5. Только валидный Telegram HTML (<b> при необходимости; НИКАКИХ <p>, <br>, <ul>), без Markdown-звёздочек.
 6. Если по сути спора добавить нечего или это не клиническая дискуссия — верни ровно: NO_PING."""
 
-    status_ctx = {"kind": "pm_ping", "chat_id": sample_uid, "thinking_level": "MEDIUM"}
+    status_ctx = {"kind": "pm_ping", "chat_id": sample_uid, "thinking_level": "HIGH"}
     try:
-        resp, err = await asyncio.wait_for(llm_fn(prompt, status_ctx, timeout=45.0), timeout=60.0)
+        resp, err = await asyncio.wait_for(llm_fn(prompt, status_ctx, timeout=90.0), timeout=110.0)
     except Exception as exc:
         logger.warning("Dispute commentary LLM failed: %s", exc)
         return None

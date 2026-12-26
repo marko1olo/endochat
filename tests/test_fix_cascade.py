@@ -501,11 +501,11 @@ check("«vision» 1-я модель gemini-3.5-flash-lite", vis_cascade[0] == ("
 check("«vision» 2-я модель gemini-3.1-flash-lite", vis_cascade[1] == ("gemini-3.1-flash-lite", "gemini"))
 check("«vision» 3-я модель gemini-3.6-flash", vis_cascade[2] == ("gemini-3.6-flash", "gemini"))
 
-# 4. Таймаут валидатора: максимум 45с на запрос при большом бюджете (под HIGH-мышление)
+# 4. Таймаут валидатора: максимум 25с на запрос при большом бюджете (MEDIUM)
 reset({m: ANY_FAIL for m in ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "qwen/qwen3.8-27b", "openai/gpt-oss-120b", "gemini-3.6-flash")}, spend_full_timeout=False)
 gc.generate_text("проверь черновик", {"kind": "response_validator"}, timeout=120)
 val_timeouts = timeouts_used()
-check("таймаут каждого запроса валидатора не превышает 45с", all(t <= 45.01 for t in val_timeouts), f"got {val_timeouts}")
+check("таймаут каждого запроса валидатора не превышает 25с", all(t <= 25.01 for t in val_timeouts), f"got {val_timeouts}")
 check("валидатор не делал запросов к agentrouter", not any(m == ar_model for m in models_used()))
 config.AGENTROUTER_KEYS = []
 

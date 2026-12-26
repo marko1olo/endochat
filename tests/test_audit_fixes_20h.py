@@ -1,4 +1,3 @@
-import asyncio
 import os
 import sys
 import unittest
@@ -40,9 +39,11 @@ class TestAuditFixes20h(unittest.IsolatedAsyncioTestCase):
     def test_02_lifeline_response_timeout_budget(self):
         """Проверка, что таймаут для lifeline_response не занижен (>= 60с) для прохождения каскада."""
         # Проверяем в исходном коде или сигнатуре вызова _call_llm_adapter
-        import inspect
+        import inspect, re
         src = inspect.getsource(question_lifeline.generate_lifeline_response)
-        self.assertTrue("timeout=75.0" in src or "timeout=85.0" in src)
+        m = re.search(r"timeout=(\d+(?:\.\d+)?)", src)
+        self.assertIsNotNone(m, "timeout= not found in generate_lifeline_response")
+        self.assertGreaterEqual(float(m.group(1)), 60.0)
 
     def test_03_reaction_engine_complication_patterns(self):
         """Проверка детерминированного блокирования реакций на новые осложнения (ледж, ступенька, стриппинг, проталкивание)."""
@@ -61,7 +62,6 @@ class TestAuditFixes20h(unittest.IsolatedAsyncioTestCase):
     def test_04_clinical_rescue_is_case_already_rescued(self):
         """Проверка работы функции is_case_already_rescued на SQLite БД."""
         import tempfile
-        import sqlite3
 
         with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as tf:
             test_db = tf.name
@@ -105,6 +105,7 @@ class TestAuditFixes20h(unittest.IsolatedAsyncioTestCase):
             # Проверяем, что drop_pm_ping корректно удаляет юзера
             assistant.drop_pm_ping("9249315760")
             self.assertNotIn("9249315760", dummy_state["pm_pings"])
+            mock_save.assert_called()
 
     def test_06_pm_supplement_cascade_budget_protection(self):
         """Проверка защиты каскада PM supplement от бесконечного зависания при медленном провайдере."""

@@ -264,10 +264,10 @@ class TestLlmCascadeBudgetAudit(unittest.TestCase):
         self.clock.t = 0.0
         self.spend_full_timeout = False
         self.model_outcomes = {"gemini-3.1-flash-lite": '{"ok": true, "reason": "ok"}'}
-        val = gc.generate_text("проверка", {"kind": "response_validator", "thinking_level": "HIGH"}, timeout=75.0)
+        val = gc.generate_text("проверка", {"kind": "response_validator", "thinking_level": "MEDIUM"}, timeout=35.0)
         self.assertIsNotNone(val)
         val_calls = [t for m, _, t in self.requests_log if m == "gemini-3.1-flash-lite"]
-        self.assertTrue(val_calls and 25.0 <= val_calls[0] <= 45.0, f"Expected validator call timeout 25-45s, got {val_calls}")
+        self.assertTrue(val_calls and 12.0 <= val_calls[0] <= 25.0, f"Expected validator call timeout 12-25s, got {val_calls}")
 
 
 if __name__ == "__main__":

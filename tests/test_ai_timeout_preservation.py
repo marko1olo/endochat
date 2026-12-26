@@ -141,10 +141,10 @@ def test_assistant_clinical_timeouts():
     )
 
     # 3. PM бюджет: PM_MAX_TOTAL_BUDGET = 600.0 (< 650с внешнего wait_for в main.py, запас 50с на доставку)
-    # и attempt_timeout ограничен сверху 360с с резервом 85с под HIGH-валидатор
+    # и attempt_timeout ограничен сверху 360с с резервом 45с под MEDIUM-валидатор
     assert "PM_MAX_TOTAL_BUDGET = 600.0" in content, "PM_MAX_TOTAL_BUDGET must be 600.0 (< 650s outer timeout)"
-    assert re.search(r"attempt_timeout\s*=\s*min\(max\(15\.0,\s*rem_pm_budget\s*-\s*85\.0\),\s*360\.0\)", content), (
-        "attempt_timeout must reserve 85s and cap at 360.0s inside PM_MAX_TOTAL_BUDGET"
+    assert re.search(r"attempt_timeout\s*=\s*min\(max\(15\.0,\s*rem_pm_budget\s*-\s*45\.0\),\s*360\.0\)", content), (
+        "attempt_timeout must reserve 45s and cap at 360.0s inside PM_MAX_TOTAL_BUDGET"
     )
 
     # 4. Консилиум ретрай (строка ~15219): timeout=240.0 (не 60)

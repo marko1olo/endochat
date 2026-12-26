@@ -98,6 +98,24 @@ def _get_community_title() -> str:
         return "EndoHelper чат"
     return "Чат УЧИМСЯ ВМЕСТЕ"
 
+
+def _resolve_archive_db_path() -> str:
+    """Возвращает путь к архивной БД активного контура (config.ARCHIVE_DB_PATH -> endo_archive.db / stomat_archive.db)."""
+    cfg_p = getattr(config, "ARCHIVE_DB_PATH", None)
+    if cfg_p:
+        return str(cfg_p)
+    if _is_endo_repo() and os.path.exists("endo_archive.db"):
+        return "endo_archive.db"
+    return "stomat_archive.db"
+
+
+def _resolve_wiki_db_path() -> str:
+    """Возвращает путь к базе дистиллированных фактов (config.WIKI_DB_PATH -> stomat_wiki.db)."""
+    cfg_p = getattr(config, "WIKI_DB_PATH", None)
+    if cfg_p:
+        return str(cfg_p)
+    return "stomat_wiki.db"
+
 try:
     from zoneinfo import ZoneInfo
     MSK_TZ = ZoneInfo("Europe/Moscow")
@@ -1246,7 +1264,7 @@ async def check_and_react_standalone(event, msg_id: int, text: str, sender_name:
         allowed_str = " ".join(unique_allowed)
 
         # 7. Лёгкий LLM-тираж
-        triage_prompt = f"""Ты — врач-стоматолог в профессиональном Telegram-чате «EndoHelper чат».
+        triage_prompt = f"""Ты — врач-стоматолог в профессиональном Telegram-чате «{_get_community_title()}».
 Прочитай сообщение коллеги. Заслуживает ли оно реакции-эмодзи?
 
 {sender_name}: «{text[:350]}»
@@ -1342,7 +1360,7 @@ async def check_dialogue_continuation_triage(dialogue_chain, recent_chat=None, i
         context_str = "\n".join(safe_chain)
 
         if is_direct_reply:
-            triage_prompt = f"""Ты — клинический координатор профессионального врачебного сообщества «EndoHelper чат».
+            triage_prompt = f"""Ты — клинический координатор профессионального врачебного сообщества «{_get_community_title()}».
 Врач нажал кнопку «Ответить» непосредственно на сообщение нашего ИИ-ассистента (Бота). Идёт направленный клинический диалог/консилиум.
 Цепочка реплик между врачом и ботом:
 {context_str}
@@ -1369,7 +1387,7 @@ NO — если диалог завершён («спасибо», «ок»), в
         else:
             safe_recent = [_format_chain_item(x) for x in (recent_chat or []) if x]
             recent_chat_str = "\n".join(safe_recent) if safe_recent else "(нет недавних сообщений)"
-            triage_prompt = f"""Ты — клинический координатор профессионального врачебного сообщества «EndoHelper чат».
+            triage_prompt = f"""Ты — клинический координатор профессионального врачебного сообщества «{_get_community_title()}».
 В чате идет клинический диалог/консилиум с участием нашего ИИ-ассистента (Бота).
 Бот собирается ответить на реплику врача из цепочки диалога:
 {context_str}
@@ -4282,10 +4300,11 @@ async def search_knowledge_corpus(keywords, query_text="", context_type="default
                 except Exception as e:
                     logger.error(f"Error searching clinical_protocols in {bot_db_path}: {e}")
 
-            # 1. Search stomat_wiki.db - ordered by multi-keyword intersection & confidence DESC
-            if has_clinical_kw and os.path.exists("stomat_wiki.db"):
+            _wiki_db = _resolve_wiki_db_path()
+            # 1. Search distilled wiki DB - ordered by multi-keyword intersection & confidence DESC
+            if has_clinical_kw and os.path.exists(_wiki_db):
                 try:
-                    with contextlib.closing(sqlite3.connect("file:stomat_wiki.db?mode=ro", uri=True, timeout=30)) as conn:
+                    with contextlib.closing(sqlite3.connect(f"file:{_wiki_db}?mode=ro", uri=True, timeout=30)) as conn:
                         conn.execute("PRAGMA busy_timeout = 30000")
                         c = conn.cursor()
                         wiki_clauses = [like_any_case("content", kw) for kw in keywords]
@@ -4412,10 +4431,11 @@ async def search_knowledge_corpus(keywords, query_text="", context_type="default
                 except Exception as e:
                     logger.error(f"Error searching {bot_db_path}: {e}")
 
-            # 3. Search archive messages (stomat_archive.db: unified archive)
-            if allow_archive_search and len(archive_msgs) < _CORPUS_CANDIDATE_CAP and os.path.exists("stomat_archive.db"):
+            _arch_db = _resolve_archive_db_path()
+            # 3. Search archive messages (endo_archive.db / stomat_archive.db)
+            if allow_archive_search and len(archive_msgs) < _CORPUS_CANDIDATE_CAP and os.path.exists(_arch_db):
                 try:
-                    with contextlib.closing(sqlite3.connect("file:stomat_archive.db?mode=ro", uri=True, timeout=30)) as conn:
+                    with contextlib.closing(sqlite3.connect(f"file:{_arch_db}?mode=ro", uri=True, timeout=30)) as conn:
                         conn.execute("PRAGMA busy_timeout = 30000")
                         c = conn.cursor()
                         for idx, kw in enumerate(keywords):
@@ -4474,7 +4494,7 @@ async def search_knowledge_corpus(keywords, query_text="", context_type="default
                             if len(archive_msgs) >= _CORPUS_CANDIDATE_CAP:
                                 break
                 except Exception as e:
-                    logger.error(f"Error searching stomat_archive.db: {e}")
+                    logger.error(f"Error searching {_arch_db}: {e}")
 
             all_wiki_facts = protocol_facts + wiki_facts
 
@@ -4594,7 +4614,7 @@ def _clean_web_grounding_query(query_text: str, max_len: int = 200) -> str:
 
 async def fetch_dynamic_web_snippets_async(
     query_text: str,
-    timeout: float = 12.0,
+    timeout: float = 28.0,
     *,
     require_trigger: bool = True,
     max_results: int = 3,
@@ -5530,8 +5550,8 @@ async def check_response_quality(context_msgs: list, draft_reply: str, invited: 
 Отвечай СТРОГО в формате JSON без дополнительного текста:
 {{"ok": true/false, "reason": "одна фраза на русском — конкретно ПОЧЕМУ одобрил или ЧТО именно отклонил"}}
 """
-        ctx = {"kind": "response_validator", "thinking_level": "HIGH"}
-        response, error = await generate_gemini_text_async(prompt, ctx, timeout=75.0)
+        ctx = {"kind": "response_validator", "thinking_level": "MEDIUM"}
+        response, error = await generate_gemini_text_async(prompt, ctx, timeout=35.0)
         if error or not response:
             return _unavailable(error or "empty response")
 
@@ -5609,7 +5629,7 @@ async def generate_dialogue_fallback_async(
 
         draft_block = f'\nОтклонённый черновик (не повторяй его ошибку):\n"""\n{draft_reply[:1200]}\n"""\n' if draft_reply else ""
         ref_block = f"\nПроверенные источники/справка (опирайся на них, не выдумывай):\n{reference.strip()[:5000]}\n" if (reference and str(reference).strip()) else ""
-        fallback_prompt = f"""Ты — опытный врач-стоматолог, клинический наставник сообщества «EndoHelper чат». Общаешься с коллегой-врачом у кресла в личных сообщениях или диалоге.
+        fallback_prompt = f"""Ты — опытный врач-стоматолог, клинический наставник сообщества «{_get_community_title()}». Общаешься с коллегой-врачом у кресла в личных сообщениях или диалоге.
 Врач написал: «{eff_text or "Реплика врача"}»
 
 Недавний контекст диалога:
@@ -7770,7 +7790,7 @@ async def check_and_trigger_assistant(bot_client, event, msg_id, text, reply_to_
             _has_native_web_tool = False
         if not is_conversational_msg and keyword_source and not _has_native_web_tool:
             try:
-                web_corpus = await fetch_dynamic_web_snippets_async(keyword_source, timeout=12.0)
+                web_corpus = await fetch_dynamic_web_snippets_async(keyword_source, timeout=28.0)
                 if web_corpus:
                     logger.info("Dynamic web grounding retrieved factual context for query.")
             except Exception as web_err:
@@ -7789,7 +7809,7 @@ async def check_and_trigger_assistant(bot_client, event, msg_id, text, reply_to_
 
         if is_dialogue:
             prompt = f"""
-Ты — клинический эксперт доказательной стоматологии у кресла, читаешь переписку врачей в чате «EndoHelper чат» и решил ответить на заданный вопрос.
+Ты — клинический эксперт доказательной стоматологии у кресла, читаешь переписку врачей в чате «{_get_community_title()}» и решил ответить на заданный вопрос.
 Ты говоришь прямо, емко и не любишь воду. Не строишь из себя учебник — ты практикующий клиницист, который знает суть и выдаёт ответ точно по делу.
 
 История диалога (последние сообщения со структурой ответов):
@@ -7903,7 +7923,7 @@ async def check_and_trigger_assistant(bot_client, event, msg_id, text, reply_to_
 """
         else:
             prompt = f"""
-Ты — клинический эксперт доказательной стоматологии, читаешь переписку коллег в чате «EndoHelper чат» и вставляешь точную, полезную реплику.
+Ты — клинический эксперт доказательной стоматологии, читаешь переписку коллег в чате «{_get_community_title()}» и вставляешь точную, полезную реплику.
 Ты говоришь емко, сдержанно и строго по делу — как ведущий клиницист у кресла, к которому прислушиваются.
 
 Текущая переписка в чате (последние сообщения со структурой ответов):
@@ -8813,7 +8833,7 @@ async def check_and_trigger_assistant_media(bot_client, message, msg_id, text, m
 """
     else:
         prompt = f"""
-Ты — участник стоматологического чата «EndoHelper чат».
+Ты — участник стоматологического чата «{_get_community_title()}».
 Если изображение не связано со стоматологией, клиникой или профессиональными буднями врачей — выведи ТОЛЬКО `[SILENCE]`.
 Иначе — одна краткая острая реплика в духе «врач в конце рабочего дня».
 
@@ -11832,7 +11852,7 @@ def _scan_topic_statistics():
     """Один проход по архиву и живой базе. Порядка 5 с на 137 тысяч сообщений."""
     counts = {label: 0 for label in STATS_TOPICS}
     scanned = 0
-    for path, table in (("stomat_archive.db", "archive_messages"), (config.DB_PATH, "messages")):
+    for path, table in ((_resolve_archive_db_path(), "archive_messages"), (config.DB_PATH, "messages")):
         if not os.path.exists(path):
             continue
         try:
@@ -15825,8 +15845,8 @@ async def handle_private_message(bot_client, event):
                 return
 
             status_msg = await bot_client.send_message(entity=chat_id, message="🎲 <i>Генерирую клиническую викторину для вас... Подождите.</i>", parse_mode='html')
-            prompt = """
-Ты — опытный коллега-стоматолог и клинический эксперт сообщества «EndoHelper чат». 
+            prompt = f"""
+Ты — опытный коллега-стоматолог и клинический эксперт сообщества «{_get_community_title()}». 
 Придумай и напиши интересную клиническую задачу-викторину для практикующего стоматолога. 
 Задача должна быть сложной, реалистичной, из терапевтической, ортопедической или хирургической стоматологии.
 
@@ -16065,11 +16085,12 @@ async def handle_private_message(bot_client, event):
                     except Exception as e:
                         logger.error(f"Error direct searching clinical protocols: {e}")
 
-                if os.path.exists("stomat_wiki.db") and keywords:
+                _wiki_db_pm = _resolve_wiki_db_path()
+                if os.path.exists(_wiki_db_pm) and keywords:
                     try:
                         max_wiki_count = 2 if p_results else 4
                         fact_char_limit = 260 if p_results else 380
-                        with contextlib.closing(sqlite3.connect("file:stomat_wiki.db?mode=ro", uri=True, timeout=10)) as conn:
+                        with contextlib.closing(sqlite3.connect(f"file:{_wiki_db_pm}?mode=ro", uri=True, timeout=10)) as conn:
                             conn.execute("PRAGMA busy_timeout = 10000")
                             c = conn.cursor()
                             for kw in keywords[:4]:
@@ -17446,7 +17467,7 @@ async def handle_private_message(bot_client, event):
 ДИРЕКТИВА CHAIRSIDE COMPLETENESS: Дай исчерпывающий, структурированный клинический разбор снимка с первого раза."""
 
             prompt = f"""
-Ты — опытный врач-стоматолог, модератор клинического консилиума сообщества «EndoHelper чат».
+Ты — опытный врач-стоматолог, модератор клинического консилиума сообщества «{_get_community_title()}».
 Твой собеседник — ДИПЛОМИРОВАННЫЙ ВРАЧ-СТОМАТОЛОГ. Пациентов в диалоге нет. Общение строго на равных («Врач — Врачу») на профессиональном клиническом языке практиков (биологическая ширина, BOPT, IDS, феррул, торк, торсионная усталость файлов, PAI, гипохлоритная авария, адгезивные протоколы).
 {style_prompt_text}
 
@@ -17568,7 +17589,7 @@ async def handle_private_message(bot_client, event):
                         "Категорически запрещено выдавать обрезанные ответы-тизеры, вынуждающие врача дополнительно вытягивать шаги протокола."
                     )
 
-                system_role = f"""Ты — опытный врач-стоматолог, модератор клинического консилиума сообщества «EndoHelper чат». Общаешься с дипломированным врачом-стоматологом в личных сообщениях.
+                system_role = f"""Ты — опытный врач-стоматолог, модератор клинического консилиума сообщества «{_get_community_title()}». Общаешься с дипломированным врачом-стоматологом в личных сообщениях.
 {style_prompt_text}
 
 Клинический портрет собеседника:
@@ -17622,7 +17643,7 @@ async def handle_private_message(bot_client, event):
                 except Exception:
                     length_guideline = "Отвечай емко, кратко и дружелюбно, до 2-4 предложений."
 
-                system_role = f"""Ты — врач-стоматолог из чата «EndoHelper чат», ведёшь диалог с коллегой в личных сообщениях.
+                system_role = f"""Ты — врач-стоматолог из чата «{_get_community_title()}», ведёшь диалог с коллегой в личных сообщениях.
 {style_prompt_text}
 
 Клинический портрет собеседника:
@@ -17941,12 +17962,12 @@ async def handle_private_message(bot_client, event):
                 pm_image_urls = getattr(media_description, "image_urls", None)
                 if pm_image_urls:
                     status_ctx["image_urls"] = pm_image_urls
-                attempt_timeout = min(max(15.0, rem_pm_budget - 85.0), 360.0)
+                attempt_timeout = min(max(15.0, rem_pm_budget - 45.0), 360.0)
                 if lang_lock_directive not in current_prompt[-400:]:
                     _gen_prompt = f"{current_prompt}\n\n{lang_lock_directive}"
                 else:
                     _gen_prompt = current_prompt
-                _gen_deadline_mono = time.monotonic() + max(15.0, (pm_deadline_ts - time.time()) - 85.0)
+                _gen_deadline_mono = time.monotonic() + max(15.0, (pm_deadline_ts - time.time()) - 45.0)
                 response, error = await generate_gemini_text_async(_gen_prompt, status_ctx, timeout=attempt_timeout, deadline_ts=_gen_deadline_mono)
 
                 if error:
@@ -18440,7 +18461,7 @@ async def check_bot_mention_trigger(bot_client, event, msg_id, text, sender_firs
         )
         decision = "YES (DIRECT_MENTION)"
         if not is_direct_explicit_call:
-            triage_prompt = f"""Ты — модератор стоматологического Telegram-чата «EndoHelper чат».
+            triage_prompt = f"""Ты — модератор стоматологического Telegram-чата «{_get_community_title()}».
 Кто-то написал слово "бот" в переписке. Вот контекст:
 
 {context_str}
@@ -18510,14 +18531,14 @@ NO — если это:
                 mention_rag_block = format_rag_prompt_block(mention_wiki, mention_arch)
             if not _mnt_native_web:
                 try:
-                    web_ctx = await fetch_dynamic_web_snippets_async(mention_search_src, timeout=12.0)
+                    web_ctx = await fetch_dynamic_web_snippets_async(mention_search_src, timeout=28.0)
                     if web_ctx:
                         mention_rag_block += f"\n<web_grounding>\n{web_ctx}\n</web_grounding>\n"
                 except Exception as web_m_err:
                     logger.debug(f"Mention dynamic web snippets skipped: {web_m_err}")
 
         # ЭТАП 2: Сгенерировать живой ответ с циклом рецензирования
-        reply_prompt = f"""Ты — клинический консультант и эксперт сообщества «EndoHelper чат». 
+        reply_prompt = f"""Ты — клинический консультант и эксперт сообщества «{_get_community_title()}». 
 Тебя только что позвали или упомянули в чате. Вот контекст переписки:
 
 {context_str}
@@ -18876,7 +18897,7 @@ async def handle_group_summary(bot_client, event, reply_to_msg_id):
         history_str = "\n".join(history_msgs)
 
         prompt = f"""
-Ты — опытный клиницист и научный координатор стоматологического сообщества «EndoHelper чат».
+Ты — опытный клиницист и научный координатор стоматологического сообщества «{_get_community_title()}».
 Проанализируй следующую дискуссию врачей-стоматологов и сделай краткую, профессиональную выжимку.
 
 История переписки:
@@ -20520,12 +20541,13 @@ async def wiki_subtopic_counts(cat_id):
         return _WIKI_COUNT_CACHE[cat_id]
 
     entry = WIKI_TREE.get(cat_id)
-    if not entry or not os.path.exists("stomat_wiki.db"):
+    _wiki_db_cnt = _resolve_wiki_db_path()
+    if not entry or not os.path.exists(_wiki_db_cnt):
         return {}
 
     def sync_count():
         result = {}
-        with contextlib.closing(sqlite3.connect("file:stomat_wiki.db?mode=ro", uri=True, timeout=10)) as conn:
+        with contextlib.closing(sqlite3.connect(f"file:{_wiki_db_cnt}?mode=ro", uri=True, timeout=10)) as conn:
             conn.execute("PRAGMA busy_timeout = 10000")
             for sub_id, _title, _codes in entry[1]:
                 where, params = _wiki_code_filter(sub_id)
@@ -20610,7 +20632,8 @@ async def query_wiki_fact_page(subtopic_id, page_idx):
     строкой по OFFSET, а не тянет раздел в память на каждое нажатие кнопки.
     """
     where, params = _wiki_code_filter(subtopic_id)
-    if not where or not os.path.exists("stomat_wiki.db"):
+    _wiki_db_pg = _resolve_wiki_db_path()
+    if not where or not os.path.exists(_wiki_db_pg):
         return None, 0
 
     async def keyword_fallback():
@@ -20621,7 +20644,7 @@ async def query_wiki_fact_page(subtopic_id, page_idx):
         return facts[page_idx % len(facts)], len(facts)
 
     def sync_query():
-        with contextlib.closing(sqlite3.connect("file:stomat_wiki.db?mode=ro", uri=True, timeout=10)) as conn:
+        with contextlib.closing(sqlite3.connect(f"file:{_wiki_db_pg}?mode=ro", uri=True, timeout=10)) as conn:
             conn.execute("PRAGMA busy_timeout = 10000")
             base = (f"FROM distilled_facts WHERE {where} "
                     f"AND content IS NOT NULL AND TRIM(content) <> '' GROUP BY content")
@@ -20666,10 +20689,11 @@ async def query_wiki_subtopic(subtopic_id):
     # [SYS-04 FIX] All SQLite work moved to thread pool — prevents 90-110ms event loop freezes.
     def _sync_query():
         facts = []
-        if not os.path.exists("stomat_wiki.db"):
+        _wiki_db_sub = _resolve_wiki_db_path()
+        if not os.path.exists(_wiki_db_sub):
             return facts
         try:
-            with contextlib.closing(sqlite3.connect("file:stomat_wiki.db?mode=ro", uri=True, timeout=10)) as conn:
+            with contextlib.closing(sqlite3.connect(f"file:{_wiki_db_sub}?mode=ro", uri=True, timeout=10)) as conn:
                 c = conn.cursor()
 
                 # 1. Try category code search
@@ -20728,12 +20752,13 @@ async def query_wiki_subtopic(subtopic_id):
 
 async def query_random_wiki_fact():
     # [SYS-04 FIX] Moved SQLite call off main event loop to avoid 10-70ms freezes.
-    if not os.path.exists("stomat_wiki.db"):
+    _wiki_db_rnd = _resolve_wiki_db_path()
+    if not os.path.exists(_wiki_db_rnd):
         return None
 
     def _sync_query():
         try:
-            with contextlib.closing(sqlite3.connect("file:stomat_wiki.db?mode=ro", uri=True, timeout=10)) as conn:
+            with contextlib.closing(sqlite3.connect(f"file:{_wiki_db_rnd}?mode=ro", uri=True, timeout=10)) as conn:
                 c = conn.cursor()
                 c.execute("SELECT content FROM distilled_facts ORDER BY RANDOM() LIMIT 1")
                 row = c.fetchone()
@@ -23464,7 +23489,7 @@ async def check_referee_triage(context_msgs):
     """
     try:
         context_str = "\n".join(context_msgs)
-        triage_prompt = f"""Ты — независимый клинический координатор стоматологического сообщества «EndoHelper чат».
+        triage_prompt = f"""Ты — независимый клинический координатор стоматологического сообщества «{_get_community_title()}».
 Твоя задача — оценить контекст переписки врачей и определить, возникла ли в чате острая токсичная перепалка, деструктивный конфликт или переход на личности, требующий разрядки обстановки клиническим арбитром.
 
 Критерии для вмешательства (should_intervene: true):
@@ -23642,7 +23667,7 @@ async def check_and_trigger_referee(bot_client, event, text) -> bool:
     rag_prompt_section = format_rag_prompt_block(wiki_corpus, "")
 
     prompt = f"""
-Ты — опытный врач-стоматолог, коллега у кресла в профессиональном сообществе «EndoHelper чат». Говоришь на равных, емко и строго по делу, как врач врачу.
+Ты — опытный врач-стоматолог, коллега у кресла в профессиональном сообществе «{_get_community_title()}». Говоришь на равных, емко и строго по делу, как врач врачу.
 Коллеги обсуждают сложный клинический вопрос или тактику лечения:
 {chain_str}
 {rag_prompt_section}
@@ -23767,7 +23792,7 @@ async def handle_term_explainer(bot_client, event, term):
     rag_prompt_section = format_rag_prompt_block(wiki_corpus, "")
 
     prompt = f"""
-Ты — толковый словарь стоматологического сообщества «EndoHelper чат».
+Ты — толковый словарь стоматологического сообщества «{_get_community_title()}».
 Объясни стоматологический термин или аббревиатуру: "{sanitize_user_input_xml(term)}".
 {rag_prompt_section}
 КРИТИЧЕСКИЕ ИНСТРУКЦИИ:

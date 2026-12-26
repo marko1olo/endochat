@@ -1524,9 +1524,9 @@ def keenable_multi_search_sync(queries, max_results=4, max_fetch=2, timeout=28.0
                         json={
                             "query": q_str,
                             "objective": (
-                                "Dental/medical evidence (PubMed, PMC, Cochrane, ESE/AAE), official manufacturer "
-                                "IFU/PDF specifications, exact material class, composition, pour/storage times, "
-                                "torques, and dosages. Avoid clinic ads and SEO landing pages."
+                                "Peer-reviewed dental/medical evidence (PubMed, PMC, Cochrane, ESE, AAE), official manufacturer "
+                                "instructions for use (IFU/PDF), technical specs, compatibility tables, and clinical protocols. "
+                                "Avoid dental clinic ads and SEO landing pages."
                             ),
                             "max_results": max(1, min(int(max_results or 4), 8)),
                             "mode": keenable_mode,

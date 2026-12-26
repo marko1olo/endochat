@@ -2381,7 +2381,7 @@ discussion_seed_question:
 }}
 """
 
-    status_ctx = {"kind": "poll_content_gen", "thinking_level": "MEDIUM"}
+    status_ctx = {"kind": "poll_content_gen", "thinking_level": "HIGH"}
     resp, err = await _call_llm_adapter(llm_caller, prompt, status_ctx, timeout=timeout)
     if err or not resp or not getattr(resp, "text", None):
         logger.warning("LLM content generation failed with error: %s", err)
