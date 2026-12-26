@@ -1073,6 +1073,7 @@ _DAEMON_TASK_NAMES = frozenset({
     "reaction_engine_worker",
     "media_analysis",
     "outbox_worker",
+    "deferred_pm_worker",
 })
 
 
