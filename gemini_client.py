@@ -2577,7 +2577,7 @@ def generate_text(prompt, status_context=None, timeout=None):
                 if provider == "groq" and "qwen" in model_name.lower() and kind == "daemon_memory":
                     logger.info("Skipping %s for daemon_memory to avoid 950-token JSON truncation.", model_name)
                     break
-                if provider == "groq" and "qwen" in model_name.lower() and not (status_context.get("image_urls") if isinstance(status_context, dict) else None):
+                if provider == "groq" and "qwen" in model_name.lower():
                     est_qwen_tok = _estimate_groq_tokens(call_prompt, model_name)
                     if est_qwen_tok > 6000:
                         compacted_prompt = _compact_prompt_for_groq(call_prompt, target_tokens=6000, model_name=model_name)

@@ -2189,6 +2189,95 @@ async def outbox_worker_task(bot_client):
             pass
 
 
+DEFERRED_PM_POLL_SECONDS = 30.0
+DEFERRED_PM_CLEANUP_INTERVAL_TICKS = 2880
+
+
+async def deferred_pm_worker_task(bot_client):
+    """Фоновый воркер постоянной очереди отложенных автоповторов ЛС (deferred_pm_jobs)."""
+    logger.info("⏳ Фоновый воркер deferred_pm_jobs активен.")
+    try:
+        recovered = await asyncio.wait_for(database.recover_stuck_deferred_pm_jobs(stuck_seconds=1), timeout=30.0)
+        if recovered:
+            logger.info("Recovered %d stuck deferred_pm_jobs after restart.", recovered)
+    except Exception as rec_err:
+        logger.warning("Failed to recover stuck deferred_pm_jobs on startup: %s", rec_err)
+
+    tick = 0
+    while True:
+        try:
+            if tick % DEFERRED_PM_CLEANUP_INTERVAL_TICKS == 0:
+                try:
+                    cleaned = await asyncio.wait_for(database.cleanup_old_deferred_pm_jobs(days=14), timeout=30.0)
+                    if cleaned:
+                        logger.info("Cleaned up %d old deferred_pm_jobs.", cleaned)
+                except Exception as clean_err:
+                    logger.warning("deferred_pm_jobs cleanup failed: %s", clean_err)
+
+            expired_jobs = await asyncio.wait_for(database.expire_overdue_deferred_pm_jobs(), timeout=30.0)
+            for exp_job in expired_jobs:
+                exp_chat_id = int(exp_job["chat_id"])
+                if hasattr(assistant, "_cleanup_deferred_media") and exp_job.get("id") is not None:
+                    assistant._cleanup_deferred_media(int(exp_job["id"]))
+                exp_lang = str(exp_job.get("target_lang") or "ru").strip().lower()
+                notice = (
+                    "<i>На жаль, за відведений час мені не вдалося підготувати розбір цього питання через високе навантаження. Будь ласка, надішліть його ще раз, коли буде зручно.</i>"
+                    if exp_lang == "uk" else
+                    "<i>К сожалению, за отведённое время мне не удалось подготовить разбор этого вопроса из-за высокой нагрузки. Пожалуйста, отправьте его ещё раз, когда будет удобно.</i>"
+                )
+                send_res = await tg_safety.send_message(
+                    bot_client,
+                    exp_chat_id,
+                    notice,
+                    parse_mode="html",
+                    timeout=min(25.0, TELEGRAM_REQUEST_TIMEOUT_SECONDS),
+                    op="deferred_pm:expired_notice",
+                    logger=logger,
+                )
+                if send_res is not None and not getattr(send_res, "ok", True):
+                    logger.warning(
+                        "Failed to deliver expired notice for deferred_pm_job #%s to chat_id=%s: %s",
+                        exp_job.get("id"), exp_chat_id, getattr(send_res, "reason", None),
+                    )
+                try:
+                    await asyncio.wait_for(
+                        database.save_pm_message(exp_chat_id, "Assistant", notice, message_kind="pm_deferred_expired"),
+                        timeout=30.0,
+                    )
+                except Exception as pm_err:
+                    logger.warning("Failed to persist expired deferred_pm_job notice for chat_id=%s: %s", exp_chat_id, pm_err)
+
+            job = await asyncio.wait_for(database.claim_due_deferred_pm_job(), timeout=30.0)
+            if job:
+                job_chat_id = int(job["chat_id"])
+                lock = _pm_user_lock(job_chat_id)
+                if lock.locked():
+                    await asyncio.wait_for(
+                        database.mark_deferred_pm_retry(
+                            job["id"],
+                            int(job.get("retry_count") or 0),
+                            30,
+                            job.get("last_error") or "user_lock_busy",
+                        ),
+                        timeout=30.0,
+                    )
+                else:
+                    async with lock:
+                        await assistant.process_deferred_pm_job(bot_client, job)
+        except asyncio.CancelledError:
+            break
+        except Exception as e:
+            runtime_guard.throttled_log(
+                logging.WARNING,
+                "deferred_pm_worker_loop_err",
+                "Deferred PM worker loop error: %s",
+                e,
+                logger=logger,
+            )
+        tick += 1
+        await asyncio.sleep(DEFERRED_PM_POLL_SECONDS)
+
+
 async def pm_ping_scheduler_task(bot_client):
     """Задача периодической проверки пингов в ЛС и живых групповых споров/годноты."""
     initial_delay = random.randint(120, 300)
@@ -6387,6 +6476,7 @@ async def start_bot():
         runtime_guard.create_task(scheduler_task(bot_client), "scheduler")
         runtime_guard.create_task(pm_ping_scheduler_task(bot_client), "pm_ping_scheduler")
         runtime_guard.create_task(outbox_worker_task(bot_client), "outbox_worker")
+        runtime_guard.create_task(deferred_pm_worker_task(bot_client), "deferred_pm_worker")
         runtime_guard.create_task(runtime_telemetry_task(), "runtime_telemetry")
         runtime_guard.create_task(summary_watchdog_task(), "summary_watchdog")
         runtime_guard.create_task(health_watchdog_task(), "health_watchdog")

@@ -17692,6 +17692,7 @@ async def handle_private_message(bot_client, event):
             return
 
         status_msg = None
+        direct_pm_image_urls: List[str] = []
         ticker = None
         if has_media:
             album_events = getattr(event, "_album_events", None) or [event]
@@ -17761,45 +17762,66 @@ async def handle_private_message(bot_client, event):
                             "🔍 <i>Изучаю анатомию, каналы и рентген-статус...</i>",
                             stage_index=1,
                         )
-                    # ПЕРЕДАЕМ ИСТОРИЮ ЧАТА В ВИЖН-МОДЕЛЬ ДЛЯ КОНТЕКСТА
+                    # Vision — вспомогательное дополнение (метаданные, авто-коллаж, текстовая сводка в БД).
+                    # Если он упал/таймаутнулся/вернул пусто — НЕ теряем фото: напрямую кодируем их
+                    # в image_urls для мультимодальных моделей (DeepSeek / Gemini).
                     vision_caption = f"Caption: {text or ''}\nContext: {history_context_text[:1000]}"
-                    media_description = await asyncio.wait_for(
-                        vision.describe_image(files_to_analyze, caption=vision_caption, is_passive=False),
-                        timeout=vision.vision_cascade_budget_seconds() + 60,
-                    )
                     try:
-                        import visiodent_enhancer
-                        meta = getattr(media_description, "metadata", {}) or {}
-                        is_periapical = visiodent_enhancer.is_periapical_xray_confirmed(media_description, text or "")
-                        has_doubt = bool(meta.get("has_clinical_doubt")) or visiodent_enhancer.has_clinical_doubt_heuristic(text or "")
-                        is_periapical_xray_confirmed = is_periapical
-                        if is_periapical and has_doubt:
-                            if files_to_analyze and os.path.exists(files_to_analyze[0]):
-                                auto_collage = None
-                                try:
-                                    auto_collage, _ = await asyncio.to_thread(visiodent_enhancer.generate_visiodent_collage, files_to_analyze[0])
-                                    if auto_collage and os.path.exists(auto_collage):
-                                        rec_q = meta.get("recommended_quadrant") or 2
-                                        analysis_payload = {
-                                            "target_tooth": meta.get("target_tooth"),
-                                            "focus_area": meta.get("doubt_subject") or "Прицельный рентгенологический аудит",
-                                            "recommended_quadrant": rec_q,
-                                            "recommendation_text": visiodent_enhancer.get_recommendation_text_for_quadrant(rec_q)
-                                        }
-                                        auto_caption = visiodent_enhancer.format_xray_collage_caption(analysis_payload)
-                                        await visiodent_enhancer.send_visiodent_collage_safe(
-                                            bot_client=bot_client,
-                                            chat_id=chat_id,
-                                            collage_path=auto_collage,
-                                            caption=auto_caption,
-                                            parse_mode="html",
-                                            logger=logger
-                                        )
-                                finally:
-                                    if auto_collage:
-                                        media_tools.cleanup_temp_files([auto_collage])
-                    except Exception as xray_pm_err:
-                        logger.warning("PM Visiodent auto-collage error: %s", xray_pm_err)
+                        _pm_vision_budget = min(float(vision.vision_cascade_budget_seconds()) + 30.0, 60.0)
+                        media_description = await asyncio.wait_for(
+                            vision.describe_image(files_to_analyze, caption=vision_caption, is_passive=False),
+                            timeout=_pm_vision_budget,
+                        )
+                    except Exception as vis_supp_err:
+                        logger.warning(
+                            "PM supplementary vision failed/timed out for chat_id=%s (%s); falling back to direct multimodal image_urls.",
+                            chat_id, vis_supp_err,
+                        )
+                        media_description = None
+                    _vis_imgs = list(getattr(media_description, "image_urls", None) or []) if media_description else []
+                    if _vis_imgs:
+                        direct_pm_image_urls = _vis_imgs
+                    else:
+                        direct_pm_image_urls = await _prepare_direct_pm_image_urls(files_to_analyze)
+                        if direct_pm_image_urls:
+                            logger.info(
+                                "PM direct multimodal passthrough prepared %d image(s) without supplementary vision for chat_id=%s.",
+                                len(direct_pm_image_urls), chat_id,
+                            )
+                    if media_description:
+                        try:
+                            import visiodent_enhancer
+                            meta = getattr(media_description, "metadata", {}) or {}
+                            is_periapical = visiodent_enhancer.is_periapical_xray_confirmed(media_description, text or "")
+                            has_doubt = bool(meta.get("has_clinical_doubt")) or visiodent_enhancer.has_clinical_doubt_heuristic(text or "")
+                            is_periapical_xray_confirmed = is_periapical
+                            if is_periapical and has_doubt:
+                                if files_to_analyze and os.path.exists(files_to_analyze[0]):
+                                    auto_collage = None
+                                    try:
+                                        auto_collage, _ = await asyncio.to_thread(visiodent_enhancer.generate_visiodent_collage, files_to_analyze[0])
+                                        if auto_collage and os.path.exists(auto_collage):
+                                            rec_q = meta.get("recommended_quadrant") or 2
+                                            analysis_payload = {
+                                                "target_tooth": meta.get("target_tooth"),
+                                                "focus_area": meta.get("doubt_subject") or "Прицельный рентгенологический аудит",
+                                                "recommended_quadrant": rec_q,
+                                                "recommendation_text": visiodent_enhancer.get_recommendation_text_for_quadrant(rec_q)
+                                            }
+                                            auto_caption = visiodent_enhancer.format_xray_collage_caption(analysis_payload)
+                                            await visiodent_enhancer.send_visiodent_collage_safe(
+                                                bot_client=bot_client,
+                                                chat_id=chat_id,
+                                                collage_path=auto_collage,
+                                                caption=auto_caption,
+                                                parse_mode="html",
+                                                logger=logger
+                                            )
+                                    finally:
+                                        if auto_collage:
+                                            media_tools.cleanup_temp_files([auto_collage])
+                        except Exception as xray_pm_err:
+                            logger.warning("PM Visiodent auto-collage error: %s", xray_pm_err)
             except Exception as e:
                 logger.error(f"Error analyzing media in PM: {e}")
                 media_error_shown = True
@@ -17846,7 +17868,7 @@ async def handle_private_message(bot_client, event):
         # файл", а следом — уверенный клинический ответ, который читается как
         # интерпретация присланного снимка. Молча подменять чтение рентгена
         # догадкой по тексту недопустимо.
-        media_failed = has_media and not media_description
+        media_failed = has_media and not media_description and not direct_pm_image_urls
         if media_failed:
             if ticker:
                 await ticker.finish()
@@ -18089,7 +18111,7 @@ async def handle_private_message(bot_client, event):
         # 5. Сборка индивидуального глубокого промпта
         _today_str = datetime.now().strftime("%d.%m.%Y")
         is_short_progress_update = False
-        if media_description:
+        if media_description or direct_pm_image_urls:
             uncaptioned_clinical_directive = ""
             clean_user_caption = (text or "").strip()
             if not clean_user_caption or len(clean_user_caption) < 6:
@@ -18113,7 +18135,7 @@ async def handle_private_message(bot_client, event):
                 "Разбор клинического снимка. Живой, глубокий chairside-разбор у экрана (до 1500–2200 символов без шаблонных заголовков и без лишней нумерации: объективная картина снимка, развилка и конкретный протокол действий у кресла)."
             )
             pm_multimodal_notice = ""
-            pm_image_urls = getattr(media_description, "image_urls", None)
+            pm_image_urls = list(direct_pm_image_urls or getattr(media_description, "image_urls", None) or [])
             if pm_image_urls:
                 if len(pm_image_urls) > 1:
                     pm_multimodal_notice = f"""
@@ -18155,7 +18177,7 @@ async def handle_private_message(bot_client, event):
 </pm_dialogue_history>
 
 Описание изображения (распознано моделью зрения — предварительная гипотеза):
-{media_description}
+{media_description or "Вспомогательное текстовое описание не формировалось — оценивай оригинальные изображения напрямую по прикреплённым фото."}
 [ДОСТОВЕРНОСТЬ: Машинное описание снимка может содержать артефакты и ложные достройки. Оценивай клиническую картину критически, опираясь на объективные анатомические и рентгенологические ориентиры.]
 {pm_multimodal_notice}
 
@@ -18630,7 +18652,7 @@ async def handle_private_message(bot_client, event):
                 }
                 if media_description:
                     status_ctx["media_description"] = str(media_description).strip()
-                pm_image_urls = getattr(media_description, "image_urls", None)
+                pm_image_urls = list(direct_pm_image_urls or getattr(media_description, "image_urls", None) or [])
                 if pm_image_urls:
                     status_ctx["image_urls"] = pm_image_urls
                 attempt_timeout = min(max(15.0, rem_pm_budget - 45.0), 360.0)
@@ -18818,11 +18840,59 @@ async def handle_private_message(bot_client, event):
                         else:
                             reply_text = "На зв'язку." if target_lang == "uk" else "На связи."
                     else:
-                        err_msg = (
-                            "<i>Зараз виникла тимчасова технічна затримка при підготовці відповіді. Будь ласка, повторіть повідомлення за хвилину.</i>"
-                            if target_lang == "uk" else
-                            "<i>Сейчас возникла временная техническая задержка при подготовке ответа. Пожалуйста, повторите сообщение через минуту.</i>"
+                        _deferred_prompt = (
+                            f"{prompt}\n\n{lang_lock_directive}"
+                            if lang_lock_directive and lang_lock_directive not in prompt[-400:]
+                            else prompt
                         )
+                        if tool_grounding_ref and tool_grounding_ref[:120] not in _deferred_prompt:
+                            _deferred_prompt = f"{_deferred_prompt}\n\n[СОХРАНЁННЫЕ РЕЗУЛЬТАТЫ ПОИСКА]\n{tool_grounding_ref[:12000]}"
+                        _queued_ok = False
+                        try:
+                            _job_id = await database.enqueue_deferred_pm_job(
+                                chat_id=chat_id,
+                                user_text=text or "[прикреплены медиа/снимки]",
+                                prompt_text=_deferred_prompt,
+                                reply_to_msg_id=getattr(getattr(event, "message", None), "id", None),
+                                context_msgs=validator_context_msgs,
+                                reference_text=_build_validator_reference(
+                                    wiki_corpus, web_grounding_pm, tool_grounding_ref
+                                ),
+                                target_lang=target_lang,
+                                has_media=bool(has_media or media_description),
+                                media_description=str(media_description).strip() if media_description else "",
+                                tool_grounding_ref=(tool_grounding_ref or "")[:36000],
+                                delay_seconds=180,
+                                max_retries=3,
+                                ttl_seconds=7200,
+                            )
+                            _enqueue_imgs = list(direct_pm_image_urls or getattr(media_description, "image_urls", None) or [])
+                            if _enqueue_imgs:
+                                _saved_img_cnt = _save_deferred_media(_job_id, _enqueue_imgs)
+                                if _saved_img_cnt:
+                                    logger.info("Saved %d deferred media file(s) for job #%s", _saved_img_cnt, _job_id)
+                            _queued_ok = True
+                            logger.info(
+                                "Deferred PM job #%s queued for chat_id=%s (last_reason=%s)",
+                                _job_id, chat_id, (last_pm_reason or "")[:160],
+                            )
+                        except Exception as enqueue_err:
+                            logger.error(
+                                "Failed to enqueue deferred PM job for chat_id=%s: %s",
+                                chat_id, enqueue_err,
+                            )
+                        if _queued_ok:
+                            err_msg = (
+                                "<i>Зараз високе навантаження — ваше питання поставлено в чергу на автоповтор. Повернусь із повним розбором за кілька хвилин, повторювати повідомлення не потрібно.</i>"
+                                if target_lang == "uk" else
+                                "<i>Сейчас нагрузка высокая — ваш вопрос поставлен в очередь на автоповтор. Вернусь с полным разбором через несколько минут, повторять сообщение не нужно.</i>"
+                            )
+                        else:
+                            err_msg = (
+                                "<i>Зараз виникла тимчасова технічна затримка при підготовці відповіді. Будь ласка, повторіть повідомлення за хвилину.</i>"
+                                if target_lang == "uk" else
+                                "<i>Сейчас возникла временная техническая задержка при подготовке ответа. Пожалуйста, повторите сообщение через минуту.</i>"
+                            )
                         await bot_client.send_message(entity=chat_id, message=err_msg, parse_mode='html')
                         try:
                             await database.save_pm_message(chat_id, "Assistant", err_msg)
@@ -19009,6 +19079,372 @@ async def handle_private_message(bot_client, event):
                 await bot_client.delete_messages(chat_id, status_msg.id)
             except Exception as exc:
                 logger.debug("Failed to delete pm final status_msg in chat %s: %s", chat_id, exc)
+
+
+DEFERRED_PM_BACKOFFS = (180, 600, 1800)
+_DEFERRED_MEDIA_MAX_FILES = 16
+_DEFERRED_MEDIA_MAX_BYTES = 4 * 1024 * 1024
+_DEFERRED_MEDIA_EXT_TO_MIME = {
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".png": "image/png",
+    ".webp": "image/webp",
+}
+_DEFERRED_MEDIA_MIME_TO_EXT = {
+    "image/jpeg": ".jpg",
+    "image/jpg": ".jpg",
+    "image/png": ".png",
+    "image/webp": ".webp",
+}
+
+
+def _deferred_media_dir() -> str:
+    db_path = str(getattr(config, "DB_PATH", "") or "stomat_bot.db")
+    return os.path.join(os.path.dirname(os.path.abspath(db_path)), "deferred_media")
+
+
+async def _prepare_direct_pm_image_urls(file_paths: List[str]) -> List[str]:
+    """Кодирует локальные фото в data URLs напрямую, без зависимости от Vision-описателя."""
+    if not file_paths:
+        return []
+    prep_timeout = float(getattr(vision, "VISION_IMAGE_PREP_TIMEOUT_SECONDS", 45))
+    max_raw_bytes = int(getattr(vision, "VISION_MAX_TOTAL_RAW_BYTES", 900_000))
+    image_bytes_list: List[bytes] = []
+    for fp in file_paths[:_DEFERRED_MEDIA_MAX_FILES]:
+        if not fp or not os.path.exists(fp):
+            continue
+        try:
+            resized_bytes, prep_err = await media_tools.prepare_image_for_analysis(fp, timeout=prep_timeout)
+        except Exception as exc:
+            logger.warning("Direct PM image prep error path=%s: %s", fp, exc)
+            continue
+        if prep_err:
+            logger.warning("Direct PM image prep failed path=%s: %s", fp, prep_err)
+        elif resized_bytes:
+            image_bytes_list.append(resized_bytes)
+    if not image_bytes_list:
+        return []
+    if sum(len(b) for b in image_bytes_list) > max_raw_bytes:
+        try:
+            fitted_bytes, shrank = await asyncio.to_thread(
+                vision._fit_images_to_budget_sync,
+                image_bytes_list,
+                max_raw_bytes,
+            )
+            if shrank:
+                image_bytes_list = fitted_bytes
+        except Exception as fit_err:
+            logger.warning("Direct PM image budget fit failed: %s", fit_err)
+    return list(vision._build_image_data_urls(image_bytes_list))
+
+
+def _save_deferred_media(job_id: int, image_urls) -> int:
+    """Сохраняет data:image/...;base64,... на диск рядом с БД, не раздувая SQLite."""
+    import base64 as _b64
+
+    if not image_urls:
+        return 0
+    safe_id = int(job_id)
+    media_dir = _deferred_media_dir()
+    saved = 0
+    try:
+        os.makedirs(media_dir, exist_ok=True)
+    except OSError as exc:
+        logger.warning("Cannot create deferred_media dir %s: %s", media_dir, exc)
+        return 0
+    for idx, url in enumerate(list(image_urls)[:_DEFERRED_MEDIA_MAX_FILES]):
+        if not isinstance(url, str) or not url.startswith("data:") or ";base64," not in url:
+            continue
+        header, b64_part = url.split(";base64,", 1)
+        mime = header[5:].strip().lower()
+        ext = _DEFERRED_MEDIA_MIME_TO_EXT.get(mime)
+        if not ext:
+            continue
+        try:
+            raw = _b64.b64decode(b64_part, validate=False)
+        except Exception as exc:
+            logger.debug("Deferred media #%s[%d] base64 decode failed: %s", safe_id, idx, exc)
+            continue
+        if not raw or len(raw) > _DEFERRED_MEDIA_MAX_BYTES:
+            continue
+        out_path = os.path.join(media_dir, f"{safe_id}_{idx:02d}{ext}")
+        try:
+            with open(out_path, "wb") as fh:
+                fh.write(raw)
+            saved += 1
+        except OSError as exc:
+            logger.warning("Deferred media #%s[%d] write failed: %s", safe_id, idx, exc)
+    return saved
+
+
+def _load_deferred_media(job_id: int) -> List[str]:
+    """Загружает сохранённые изображения отложенной задачи как data URLs для мультимодальных моделей."""
+    import base64 as _b64
+
+    safe_id = int(job_id)
+    media_dir = _deferred_media_dir()
+    if not os.path.isdir(media_dir):
+        return []
+    prefix = f"{safe_id}_"
+    try:
+        names = sorted(n for n in os.listdir(media_dir) if n.startswith(prefix))
+    except OSError as exc:
+        logger.warning("Deferred media #%s listdir failed: %s", safe_id, exc)
+        return []
+    urls: List[str] = []
+    for name in names[:_DEFERRED_MEDIA_MAX_FILES]:
+        _, ext = os.path.splitext(name.lower())
+        mime = _DEFERRED_MEDIA_EXT_TO_MIME.get(ext)
+        if not mime:
+            continue
+        full_path = os.path.join(media_dir, name)
+        try:
+            if os.path.getsize(full_path) > _DEFERRED_MEDIA_MAX_BYTES:
+                continue
+            with open(full_path, "rb") as fh:
+                raw = fh.read()
+            if raw:
+                urls.append(f"data:{mime};base64,{_b64.b64encode(raw).decode('ascii')}")
+        except OSError as exc:
+            logger.debug("Deferred media #%s read %s failed: %s", safe_id, name, exc)
+    return urls
+
+
+def _cleanup_deferred_media(job_id: int) -> int:
+    """Удаляет временные изображения отложенной задачи с диска после завершения/истечения."""
+    safe_id = int(job_id)
+    media_dir = _deferred_media_dir()
+    if not os.path.isdir(media_dir):
+        return 0
+    prefix = f"{safe_id}_"
+    removed = 0
+    try:
+        names = [n for n in os.listdir(media_dir) if n.startswith(prefix)]
+    except OSError:
+        return 0
+    for name in names:
+        try:
+            os.remove(os.path.join(media_dir, name))
+            removed += 1
+        except OSError as exc:
+            logger.debug("Deferred media #%s cleanup %s failed: %s", safe_id, name, exc)
+    return removed
+
+
+async def _fail_or_retry_deferred_pm_job(
+    bot_client,
+    job: dict,
+    error_reason: str,
+) -> str:
+    job_id = int(job["id"])
+    chat_id = int(job["chat_id"])
+    target_lang = str(job.get("target_lang") or "ru").strip().lower()
+    retry_count = int(job.get("retry_count") or 0)
+    max_retries = max(1, int(job.get("max_retries") or 3))
+    clean_err = str(error_reason or "unknown_error")[:1000]
+
+    if retry_count + 1 < max_retries:
+        # Первая пауза 180с уже отработана при постановке в очередь, поэтому далее 600с -> 1800с
+        backoff = DEFERRED_PM_BACKOFFS[min(retry_count + 1, len(DEFERRED_PM_BACKOFFS) - 1)]
+        await database.mark_deferred_pm_retry(job_id, retry_count + 1, backoff, clean_err)
+        logger.info(
+            "Deferred PM job #%s scheduled retry %d/%d in %ds for chat_id=%s (%s)",
+            job_id, retry_count + 1, max_retries, backoff, chat_id, clean_err[:160],
+        )
+        return "retry"
+
+    await database.mark_deferred_pm_failed(job_id, clean_err)
+    _cleanup_deferred_media(job_id)
+    logger.warning(
+        "Deferred PM job #%s exhausted retries (%d/%d) for chat_id=%s: %s",
+        job_id, retry_count + 1, max_retries, chat_id, clean_err[:160],
+    )
+    final_notice = (
+        "<i>На жаль, мені не вдалося підготувати розбір цього питання після кількох повторних спроб. Будь ласка, надішліть його ще раз, коли буде зручно.</i>"
+        if target_lang == "uk" else
+        "<i>К сожалению, мне не удалось подготовить разбор этого вопроса после нескольких повторных попыток. Пожалуйста, отправьте его ещё раз, когда будет удобно.</i>"
+    )
+    send_res = await tg_safety.send_message(
+        bot_client,
+        chat_id,
+        final_notice,
+        parse_mode="html",
+        op="deferred_pm:failed_notice",
+        logger=logger,
+    )
+    if send_res is not None and not getattr(send_res, "ok", True):
+        logger.warning(
+            "Deferred PM job #%s failed notice delivery error for chat_id=%s: %s",
+            job_id, chat_id, getattr(send_res, "reason", None),
+        )
+    try:
+        await database.save_pm_message(chat_id, "Assistant", final_notice, message_kind="pm_deferred_failed")
+    except Exception as db_err:
+        logger.error("Failed to persist deferred PM failure notice for chat_id=%s: %s", chat_id, db_err)
+    return "failed"
+
+
+async def process_deferred_pm_job(bot_client, job: dict) -> str:
+    """Выполняет отложенный автоповтор запроса врача из deferred_pm_jobs ('done' | 'retry' | 'failed')."""
+    job_id = int(job["id"])
+    chat_id = int(job["chat_id"])
+    target_lang = str(job.get("target_lang") or "ru").strip().lower()
+    user_text = str(job.get("user_text") or "").strip()
+    prompt_text = str(job.get("prompt_text") or "")
+    tool_grounding_ref = str(job.get("tool_grounding_ref") or "").strip()
+    reference_text = str(job.get("reference_text") or "").strip()
+    media_description = str(job.get("media_description") or "").strip()
+    reply_to_msg_id = job.get("reply_to_msg_id")
+
+    raw_ctx = job.get("context_msgs")
+    if isinstance(raw_ctx, list):
+        context_msgs = [str(m) for m in raw_ctx if m is not None]
+    else:
+        try:
+            parsed_ctx = json.loads(job.get("context_msgs_json") or "[]")
+            context_msgs = [str(m) for m in parsed_ctx if m is not None] if isinstance(parsed_ctx, list) else []
+        except (TypeError, ValueError) as exc:
+            logger.warning("process_deferred_pm_job #%s: invalid context_msgs_json: %s", job_id, exc)
+            context_msgs = []
+    if not context_msgs and user_text:
+        context_msgs = [f"Врач (сейчас): {user_text}"]
+
+    if not prompt_text.strip():
+        return await _fail_or_retry_deferred_pm_job(bot_client, job, "empty_prompt")
+
+    saved_image_urls = _load_deferred_media(job_id)
+    status_ctx = {
+        "kind": "pm_chat",
+        "chat_id": chat_id,
+        "thinking_level": "HIGH",
+        "has_media": bool(job.get("has_media") or saved_image_urls),
+        "enable_web_tools": False if tool_grounding_ref else bool(_is_keenable_primary()),
+        "web_fallback_query": user_text[:200],
+    }
+    if saved_image_urls:
+        status_ctx["image_urls"] = saved_image_urls
+    if media_description:
+        status_ctx["media_description"] = media_description
+
+    try:
+        response, error = await generate_gemini_text_async(prompt_text, status_ctx, timeout=240.0)
+    except Exception as gen_exc:
+        logger.warning("Deferred PM job #%s generation exception for chat_id=%s: %s", job_id, chat_id, gen_exc)
+        return await _fail_or_retry_deferred_pm_job(bot_client, job, f"generation_exception: {gen_exc}")
+
+    if error:
+        return await _fail_or_retry_deferred_pm_job(bot_client, job, f"generation_error: {error}")
+
+    raw_reply = getattr(response, "text", None)
+    if not isinstance(raw_reply, str) or not raw_reply.strip():
+        return await _fail_or_retry_deferred_pm_job(bot_client, job, "empty_model_output")
+
+    candidate = re.sub(r"[😅😂😎😤😏🤣🤡🙄]+", "", raw_reply.strip()).strip()
+    if is_silence_or_service_output(candidate):
+        return await _fail_or_retry_deferred_pm_job(bot_client, job, "silence_or_service_output")
+
+    candidate = clean_html_formatting(candidate, allow_long=True)
+    candidate = sanitize_clinical_pm_output(candidate, target_lang=target_lang)
+    candidate = re.sub(
+        r'(?i)^[,\s—–-]*(?:коллег[аи],?\s*|уважаемые\s+коллеги,?\s*|здравствуйте,?\s*коллег[аи],?\s*|добрый\s+(?:день|вечер),?\s*коллег[аи],?\s*)',
+        '',
+        candidate,
+    ).strip()
+    if candidate and candidate[0].islower():
+        candidate = candidate[0].upper() + candidate[1:]
+
+    if is_silence_or_service_output(candidate):
+        return await _fail_or_retry_deferred_pm_job(bot_client, job, "silence_or_service_output_after_clean")
+    if _has_toxic_practice(candidate):
+        return await _fail_or_retry_deferred_pm_job(bot_client, job, "toxic_practice_detected")
+    ped_violation = _check_draft_pediatric_safety(context_msgs, candidate)
+    if ped_violation:
+        return await _fail_or_retry_deferred_pm_job(bot_client, job, ped_violation)
+    if clinical_anatomy_guard:
+        anat_ok, anat_errs = clinical_anatomy_guard.verify_and_guard_anatomy(candidate, context=user_text)
+        if not anat_ok:
+            return await _fail_or_retry_deferred_pm_job(bot_client, job, f"anatomy_violation: {anat_errs}")
+
+    raw_gt = getattr(response, "grounding_text", None)
+    cur_gt = raw_gt.strip() if isinstance(raw_gt, str) else ""
+    validator_ref = _build_validator_reference(reference_text, "", cur_gt) if cur_gt else reference_text
+    try:
+        val_ok, val_reason = await check_response_quality(
+            context_msgs,
+            candidate,
+            invited=True,
+            reference=validator_ref,
+            target_lang=target_lang,
+        )
+    except Exception as val_exc:
+        logger.warning("Deferred PM job #%s validator exception: %s", job_id, val_exc)
+        return await _fail_or_retry_deferred_pm_job(bot_client, job, f"validator_exception: {val_exc}")
+    if not val_ok:
+        return await _fail_or_retry_deferred_pm_job(bot_client, job, f"validator_rejected: {val_reason}")
+
+    lead_in = (
+        "<b>Повертаюсь із розбором вашого питання:</b>\n\n"
+        if target_lang == "uk" else
+        "<b>Возвращаюсь с разбором вашего вопроса:</b>\n\n"
+    )
+    final_html = lead_in + candidate
+    disable_preview = bool(
+        re.search(
+            r'(?i)(?:<a\s+href=|^\s*(?:[📖📚🔗]\s*)?(?:<b>|<i>)?(?:Источники|Джерела)\s*:?)',
+            final_html,
+            re.MULTILINE,
+        )
+    )
+    send_kw: Dict[str, Any] = {"parse_mode": "html"}
+    if disable_preview:
+        send_kw["link_preview"] = False
+    if reply_to_msg_id is not None:
+        send_kw["reply_to"] = int(reply_to_msg_id)
+
+    send_res = await send_message_chunks_async(bot_client, chat_id, final_html, **send_kw)
+    saved_html = final_html
+    if send_res is None:
+        return await _fail_or_retry_deferred_pm_job(bot_client, job, "send_returned_none")
+    if not getattr(send_res, "ok", True):
+        sent_cnt = int(getattr(send_res, "sent_count", 0) or 0)
+        if sent_cnt > 0:
+            rem_chunks = list(getattr(send_res, "remaining_chunks", None) or [])
+            plain_kw = {k: v for k, v in send_kw.items() if k != "parse_mode"}
+            if rem_chunks:
+                res2 = await send_message_chunks_async(
+                    bot_client,
+                    chat_id,
+                    html_safe.html_to_plain("\n\n".join(rem_chunks)),
+                    **plain_kw,
+                )
+                if res2 is not None and getattr(res2, "ok", True):
+                    send_res = res2
+                else:
+                    all_chunks = list(html_safe.split_html(html_safe.sanitize_telegram_html(final_html), limit=TELEGRAM_MESSAGE_LIMIT))
+                    saved_html = "\n\n".join(all_chunks[:sent_cnt]) + "\n\n<i>[Часть ответа не доставлена из-за сбоя связи.]</i>"
+                    logger.warning(
+                        "Deferred PM job #%s partially delivered (%d/%d) to chat_id=%s: %s",
+                        job_id, sent_cnt, len(all_chunks), chat_id, getattr(send_res, "reason", None),
+                    )
+        else:
+            err_reason = getattr(send_res, "reason", None) or getattr(send_res, "error", None) or "send_failed"
+            return await _fail_or_retry_deferred_pm_job(bot_client, job, f"send_failed: {err_reason}")
+
+    reply_tg_id = getattr(getattr(send_res, "value", None), "id", None)
+    try:
+        await database.save_pm_message(
+            chat_id,
+            "Assistant",
+            saved_html,
+            tg_msg_id=reply_tg_id if isinstance(reply_tg_id, int) else None,
+            message_kind="pm_reply_deferred",
+        )
+    except Exception as db_err:
+        logger.error("Deferred PM job #%s delivered, but save_pm_message failed for chat_id=%s: %s", job_id, chat_id, db_err)
+    await database.mark_deferred_pm_done(job_id)
+    _cleanup_deferred_media(job_id)
+    logger.info("Deferred PM job #%s delivered successfully to chat_id=%s", job_id, chat_id)
+    return "done"
 
 
 async def check_bot_mention_trigger(bot_client, event, msg_id, text, sender_first_name=None):

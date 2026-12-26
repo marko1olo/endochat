@@ -6,7 +6,7 @@ import logging
 import re
 import sqlite3
 from contextlib import contextmanager
-from datetime import timezone
+from datetime import datetime, timedelta, timezone
 import time
 
 import atexit
@@ -471,6 +471,35 @@ async def init_db():
                 """
             )
             db.execute("CREATE INDEX IF NOT EXISTS idx_bot_outbox_status ON bot_outbox(status, id)")
+            db.execute(
+                """
+                CREATE TABLE IF NOT EXISTS deferred_pm_jobs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    chat_id INTEGER NOT NULL,
+                    reply_to_msg_id INTEGER,
+                    user_text TEXT NOT NULL,
+                    prompt_text TEXT NOT NULL,
+                    context_msgs_json TEXT,
+                    reference_text TEXT,
+                    target_lang TEXT NOT NULL DEFAULT 'ru',
+                    has_media INTEGER NOT NULL DEFAULT 0,
+                    media_description TEXT,
+                    tool_grounding_ref TEXT,
+                    retry_count INTEGER NOT NULL DEFAULT 0,
+                    max_retries INTEGER NOT NULL DEFAULT 3,
+                    next_retry_at TEXT NOT NULL,
+                    expires_at TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    last_error TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_deferred_pm_jobs_pending "
+                "ON deferred_pm_jobs (status, next_retry_at)"
+            )
             db.execute("DROP INDEX IF EXISTS idx_pm_date")
             db.execute("CREATE INDEX IF NOT EXISTS idx_pm_date_user ON pm_messages(date, user_id)")
             pm_tg_id_ok = True
@@ -3424,5 +3453,353 @@ async def cleanup_old_outbox_messages(days: int = 14) -> int:
                 (safe_days,),
             )
             return cur.rowcount or 0
+    return await _run_db(operation)
+
+
+_DEFERRED_PM_MAX_PROMPT_CHARS = 250_000
+_DEFERRED_PM_MAX_USER_TEXT_CHARS = 16_000
+_DEFERRED_PM_MAX_REFERENCE_CHARS = 60_000
+_DEFERRED_PM_MAX_MEDIA_DESC_CHARS = 16_000
+_DEFERRED_PM_MAX_TOOL_GROUNDING_CHARS = 36_000
+_DEFERRED_PM_DEDUP_WINDOW_SECONDS = 600
+
+
+def _utc_ts(offset_seconds: int = 0) -> str:
+    return (
+        datetime.now(timezone.utc) + timedelta(seconds=int(offset_seconds))
+    ).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _row_to_deferred_pm_job(row) -> Dict[str, Any]:
+    raw_ctx = row[5] or "[]"
+    try:
+        parsed_ctx = json.loads(raw_ctx)
+        if not isinstance(parsed_ctx, list):
+            parsed_ctx = []
+        else:
+            parsed_ctx = [str(item) for item in parsed_ctx if item is not None]
+    except (TypeError, ValueError) as exc:
+        logger.warning("deferred_pm_jobs id=%s: invalid context_msgs_json: %s", row[0], exc)
+        parsed_ctx = []
+    return {
+        "id": row[0],
+        "chat_id": row[1],
+        "reply_to_msg_id": row[2],
+        "user_text": row[3] or "",
+        "prompt_text": row[4] or "",
+        "context_msgs_json": raw_ctx,
+        "context_msgs": parsed_ctx,
+        "reference_text": row[6] or "",
+        "target_lang": row[7] or "ru",
+        "has_media": bool(row[8]),
+        "media_description": row[9] or "",
+        "tool_grounding_ref": row[10] or "",
+        "retry_count": int(row[11] or 0),
+        "max_retries": int(row[12] or 3),
+        "next_retry_at": row[13],
+        "expires_at": row[14],
+        "status": row[15],
+        "last_error": row[16] or "",
+        "created_at": row[17],
+        "updated_at": row[18],
+    }
+
+
+_DEFERRED_PM_SELECT_COLS = (
+    "id, chat_id, reply_to_msg_id, user_text, prompt_text, context_msgs_json, "
+    "reference_text, target_lang, has_media, media_description, tool_grounding_ref, "
+    "retry_count, max_retries, next_retry_at, expires_at, status, last_error, "
+    "created_at, updated_at"
+)
+
+
+async def enqueue_deferred_pm_job(
+    chat_id: int,
+    user_text: str,
+    prompt_text: str,
+    *,
+    reply_to_msg_id: Optional[int] = None,
+    context_msgs: Optional[List[str]] = None,
+    reference_text: str = "",
+    target_lang: str = "ru",
+    has_media: bool = False,
+    media_description: str = "",
+    tool_grounding_ref: str = "",
+    delay_seconds: int = 180,
+    max_retries: int = 3,
+    ttl_seconds: int = 7200,
+) -> int:
+    """Ставит запрос врача в ЛС в постоянную очередь отложенного автоповтора (с дедупликацией)."""
+    chat_id_int = int(chat_id)
+    reply_id_int = int(reply_to_msg_id) if reply_to_msg_id is not None else None
+    safe_user_text = str(user_text or "").strip()[:_DEFERRED_PM_MAX_USER_TEXT_CHARS] or "[прикреплены медиа/снимки]"
+    safe_prompt = str(prompt_text or "")[:_DEFERRED_PM_MAX_PROMPT_CHARS]
+    safe_reference = str(reference_text or "")[:_DEFERRED_PM_MAX_REFERENCE_CHARS]
+    safe_media_desc = str(media_description or "").strip()[:_DEFERRED_PM_MAX_MEDIA_DESC_CHARS]
+    safe_tool_grounding = str(tool_grounding_ref or "")[:_DEFERRED_PM_MAX_TOOL_GROUNDING_CHARS]
+    safe_lang = str(target_lang or "ru").strip().lower()[:10] or "ru"
+    safe_max_retries = max(1, int(max_retries))
+    safe_delay = max(1, int(delay_seconds))
+    safe_ttl = max(safe_delay, int(ttl_seconds))
+    ctx_list = [str(m)[:8000] for m in list(context_msgs or [])[-20:] if m is not None]
+    ctx_json = json.dumps(ctx_list, ensure_ascii=False)
+
+    def operation():
+        now_ts = _utc_ts(0)
+        dedup_cutoff = _utc_ts(-_DEFERRED_PM_DEDUP_WINDOW_SECONDS)
+        next_retry_ts = _utc_ts(safe_delay)
+        expires_ts = _utc_ts(safe_ttl)
+        with _connection() as db:
+            if reply_id_int is not None:
+                existing = db.execute(
+                    """
+                    SELECT id FROM deferred_pm_jobs
+                    WHERE status IN ('pending', 'processing')
+                      AND chat_id = ?
+                      AND reply_to_msg_id = ?
+                    ORDER BY id DESC
+                    LIMIT 1
+                    """,
+                    (chat_id_int, reply_id_int),
+                ).fetchone()
+                if existing:
+                    return int(existing[0])
+            existing_text = db.execute(
+                """
+                SELECT id FROM deferred_pm_jobs
+                WHERE status IN ('pending', 'processing')
+                  AND chat_id = ?
+                  AND user_text = ?
+                  AND created_at >= ?
+                ORDER BY id DESC
+                LIMIT 1
+                """,
+                (chat_id_int, safe_user_text, dedup_cutoff),
+            ).fetchone()
+            if existing_text:
+                return int(existing_text[0])
+            cur = db.execute(
+                """
+                INSERT INTO deferred_pm_jobs (
+                    chat_id, reply_to_msg_id, user_text, prompt_text, context_msgs_json,
+                    reference_text, target_lang, has_media, media_description, tool_grounding_ref,
+                    retry_count, max_retries, next_retry_at, expires_at, status, last_error,
+                    created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, 'pending', '', ?, ?)
+                """,
+                (
+                    chat_id_int,
+                    reply_id_int,
+                    safe_user_text,
+                    safe_prompt,
+                    ctx_json,
+                    safe_reference,
+                    safe_lang,
+                    1 if has_media else 0,
+                    safe_media_desc,
+                    safe_tool_grounding,
+                    safe_max_retries,
+                    next_retry_ts,
+                    expires_ts,
+                    now_ts,
+                    now_ts,
+                ),
+            )
+            return int(cur.lastrowid)
+
+    return await _run_db(operation)
+
+
+async def recover_stuck_deferred_pm_jobs(stuck_seconds: int = 600) -> int:
+    """Возвращает зависшие после рестарта задачи (processing старше stuck_seconds) обратно в pending."""
+    safe_stuck = max(1, int(stuck_seconds))
+
+    def operation():
+        now_ts = _utc_ts(0)
+        cutoff_ts = _utc_ts(-safe_stuck)
+        with _connection() as db:
+            cur = db.execute(
+                """
+                UPDATE deferred_pm_jobs
+                SET status = 'pending',
+                    updated_at = ?
+                WHERE status = 'processing'
+                  AND updated_at <= ?
+                """,
+                (now_ts, cutoff_ts),
+            )
+            return int(cur.rowcount or 0)
+
+    return await _run_db(operation)
+
+
+async def claim_due_deferred_pm_job() -> Optional[Dict[str, Any]]:
+    """Атомарно забирает 1 созревшую pending-задачу (next_retry_at <= now, не истекшую) и ставит processing."""
+    def operation():
+        now_ts = _utc_ts(0)
+        with _connection() as db:
+            row = db.execute(
+                f"""
+                SELECT {_DEFERRED_PM_SELECT_COLS}
+                FROM deferred_pm_jobs
+                WHERE status = 'pending'
+                  AND next_retry_at <= ?
+                  AND expires_at > ?
+                ORDER BY next_retry_at ASC, id ASC
+                LIMIT 1
+                """,
+                (now_ts, now_ts),
+            ).fetchone()
+            if not row:
+                return None
+            cur = db.execute(
+                """
+                UPDATE deferred_pm_jobs
+                SET status = 'processing',
+                    updated_at = ?
+                WHERE id = ?
+                  AND status = 'pending'
+                """,
+                (now_ts, row[0]),
+            )
+            if cur.rowcount != 1:
+                return None
+            job = _row_to_deferred_pm_job(row)
+            job["status"] = "processing"
+            job["updated_at"] = now_ts
+            return job
+
+    return await _run_db(operation)
+
+
+async def expire_overdue_deferred_pm_jobs() -> List[Dict[str, Any]]:
+    """Помечает истёкшие pending-задачи (expires_at <= now) как expired и возвращает их для разового уведомления."""
+    def operation():
+        now_ts = _utc_ts(0)
+        expired: List[Dict[str, Any]] = []
+        with _connection() as db:
+            rows = db.execute(
+                f"""
+                SELECT {_DEFERRED_PM_SELECT_COLS}
+                FROM deferred_pm_jobs
+                WHERE status = 'pending'
+                  AND expires_at <= ?
+                ORDER BY expires_at ASC, id ASC
+                """,
+                (now_ts,),
+            ).fetchall()
+            for row in rows:
+                cur = db.execute(
+                    """
+                    UPDATE deferred_pm_jobs
+                    SET status = 'expired',
+                        updated_at = ?
+                    WHERE id = ?
+                      AND status = 'pending'
+                    """,
+                    (now_ts, row[0]),
+                )
+                if cur.rowcount == 1:
+                    job = _row_to_deferred_pm_job(row)
+                    job["status"] = "expired"
+                    job["updated_at"] = now_ts
+                    expired.append(job)
+        return expired
+
+    return await _run_db(operation)
+
+
+async def mark_deferred_pm_retry(
+    job_id: int,
+    retry_count: int,
+    backoff_seconds: int,
+    last_error: str,
+) -> None:
+    """Возвращает задачу в pending со счётчиком повторов и новой отсрочкой."""
+    safe_id = int(job_id)
+    safe_retry = max(0, int(retry_count))
+    safe_backoff = max(1, int(backoff_seconds))
+    safe_err = str(last_error or "")[:1000]
+
+    def operation():
+        now_ts = _utc_ts(0)
+        next_ts = _utc_ts(safe_backoff)
+        with _connection() as db:
+            db.execute(
+                """
+                UPDATE deferred_pm_jobs
+                SET status = 'pending',
+                    retry_count = ?,
+                    next_retry_at = ?,
+                    last_error = ?,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (safe_retry, next_ts, safe_err, now_ts, safe_id),
+            )
+
+    await _run_db(operation)
+
+
+async def mark_deferred_pm_done(job_id: int) -> None:
+    """Помечает отложенную задачу успешно выполненной."""
+    safe_id = int(job_id)
+
+    def operation():
+        now_ts = _utc_ts(0)
+        with _connection() as db:
+            db.execute(
+                """
+                UPDATE deferred_pm_jobs
+                SET status = 'done',
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (now_ts, safe_id),
+            )
+
+    await _run_db(operation)
+
+
+async def mark_deferred_pm_failed(job_id: int, last_error: str) -> None:
+    """Помечает отложенную задачу окончательно неуспешной с фиксацией причины."""
+    safe_id = int(job_id)
+    safe_err = str(last_error or "")[:1000]
+
+    def operation():
+        now_ts = _utc_ts(0)
+        with _connection() as db:
+            db.execute(
+                """
+                UPDATE deferred_pm_jobs
+                SET status = 'failed',
+                    last_error = ?,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (safe_err, now_ts, safe_id),
+            )
+
+    await _run_db(operation)
+
+
+async def cleanup_old_deferred_pm_jobs(days: int = 14) -> int:
+    """Удаляет завершённые (done/failed/expired) отложенные задачи старше указанного числа дней."""
+    safe_days = max(1, int(days))
+
+    def operation():
+        cutoff_ts = _utc_ts(-safe_days * 86400)
+        with _connection() as db:
+            cur = db.execute(
+                """
+                DELETE FROM deferred_pm_jobs
+                WHERE status IN ('done', 'failed', 'expired')
+                  AND updated_at < ?
+                """,
+                (cutoff_ts,),
+            )
+            return int(cur.rowcount or 0)
+
     return await _run_db(operation)
 
