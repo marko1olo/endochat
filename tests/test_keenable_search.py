@@ -462,6 +462,9 @@ def test_keenable_fetch_smart_merge_preserves_long_snippet_and_extracted_facts(t
     bt._KEENABLE_KEY_COOLDOWNS.clear()
     bt._WEB_SEARCH_CACHE.clear()
 
+    same_long_title = (
+        "A comprehensive clinical protocol for adhesive cementation of lithium disilicate and zirconia restorations using dual-cure resin composite eIFU"
+    )
     long_raw = "Table of contents and multilingual legal intro. " * 70  # ~3290 chars
     distilled = (
         "Cementation Protocol: apply HF etch 20s, Monobond Plus 60s, air dry, "
@@ -493,7 +496,7 @@ def test_keenable_fetch_smart_merge_preserves_long_snippet_and_extracted_facts(t
                     {
                         "results": [
                             {
-                                "title": "Variolink eIFU",
+                                "title": same_long_title,
                                 "url": "https://ivoclar.com/en_us/eifu/download/67313",
                                 "snippet": long_raw,
                             }
@@ -508,7 +511,7 @@ def test_keenable_fetch_smart_merge_preserves_long_snippet_and_extracted_facts(t
                     "results": [
                         {
                             "url": "https://www.ivoclar.com/en_us",
-                            "title": "Variolink eIFU",
+                            "title": same_long_title,
                             "content": distilled,
                         }
                     ]

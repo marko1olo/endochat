@@ -660,10 +660,11 @@ def _web_search_sync(query, max_results, timeout=None):
                 if not fu or not _is_valid_http_url(fu) or len(ft) < 120:
                     continue
                 formatted = f"{ftitle}\n{ft[:5800]}" if (ftitle and ftitle not in ft[:200]) else ft[:5900]
+                body_only = ft[:5800]
                 if matched_key and matched_key not in by_url:
-                    by_url[matched_key] = formatted
+                    by_url[matched_key] = (formatted, body_only)
                 else:
-                    unmatched_res.append((fu, _host_of_safe(fu), formatted))
+                    unmatched_res.append((fu, _host_of_safe(fu), (formatted, body_only)))
             # Безопасный фолбэк для редиректов (например, ivoclar.com/en_us/eifu/download/67313 -> www.ivoclar.com/en_us):
             # сопоставляем ТОЛЬКО если на ОДНОМ И ТОМ ЖЕ домене остался ровно 1 несопоставленный запрос и 1 ответ.
             # Никакого слепого zip() по позиции — чужие дозировки/цифры к чужому URL не попадут.
@@ -673,24 +674,25 @@ def _web_search_sync(query, max_results, timeout=None):
                 for ru in unmatched_req:
                     req_by_host.setdefault(_base_domain(_host_of_safe(ru)), []).append(ru)
                 res_by_host = {}
-                for fu, fhost, ftxt in unmatched_res:
-                    res_by_host.setdefault(_base_domain(fhost), []).append(ftxt)
+                for fu, fhost, fpair in unmatched_res:
+                    res_by_host.setdefault(_base_domain(fhost), []).append(fpair)
                 for h, reqs in req_by_host.items():
                     ress = res_by_host.get(h) or []
                     if h and len(reqs) == 1 and len(ress) == 1:
                         by_url[_wl_norm(reqs[0])] = ress[0]
             for it in items:
                 key = _wl_norm(it.get("url"))
-                new_text = by_url.get(key)
+                pair = by_url.get(key)
                 cur_text = it.get("text") or ""
-                if new_text:
+                if pair:
+                    new_text, body_only = pair
                     if len(new_text) > len(cur_text):
                         it["text"] = new_text
                         _telemetry["fetch_ok"] += 1
-                    elif new_text[:120].strip().lower() not in cur_text.lower():
+                    elif body_only[:120].strip().lower() not in cur_text.lower():
                         # Не выбрасываем очищенную выжимку /v1/fetch, если mode="pro" уже дал длинный сырой фрагмент:
-                        # ставим выжимку в начало, сохраняя полный исходный сниппет.
-                        it["text"] = f"[Extracted key facts]\n{new_text}\n\n[Source excerpt]\n{cur_text}"
+                        # ставим выжимку (без дубля заголовка) в начало, сохраняя полный исходный сниппет.
+                        it["text"] = f"[Extracted key facts]\n{body_only}\n\n[Source excerpt]\n{cur_text}"
                         _telemetry["fetch_ok"] += 1
         except Exception as fetch_exc:
             _telemetry["fetch_ms"] = int((time.monotonic() - fetch_t0) * 1000)
@@ -1636,30 +1638,32 @@ def keenable_multi_search_sync(queries, max_results=4, max_fetch=2, timeout=28.0
                                     if not fu or not _is_valid_http_url(fu) or len(ft) < 100:
                                         continue
                                     fmt = f"{ftitle}\n{ft[:5800]}" if (ftitle and ftitle not in ft[:200]) else ft[:5900]
+                                    body_only = ft[:5800]
                                     if m_key and m_key not in by_norm:
-                                        by_norm[m_key] = fmt
+                                        by_norm[m_key] = (fmt, body_only)
                                     elif _wl is not None:
-                                        unmatched.append((_wl._host_of(fu), fmt))
+                                        unmatched.append((_wl._host_of(fu), (fmt, body_only)))
                                 if unmatched and _wl is not None:
                                     u_req = [u for u in f_urls if _norm_u(u) not in by_norm and _norm_u(u) not in no_info]
                                     req_h, res_h = {}, {}
                                     for ru in u_req:
                                         req_h.setdefault(_base_domain(_wl._host_of(ru)), []).append(ru)
-                                    for fh, ftxt in unmatched:
-                                        res_h.setdefault(_base_domain(fh), []).append(ftxt)
+                                    for fh, fpair in unmatched:
+                                        res_h.setdefault(_base_domain(fh), []).append(fpair)
                                     for bd, rlist in req_h.items():
                                         flist = res_h.get(bd) or []
                                         if bd and len(rlist) == 1 and len(flist) == 1:
                                             by_norm[_norm_u(rlist[0])] = flist[0]
                                 for it in items:
-                                    nt = by_norm.get(_norm_u(it["url"]))
-                                    if nt:
+                                    pair = by_norm.get(_norm_u(it["url"]))
+                                    if pair:
+                                        nt, body_only = pair
                                         cur_txt = it.get("text") or ""
                                         if len(nt) > len(cur_txt):
                                             it["text"] = nt
                                             fetched_ok += 1
-                                        elif nt[:120].strip().lower() not in cur_txt.lower():
-                                            it["text"] = f"[Extracted key facts]\n{nt}\n\n[Source excerpt]\n{cur_txt}"
+                                        elif body_only[:120].strip().lower() not in cur_txt.lower():
+                                            it["text"] = f"[Extracted key facts]\n{body_only}\n\n[Source excerpt]\n{cur_txt}"
                                             fetched_ok += 1
                                 break
                             except Exception as f_exc:
