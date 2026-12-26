@@ -310,7 +310,7 @@ class TestPersonalizedProactiveOutreach(unittest.IsolatedAsyncioTestCase):
 
         async def fake_llm(prompt, ctx, timeout=25.0):
             captured_prompts.append(prompt)
-            return _DummyResp("Коллега, по случаю с зубом 4.6 и кальцием — если боль на накусывание стихла, перед постоянной обтурацией стоит проверить чистоту стенок от Ca(OH)2 ультразвуком."), None
+            return _DummyResp("По случаю с зубом 4.6 и кальцием — если боль на накусывание стихла, перед постоянной обтурацией стоит проверить чистоту стенок от Ca(OH)2 ультразвуком."), None
 
         with patch("proactive_outreach.generate_gemini_text_async", side_effect=fake_llm):
             res = await generate_personalized_outreach_message(207, prof)
@@ -641,7 +641,7 @@ class TestPersonalizedProactiveOutreach(unittest.IsolatedAsyncioTestCase):
 
         async def fake_llm(prompt, ctx, timeout=25.0):
             llm_called_for.append(ctx.get("chat_id"))
-            return _DummyResp("Коллега, по зубу 4.6 с временным кальцием — если перкуссия успокоилась, перед постоянным пломбированием BioRoot RCS удобно отмыть канал с ЭДТА и ультразвуком."), None
+            return _DummyResp("По зубу 4.6 с временным кальцием — если перкуссия успокоилась, перед постоянным пломбированием BioRoot RCS удобно отмыть канал с ЭДТА и ультразвуком."), None
 
         with patch("assistant.load_state", return_value=state), \
              patch("assistant.get_msk_now", return_value=now), \
@@ -786,9 +786,9 @@ class TestPersonalizedProactiveOutreach(unittest.IsolatedAsyncioTestCase):
             uid = ctx.get("chat_id")
             llm_called_for.append(uid)
             if uid == 501:
-                return _DummyResp("Коллега, по случаю с зубом 4.6 и кальцием — если боли при накусывании ушли, при обтурации BioRoot RCS важно хорошо отмыть Ca(OH)2."), None
+                return _DummyResp("По случаю с зубом 4.6 и кальцием — если боли при накусывании ушли, при обтурации BioRoot RCS важно хорошо отмыть Ca(OH)2."), None
             if uid == 502:
-                return _DummyResp("Коллега, в общем чате недавно обсуждали вертикальное препарирование BOPT и стабильность края десны под цирконом — можем разобрать нюансы ретракции."), None
+                return _DummyResp("В общем чате недавно обсуждали вертикальное препарирование BOPT и стабильность края десны под цирконом — можем разобрать нюансы ретракции."), None
             if uid == 508:
                 return _DummyResp("NO_PING"), None
             return None, "unexpected"
@@ -959,7 +959,9 @@ class TestPersonalizedProactiveOutreach(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("<p>", sanitized)
         self.assertNotIn("</p>", sanitized)
         self.assertIsNone(proactive_outreach._validate_outreach_text("Я бы сразу взял биокерамический сеял для этого канала."))
-        self.assertIsNone(proactive_outreach._validate_outreach_text("Протаскивание канала в диапазоне 0,04–0,06 мм³ даёт результат."))
+        # Легитимные объёмы КЛКТ в мм³ больше не банятся ложной регуляркой.
+        self.assertIsNotNone(proactive_outreach._validate_outreach_text("По КЛКТ объём дефекта около 12 мм³ — контроль через 6 месяцев."))
+        self.assertIsNone(proactive_outreach._validate_outreach_text("Смотрю, ты обсуждал перфорацию 3.6 — как сейчас динамика?"))
         self.assertIsNone(proactive_outreach._validate_outreach_text("Уточни профиль прорезинения мягких тканей перед коронкой."))
 
 

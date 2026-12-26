@@ -337,8 +337,8 @@ async def test_pm_missing_photo_guard_and_dedup():
          patch.object(assistant, "save_state", side_effect=lambda s: in_mem_state.update(s)):
         now_dt = datetime.utcnow()
         ev1 = SimpleNamespace(message=SimpleNamespace(id=5001, date=now_dt))
-        ev2 = SimpleNamespace(message=SimpleNamespace(id=5005, date=now_dt + timedelta(minutes=2)))
-        ev3 = SimpleNamespace(message=SimpleNamespace(id=5007, date=now_dt + timedelta(minutes=8)))
+        ev2 = SimpleNamespace(message=SimpleNamespace(id=5005, date=now_dt + timedelta(seconds=5)))
+        ev3 = SimpleNamespace(message=SimpleNamespace(id=5007, date=now_dt + timedelta(seconds=15)))
         long_q = "Подскажите пожалуйста протокол распломбировки зуба 3.6 после резорцин-формалина?"
         assert assistant._has_replied_pm_persistent(777, 5001, long_q, ev1) is False
         assistant._mark_replied_pm_persistent(777, 5001, long_q, ev1)
@@ -503,6 +503,7 @@ async def test_user_memory_persists_last_pm_analyzed_id():
     with patch.object(user_memory, "get_clinician_memory", AsyncMock(return_value={"specialty": "", "clinical_summary": "", "facts_json": "[]", "last_pm_analyzed_id": 0})), \
          patch.object(user_memory.database, "increment_user_pm_count", AsyncMock(return_value=1)), \
          patch.object(user_memory.database, "get_latest_pm_message_id", AsyncMock(return_value=2750)), \
+         patch.object(user_memory.database, "get_pm_user_messages_since", AsyncMock(return_value=[])), \
          patch.object(user_memory.database, "save_user_memory", side_effect=fake_save_user_memory), \
          patch.object(user_memory.database, "get_last_msg_id", AsyncMock(return_value=1)), \
          patch.object(user_memory.database, "set_user_portrait", AsyncMock()), \

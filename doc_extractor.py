@@ -34,6 +34,13 @@ _DOC_MIME_MAP = {
     "text/plain": "text",
     "text/markdown": "text",
 }
+_REJECTED_NON_DOC_EXTENSIONS = frozenset({
+    ".zip", ".rar", ".7z", ".tar", ".gz",
+    ".dcm", ".dicom", ".exe", ".dll", ".bat", ".sh", ".msi",
+    ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".heic", ".tiff",
+    ".mp4", ".mov", ".avi", ".mkv", ".webm", ".mp3", ".wav", ".ogg", ".opus",
+    ".doc", ".rtf", ".xls", ".xlsx", ".ppt", ".pptx",
+})
 
 
 def detect_document_kind(filename: str = "", mime_type: str = "") -> str:
@@ -47,11 +54,9 @@ def detect_document_kind(filename: str = "", mime_type: str = "") -> str:
         return "docx"
     if low_name.endswith((".txt", ".md")):
         return "text"
-    if low_name and "." in os.path.basename(low_name):
-        # Явное неподдерживаемое расширение (.doc, .zip, .dcm, .exe и т.д.)
-        ext = os.path.splitext(low_name)[1]
-        if ext not in _DOC_EXTENSIONS:
-            return ""
+    ext = os.path.splitext(os.path.basename(low_name))[1] if low_name else ""
+    if ext in _REJECTED_NON_DOC_EXTENSIONS:
+        return ""
     return _DOC_MIME_MAP.get(low_mime, "")
 
 

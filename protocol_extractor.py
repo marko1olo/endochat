@@ -117,21 +117,24 @@ def is_protocol_candidate(text: str) -> bool:
     if not text:
         return False
     stripped = text.strip()
-    if len(stripped) < 180:
+    if len(stripped) < 120:
         return False
 
     # Защита от ReDoS и перерасхода памяти: анализируем первые 8000 символов
     t_lower = stripped[:8000].lower()
 
-    # 1. Отсекаем вопросы (врач спрашивает совет, а не делится алгоритмом)
-    if any(t_lower.startswith(starter) or f"коллеги, {starter}" in t_lower[:70] for starter in _QUESTION_INQUIRY_STARTERS):
-        return False
-    if t_lower.endswith("?") and "?" not in t_lower[:-1] and len(t_lower.splitlines()) <= 3:
-        return False
-    # Если в тексте 2+ знака вопроса и нет нумерованных шагов — это опрос/вопрос, а не протокол
     has_numbered_steps = bool(re.search(r'(?:^|\n|\s)(?:[1-9][\.\)]\s*|(?:i|ii|iii|iv|v)[\.\)]\s*|\bэтап\s*[1-9]|\bшаг\s*[1-9]|\b[1-9]\s*этап|\b[1-9]\s*шаг)', t_lower))
-    if t_lower.count("?") >= 2 and not has_numbered_steps:
+    if len(stripped) < 180 and not has_numbered_steps:
         return False
+
+    # 1. Отсекаем вопросы (если есть нумерованные шаги — протокол может начинаться с «Коллеги, подскажите...» или заканчиваться вопросом о дополнениях)
+    if not has_numbered_steps:
+        if any(t_lower.startswith(starter) or f"коллеги, {starter}" in t_lower[:70] for starter in _QUESTION_INQUIRY_STARTERS):
+            return False
+        if t_lower.endswith("?") and "?" not in t_lower[:-1] and len(t_lower.splitlines()) <= 3:
+            return False
+        if t_lower.count("?") >= 2:
+            return False
 
     # 2. Процедурные стоматологические термины
     has_proc_term = any(term in t_lower for term in _DENTAL_PROCEDURAL_TERMS)

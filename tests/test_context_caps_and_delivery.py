@@ -6,22 +6,68 @@ and pm_chat retry de-duplication in assistant.py.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import inspect
 import os
 import sqlite3
 import sys
+import tempfile
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
 
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
 import assistant
+import blocking_tools
 import config
 import database
+import gemini_client
 import html_safe
+import runtime_guard
 import web_lookup
+
+
+@contextlib.contextmanager
+def _isolated_state_and_db(base_dir: str, db_name: str = "isolated.db"):
+    state_path = os.path.join(base_dir, "assistant_state.json")
+    saved = [
+        (config, "DB_PATH", config.DB_PATH),
+        (assistant, "STATE_PATH", assistant.STATE_PATH),
+        (assistant, "STATE_TMP_PATH", assistant.STATE_TMP_PATH),
+        (assistant, "STATE_BAK_PATH", assistant.STATE_BAK_PATH),
+        (runtime_guard, "SUMMARY_STATUS_PATH", runtime_guard.SUMMARY_STATUS_PATH),
+        (gemini_client, "BANNED_MODELS_FILE", gemini_client.BANNED_MODELS_FILE),
+        (gemini_client, "KEY_COOLDOWN_FILE", gemini_client.KEY_COOLDOWN_FILE),
+        (gemini_client, "MODEL_KEY_COOLDOWN_FILE", gemini_client.MODEL_KEY_COOLDOWN_FILE),
+        (gemini_client, "MODEL_FAILURES_FILE", gemini_client.MODEL_FAILURES_FILE),
+        (blocking_tools, "_KEENABLE_COOLDOWNS_FILE", blocking_tools._KEENABLE_COOLDOWNS_FILE),
+    ]
+    config.DB_PATH = os.path.join(base_dir, db_name)
+    assistant.STATE_PATH = state_path
+    assistant.STATE_TMP_PATH = state_path + ".tmp"
+    assistant.STATE_BAK_PATH = state_path + ".bak"
+    runtime_guard.SUMMARY_STATUS_PATH = os.path.join(base_dir, "bot_summary_status.json")
+    gemini_client.BANNED_MODELS_FILE = os.path.join(base_dir, "banned_models.json")
+    gemini_client.KEY_COOLDOWN_FILE = os.path.join(base_dir, "key_cooldowns.json")
+    gemini_client.MODEL_KEY_COOLDOWN_FILE = os.path.join(base_dir, "model_key_cooldowns.json")
+    gemini_client.MODEL_FAILURES_FILE = os.path.join(base_dir, "model_failures.json")
+    blocking_tools._KEENABLE_COOLDOWNS_FILE = os.path.join(base_dir, "keenable_cooldowns.json")
+    try:
+        yield
+    finally:
+        for mod, attr, val in saved:
+            setattr(mod, attr, val)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_test_state_and_db():
+    with tempfile.TemporaryDirectory(prefix="stomchat_ctx_caps_") as tmpdir:
+        with _isolated_state_and_db(tmpdir):
+            yield
 
 
 class _ChunkCapturingBot:
@@ -154,9 +200,7 @@ def test_fetch_dynamic_web_snippets_defaults():
 
 
 def test_web_pm_chunked_delivery_persists_to_db_and_passes_max_answer_chars(tmp_path):
-    orig_db = config.DB_PATH
-    config.DB_PATH = str(tmp_path / "web_persist.db")
-    try:
+    with _isolated_state_and_db(str(tmp_path), "web_persist.db"):
         async def _scenario():
             await database.init_db()
             chat_id = 771122
@@ -225,14 +269,10 @@ def test_web_pm_chunked_delivery_persists_to_db_and_passes_max_answer_chars(tmp_
             assert [r for r in rows_fail if r["sender_name"] == "Assistant"] == []
 
         asyncio.run(_scenario())
-    finally:
-        config.DB_PATH = orig_db
 
 
 def test_insurance_report_and_profile_chunk_long_output(tmp_path):
-    orig_db = config.DB_PATH
-    config.DB_PATH = str(tmp_path / "ins_prof.db")
-    try:
+    with _isolated_state_and_db(str(tmp_path), "ins_prof.db"):
         async def _scenario():
             await database.init_db()
             chat_id = 881122
@@ -284,8 +324,6 @@ def test_insurance_report_and_profile_chunk_long_output(tmp_path):
             assert bot_prof.calls[-1]["buttons"] is not None
 
         asyncio.run(_scenario())
-    finally:
-        config.DB_PATH = orig_db
 
 
 def test_search_knowledge_corpus_profile_caps_on_temp_db(tmp_path):
@@ -357,9 +395,7 @@ def test_search_knowledge_corpus_profile_caps_on_temp_db(tmp_path):
 
 
 def test_pm_chat_retry_no_duplicate_history_and_36k_grounding(tmp_path):
-    orig_db = config.DB_PATH
-    config.DB_PATH = str(tmp_path / "pm_retry.db")
-    try:
+    with _isolated_state_and_db(str(tmp_path), "pm_retry.db"):
         async def _scenario():
             await database.init_db()
             chat_id = 665544
@@ -411,14 +447,10 @@ def test_pm_chat_retry_no_duplicate_history_and_36k_grounding(tmp_path):
             assert "MARKER_GT_END_20K" in retry_prompt
 
         asyncio.run(_scenario())
-    finally:
-        config.DB_PATH = orig_db
 
 
 def test_nba_derived_doc_keeps_extended_context_limits(tmp_path):
-    orig_db = config.DB_PATH
-    config.DB_PATH = str(tmp_path / "nba_ctx.db")
-    try:
+    with _isolated_state_and_db(str(tmp_path), "nba_ctx.db"):
         async def _scenario():
             await database.init_db()
             chat_id = 554433
@@ -441,5 +473,3 @@ def test_nba_derived_doc_keeps_extended_context_limits(tmp_path):
             assert "ASST_TAIL_6000" in captured["prompt"]
 
         asyncio.run(_scenario())
-    finally:
-        config.DB_PATH = orig_db

@@ -142,10 +142,13 @@ def strip_reasoning(text):
     m_open_code = re.search(r"(?is)```(?:thought|reasoning|think)\b", cleaned)
     if m_open_code:
         cleaned = cleaned[:m_open_code.start()]
-    # 3. Срезаем осиротевшие закрывающие теги
-    m_close = re.search(r"(?i)</(think|thought|reasoning)>", cleaned)
+    # 3. Срезаем осиротевшие закрывающие теги:
+    # - для </think> и </thought> отбрасываем хвост до тега (модели вроде Qwen могут опустить открывающий <think>);
+    # - для осиротевшего </reasoning> без открывающего <reasoning> убираем только сам тег, сохраняя текст перед ним.
+    m_close = re.search(r"(?i)</(think|thought)>", cleaned)
     if m_close:
         cleaned = cleaned[m_close.end():]
+    cleaned = re.sub(r"(?i)</reasoning>", "", cleaned)
     # 4. Срезаем утечки внутренней DSML-разметки tool-call (напр. DeepSeek <｜DSML｜...>, <|||DSML|||>, <‖DSML‖>)
     m_dsml = re.search(
         r"</?\s*(?:[|｜‖¦]\s*){1,3}DSML\s*(?:[|｜‖¦]\s*){1,3}|"
@@ -322,7 +325,7 @@ def _strip_multilingual_pdf_noise(tool_payload: str, max_diacritic_ratio: float 
     _flush()
 
     cleaned = "\n".join(kept_sections).strip()
-    if "• URL: " not in cleaned or len(cleaned) >= len(tool_payload.strip()):
+    if "• URL: " not in cleaned or len(cleaned) >= len(tool_payload.strip()) or (len(tool_payload.strip()) - len(cleaned)) < 40:
         return ""
     return cleaned
 
@@ -1755,9 +1758,21 @@ def cascade_for_context(status_context=None, prompt=None):
     groq_secondary = "openai/gpt-oss-120b"
     is_triage = kind in TRIAGE_KINDS
 
-    # 1. response_validator и triage (быстрый фильтр безопасности и классификаторы):
+    # 1a. response_validator (клинический рецензент ответов врачам):
+    # НЕ ставим слабейшую gemini-3.1-flash-lite первой (пропускает галлюцинации/обрезки/смесь языков).
+    # Держим быстрый 3–10с пул БЕЗ deepseek-v4.1-flash и БЕЗ gemini-3.8-flash:
+    # 3.6-flash -> 3.5-flash-lite -> gpt-oss-120b (groq) -> 3.1-flash-lite.
+    if kind == "response_validator":
+        return [
+            ("gemini-3.6-flash", "gemini"),
+            ("gemini-3.5-flash-lite", "gemini"),
+            ("openai/gpt-oss-120b", "groq"),
+            ("gemini-3.1-flash-lite", "gemini"),
+        ]
+
+    # 1b. triage (быстрый фильтр безопасности и короткие классификаторы):
     # Строго быстрые модели с таймаутом <= 7-15с. НИКАКИХ deepseek-v4.1-flash и НИКАКИХ gemini-3.8-flash!
-    if is_triage or kind == "response_validator":
+    if is_triage:
         return [
             ("gemini-3.1-flash-lite", "gemini"),
             ("gemini-3.5-flash-lite", "gemini"),
@@ -2001,6 +2016,22 @@ def _resolve_agentrouter_reasoning_effort(status_context, prompt=None) -> str:
     return "high"
 
 
+_LIST_LINE_PREFIX_RE = re.compile(r"^\s*(?:[-*•▪—–]|\d+[.)])\s+\S")
+_TRAILING_ALLOWED_CLOSE_TAGS_RE = re.compile(
+    r"(?:</(?:b|i|u|s|code|pre|a|blockquote|tg-spoiler)>)+$",
+    re.IGNORECASE,
+)
+_COMPLETE_LIST_LINE_TAIL_RE = re.compile(
+    r"(?:"
+    r"\d+(?:[.,/–\-]\d+)*\s*(?:%|°C|°С|мг/кг|мкг/кг|мл/кг|мг|мкг|мл|г|кг|мм|см|мкм|нм|м|"
+    r"с|сек|мин|ч|час|часа|часов|дн|дней|сут|нед|мес|лет|л|н[·⋅\-]?см|ncm|"
+    r"мпа|гпа|mpa|gpa|бар|bar|ppm|об/мин|rpm|мвт|вт|mw|w|mg|mcg|ml|kg|mm|cm|um|nm|min|hrs?|days?|wks?|mos?)"
+    r"|(?:REF|арт\.?)\s*[A-Za-z0-9.\-]+"
+    r")$",
+    re.IGNORECASE | re.UNICODE,
+)
+
+
 def _is_safe_truncated_draft(text: str) -> bool:
     """Reject truncated drafts ending mid-word/mid-sentence or with unbalanced HTML tags."""
     if not text or not isinstance(text, str):
@@ -2009,7 +2040,14 @@ def _is_safe_truncated_draft(text: str) -> bool:
     if not stripped:
         return False
     if stripped[-1] not in ".!?…»\")":
-        return False
+        last_line = stripped.splitlines()[-1].strip()
+        visible_last = _TRAILING_ALLOWED_CLOSE_TAGS_RE.sub("", last_line).strip()
+        is_complete_list_line = bool(
+            _LIST_LINE_PREFIX_RE.match(visible_last)
+            and _COMPLETE_LIST_LINE_TAIL_RE.search(visible_last)
+        )
+        if not is_complete_list_line:
+            return False
     # Reject dangling unclosed '<tag...' fragment
     last_lt = stripped.rfind("<")
     if last_lt != -1 and stripped.find(">", last_lt) == -1:
@@ -2905,9 +2943,12 @@ def generate_text(prompt, status_context=None, timeout=None):
                                     raise
                                 _retry_src = _full_tool_payload or _last_tool_payload
                                 _cleaned_tp = _strip_multilingual_pdf_noise(_retry_src)
-                                if _cleaned_tp:
+                                _cleaned_capped = _cleaned_tp[:42000] if _cleaned_tp else ""
+                                _orig_capped_len = len(_last_tool_payload or _retry_src)
+                                _min_meaningful_delta = max(20, int(len(_retry_src) * 0.02))
+                                _effective_delta = len(_retry_src) - len(_cleaned_capped)
+                                if _cleaned_capped and _effective_delta >= _min_meaningful_delta and len(_cleaned_capped) < _orig_capped_len:
                                     _ar_content_blocked_retried = True
-                                    _cleaned_capped = _cleaned_tp[:42000]
                                     _last_tool_payload = _cleaned_capped
                                     tool_grounding_ref = _cleaned_capped[:36000]
                                     logger.warning(
@@ -2941,6 +2982,11 @@ def generate_text(prompt, status_context=None, timeout=None):
                                             except Exception:
                                                 pass
                                     continue
+                                if _cleaned_tp:
+                                    logger.warning(
+                                        "AgentRouter Turn 2 %s EU-IFU retry skipped (negligible payload delta %d -> %d chars; delta=%d < %d); failing over immediately",
+                                        model_name, len(_retry_src), len(_cleaned_capped), _effective_delta, _min_meaningful_delta,
+                                    )
                             if (
                                 not _tool_payload_trimmed
                                 and _last_t2_base_msgs is not None

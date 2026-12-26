@@ -251,6 +251,7 @@ check("виды работ найдены в вызывающих файлах",
 # Сводки — единственные, кому тяжёлый каскад положен: их ждут не в диалоге.
 HEAVY_ALLOWED = {"daily", "weekly", "group_summary"}
 TRIAGE_FIRST = "gemini-3.1-flash-lite"
+VALIDATOR_FIRST = "gemini-3.6-flash"
 CHAT_FIRST = "openai/gpt-oss-120b"
 MEDIA_FIRST = "gemini-3.6-flash"
 WEB_LOOKUP_FIRST = "openai/gpt-oss-120b"
@@ -268,8 +269,10 @@ for kind in sorted(real_kinds):
     first = first_model_for(kind)
     if kind in HEAVY_ALLOWED:
         expected = config.GEMINI_MODEL
-    elif kind in gc.TRIAGE_KINDS or kind == "response_validator":
+    elif kind in gc.TRIAGE_KINDS:
         expected = TRIAGE_FIRST
+    elif kind == "response_validator":
+        expected = VALIDATOR_FIRST
     elif kind in ("vision", "image_description", "chairside_vision"):
         expected = VISION_FIRST
     elif kind in ("pm_web_lookup", "group_web_lookup"):
@@ -279,7 +282,7 @@ for kind in sorted(real_kinds):
     else:
         expected = CHAT_FIRST
     check(f"«{kind}» начинает с {expected}", first == expected, f"got {first}")
-    if kind not in HEAVY_ALLOWED and kind not in ("assistant_media", "media_fallback", "media_ebm_fallback") and first == config.GEMINI_MODEL:
+    if kind not in HEAVY_ALLOWED and kind not in ("assistant_media", "media_fallback", "media_ebm_fallback", "response_validator") and first == config.GEMINI_MODEL:
         misrouted.append(kind)
 
 check("ни один диалоговый вид не попадает в сводочный каскад", not misrouted,
@@ -457,10 +460,10 @@ ar_model = getattr(config, "AGENTROUTER_MODEL", "deepseek-v4.1-flash") or "deeps
 # 1. Валидатор ответов и триаж: ТОЛЬКО быстрые модели, AgentRouter и Gemini 3.8 строго запрещены
 val_cascade = gc.cascade_for_context({"kind": "response_validator"})
 check("«response_validator» содержит ровно 4 быстрых модели", len(val_cascade) == 4, f"got {val_cascade}")
-check("«response_validator» 1-я модель gemini-3.1-flash-lite", val_cascade[0] == ("gemini-3.1-flash-lite", "gemini"))
+check("«response_validator» 1-я модель gemini-3.6-flash", val_cascade[0] == ("gemini-3.6-flash", "gemini"))
 check("«response_validator» 2-я модель gemini-3.5-flash-lite", val_cascade[1] == ("gemini-3.5-flash-lite", "gemini"))
 check("«response_validator» 3-я модель openai/gpt-oss-120b", val_cascade[2] == ("openai/gpt-oss-120b", "groq"))
-check("«response_validator» 4-я модель gemini-3.6-flash", val_cascade[3] == ("gemini-3.6-flash", "gemini"))
+check("«response_validator» 4-я модель gemini-3.1-flash-lite", val_cascade[3] == ("gemini-3.1-flash-lite", "gemini"))
 check("«response_validator» НЕ содержит agentrouter", not any(p == "agentrouter" for _, p in val_cascade))
 check(f"«response_validator» НЕ содержит {ar_model}", not any(m == ar_model for m, _ in val_cascade))
 check("«response_validator» НЕ содержит gemini-3.8-flash", not any(m == "gemini-3.8-flash" for m, _ in val_cascade))

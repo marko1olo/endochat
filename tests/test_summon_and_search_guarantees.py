@@ -1,8 +1,11 @@
 # -*- coding: utf-8 -*-
 """Behavioral regression suite for summon-only group guarantees, PM grounding, and web search."""
 
+import contextlib
 import inspect
+import os
 import sys
+import tempfile
 import types as pytypes
 from datetime import datetime, timezone
 from pathlib import Path
@@ -14,6 +17,51 @@ import pytest
 ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
+
+
+@contextlib.contextmanager
+def _isolated_state_and_db(base_dir: str, db_name: str = "isolated.db"):
+    import assistant
+    import blocking_tools
+    import config
+    import gemini_client
+    import runtime_guard
+
+    state_path = os.path.join(base_dir, "assistant_state.json")
+    saved = [
+        (config, "DB_PATH", config.DB_PATH),
+        (assistant, "STATE_PATH", assistant.STATE_PATH),
+        (assistant, "STATE_TMP_PATH", assistant.STATE_TMP_PATH),
+        (assistant, "STATE_BAK_PATH", assistant.STATE_BAK_PATH),
+        (runtime_guard, "SUMMARY_STATUS_PATH", runtime_guard.SUMMARY_STATUS_PATH),
+        (gemini_client, "BANNED_MODELS_FILE", gemini_client.BANNED_MODELS_FILE),
+        (gemini_client, "KEY_COOLDOWN_FILE", gemini_client.KEY_COOLDOWN_FILE),
+        (gemini_client, "MODEL_KEY_COOLDOWN_FILE", gemini_client.MODEL_KEY_COOLDOWN_FILE),
+        (gemini_client, "MODEL_FAILURES_FILE", gemini_client.MODEL_FAILURES_FILE),
+        (blocking_tools, "_KEENABLE_COOLDOWNS_FILE", blocking_tools._KEENABLE_COOLDOWNS_FILE),
+    ]
+    config.DB_PATH = os.path.join(base_dir, db_name)
+    assistant.STATE_PATH = state_path
+    assistant.STATE_TMP_PATH = state_path + ".tmp"
+    assistant.STATE_BAK_PATH = state_path + ".bak"
+    runtime_guard.SUMMARY_STATUS_PATH = os.path.join(base_dir, "bot_summary_status.json")
+    gemini_client.BANNED_MODELS_FILE = os.path.join(base_dir, "banned_models.json")
+    gemini_client.KEY_COOLDOWN_FILE = os.path.join(base_dir, "key_cooldowns.json")
+    gemini_client.MODEL_KEY_COOLDOWN_FILE = os.path.join(base_dir, "model_key_cooldowns.json")
+    gemini_client.MODEL_FAILURES_FILE = os.path.join(base_dir, "model_failures.json")
+    blocking_tools._KEENABLE_COOLDOWNS_FILE = os.path.join(base_dir, "keenable_cooldowns.json")
+    try:
+        yield
+    finally:
+        for mod, attr, val in saved:
+            setattr(mod, attr, val)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_test_state_and_db():
+    with tempfile.TemporaryDirectory(prefix="stomchat_summon_") as tmpdir:
+        with _isolated_state_and_db(tmpdir):
+            yield
 
 
 def test_web_search_sync_filters_relative_paths_and_falls_back_to_tavily():
@@ -202,6 +250,8 @@ async def test_summon_only_skips_uninvited_group_msg_but_never_silences_summon(t
     monkeypatch.setattr(config, "DB_PATH", str(tmp_path / "test_group_summon.db"))
     monkeypatch.setattr(config, "SUMMON_ONLY_GROUP_MODE", True, raising=False)
     monkeypatch.setattr(assistant, "STATE_PATH", str(tmp_path / "state.json"))
+    monkeypatch.setattr(assistant, "STATE_TMP_PATH", str(tmp_path / "state.json.tmp"))
+    monkeypatch.setattr(assistant, "STATE_BAK_PATH", str(tmp_path / "state.json.bak"))
     await database.init_db()
     assistant.REPLIED_MSG_IDS.clear()
     assistant.USER_COOLDOWNS.clear()
@@ -252,6 +302,8 @@ async def test_mention_trigger_survives_topic_cooldown_and_triage_outage_without
 
     monkeypatch.setattr(config, "DB_PATH", str(tmp_path / "test_mention.db"))
     monkeypatch.setattr(assistant, "STATE_PATH", str(tmp_path / "state.json"))
+    monkeypatch.setattr(assistant, "STATE_TMP_PATH", str(tmp_path / "state.json.tmp"))
+    monkeypatch.setattr(assistant, "STATE_BAK_PATH", str(tmp_path / "state.json.bak"))
     await database.init_db()
     assistant.REPLIED_MSG_IDS.clear()
     assistant.USER_COOLDOWNS.clear()
@@ -290,6 +342,8 @@ async def test_media_assistant_summon_only_and_direct_summon_fallback(tmp_path, 
     monkeypatch.setattr(config, "DB_PATH", str(tmp_path / "test_media.db"))
     monkeypatch.setattr(config, "SUMMON_ONLY_GROUP_MODE", True, raising=False)
     monkeypatch.setattr(assistant, "STATE_PATH", str(tmp_path / "state.json"))
+    monkeypatch.setattr(assistant, "STATE_TMP_PATH", str(tmp_path / "state.json.tmp"))
+    monkeypatch.setattr(assistant, "STATE_BAK_PATH", str(tmp_path / "state.json.bak"))
     await database.init_db()
     assistant.REPLIED_MSG_IDS.clear()
     assistant.USER_COOLDOWNS.clear()
@@ -331,6 +385,9 @@ async def test_group_web_search_command_edits_status_and_extracts_query(tmp_path
     import web_lookup
 
     monkeypatch.setattr(config, "DB_PATH", str(tmp_path / "test_web_grp.db"))
+    monkeypatch.setattr(assistant, "STATE_PATH", str(tmp_path / "state.json"))
+    monkeypatch.setattr(assistant, "STATE_TMP_PATH", str(tmp_path / "state.json.tmp"))
+    monkeypatch.setattr(assistant, "STATE_BAK_PATH", str(tmp_path / "state.json.bak"))
     await database.init_db()
     assistant.REPLIED_MSG_IDS.clear()
     assistant.USER_COOLDOWNS.clear()

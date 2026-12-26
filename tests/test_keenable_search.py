@@ -268,8 +268,9 @@ def test_keenable_ru_query_merges_en_variant_and_reads_pages_with_www_and_noinfo
     assert len(fetch_calls) == 1 and len(fetch_calls[0]) == 3
     by_url = {r["url"]: r["text"] for r in results}
     # eIFU: адреса не совпали (www + редирект), но число страниц равно числу запросов -> берём по порядку.
+    # Длинный текст страницы (>= 160 симв.) без чистого маркера NO_RELEVANT_INFO больше не отбрасывается.
     assert "hydrofluoric" not in by_url["https://ivoclar.com/en_nz/variolink-esthetic"]
-    assert "does not contain" not in by_url["https://ivoclar.com/en_nz/variolink-esthetic"]
+    assert "does not contain" in by_url["https://ivoclar.com/en_nz/variolink-esthetic"]
     assert "hydrofluoric" in by_url["https://ivoclar.com/en_us/eifu/download/67313"]
     # PubMed без релевантного содержимого остаётся со своим исходным текстом.
     assert by_url["https://pubmed.ncbi.nlm.nih.gov/111"].endswith("Short abstract.")

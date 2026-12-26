@@ -28,6 +28,7 @@ logger = logging.getLogger(__name__)
 
 import vision
 import os
+import random
 import re
 import time
 import asyncio
@@ -2190,7 +2191,13 @@ async def outbox_worker_task(bot_client):
 
 async def pm_ping_scheduler_task(bot_client):
     """Задача периодической проверки пингов в ЛС и живых групповых споров/годноты."""
-    logger.info("📅 Планировщик пингов в ЛС и групповых дискуссий активен (цикл %ss).", GROUP_PING_CHECK_INTERVAL_SECONDS)
+    initial_delay = random.randint(120, 300)
+    logger.info(
+        "📅 Планировщик пингов в ЛС и групповых дискуссий активен (цикл %ss, стартовая задержка %ss).",
+        GROUP_PING_CHECK_INTERVAL_SECONDS,
+        initial_delay,
+    )
+    await asyncio.sleep(initial_delay)
     while True:
         try:
             if assistant.is_ping_quiet_hours():
@@ -4424,7 +4431,7 @@ async def handle_new_message(event):
             runtime_guard.create_task(run_assistant_safe(), name=f"assistant_{msg_id}")
 
             # Фоновое автоматическое распознавание клинических протоколов врачей
-            if text and len(text) > 130:
+            if text and len(text) >= 120:
                 try:
                     import protocol_extractor
                     if protocol_extractor.is_protocol_candidate(text):
@@ -4445,9 +4452,8 @@ async def handle_new_message(event):
             bot_uname = (getattr(assistant, "BOT_USERNAME", None) or getattr(config, "BOT_USERNAME", None) or FALLBACK_BOT_USERNAME).lower().lstrip("@")
             clean_text_for_bot_chk = (text or "").lower()
             is_direct_bot_call = bool(
-                (bot_uname and f"@{bot_uname}" in clean_text_for_bot_chk)
-                or (bot_uname and bot_uname in clean_text_for_bot_chk)
-                or "бот" in clean_text_for_bot_chk
+                (bot_uname and re.search(rf"(?<![\w.])@?{re.escape(bot_uname)}\b", clean_text_for_bot_chk))
+                or assistant._BOT_REFERENCE_RE.search(clean_text_for_bot_chk)
             )
             is_cmd = bool(text and text.strip().startswith("/"))
             if event.chat_id == config.SOURCE_CHAT_ID and not is_direct_bot_call and not is_cmd:

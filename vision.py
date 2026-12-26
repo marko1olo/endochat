@@ -118,9 +118,25 @@ _PAYLOAD_TOO_LARGE_RE = re.compile(r"\b413\b|payload too large|request entity to
 
 
 # Какая доля букв должна быть кириллицей, чтобы считать описание русским.
-# 0.3, а не больше: в нормальном русском описании хватает латиницы — «e.max»,
-# «BOPT», «CAD/CAM», названия материалов.
-VISION_MIN_CYRILLIC_RATIO = 0.3
+# 0.15 + исключение латинских стоматологических брендов/маркировок: в описаниях
+# имплантов и КЛКТ часто встречаются «Straumann BLX», «Ti-Base», «IPS e.max», «MB1/MB2».
+VISION_MIN_CYRILLIC_RATIO = 0.15
+
+_DENTAL_LATIN_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z])(?:"
+    r"straumann|blx|blt|roxolid|slactive|torcfit|crossfit|variobase|nobel(?:biocare|active|replace)?|unigrip|"
+    r"osstem|tsiii|dentium|superline|neodent|grand|morse|megagen|astra|ev|mis|bicon|camlog|ankylos|xive|"
+    r"ti-?base|multi-?unit|scan\s*body|ips|e\.?max|zircad|cad/cam|cad|cam|pmma|peek|ptfe|mta|bopt|vrf|cej|pdl|"
+    r"cbct|opg|fdi|ref|scs|ncm|iso|dicom|stl|obj|ply|fov|kv|ma|dpi|clahe|hud|"
+    r"mb[123]?|db[12]?|ml|dl|mm|dd|nc|rc|wn|rn|nn|mod|do|mo|od|bl|ht|lt|mt|ho|bl[1-4]|"
+    r"ivoclar|dentsply|sirona|kerr|voco|coltene|kuraray|noritake|ultradent|bisco|tokuyama|shofu|kulzer|septodont|"
+    r"protaper|reciproc|waveone|biotrace|biodentine|bioroot|bio-?c|optibond|panavia|variolink|estecem|paracore|"
+    r"endo-?ice|irrisafe|cavitron|occlubrush|soco|sani|relyx|z-?prime|ivoclean|zirclean|monobond|heliobond|"
+    r"naocl|edta|chx|zro2|al2o3|h3po4|hf|nhap|hema|tegdma|bis-?gma|udma|mdp|tads?|prf|prp|gbr|arp|oac|vdo|vdr|tmj|"
+    r"ppm|mpa|gpa|bar|rpm|mw|cm|um|nm|mg|mcg|kg|ml|hz|3d|2d"
+    r")(?![A-Za-z])",
+    re.IGNORECASE,
+)
 
 
 # Доля букв вне кириллицы и латиницы, после которой текст считается мусором.
@@ -145,7 +161,9 @@ def _is_ukrainian_text(text: str) -> bool:
 
 
 def _is_mostly_cyrillic(text):
-    letters = [ch for ch in (text or "") if ch.isalpha()]
+    if not text or _has_cjk(text):
+        return False
+    letters = [ch for ch in text if ch.isalpha()]
     if not letters:
         return False
 
@@ -157,8 +175,16 @@ def _is_mostly_cyrillic(text):
     foreign = len(letters) - cyrillic - latin
     if foreign / len(letters) > VISION_MAX_FOREIGN_SCRIPT_RATIO:
         return False
+    if cyrillic == 0:
+        return False
+    if cyrillic >= 50 and cyrillic / len(letters) >= 0.05:
+        return True
 
-    return cyrillic / len(letters) >= VISION_MIN_CYRILLIC_RATIO
+    stripped = _DENTAL_LATIN_TOKEN_RE.sub(" ", text)
+    eff_letters = [ch for ch in stripped if ch.isalpha()]
+    if not eff_letters:
+        return cyrillic > 0
+    return cyrillic / len(eff_letters) >= VISION_MIN_CYRILLIC_RATIO
 
 
 def _get_vision_semaphore():
@@ -401,18 +427,66 @@ def extract_fallback_short_caption(text: str, max_len: int = 160) -> str:
 
 
 
+_MODALITY_JSON_START_RE = re.compile(r'\{\s*"modality"\s*:\s*["\'][^"\']+["\']', re.IGNORECASE)
+
+
+def _strip_modality_json_blocks(text: str) -> str:
+    """Удаляет JSON-блоки метаданных modality с учётом вложенных фигурных скобок и строк."""
+    if not text:
+        return text
+    out = []
+    pos = 0
+    length = len(text)
+    while pos < length:
+        m = _MODALITY_JSON_START_RE.search(text, pos)
+        if not m:
+            out.append(text[pos:])
+            break
+        start = m.start()
+        depth = 0
+        in_str = None
+        escape = False
+        end_idx = -1
+        for i in range(start, length):
+            ch = text[i]
+            if in_str is not None:
+                if escape:
+                    escape = False
+                elif ch == "\\":
+                    escape = True
+                elif ch == in_str:
+                    in_str = None
+                continue
+            if ch in ('"', "'"):
+                in_str = ch
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    end_idx = i + 1
+                    break
+        if end_idx == -1:
+            out.append(text[pos:m.end()])
+            pos = m.end()
+        else:
+            out.append(text[pos:start])
+            pos = end_idx
+    return "".join(out)
+
+
 def clean_vision_artifacts(text: str) -> str:
     """Очищает текст от служебных меток модели зрения, XML-псевдотегов и сырых JSON-блоков."""
     if not text:
         return ""
     # 1. Удаляем XML-псевдотеги и плейсхолдеры промпта (<разбор>, <до 120 симв>, <108 симв>, <метаданные> и т.д.)
     text = re.sub(r'</?(?:разбор|до\s*\d+\s*симв|\d+\s*симв|мета[лд]анные|metadata|clinical_protocol)[^>]*>', '', text, flags=re.IGNORECASE)
-    # 2. Удаляем любые сырые JSON блоки с метаданными modality
-    text = re.sub(r'\{\s*"modality"\s*:\s*["\'][^"\']+["\'][\s\S]*?\}', '', text, flags=re.IGNORECASE)
+    # 2. Удаляем любые сырые JSON блоки с метаданными modality (balanced-brace, без осиротевших })
+    text = _strip_modality_json_blocks(text)
     # 3. Удаляем служебные заголовки секций
     text = re.sub(r'\[(?:ПОДРОБНОЕ\s+ОПИСАНИЕ|КРАТКАЯ\s+ПОДПИСЬ|МЕТАДАННЫЕ|METADATA)\]', '', text, flags=re.IGNORECASE)
-    # 4. Удаляем каркасные рубрикаторы (### Разбор снимков, ### Структурированный синтез, [КРАТКАЯ ПОДПИСЬ])
-    text = re.sub(r'#{1,6}\s*(?:Разбор\s+снимков|Структурированный\s+синтез|Клиническое\s+описание)', '', text, flags=re.IGNORECASE)
+    # 4. Удаляем каркасные рубрикаторы строго с начала строки (### Разбор снимков, ### Структурированный синтез)
+    text = re.sub(r'(?m)^[ \t]*#{1,6}[ \t]*(?:Разбор\s+снимков|Структурированный\s+синтез|Клиническое\s+описание)[ \t]*:?', '', text, flags=re.IGNORECASE)
     # 5. Очищаем возможную примесь CJK-иероглифов (например от Qwen/DeepSeek thinking leaks)
     text = re.sub(r'[\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff]+', '', text)
     text = re.sub(r'[ \t]{2,}', ' ', text)
@@ -875,13 +949,6 @@ async def _translate_description_to_russian(
     return ""
 
 
-_CLINICAL_SHORT_ENDINGS_EXACT = frozenset({
-    "мм", "см", "мг", "мл", "г", "ч", "п", "№",
-    "I", "II", "III", "IV", "A", "B", "C", "D",
-    "MB", "DB", "ML", "DL", "mb", "db", "ml", "dl",
-})
-
-
 def _single_frame_prompt(base_prompt: str, frame_idx: int, total_frames: int) -> str:
     """Адаптирует системный промпт альбома для покадрового fallback-анализа."""
     cleaned = re.sub(
@@ -1122,16 +1189,6 @@ async def _describe_bytes_cascade(
                                     t_str = text.strip()
                                     if not any(t_str.endswith(p) for p in [".", "!", "?", "…", "»", '"', "}", "]"]):
                                         is_truncated = True
-                                    else:
-                                        last_w = t_str.split()[-1] if t_str.split() else ""
-                                        last_clean = last_w.rstrip(".!?…»\"'}]")
-                                        if (
-                                            len(last_clean) <= 2
-                                            and last_clean.isalpha()
-                                            and last_clean not in _CLINICAL_SHORT_ENDINGS_EXACT
-                                            and last_clean.lower() not in {"мм", "см", "мг", "мл", "г", "ч", "п"}
-                                        ):
-                                            is_truncated = True
 
                                 if is_truncated:
                                     logger.warning(
@@ -1531,7 +1588,8 @@ async def describe_image(file_paths, caption: str = None, is_passive: bool = Fal
                 f"Объективно отдельно от интерпретации и дифдиагноза. "
                 f"Без штампов («На снимке визуализируется», «Следует отметить»): сразу модальность, FDI, суть. "
                 f"ПРАВИЛА ДОСТОВЕРНОСТИ: Отделяй наблюдение от истолкования; НЕ ставь диагноз по одному снимку; "
-                f"если смаз/блики/ракурс не дают оценить область — укажи это и рекомендуй прицельный/КЛКТ/осмотр; "
+                f"если кадр переснят с монитора/ноутбука, есть муар, пикселизация, завал экспозиции, смаз, блики или нет анатомических ориентиров — "
+                f"ОБЯЗАТЕЛЬНО начни описание с прямого указания ограничения качества кадра (непригодности для достоверной оценки дефектов/очагов) и ЗАПРЕЩЕНО уверенно утверждать «выраженный дефект» или «очаги разрежения» без пометки о недостоверности, рекомендуй оригинальный DICOM/прицельный/КЛКТ/осмотр; "
                 f"«не видно» — полноценный ответ; без выдуманных чисел (миллиметры, длина, дефект), если не читаются на снимке. "
                 f"Фото: 3-6 фраз. "
                 f"{clinical_cognitive_core.VISION_COGNITIVE_ARCHITECTURE} "

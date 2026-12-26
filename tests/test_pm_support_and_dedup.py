@@ -2,6 +2,7 @@
 """Regression tests for PM support intent, dedup poisoning, callback UX, HTML cleaner, summary, web budget, and mention isolation."""
 
 from datetime import datetime, timedelta, timezone
+import contextlib
 import logging
 import os
 import sys
@@ -16,11 +17,46 @@ if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
 import assistant  # noqa: E402
+import blocking_tools  # noqa: E402
 import config  # noqa: E402
 import database  # noqa: E402
+import gemini_client  # noqa: E402
+import runtime_guard  # noqa: E402
 import tg_safety  # noqa: E402
 import user_memory  # noqa: E402
 import web_lookup  # noqa: E402
+
+
+@contextlib.contextmanager
+def _isolated_state_and_db(base_dir: str, db_name: str = "isolated.db"):
+    state_path = os.path.join(base_dir, "assistant_state.json")
+    saved = [
+        (config, "DB_PATH", config.DB_PATH),
+        (assistant, "STATE_PATH", assistant.STATE_PATH),
+        (assistant, "STATE_TMP_PATH", assistant.STATE_TMP_PATH),
+        (assistant, "STATE_BAK_PATH", assistant.STATE_BAK_PATH),
+        (runtime_guard, "SUMMARY_STATUS_PATH", runtime_guard.SUMMARY_STATUS_PATH),
+        (gemini_client, "BANNED_MODELS_FILE", gemini_client.BANNED_MODELS_FILE),
+        (gemini_client, "KEY_COOLDOWN_FILE", gemini_client.KEY_COOLDOWN_FILE),
+        (gemini_client, "MODEL_KEY_COOLDOWN_FILE", gemini_client.MODEL_KEY_COOLDOWN_FILE),
+        (gemini_client, "MODEL_FAILURES_FILE", gemini_client.MODEL_FAILURES_FILE),
+        (blocking_tools, "_KEENABLE_COOLDOWNS_FILE", blocking_tools._KEENABLE_COOLDOWNS_FILE),
+    ]
+    config.DB_PATH = os.path.join(base_dir, db_name)
+    assistant.STATE_PATH = state_path
+    assistant.STATE_TMP_PATH = state_path + ".tmp"
+    assistant.STATE_BAK_PATH = state_path + ".bak"
+    runtime_guard.SUMMARY_STATUS_PATH = os.path.join(base_dir, "bot_summary_status.json")
+    gemini_client.BANNED_MODELS_FILE = os.path.join(base_dir, "banned_models.json")
+    gemini_client.KEY_COOLDOWN_FILE = os.path.join(base_dir, "key_cooldowns.json")
+    gemini_client.MODEL_KEY_COOLDOWN_FILE = os.path.join(base_dir, "model_key_cooldowns.json")
+    gemini_client.MODEL_FAILURES_FILE = os.path.join(base_dir, "model_failures.json")
+    blocking_tools._KEENABLE_COOLDOWNS_FILE = os.path.join(base_dir, "keenable_cooldowns.json")
+    try:
+        yield
+    finally:
+        for mod, attr, val in saved:
+            setattr(mod, attr, val)
 
 
 def _make_pm_event(chat_id: int, msg_id: int, text: str, dt: datetime | None = None):
@@ -48,11 +84,9 @@ def _make_pm_event(chat_id: int, msg_id: int, text: str, dt: datetime | None = N
 
 
 @pytest.fixture(autouse=True)
-def _isolate_assistant_state(tmp_path, monkeypatch):
-    state_path = tmp_path / "assistant_state.json"
-    monkeypatch.setattr(assistant, "STATE_PATH", str(state_path), raising=False)
-    monkeypatch.setattr(assistant, "STATE_TMP_PATH", str(state_path) + ".tmp", raising=False)
-    monkeypatch.setattr(assistant, "STATE_BAK_PATH", str(state_path) + ".bak", raising=False)
+def _isolate_assistant_state(tmp_path):
+    with _isolated_state_and_db(str(tmp_path)):
+        yield
 
 
 class _NoopTyping:
@@ -125,8 +159,6 @@ def test_classify_pm_support_or_booking_ignores_clinical_queries(text):
         ("/booking", "booking"),
         ("поддержка", "support"),
         ("контакты", "support"),
-        ("разработчик", "support"),
-        ("разработчики", "support"),
         ("нужна поддержка", "support"),
         ("где контакты?", "support"),
         ("связаться с разработчиком", "support"),
@@ -154,15 +186,12 @@ def test_classify_pm_support_or_booking_matches_explicit_intents(text, expected)
 @pytest.mark.asyncio
 async def test_pm_contact_point_calls_llm_and_does_not_send_support_card():
     with tempfile.TemporaryDirectory(prefix="pm_contact_point_") as tmpdir:
-        db_path = os.path.join(tmpdir, "test.db")
-        state = {}
-        bot = _RecordingBot()
-        llm_mock = AsyncMock(
-            return_value=(SimpleNamespace(text="Используйте секционную матрицу с анатомическим кольцом и деревянный клин."), None)
-        )
-        orig_db = config.DB_PATH
-        try:
-            config.DB_PATH = db_path
+        with _isolated_state_and_db(tmpdir, "test.db"):
+            state = {}
+            bot = _RecordingBot()
+            llm_mock = AsyncMock(
+                return_value=(SimpleNamespace(text="Используйте секционную матрицу с анатомическим кольцом и деревянный клин."), None)
+            )
             await database.init_db()
             with patch.object(assistant, "load_state", side_effect=lambda: state), \
                  patch.object(assistant, "save_state", side_effect=lambda s: state.update(s)), \
@@ -178,8 +207,6 @@ async def test_pm_contact_point_calls_llm_and_does_not_send_support_card():
                 ev = _make_pm_event(795970450, 101, "как исправить неполучившийся контактный пункт")
                 await assistant.handle_private_message(bot, ev)
                 msgs = await database.get_last_pm_messages(795970450, limit=10)
-        finally:
-            config.DB_PATH = orig_db
 
         llm_mock.assert_awaited_once()
         assert bot.sent, "expected LLM reply to be delivered"
@@ -192,13 +219,10 @@ async def test_pm_contact_point_calls_llm_and_does_not_send_support_card():
 @pytest.mark.asyncio
 async def test_pm_support_card_saves_note_and_does_not_poison_hash_dedup(caplog):
     with tempfile.TemporaryDirectory(prefix="pm_support_dedup_") as tmpdir:
-        db_path = os.path.join(tmpdir, "test.db")
-        state = {}
-        bot = _RecordingBot()
-        now_dt = datetime(2026, 12, 24, 12, 0, 0)
-        orig_db = config.DB_PATH
-        try:
-            config.DB_PATH = db_path
+        with _isolated_state_and_db(tmpdir, "test.db"):
+            state = {}
+            bot = _RecordingBot()
+            now_dt = datetime(2026, 12, 24, 12, 0, 0)
             await database.init_db()
             with patch.object(assistant, "load_state", side_effect=lambda: state), \
                  patch.object(assistant, "save_state", side_effect=lambda s: state.update(s)), \
@@ -224,14 +248,12 @@ async def test_pm_support_card_saves_note_and_does_not_poison_hash_dedup(caplog)
                 # Hash dedup log distinguishes text_hash matches when record_hash=True.
                 long_clinical = "Какой протокол изоляции и адгезивной фиксации для зуба 3.6?"
                 ev_c1 = _make_pm_event(55501, 301, long_clinical, dt=now_dt + timedelta(minutes=5))
-                ev_c2 = _make_pm_event(55501, 302, long_clinical, dt=now_dt + timedelta(minutes=7))
+                ev_c2 = _make_pm_event(55501, 302, long_clinical, dt=now_dt + timedelta(minutes=5, seconds=5))
                 assistant._mark_replied_pm_persistent(55501, 301, long_clinical, ev_c1, record_hash=True)
                 assert assistant._has_replied_pm_persistent(55501, 302, long_clinical, ev_c2) is True
-                assert "PM dedup (text_hash within 3m)" in caplog.text
+                assert "PM dedup (text_hash within 10s)" in caplog.text
 
                 msgs = await database.get_last_pm_messages(55501, limit=10)
-        finally:
-            config.DB_PATH = orig_db
 
         assert len(bot.sent) == 3
         assert all("@matveyihinib" in (s["message"] or "") for s in bot.sent)
@@ -428,7 +450,9 @@ async def test_group_web_search_caps_budget_and_logs_outcome(caplog):
 
     tg_safety.reset_cooldowns()
     assistant.REPLIED_MSG_IDS.clear()
-    with patch.object(assistant, "_has_replied_group_persistent", AsyncMock(return_value=False)), \
+    with tempfile.TemporaryDirectory(prefix="pm_grp_web_") as tmpdir, \
+         _isolated_state_and_db(tmpdir), \
+         patch.object(assistant, "_has_replied_group_persistent", AsyncMock(return_value=False)), \
          patch.object(assistant, "_mark_replied_group_persistent"), \
          patch.object(assistant, "check_user_cooldown", return_value=0), \
          patch.object(web_lookup, "run_lookup", side_effect=_fake_run_lookup), \

@@ -54,13 +54,6 @@ CLINICAL_KEYWORDS = [
     "ультразвук", "эндочак", "эндомотор", "термафил", "сквирт"
 ]
 
-NON_CLINICAL_STOPWORDS = [
-    "скриншот", "интерфейс", "мем", "приложение", "меню", "текст",
-    "нет зубов", "зубы отсутствуют", "отсутствуют зубы", "зубов нет",
-    "не является рентгеном", "не содержит зубов", "не относится к стоматологии",
-    "не медицинск", "не клиническ"
-]
-
 _EXPLICIT_NON_DENTAL_MEDIA_RE = re.compile(
     r'(?i)(?:'
     r'не\s+является\s+[^.\n]{0,40}(?:медицинск\w*|стоматолог\w*|клиническ\w*|диагностик\w*|снимк\w*|рентген\w*)|'
@@ -83,8 +76,7 @@ _EXPLICIT_NON_DENTAL_MEDIA_RE = re.compile(
 def is_explicitly_non_dental_media(description: Optional[str]) -> bool:
     if not description:
         return False
-    d_clean = description.strip().lower()
-    return any(sw in d_clean for sw in NON_CLINICAL_STOPWORDS) or bool(_EXPLICIT_NON_DENTAL_MEDIA_RE.search(description))
+    return bool(_EXPLICIT_NON_DENTAL_MEDIA_RE.search(description))
 
 
 
@@ -107,10 +99,20 @@ def is_clinical_question_candidate(
 
     lower = clean_text.lower().replace('ё', 'е')
 
-    # Игнорируем команды и прямые обращения к боту (их сразу обрабатывает ассистент)
+    # Игнорируем команды и прямые обращения к боту (их сразу обрабатывает ассистент),
+    # но НЕ баним 'обработать'/'работа' и упоминания живых врачей '@ivanov'
     if lower.startswith("/") or lower.startswith("!"):
         return False
-    if "бот" in lower or "@" in lower:
+    is_bot_call = bool(re.search(r"\bбот(?:а|у|ом|е)?\b|@\w*bot\b", lower))
+    if not is_bot_call:
+        try:
+            import config
+            _bname = (getattr(config, "BOT_USERNAME", None) or getattr(config, "STOMCHAT_BOT_USERNAME", None) or "").strip().lower().lstrip("@")
+            if _bname and re.search(rf"(?<![\w.])@{re.escape(_bname)}\b", lower):
+                is_bot_call = True
+        except Exception:
+            pass
+    if is_bot_call:
         return False
 
     # Проверка наличия знака вопроса или вопросительных маркеров
@@ -563,8 +565,8 @@ NOT_CLINICAL_CASE
         if res_text and res_text[0].islower():
             res_text = res_text[0].upper() + res_text[1:]
 
-        from assistant import _TOXIC_PRACTICE_RE
-        if _TOXIC_PRACTICE_RE.search(res_text):
+        from assistant import _has_toxic_practice
+        if _has_toxic_practice(res_text):
             logger.error("🛑 Lifeline model generated toxic practice taboo. Suppressing reply.")
             return None
 

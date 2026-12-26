@@ -617,15 +617,10 @@ def _web_search_sync(query, max_results, timeout=None, _skip_keenable=False):
             return (urlsplit(str(u or "")).hostname or "").strip().lower().removeprefix("www.")
 
     def _enrich_keenable_top_pages(client, api_key, items):
-        # Строго заякоренный шаблон отказа: обычные клинические фразы вроде
-        # "does not contain Bis-GMA" или "does not mention pediatric dosing"
-        # НЕ должны отбрасывать валидные исследования и инструкции.
-        _no_info_re = re.compile(
-            r"^\s*NO_RELEVANT_INFO\b|"
-            r"^\s*(?:the\s+provided\s+page(?:\s+content)?|this\s+page(?:\s+content)?)\s+"
-            r"does\s+not\s+(?:contain|include|provide|mention|specify)\b",
-            re.IGNORECASE,
-        )
+        # Строго только чистый короткий отказ NO_RELEVANT_INFO (<160 символов):
+        # длинные страницы со словами "This page does not mention pediatric dosing, however..."
+        # содержат клинические данные и НЕ должны отбрасываться.
+        _no_info_re = re.compile(r"^\s*NO_RELEVANT_INFO\b", re.IGNORECASE)
         priority_urls = []
         fallback_urls = []
         for it in items:
@@ -687,7 +682,7 @@ def _web_search_sync(query, max_results, timeout=None, _skip_keenable=False):
                     if ck and ck in req_norm_set:
                         matched_key = ck
                         break
-                if _no_info_re.search(ft[:400]):
+                if len(ft) < 160 and _no_info_re.match(ft):
                     _telemetry["fetch_no_info"] += 1
                     if matched_key:
                         matched_no_info.add(matched_key)
@@ -1581,12 +1576,7 @@ def keenable_multi_search_sync(queries, max_results=4, max_fetch=3, timeout=28.0
         return "", []
 
     deadline = time.monotonic() + max(4.0, float(timeout or 28.0))
-    _no_info_re = re.compile(
-        r"^\s*NO_RELEVANT_INFO\b|"
-        r"^\s*(?:the\s+provided\s+page(?:\s+content)?|this\s+page(?:\s+content)?)\s+"
-        r"does\s+not\s+(?:contain|include|provide|mention|specify)\b",
-        re.IGNORECASE,
-    )
+    _no_info_re = re.compile(r"^\s*NO_RELEVANT_INFO\b", re.IGNORECASE)
     _best_re = re.compile(r"eifu|/ifu|instructions?[-_ ]for[-_ ]use|\.pdf|pubmed|/pmc|cochrane", re.IGNORECASE)
     _xml_break_re = re.compile(r"</?\s*(?:web_search_results|web_grounding|user_dialogue|system|instructions?)\s*>", re.IGNORECASE)
 
@@ -1744,7 +1734,7 @@ def keenable_multi_search_sync(queries, max_results=4, max_fetch=3, timeout=28.0
                                         fu = str(fr.get("url") or "").strip()
                                         ft = str(fr.get("content") or "").strip()
                                         ftitle = str(fr.get("title") or "").strip()
-                                        if _no_info_re.search(ft[:400]):
+                                        if len(ft) < 160 and _no_info_re.match(ft):
                                             local_no_info += 1
                                             return target_norm, None, local_no_info
                                         if not fu or not _is_valid_http_url(fu) or len(ft) < 100:

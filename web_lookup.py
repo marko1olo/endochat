@@ -198,7 +198,22 @@ _SPECIAL_TOKENS_RE = re.compile(
 )
 
 _HTML_BLOCKS_RE = re.compile(r"(?is)<(script|style)[^>]*>.*?</\1>|<!--[\s\S]*?-->", re.UNICODE)
-_HTML_TAGS_RE = re.compile(r"<[a-zA-Z/][^>]*>", re.UNICODE)
+_HTML_TAG_NAMES = (
+    r"(?:a|abbr|address|article|aside|b|blockquote|body|br|button|caption|cite|code|col|colgroup|"
+    r"dd|del|details|dfn|div|dl|dt|em|fieldset|figcaption|figure|footer|form|h[1-6]|head|header|"
+    r"hr|html|i|iframe|img|input|ins|kbd|label|legend|li|link|main|mark|meta|nav|noscript|ol|option|"
+    r"p|path|pre|q|s|samp|script|section|select|small|span|strong|style|sub|summary|sup|svg|table|"
+    r"tbody|td|textarea|tfoot|th|thead|time|tr|u|ul|var|wbr)"
+)
+_HTML_ATTR_RE = r"""[a-zA-Z_:][a-zA-Z0-9_.:-]*\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+)"""
+_HTML_BOOL_ATTR_RE = r"(?:disabled|checked|readonly|hidden|required|selected|novalidate|open|defer|async)\b"
+_HTML_TAGS_RE = re.compile(
+    rf"</{_HTML_TAG_NAMES}\s*>|"
+    rf"<{_HTML_TAG_NAMES}(?:"
+    rf"\s+(?:{_HTML_ATTR_RE}|{_HTML_BOOL_ATTR_RE})(?:\s+(?:{_HTML_ATTR_RE}|[a-zA-Z_:][a-zA-Z0-9_.:-]*))*"
+    rf")?\s*/?>",
+    re.IGNORECASE | re.UNICODE,
+)
 
 
 def sanitize_excerpt(text: str) -> str:
@@ -426,9 +441,10 @@ def parse_result(raw):
 # Официальные производители стоматологических материалов и имплантов (IFU / eIFU / тех. спецификации).
 # Единый источник правды для SOURCE_TIERS (уровень 2) и приоритетного чтения страниц в blocking_tools.
 MANUFACTURER_IFU_DOMAINS = (
-    "ivoclar.com", "dentsplysirona.com", "kerrdental.com", "3m.com", "solventum.com",
+    "ivoclar.com", "ivoclarvivadent.com", "dentsply.com", "dentsplysirona.com",
+    "kerrdental.com", "3m.com", "solventum.com",
     "straumann.com", "nobelbiocare.com", "voco.dental", "coltene.com",
-    "zhermack.com", "gc-dental.com", "geistlich.com", "septodont.com", "fkg.ch",
+    "zhermack.com", "gc.dental", "gc-dental.com", "geistlich.com", "septodont.com", "fkg.ch",
     "mis-implants.com", "osstem-implants.com", "dentiumimplant.com",
     "kuraraynoritake.com", "ultradent.com", "bisco.com", "tokuyama-dental.com",
     "dmg-dental.com", "shofu.com", "kulzer.com", "3shape.com", "angelus.ind.br",
@@ -493,7 +509,11 @@ JUNK_HOST_MARKERS = (
     "avito", "otzovik", "irecommend",
 )
 _JUNK_HOST_TOKEN_RE = re.compile(
-    r"(?:^|[.-])(?:clinic|clinics|prices?|shop|store|market|sale)(?:[.-]|$)",
+    r"(?:^|[.-])(?:clinic|clinics|shop|store|sale)(?:[.-]|$)",
+    re.IGNORECASE,
+)
+_JUNK_MARKET_PRICE_RE = re.compile(
+    r"(?:^|[.-])(?:prices?|market)(?:[.-]|$)",
     re.IGNORECASE,
 )
 _JUNK_IMPLANT_RE = re.compile(r"(?:^|[.-])implant(?:s|at|ats)?(?:[.-]|$)", re.IGNORECASE)
@@ -555,12 +575,15 @@ def is_advertising(entry):
     for junk_domain in JUNK_CONSUMER_DOMAINS:
         if _host_matches(host, junk_domain):
             return True, f"домен неклинический/потребительский ({junk_domain})"
+    is_academic_exempt = bool(_ACADEMIC_HOST_EXEMPT_RE.search(host))
     if host.startswith("shop.") or _JUNK_HOST_TOKEN_RE.search(host):
+        return True, f"домен рекламный/магазин ({host})"
+    if _JUNK_MARKET_PRICE_RE.search(host) and not is_academic_exempt:
         return True, f"домен рекламный/магазин ({host})"
     for marker in JUNK_HOST_MARKERS:
         if marker in host:
             return True, f"домен рекламный ({marker})"
-    if not _ACADEMIC_HOST_EXEMPT_RE.search(host):
+    if not is_academic_exempt:
         if _JUNK_IMPLANT_RE.search(host):
             return True, "домен рекламный (implant)"
         if _JUNK_STOM_RE.search(host):
@@ -917,7 +940,7 @@ INTENT_WEB_SEARCH = "INTENT_WEB_SEARCH"
 # Из запроса убираем только пунктуацию. Точка, дробь, процент и дефис остаются:
 # «0.5%», «мг/кг» и «синус-лифтинг» без них превращаются в другие слова, а доза,
 # потерявшая дробь, — это уже другая доза.
-_QUERY_JUNK_RE = re.compile(r"(?<!\d):|:(?!\d)|[^\w\s./%+:-]", re.UNICODE)
+_QUERY_JUNK_RE = re.compile(r"(?<!\d):|:(?!\d)|[^\w\s./%+:°-]", re.UNICODE)
 
 # Префиксы и фразы прямого поискового триггера
 _SEARCH_TRIGGER_PREFIXES = [
@@ -1010,6 +1033,32 @@ def is_fresh_scientific_data_query(text):
     return False
 
 
+_BARE_SEARCH_DB_KEYWORDS = frozenset({"pubmed", "пабмед", "cochrane", "кокрейн", "кохран"})
+_CLAUSE_NEG_BEFORE_RE = re.compile(
+    r"(?<!\w)(?:не|ні|нет|нема|немає|без|skip|ignore|without|don'?t|do\s+not|no)\b",
+    re.IGNORECASE | re.UNICODE,
+)
+_CLAUSE_NEG_AFTER_RE = re.compile(
+    r"(?<!\w)(?:нет|нема|немає|нету|пусто|молчит|not\s+found|no\s+results|doesn'?t|isn'?t|"
+    r"не\s+(?:нужен|нужна|нужно|надо|треба|стоит|поможет|помог|работает|выдает|нашел|нашла|знайшов|знайшла))\b",
+    re.IGNORECASE | re.UNICODE,
+)
+
+
+def _has_non_negated_keyword(low: str, kw: str) -> bool:
+    if kw not in _BARE_SEARCH_DB_KEYWORDS:
+        return kw in low
+    pat = re.compile(rf"(?<!\w){re.escape(kw)}\w*", re.IGNORECASE | re.UNICODE)
+    for clause in re.split(r"[.!?;,\n]+", low):
+        for m in pat.finditer(clause):
+            if _CLAUSE_NEG_BEFORE_RE.search(clause[:m.start()]):
+                continue
+            if _CLAUSE_NEG_AFTER_RE.search(clause[m.end():]):
+                continue
+            return True
+    return False
+
+
 def detect_web_search_intent(text):
     """
     Классификация интента INTENT_WEB_SEARCH.
@@ -1021,7 +1070,9 @@ def detect_web_search_intent(text):
     raw_text = text.strip()
     low = raw_text.lower()
 
-    is_direct_search = bool(_SEARCH_PREFIX_COMBINED_RE.search(raw_text)) or any(kw in low for kw in _DIRECT_SEARCH_KEYWORDS)
+    is_direct_search = bool(_SEARCH_PREFIX_COMBINED_RE.search(raw_text)) or any(
+        _has_non_negated_keyword(low, kw) for kw in _DIRECT_SEARCH_KEYWORDS
+    )
     is_fresh = is_fresh_scientific_data_query(raw_text)
 
     if is_direct_search or is_fresh:
@@ -1123,6 +1174,49 @@ CLINICAL_EN_TRANSLATIONS = {
     "нижняя челюсть": "mandible",
     "эндодонтия": "endodontics",
     "осложнение": "complication",
+
+    # Общие клинические термины и параметры протокола
+    "доза": "dose",
+    "дозы": "dose",
+    "дозу": "dose",
+    "дозе": "dose",
+    "дозой": "dose",
+    "дозировка": "dosage",
+    "дозировки": "dosage",
+    "торк": "torque",
+    "торка": "torque",
+    "удаление": "extraction",
+    "удаления": "extraction",
+    "удалении": "extraction",
+    "наблюдение": "follow-up",
+    "наблюдения": "follow-up",
+    "наблюдении": "follow-up",
+    "мес": "months",
+    "месяц": "month",
+    "месяца": "months",
+    "месяцев": "months",
+    "мин": "minutes",
+    "минут": "minutes",
+    "минуты": "minutes",
+    "рн": "pH",
+    "ph": "pH",
+    "температура": "temperature",
+    "температуры": "temperature",
+    "установка": "placement",
+    "установки": "placement",
+    "год": "year",
+    "года": "years",
+    "лет": "years",
+    "зуб": "tooth",
+    "зуба": "tooth",
+    "зубы": "teeth",
+    "зубов": "teeth",
+    "пациент": "patient",
+    "пациента": "patient",
+    "пациенту": "patient",
+    "пацієнт": "patient",
+    "цементирование": "cementation",
+    "цементирования": "cementation",
 
     # Возрастные группы и особые группы
     "детям": "pediatric children",
@@ -1238,6 +1332,15 @@ _CLINICAL_STEM_EN = (
     ("інсулін", "insulin"),
     ("тиреоїд", "thyroiditis"),
     ("дозуван", "dosage maximum dose"),
+    ("дозиров", "dosage"),
+    ("температур", "temperature"),
+    ("наблюден", "follow-up"),
+    ("удален", "extraction"),
+    ("установк", "placement"),
+    ("пациент", "patient"),
+    ("пацієнт", "patient"),
+    ("цементир", "cementation"),
+    ("торк", "torque"),
     ("протокол", "protocol"),
     ("сумісн", "compatibility"),
     ("рекомендац", "guidelines recommendations"),
@@ -1299,6 +1402,16 @@ _FDI_TOOTH_MAP = {
 }
 
 
+_RU_UK_QUERY_STOPWORDS = frozenset({
+    "при", "для", "или", "как", "после", "перед", "над", "под", "между", "через", "без",
+    "что", "чем", "если", "когда", "где", "кто", "это", "эти", "этого", "этот", "этой",
+    "про", "о", "об", "от", "до", "по", "на", "в", "во", "с", "со", "к", "ко", "у",
+    "и", "а", "но", "не", "ни", "ли", "же", "бы", "да", "нет", "так", "уже", "еще", "ещё",
+    "очень", "можно", "нужно", "надо", "сколько", "какой", "какая", "какие", "какое", "такой",
+    "після", "щоб", "або", "які", "яка", "який", "яке", "чи", "ще", "вже", "це", "цей", "ця", "ці", "що",
+})
+
+
 def build_scientific_query(query: str) -> str:
     """
     Преобразует русскоязычный клинический запрос в оптимизированный поисковый
@@ -1308,7 +1421,7 @@ def build_scientific_query(query: str) -> str:
     if not query:
         return ""
     pre_q = re.sub(r"н\s*[·⋅]\s*см", "нсм", str(query), flags=re.IGNORECASE)
-    pre_q = re.sub(r"(\d)\s*°\s*([cсCС])\b", r"\1 °C", pre_q)
+    pre_q = re.sub(r"(\d)\s*°\s*([cсCС])\b", r"\1°C", pre_q)
     cleaned = clean_query(pre_q).lower()
     tokens = cleaned.split()
     translated_tokens = []
@@ -1336,10 +1449,18 @@ def build_scientific_query(query: str) -> str:
         is_clinical_dot_tooth = bool(m_dot and (is_strict_tooth_word or (w not in _IMPLANT_DIM_DOTS and has_tooth_ctx)))
         is_int_tooth = bool(not m_dot and has_tooth_ctx)
         is_fdi_match = fdi_key in _FDI_TOOTH_MAP and (is_strict_tooth_word or is_clinical_dot_tooth or is_int_tooth) and not has_unit_after and not has_unit_before
+        m_temp = re.fullmatch(r"(-?\d+(?:\.\d+)?)°[cс]", w)
+        m_age = re.fullmatch(r"(\d+)-летн\w*", w)
         # Строго требуем явный зубной контекст (зуб/tooth/fdi/моляр и т.п.) и отсутствие
         # единиц измерения/размеров, чтобы 14 мкм, 32 Н·см, 4.3, 38°C и 15 кг не стали зубами FDI.
         if is_fdi_match:
             translated_tokens.append(_FDI_TOOTH_MAP[fdi_key])
+        elif m_temp:
+            translated_tokens.append(f"{m_temp.group(1)}°C")
+        elif w in ("°c", "°с"):
+            translated_tokens.append("°C")
+        elif m_age:
+            translated_tokens.append(f"{m_age.group(1)}-year-old")
         elif w in _SCIENTIFIC_UNIT_EN:
             translated_tokens.append(_SCIENTIFIC_UNIT_EN[w])
         elif w in ("c", "с") and re.fullmatch(r"-?\d+(?:\.\d+)?", prev_tok):
@@ -1348,7 +1469,9 @@ def build_scientific_query(query: str) -> str:
             en_term = _translate_ru_token(w)
             if en_term:
                 translated_tokens.append(en_term)
-            elif re.search(r"[a-zA-Z0-9]", w) or ("-" in w and len(w) >= 3) or any(ch.isupper() for ch in w[1:]):
+            elif w in _RU_UK_QUERY_STOPWORDS:
+                pass
+            elif re.search(r"[a-zA-Z0-9]", w) or ("-" in w and len(w) >= 3) or any(ch.isupper() for ch in w[1:]) or len(w) >= 3:
                 translated_tokens.append(w)
         i += 1
 

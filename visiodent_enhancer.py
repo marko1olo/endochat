@@ -432,22 +432,44 @@ def is_periapical_xray_confirmed(vision_description: Any, user_text: str = "") -
     return is_periapical_xray_heuristic(user_text, v_str)
 
 
+_BENIGN_NON_PERIAPICAL_RE = re.compile(
+    r"(?:рекоменд\w*|показ\w*|нужн\w*|необходим\w*|желательн\w*|бажан\w*|дополнительно\s+сделать|"
+    r"для\s+уточнения\s+выполнить|выполнить|направить\s+на|стоит\s+сделать|после\s+проведения)\s+"
+    r"(?:\w+\s+){0,2}(?:клкт|кт|оптг|томограмм\w*|панорамн\w*)|"
+    r"панорамн\w*\s+(?:тен\w*|наложен\w*|артефакт\w*)",
+    re.IGNORECASE | re.UNICODE,
+)
+_UI_INTERFACE_CONTEXT_RE = re.compile(
+    r"(?:скриншот|экран|программ|окно|меню|браузер|приложени|кнопк)",
+    re.IGNORECASE | re.UNICODE,
+)
+
+
 def is_periapical_xray_heuristic(text: str = "", vision_description: str = "") -> bool:
     """Быстрый эвристический чекер: относится ли снимок к прицельному радиовизиографу."""
     combined = f"{text or ''} {vision_description or ''}".lower()
 
+    has_periapical = any(kw in combined for kw in PERIAPICAL_KEYWORDS)
+    if not has_periapical:
+        return False
+
+    # Исключаем доброкачественные упоминания («рекомендуется КЛКТ», «панорамная тень»,
+    # дентальный «интерфейс имплантата» вне контекста интерфейса программы/скриншота).
+    sanitized = _BENIGN_NON_PERIAPICAL_RE.sub(" ", combined)
+    has_ui_context = bool(_UI_INTERFACE_CONTEXT_RE.search(sanitized))
+
     # Жесткий фильтр исключений (граница слова для коротких стоп-слов вроде "кт")
     def _matches_stopword(stop: str) -> bool:
+        if stop == "интерфейс" and not has_ui_context:
+            return False
         if stop in _STOPWORD_BOUNDARY_TOKENS:
-            return bool(re.search(rf"(?<!\w){re.escape(stop)}(?!\w)", combined, re.UNICODE))
-        return stop in combined
+            return bool(re.search(rf"(?<!\w){re.escape(stop)}(?!\w)", sanitized, re.UNICODE))
+        return stop in sanitized
 
     if any(_matches_stopword(stop) for stop in NON_PERIAPICAL_STOPWORDS):
-        if not any(per in combined for per in ["прицельн", "визиограф", "радиовизиограф"]):
-            return False
+        return False
 
-    has_periapical = any(kw in combined for kw in PERIAPICAL_KEYWORDS)
-    return has_periapical
+    return True
 
 
 def has_clinical_doubt_heuristic(text: str = "") -> bool:

@@ -1,3 +1,4 @@
+import contextlib
 import os
 import tempfile
 from datetime import datetime, timedelta
@@ -5,7 +6,9 @@ from datetime import datetime, timedelta
 import pytest
 
 import assistant
+import blocking_tools
 import clinical_anatomy_guard as cag
+import config
 import gemini_client as gc
 import group_pm_linker as gpl
 import proactive_outreach as po
@@ -13,21 +16,43 @@ import runtime_guard
 import user_memory as um
 
 
+@contextlib.contextmanager
+def _isolated_state_and_db(base_dir: str):
+    state_path = os.path.join(base_dir, "assistant_state.json")
+    saved = [
+        (config, "DB_PATH", config.DB_PATH),
+        (assistant, "STATE_PATH", assistant.STATE_PATH),
+        (assistant, "STATE_TMP_PATH", assistant.STATE_TMP_PATH),
+        (assistant, "STATE_BAK_PATH", assistant.STATE_BAK_PATH),
+        (runtime_guard, "SUMMARY_STATUS_PATH", runtime_guard.SUMMARY_STATUS_PATH),
+        (gc, "BANNED_MODELS_FILE", gc.BANNED_MODELS_FILE),
+        (gc, "KEY_COOLDOWN_FILE", gc.KEY_COOLDOWN_FILE),
+        (gc, "MODEL_KEY_COOLDOWN_FILE", gc.MODEL_KEY_COOLDOWN_FILE),
+        (gc, "MODEL_FAILURES_FILE", gc.MODEL_FAILURES_FILE),
+        (blocking_tools, "_KEENABLE_COOLDOWNS_FILE", blocking_tools._KEENABLE_COOLDOWNS_FILE),
+    ]
+    config.DB_PATH = os.path.join(base_dir, "isolated.db")
+    assistant.STATE_PATH = state_path
+    assistant.STATE_TMP_PATH = state_path + ".tmp"
+    assistant.STATE_BAK_PATH = state_path + ".bak"
+    runtime_guard.SUMMARY_STATUS_PATH = os.path.join(base_dir, "bot_summary_status.json")
+    gc.BANNED_MODELS_FILE = os.path.join(base_dir, "banned_models.json")
+    gc.KEY_COOLDOWN_FILE = os.path.join(base_dir, "key_cooldowns.json")
+    gc.MODEL_KEY_COOLDOWN_FILE = os.path.join(base_dir, "model_key_cooldowns.json")
+    gc.MODEL_FAILURES_FILE = os.path.join(base_dir, "model_failures.json")
+    blocking_tools._KEENABLE_COOLDOWNS_FILE = os.path.join(base_dir, "keenable_cooldowns.json")
+    try:
+        yield
+    finally:
+        for mod, attr, val in saved:
+            setattr(mod, attr, val)
+
+
 @pytest.fixture(autouse=True)
 def _isolate_cascade_and_status_files():
     with tempfile.TemporaryDirectory(prefix="stomchat_real_dlg_") as tmpdir:
-        orig_status = runtime_guard.SUMMARY_STATUS_PATH
-        orig_banned = gc.BANNED_MODELS_FILE
-        orig_cool = gc.KEY_COOLDOWN_FILE
-        runtime_guard.SUMMARY_STATUS_PATH = os.path.join(tmpdir, "bot_summary_status.json")
-        gc.BANNED_MODELS_FILE = os.path.join(tmpdir, "banned_models.json")
-        gc.KEY_COOLDOWN_FILE = os.path.join(tmpdir, "key_cooldowns.json")
-        try:
+        with _isolated_state_and_db(tmpdir):
             yield
-        finally:
-            runtime_guard.SUMMARY_STATUS_PATH = orig_status
-            gc.BANNED_MODELS_FILE = orig_banned
-            gc.KEY_COOLDOWN_FILE = orig_cool
 
 
 def test_anatomy_guard_ignores_iso_file_sizes_but_blocks_real_teeth():
@@ -212,22 +237,24 @@ def test_group_web_search_enforces_pediatric_guard_before_web_results():
             return SimpleNamespace(id=77)
 
     ev_stop = SimpleNamespace(chat_id=-100555, id=1, sender_id=10, message=SimpleNamespace(id=1, reply_to_msg_id=None))
-    with patch.object(assistant, "_has_replied_group_persistent", AsyncMock(return_value=False)), \
-         patch.object(assistant, "_mark_replied_group_persistent"), \
-         patch.object(assistant, "check_user_cooldown", return_value=0), \
-         patch("web_lookup.run_lookup", AsyncMock()) as mock_run:
-        asyncio.run(assistant.handle_group_web_search(_FakeBot(), ev_stop, "дитині 10 років німесулід"))
-    mock_run.assert_not_awaited()
-    assert sent and ("НІМЕСУЛІД" in sent[0].upper() or "НИМЕСУЛИД" in sent[0].upper())
+    with tempfile.TemporaryDirectory(prefix="stomchat_grp_web_") as tmpdir, \
+         _isolated_state_and_db(tmpdir):
+        with patch.object(assistant, "_has_replied_group_persistent", AsyncMock(return_value=False)), \
+             patch.object(assistant, "_mark_replied_group_persistent"), \
+             patch.object(assistant, "check_user_cooldown", return_value=0), \
+             patch("web_lookup.run_lookup", AsyncMock()) as mock_run:
+            asyncio.run(assistant.handle_group_web_search(_FakeBot(), ev_stop, "дитині 10 років німесулід"))
+        mock_run.assert_not_awaited()
+        assert sent and ("НІМЕСУЛІД" in sent[0].upper() or "НИМЕСУЛИД" in sent[0].upper())
 
-    sent.clear()
-    ev_dose = SimpleNamespace(chat_id=-100555, id=2, sender_id=10, message=SimpleNamespace(id=2, reply_to_msg_id=None))
-    with patch.object(assistant, "_has_replied_group_persistent", AsyncMock(return_value=False)), \
-         patch.object(assistant, "_mark_replied_group_persistent"), \
-         patch.object(assistant, "check_user_cooldown", return_value=0), \
-         patch("web_lookup.run_lookup", AsyncMock(return_value={"outcome": "ok", "text": "DailyMed 7 мг/кг = 105 мг [1]", "sources": [{"url": "https://dailymed.nlm.nih.gov/x"}]})):
-        asyncio.run(assistant.handle_group_web_search(_FakeBot(), ev_dose, "артикаин ребенку 15 кг максимальная доза"))
-    assert len(sent) >= 2 and "5" in sent[-1] and "75" in sent[-1] and "DailyMed" in sent[-1]
+        sent.clear()
+        ev_dose = SimpleNamespace(chat_id=-100555, id=2, sender_id=10, message=SimpleNamespace(id=2, reply_to_msg_id=None))
+        with patch.object(assistant, "_has_replied_group_persistent", AsyncMock(return_value=False)), \
+             patch.object(assistant, "_mark_replied_group_persistent"), \
+             patch.object(assistant, "check_user_cooldown", return_value=0), \
+             patch("web_lookup.run_lookup", AsyncMock(return_value={"outcome": "ok", "text": "DailyMed 7 мг/кг = 105 мг [1]", "sources": [{"url": "https://dailymed.nlm.nih.gov/x"}]})):
+            asyncio.run(assistant.handle_group_web_search(_FakeBot(), ev_dose, "артикаин ребенку 15 кг максимальная доза"))
+        assert len(sent) >= 2 and "5" in sent[-1] and "75" in sent[-1] and "DailyMed" in sent[-1]
 
 
 def test_group_pm_linker_display_name_sanitizer():

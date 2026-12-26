@@ -265,6 +265,39 @@ _NEGATION_RE = re.compile(
 
 _CLAUSE_SPLIT_RE = re.compile(r'(?:[.!?;\n]|,\s*(?:зато|но|однако|а|але|проте|зате)\b|\s—\s)', re.IGNORECASE)
 
+# Исключение для донорских трансплантатов/лоскутов/защитных пластинок с твёрдого нёба
+# при лечении рецессий или аугментации на нижней челюсти (например, "ССТ для 3.6 с нёбной поверхности").
+_PALATAL_DONOR_EXEMPTION_RE = re.compile(
+    r'(?i)(?:\b(?:сст|стт|сдт|fgg|ctg|трансплантат\w*|лоскут\w*|донор\w*|пластинк\w*)\b|тв[её]рд\w*\s+н[её]б\w*)'
+)
+
+_LOWER_JAW_MENTION_RE = re.compile(
+    r'\b(?:нижн(?:ей|юю|яя|их|ие|ем|его|им|ими|ий)?\s+(?:челюст\w*|моляр\w*|премоляр\w*|зуб\w*|резц\w*|клык\w*|антагонист\w*|ряд\w*|дуг\w*)|снизу|mandib\w*)\b',
+    re.IGNORECASE,
+)
+_UPPER_JAW_MENTION_RE = re.compile(
+    r'\b(?:верхн(?:ей|юю|яя|их|ие|ем|его|им|ими|ий)?\s+(?:челюст\w*|моляр\w*|премоляр\w*|зуб\w*|резц\w*|клык\w*|антагонист\w*|ряд\w*|дуг\w*)|сверху|maxill\w*)\b',
+    re.IGNORECASE,
+)
+_GENERAL_ANATOMY_RULE_RE = re.compile(
+    r'(?i)\b(?:только|лишь|лише|тільки|исключительно|виключно|бывает|бывают|буває|бувають|встречается|зустрічається|характерн\w*)\b[^.!?;]{0,40}\b(?:верхн|нижн|maxill|mandib)\w*'
+)
+
+
+def _is_palatal_donor_context(text: str, start_pos: int, end_pos: int) -> bool:
+    """True, если в том же предложении речь о донорском трансплантате/лоскуте/пластинке с нёба."""
+    sent_start = max(
+        text.rfind(".", 0, start_pos),
+        text.rfind("!", 0, start_pos),
+        text.rfind("?", 0, start_pos),
+        text.rfind(";", 0, start_pos),
+        text.rfind("\n", 0, start_pos),
+    ) + 1
+    end_cands = [i for i in (text.find(".", end_pos), text.find("!", end_pos), text.find("?", end_pos), text.find(";", end_pos), text.find("\n", end_pos)) if i != -1]
+    sent_end = min(end_cands) if end_cands else len(text)
+    sentence = text[sent_start:sent_end]
+    return bool(_PALATAL_DONOR_EXEMPTION_RE.search(sentence))
+
 
 def _is_negated_match(text: str, start_pos: int, end_pos: int, window: int = 50) -> bool:
     """Проверяет, окружено ли вхождение отрицанием внутри той же клаузы (например, 'нет небного корня', 'а не небная сторона')."""
@@ -370,8 +403,8 @@ def verify_and_guard_anatomy(
                 target_teeth.extend(ctx_teeth)
                 
     # 2. Проверяем общие упоминания челюстей в тексте, если точный номер не найден
-    mentions_lower_jaw = bool(re.search(r'\b(?:нижн(?:ей|юю|яя|их)?\s+челюст\w*|нижн(?:их|ие|его|ем)?\s+моляр\w*|mandib\w*)\b', text, re.I))
-    mentions_upper_jaw = bool(re.search(r'\b(?:верхн(?:ей|юю|яя|их)?\s+челюст\w*|верхн(?:их|ие|его|ем)?\s+моляр\w*|maxill\w*)\b', text, re.I))
+    mentions_lower_jaw = bool(_LOWER_JAW_MENTION_RE.search(text))
+    mentions_upper_jaw = bool(_UPPER_JAW_MENTION_RE.search(text))
 
     if not target_teeth:
         if mentions_lower_jaw and not mentions_upper_jaw:
@@ -395,6 +428,15 @@ def verify_and_guard_anatomy(
                 return True
         return False
 
+    def _has_opposing_jaw_rule_near(seg_text: str, end_pos: int, expected_jaw: str) -> bool:
+        tail = seg_text[end_pos:min(len(seg_text), end_pos + 60)]
+        if re.search(r'(?i)^\s*(?:—|–|-|,|\s)*(?:бывает|бывают|встречается|буває|зустрічається|есть|находится|расположен\w*)?\s*(?:только|лишь|тільки|лише|исключительно|виключно)\s+(?:на|у|в)\s+', tail):
+            if expected_jaw == "mandible" and _UPPER_JAW_MENTION_RE.search(tail):
+                return True
+            if expected_jaw == "maxilla" and _LOWER_JAW_MENTION_RE.search(tail):
+                return True
+        return False
+
     def _check_segment(seg_text: str, seg_teeth: List[int]) -> None:
         for fdi in seg_teeth:
             inv = FDI_ANATOMY_INVARIANTS.get(fdi)
@@ -404,6 +446,8 @@ def verify_and_guard_anatomy(
             if inv.jaw == "mandible":
                 for m in _MANDIBLE_FORBIDDEN_ROOT_RE.finditer(seg_text):
                     if _has_opposing_tooth_near(seg_text, m.start(), "mandible"):
+                        continue
+                    if _has_opposing_jaw_rule_near(seg_text, m.end(), "mandible"):
                         continue
                     if not _is_negated_match(seg_text, m.start(), m.end()):
                         matched_term = m.group(0).strip()
@@ -416,6 +460,10 @@ def verify_and_guard_anatomy(
                 for m in _MANDIBLE_FORBIDDEN_SURFACE_RE.finditer(seg_text):
                     if _has_opposing_tooth_near(seg_text, m.start(), "mandible"):
                         continue
+                    if _has_opposing_jaw_rule_near(seg_text, m.end(), "mandible"):
+                        continue
+                    if _is_palatal_donor_context(seg_text, m.start(), m.end()):
+                        continue
                     if not _is_negated_match(seg_text, m.start(), m.end()):
                         matched_term = m.group(0).strip()
                         violations.append(
@@ -427,6 +475,8 @@ def verify_and_guard_anatomy(
                 for m in _MAXILLA_FORBIDDEN_ROOT_RE.finditer(seg_text):
                     if _has_opposing_tooth_near(seg_text, m.start(), "maxilla"):
                         continue
+                    if _has_opposing_jaw_rule_near(seg_text, m.end(), "maxilla"):
+                        continue
                     if not _is_negated_match(seg_text, m.start(), m.end()):
                         matched_term = m.group(0).strip()
                         ctx_win = seg_text[max(0, m.start() - 30):min(len(seg_text), m.end() + 30)].replace("\n", " ")
@@ -436,6 +486,8 @@ def verify_and_guard_anatomy(
                         )
                 for m in _MAXILLA_FORBIDDEN_SURFACE_RE.finditer(seg_text):
                     if _has_opposing_tooth_near(seg_text, m.start(), "maxilla"):
+                        continue
+                    if _has_opposing_jaw_rule_near(seg_text, m.end(), "maxilla"):
                         continue
                     if not _is_negated_match(seg_text, m.start(), m.end()):
                         matched_term = m.group(0).strip()
@@ -450,29 +502,51 @@ def verify_and_guard_anatomy(
         for t in text_teeth_all
         if t in FDI_ANATOMY_INVARIANTS
     }
-    if len(jaws_in_text) > 1 or (mentions_lower_jaw and mentions_upper_jaw):
+    target_jaws_all = {
+        FDI_ANATOMY_INVARIANTS[t].jaw
+        for t in target_teeth
+        if t in FDI_ANATOMY_INVARIANTS
+    }
+    all_jaws = set(jaws_in_text) | set(target_jaws_all)
+    if mentions_lower_jaw:
+        all_jaws.add("mandible")
+    if mentions_upper_jaw:
+        all_jaws.add("maxilla")
+
+    # Если целевой зуб взят только из внешнего context/tooth_fdi, а в самом тексте есть слово "антагонист" —
+    # не приписываем поверхность/корень противоположной челюсти исходному зубу.
+    if not extract_fdi_teeth_from_text(text) and re.search(r'(?i)\bантагонист\w*\b', text):
+        return True, []
+
+    if len(all_jaws) > 1 or _GENERAL_ANATOMY_RULE_RE.search(text):
         clauses = [c.strip() for c in re.split(r"(?<=[.!?;])\s+|\n+|,\s*(?=(?:а|но|однако|зато|але|проте|зате)\b)", text, flags=re.IGNORECASE) if c.strip()]
         for clause in clauses:
             c_teeth = extract_fdi_teeth_from_text(clause)
+            c_low = bool(_LOWER_JAW_MENTION_RE.search(clause))
+            c_up = bool(_UPPER_JAW_MENTION_RE.search(clause))
             if not c_teeth:
-                c_low = bool(re.search(r'\b(?:нижн(?:ей|юю|яя|их)?\s+челюст\w*|нижн(?:их|ие|его|ем)?\s+моляр\w*|mandib\w*)\b', clause, re.I))
-                c_up = bool(re.search(r'\b(?:верхн(?:ей|юю|яя|их)?\s+челюст\w*|верхн(?:их|ие|его|ем)?\s+моляр\w*|maxill\w*)\b', clause, re.I))
                 if c_low and not c_up:
                     c_teeth = [36]
                 elif c_up and not c_low:
                     c_teeth = [16]
+                elif c_low and c_up:
+                    continue
+                elif _GENERAL_ANATOMY_RULE_RE.search(clause):
+                    continue
                 elif resolved_fdi:
                     c_teeth = [resolved_fdi]
-                else:
-                    target_jaws = {FDI_ANATOMY_INVARIANTS[t].jaw for t in target_teeth if t in FDI_ANATOMY_INVARIANTS}
-                    if len(target_jaws) == 1:
-                        c_teeth = target_teeth
+                elif len(target_jaws_all) == 1:
+                    c_teeth = target_teeth
             if c_teeth:
                 c_jaws = {FDI_ANATOMY_INVARIANTS[t].jaw for t in c_teeth if t in FDI_ANATOMY_INVARIANTS}
-                # Если в одной клаузе сравниваются зубы разных челюстей ("у 36, антагонистом которого выступает 26 с небным корнем"),
-                # не приписываем поверхность одного зуба другому.
-                if len(c_jaws) <= 1:
-                    _check_segment(clause, c_teeth)
+                # Если в одной клаузе сравниваются зубы разных челюстей или указана противоположная челюсть,
+                # не приписываем поверхность одного зуба другому и не пробрасываем context/tooth_fdi.
+                if len(c_jaws) > 1:
+                    continue
+                c_jaw = next(iter(c_jaws), None)
+                if (c_low and not c_up and c_jaw == "maxilla") or (c_up and not c_low and c_jaw == "mandible"):
+                    continue
+                _check_segment(clause, c_teeth)
     else:
         _check_segment(text, target_teeth)
 

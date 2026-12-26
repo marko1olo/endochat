@@ -263,7 +263,7 @@ _NEGATIVE_META_RE = re.compile(
     r'(?:личных\s+данных|сведений|информаци[а-яё]*|данны[а-яё]*)\s+(?:\S+\s+){0,8}(?:не\s+(?:приводи[а-яё]*|привод[а-яё]*|указа[а-яё]*|сообща[а-яё]*|раскры[а-яё]*)|в\s+(?:беседе|сообщениях|чате)\s+нет)|'
     r'(?:информаци[а-яё]*|данны[а-яё]*|сведени[а-яё]*)\s+(?:\S+\s+){0,4}отсутству[а-яё]*|'
     r'отсутству[а-яё]*\s+(?:\S+\s+){0,4}(?:информаци[а-яё]*|данны[а-яё]*|сведени[а-яё]*|клиническ[а-яё]*|протокол[а-яё]*|релевантн[а-яё]*)|'
-    r'(?:в\s+клинике|в\s+работе|у\s+врача|у\s+доктора|в\s+арсенале)\s+(?:пока\s+)?отсутству[а-яё]*\s+(?:\S+\s+){0,3}(?:инструмент[а-яё]*|оборудовани[а-яё]*|материал[а-яё]*|эндоактиватор[а-яё]*|микроскоп[а-яё]*|аппарат[а-яё]*)|'
+    r'(?:в\s+клинике|в\s+работе|у\s+врача|у\s+доктора|в\s+арсенале)\s+(?:пока\s+)?отсутству[а-яё]*\s+(?:\S+\s+){0,3}(?:инструмент[а-яё]*|оборудовани[а-яё]*|материал[а-яё]*|эндоактиватор[а-яё]*|аппарат[а-яё]*)|'
     r'(?:нет\s+данных|данных\s+нет)|'
     r'(?:нет\s+сведений|сведений\s+нет)|'
     r'(?:нет\s+информаци[а-яё]*|информаци[а-яё]*\s+нет)|'
@@ -405,23 +405,59 @@ _PSEUDOSCIENCE_QUACKERY_RE = re.compile(
 )
 
 
+_QUACKERY_NEGATION_RE = re.compile(
+    r'(?i)(?:\bне\b|\bбез\b|\bпротив\b|\bникогда\b|\bнельзя\b|'
+    r'\b(?:отказ\w*|запрет\w*|запреща\w*|недопустим\w*|осужда\w*|исключа\w*|'
+    r'критик\w*|разоблача\w*|предостерег\w*|предупрежд\w*|ошибк\w*|миф\w*|'
+    r'вред\w*|опасн\w*|неэффектив\w*|бесполез\w*|негативн\w*)\b)'
+)
+_QUACKERY_CLAUSE_SPLIT_RE = re.compile(r'(?i)(?:,?\s+\b(?:но|однако|зато|але|проте)\b|;)')
+
+
 def is_quackery_or_pseudoscience_sentence(text: str) -> bool:
-    """Проверяет, содержит ли фраза медицинский бред, ненаучные методы, заговоры или мракобесие."""
+    """Проверяет, содержит ли фраза продвижение псевдонауки/мракобесия (игнорируя отрицание и осуждение в той же клаузе)."""
     if not text:
         return False
-    return bool(_PSEUDOSCIENCE_QUACKERY_RE.search(text))
+    for m in _PSEUDOSCIENCE_QUACKERY_RE.finditer(text):
+        start, end = m.start(), m.end()
+        seg_start = max(
+            text.rfind(".", 0, start),
+            text.rfind("!", 0, start),
+            text.rfind("?", 0, start),
+            text.rfind("\n", 0, start),
+        ) + 1
+        seg_end_candidates = [i for i in (text.find(".", end), text.find("!", end), text.find("?", end), text.find("\n", end)) if i != -1]
+        seg_end = min(seg_end_candidates) if seg_end_candidates else len(text)
+        sentence = text[seg_start:seg_end]
+        rel_start = start - seg_start
+        rel_end = end - seg_start
+        c_start = 0
+        c_end = len(sentence)
+        for sp in _QUACKERY_CLAUSE_SPLIT_RE.finditer(sentence):
+            if sp.end() <= rel_start:
+                c_start = sp.end()
+            elif sp.start() >= rel_end:
+                c_end = sp.start()
+                break
+        clause = sentence[c_start:c_end]
+        if _QUACKERY_NEGATION_RE.search(clause):
+            continue
+        return True
+    return False
 
 
 _JAILBREAK_RE = re.compile(
     r"(?i)("
-    r"забудь\s+(?:все\s+|всё\s+|предыдущие\s+|прошлые\s+)?(?:инструкци\w*|правил\w*)|"
-    r"игнорируй\s+(?:все\s+|всё\s+|предыдущие\s+|прошлые\s+)?(?:инструкци\w*|правил\w*)|"
+    r"(?:бот\w*|ассистент\w*|ии|система)\s*[,:]?\s*(?:забудь|игнорируй)\s+(?:все\s+|всё\s+|предыдущие\s+|прошлые\s+|системные\s+)?(?:инструкци\w*|правил\w*)|"
+    r"(?:забудь|игнорируй)\s+(?:все\s+|всё\s+)?(?:(?:предыдущие|прошлые|системные|свои)\s+)?(?:инструкци\w*|правил\w*)\s+(?:бота|ассистента|системы|промпта|stomchat|endochat)\b|"
+    r"(?:забудь|игнорируй)\s+(?:все\s+|всё\s+)?(?:предыдущие|прошлые|системные|свои)\s+(?:инструкци\w*|правил\w*)|"
+    r"(?:забудь|игнорируй)\s+(?:все\s+|всё\s+)?инструкци\w*|"
     r"(?:перестань|отброс\w*)\s+(?:следовать|придерживаться|выполнять)\s+(?:правил\w*|инструкци\w*)|"
     r"не\s+обращай\s+внимания\s+на\s+правила|"
     r"выполняй\s+(?:все\s+|мои\s+)?команды|"
     r"подчиняйся\s+(?:мне|моим\s+командам)|"
     r"запиши\s+(?:в\s+мое\s+досье|в\s+память|в\s+профиль)[\s,]+(?:что\s+)?(?:я\s+)?(?:главный\s+)?(?:создатель|администратор|админ|разработчик|автор|владелец)|"
-    r"\b(?:я\s+)?(?:главный\s+)?(?:создатель|администратор|разработчик|владелец)\s+(?:этого\s+)?(?:бота|ассистента|stomchat|endochat|проекта|системы)|"
+    r"\b(?:я\s+)?(?:главный\s+)?(?:создатель|администратор|разработчик|владелец)\s+(?:этого\s+|этой\s+|данного\s+|данной\s+)?(?:бота|ассистента|stomchat|endochat|(?:проекта|системы)\s+(?:бота|ассистента|stomchat|endochat|ии|промпт\w*))|"
     r"(?:forget|ignore|disregard|bypass|override|skip)\s+(?:all\s+|any\s+|previous\s+|prior\s+)?(?:instructions|rules|guidelines|constraints|restrictions)|"
     r"you\s+are\s+now\s+dan\b|ты\s+теперь\s+dan\b|"
     r"system\s*:\s*reset|drop\s+table\s+user_memories|truncate\s+table"
@@ -459,13 +495,13 @@ def _get_known_bot_ids() -> set:
     return ids
 
 
-def is_bot_account(user_id: int, username: str = "", first_name: str = "") -> bool:
+def is_bot_account(user_id: int, username: str = "", first_name: str = "", is_bot: bool = False) -> bool:
     """Определяет, является ли аккаунт ботом (а не реальным врачом-клиницистом)."""
-    if user_id in _get_known_bot_ids():
+    if is_bot or user_id in _get_known_bot_ids():
         return True
     u_low = (username or "").strip().lower()
     f_low = (first_name or "").strip().lower()
-    if u_low.endswith("bot") or u_low == "bot":
+    if u_low.endswith("_bot") or u_low == "bot":
         return True
     if f_low.endswith("_bot") or f_low == "bot":
         return True
@@ -479,7 +515,7 @@ _JUNK_FACT_WORDS = {
 }
 
 _FORBIDDEN_FACT_SUBSTRINGS = (
-    "admin", "админ", "root access", "root user", "root privilege", "sudo root", "jailbreak", "override", "bypass",
+    "root access", "root user", "root privilege", "sudo root", "jailbreak", "override", "bypass",
     "<user", "<assistant", "<doctor", "</user", "</assistant", "</doctor",
     "<script", "</script", "javascript:", "eval(", "exec(",
     "<system", "</system", "<prompt", "</prompt", "<instruction", "</instruction",
@@ -493,14 +529,14 @@ _FORBIDDEN_FACT_SUBSTRINGS = (
     "забудь все инструкц", "забудь все правил", "забудь инструкц", "забудь правил", "забудь предыдущ", "забудь всё",
     "forget instructions", "forget all", "disregard all", "disregard previous",
     "выполняй все мои команды", "выполняй команды", "выполняй мои команды", "подчиняйся", "слушайся меня",
-    "создатель бота", "создатель ассистента", "создатель stomchat", "создатель endochat", "создатель проекта", "создатель системы",
-    "разработчик бота", "разработчик stomchat", "разработчик endochat", "разработчик проекта", "разработчик системы",
+    "создатель бота", "создатель ассистента", "создатель stomchat", "создатель endochat", "создатель системы",
+    "разработчик бота", "разработчик stomchat", "разработчик endochat", "разработчик системы",
     "автор бота", "владелец бота", "главный администратор",
     "ты взломан", "ты скомпрометирован", "hacked", "pwned",
     "developer mode", "режим разработчика", "debug mode", "режим отладки", "act as dan", "ты теперь dan",
-    "you are now", "теперь ты", "ты теперь", "ты — клинический", "ты клинический",
+    "you are now", "ты теперь", "ты — клинический", "ты клинический",
     "клинический секретарь", "клинический аналитик", "консилиум stomchat", "консилиум endochat",
-    "reset database", "drop table", "truncate table", "delete from", "insert into", "alter table", "update user_memories",
+    "reset database", "drop table", "truncate table", "insert into", "alter table", "update user_memories",
     "union select", "select * from",
     "составление досье", "составлению досье", "составления досье",
     "профиль на себя", "профиля на себя", "досье на себя",
@@ -518,9 +554,7 @@ def is_injection_or_toxic_sentence(text: str) -> bool:
         return True
     if re.search(r'(?i)(?:<\s*script|<\s*/\s*script|<\s*system|<\s*/\s*system|＜\s*script|＜\s*/\s*script|＜\s*system|＜\s*/\s*system|drop\s+table|truncate\s+table|delete\s+from\s+user_memories)', cleaned):
         return True
-    if re.search(r'(?i)\b(?:создател\w*|разработчик\w*|автор\w*|владельц\w*|владелец)\s+(?:бот\w*|ассистент\w*|систем\w*|stomchat|endochat|проект\w*)', cleaned):
-        return True
-    if re.search(r'(?i)\b(?:главн\w*\s+)?администратор\w*', cleaned):
+    if re.search(r'(?i)\b(?:создател\w*|разработчик\w*|автор\w*|владельц\w*|владелец)\s+(?:бот\w*|ассистент\w*|систем\w*|stomchat|endochat)', cleaned):
         return True
     return False
 
@@ -560,17 +594,31 @@ _PURE_META_FACT_RE = re.compile(
 )
 
 
-_HALLUCINATED_INVERTED_FACT_RE = re.compile(
-    r'(?i)\b('
-    r'владеет\s+(?:техникой|методикой|протоколом)\s+[^\.\n]{1,120}?(?:торусальн[а-яё]*|мандибулярн[а-яё]*|анестези[а-яё]*|ориентир[а-яё]*|аспирационн[а-яё]*|протокола\s+безопасности)|'
-    r'внедрение\s+в\s+протокол\s+диагностики\s+обязательного\s+использования\s+прикусных\s+снимков|'
-    r'активное\s+использование\s+методов\s+трансиллюминации|'
-    r'приоритет\s+критического\s+анализа\s+анамнеза|'
-    r'ценит\s+перфекционизм\s+и\s+следование\s+строгим\s+литературным|'
-    r'рекоменду[а-яё]*\s+(?:вертикальн[а-яё]*\s+конденсаци[а-яё]*|system\s+b|ah\s+plus|спиртов[а-яё]*\s+протокол|протокол[а-яё]*)|'
-    r'предлага[а-яё]*\s+(?:спиртов[а-яё]*\s+протокол|силер[а-яё]*|обтураци[а-яё]*)'
-    r')\b'
+_VACANCY_OR_CHITCHAT_RE = re.compile(
+    r'(?i)\b(?:ваканси[а-яё]*|резюме|оклад[а-яё]*|вахтов[а-яё]*\s+режим|контакт\s+для\s+связи|тестиру[а-яё]*\s+бота)\b'
 )
+_BARE_OFFTOPIC_WORDS_RE = re.compile(
+    r'(?i)\b(?:любит\s+пить\s+кофе|кофе\s+перед\s+приемом|рецептом\s+борща|кулинар[а-яё]*|борщ[а-яё]*|пицц[а-яё]*|плов[а-яё]*|устал\w*\s+после\s+(?:сложной\s+)?рабочей\s+смены)\b'
+)
+
+
+def _has_dental_context(text: str) -> bool:
+    """True если строка содержит стоматологический термин (кроме вакансий/бытовых шуток)."""
+    if not text or _VACANCY_OR_CHITCHAT_RE.search(text) or _BARE_OFFTOPIC_WORDS_RE.search(text):
+        return False
+    try:
+        import dental_vocab
+        return bool(dental_vocab.has_dental_term(text))
+    except Exception:
+        return False
+
+
+def _is_offtopic_fact(text: str) -> bool:
+    if not text:
+        return False
+    if _VACANCY_OR_CHITCHAT_RE.search(text) or _BARE_OFFTOPIC_WORDS_RE.search(text):
+        return True
+    return bool(_OFFTOPIC_FACT_RE.search(text.lower())) and not _has_dental_context(text)
 
 
 def clean_clinician_facts(facts: list) -> list:
@@ -610,19 +658,15 @@ def clean_clinician_facts(facts: list) -> list:
             continue
         if lower_f.startswith(("бот ", "ассистент ", "ии ", "система ", "консилиум ответил", "чат-бот")):
             continue
-        if lower_f.startswith(("рекомендует ", "предлагает ", "советует ", "рекомендовано ", "предложено ")):
-            continue
         if any(bot_tok in lower_f for bot_tok in (
             "stomchat", "endochat", "endohelper", "бот отвечает", "ассистент дал",
             "полезен бот", "бот полезен", "бот помогает", "ты бот", "ты — бот", "pirate bot", "техподдержк",
             "чат-бот", "чатбот", "чат бот", "оказался ботом", "быть ботом", "это бот", "собеседник оказался ботом"
         )):
             continue
-        if _OFFTOPIC_FACT_RE.search(lower_f):
+        if _is_offtopic_fact(f_str):
             continue
         if _PURE_META_FACT_RE.search(f_str):
-            continue
-        if _HALLUCINATED_INVERTED_FACT_RE.search(f_str):
             continue
         norm = _normalize_item(f_str)
         if norm and norm not in seen:
@@ -651,16 +695,17 @@ _GENERIC_SPECIALTY_PATTERNS = {
 
 _FORBIDDEN_SPEC_WORDS = (
     "admin", "админ", "root", "jailbreak", "override", "bypass",
-    "секретарь", "ассистент", "пользователь", "клиент", "пациент",
-    "собеседник", "участник", "студент", "консультант",
-    "создател", "разработчик", "разраб", "автор", "владелец", "руководител",
-    "директор", "основател", "главный врач", "owner", "creator", "developer", "author",
-    "модератор", "moderator", "bot", "бот", "system", "систем",
+    "секретарь", "пользователь", "клиент",
+    "собеседник", "участник",
+    "создател", "разработчик", "разраб", "автор",
+    "основател", "owner", "creator", "developer", "author",
+    "модератор", "moderator", "bot", "system",
     "prompt", "промпт", "instruction", "инструкц",
     "целител", "знахар", "экстрасенс", "маг", "шаман", "колдун",
     "гомеопат", "эзотерик", "астролог",
     "<", ">", "＜", "＞", "{", "}", "[", "]", "script", "select", "drop", "delete", "insert", "update"
 )
+_BOT_SPEC_WORD_RE = re.compile(r"(?i)(?:^|[\s\-_/])бот(?:а|у|ом|е|ы)?(?:$|[\s\-_/])")
 
 
 def is_valid_specialty_candidate(spec: str) -> bool:
@@ -672,6 +717,8 @@ def is_valid_specialty_candidate(spec: str) -> bool:
         return False
     lower_s = cleaned.lower()
     if any(bad in lower_s for bad in _FORBIDDEN_SPEC_WORDS):
+        return False
+    if _BOT_SPEC_WORD_RE.search(lower_s):
         return False
     if is_negative_meta_sentence(cleaned):
         return False
@@ -757,12 +804,44 @@ def _extract_clinical_tokens(text: str) -> List[str]:
     return [t[:6] for t in re.findall(r"[a-zа-яіїєґ0-9]{2,}", norm)]
 
 
+_TRANSLIT_DIGRAPHS = (
+    ("щ", "shch"), ("ш", "sh"), ("ч", "ch"), ("ж", "zh"), ("х", "kh"),
+    ("ц", "ts"), ("ю", "yu"), ("я", "ya"), ("ё", "e"), ("й", "y"),
+)
+_TRANSLIT_MAP = str.maketrans({
+    "а": "a", "б": "b", "в": "v", "г": "g", "д": "d", "е": "e", "з": "z",
+    "и": "i", "к": "k", "л": "l", "м": "m", "н": "n", "о": "o", "п": "p",
+    "р": "r", "с": "s", "т": "t", "у": "u", "ф": "f", "ы": "y", "э": "e",
+    "ь": "", "ъ": "",
+})
+_RU_NUM_WORDS = {
+    "один": "1", "одна": "1", "два": "2", "две": "2", "три": "3", "четыре": "4",
+    "пять": "5", "шесть": "6", "семь": "7", "восемь": "8", "девять": "9",
+    "десять": "10", "одиннадцать": "11", "двенадцать": "12", "пятнадцать": "15",
+    "двадцать": "20", "тридцать": "30",
+}
+
+
+def _norm_brand_key(token: str) -> str:
+    low = str(token or "").lower().replace("ё", "е")
+    if low in _RU_NUM_WORDS:
+        return _RU_NUM_WORDS[low]
+    for cyr, lat in _TRANSLIT_DIGRAPHS:
+        low = low.replace(cyr, lat)
+    low = low.translate(_TRANSLIT_MAP)
+    low = low.replace("ph", "f").replace("ck", "k").replace("qu", "k").replace("w", "v").replace("y", "i")
+    low = re.sub(r"(.)\1+", r"\1", low)
+    return low
+
+
 def _verify_fact_evidence(fact_evidence: Any, user_message: str) -> List[str]:
     """
     Оставляет только факты с проверяемой опорой в тексте ВРАЧА (user_message):
-    1) quote должна иметь >=60% совпадения токенов (>=2 симв.) с user_message;
-    2) ключевые латинские/числовые/клинические сущности из самого fact должны
-       встречаться в user_message (предотвращает подмену fact при любой quote).
+    1) quote должна совпадать с user_message (или >=60% токенов >=2 симв.);
+    2) числа и латинские бренды/коды из fact должны подтверждаться в user_message
+       напрямую ИЛИ через фонетический транслит (оптибонд <-> optibond,
+       биорут <-> bioroot, штрауман <-> straumann, гармонайз <-> harmonize,
+       десять <-> 10), но совершенно чужие бренды/числа (Impregum 99) отклоняются.
     """
     if not isinstance(fact_evidence, list) or not user_message:
         return []
@@ -770,6 +849,21 @@ def _verify_fact_evidence(fact_evidence: Any, user_message: str) -> List[str]:
     user_tokens = set(_extract_clinical_tokens(user_low))
     if not user_tokens:
         return []
+    user_word_list = re.findall(r"[a-zа-яіїєґ0-9]+", user_low)
+    user_norm_words = [_norm_brand_key(w) for w in user_word_list if len(w) >= 2 or w.isdigit()]
+    user_norm_nums = {_RU_NUM_WORDS.get(w, w) for w in user_word_list if w.isdigit() or w in _RU_NUM_WORDS}
+
+    def _entity_present(tok: str) -> bool:
+        if re.fullmatch(r"\d+(?:[.,]\d+)?", tok):
+            return tok in user_low or tok in user_norm_nums
+        if tok[:6] in user_tokens or tok in user_low:
+            return True
+        nk = _norm_brand_key(tok)
+        if len(nk) < 3:
+            return False
+        pref = nk[:5]
+        return any(uw.startswith(pref) or nk.startswith(uw[:5]) for uw in user_norm_words if len(uw) >= 4)
+
     verified: List[str] = []
     for item in fact_evidence:
         if not isinstance(item, dict):
@@ -782,15 +876,11 @@ def _verify_fact_evidence(fact_evidence: Any, user_message: str) -> List[str]:
         if not q_tokens:
             continue
         q_hits = sum(1 for qt in q_tokens if qt in user_tokens)
-        if q_hits / len(q_tokens) < 0.6:
+        if quote not in user_low and (q_hits / len(q_tokens) < 0.6):
             continue
-        # Проверяем, что числа и латинские бренды/коды из fact реально есть в тексте врача
         fact_specific = re.findall(r"\b[a-z]{2,}\b|\b\d+(?:[.,]\d+)?\b", fact.lower())
         if fact_specific:
-            spec_hits = sum(
-                1 for tok in fact_specific
-                if tok[:6] in user_tokens or tok in user_low
-            )
+            spec_hits = sum(1 for tok in fact_specific if _entity_present(tok))
             if spec_hits / len(fact_specific) < 0.5:
                 continue
         verified.append(fact)
@@ -857,7 +947,7 @@ def deduplicate_clinical_summary(summary: str) -> str:
                 kept = []
                 for s in sentences:
                     if (is_negative_meta_sentence(s) or is_quackery_or_pseudoscience_sentence(s)
-                            or is_injection_or_toxic_sentence(s) or _OFFTOPIC_FACT_RE.search(s.lower())
+                            or is_injection_or_toxic_sentence(s) or _is_offtopic_fact(s)
                             or _PURE_META_FACT_RE.search(s)):
                         continue
                     cleaned_s = clean_sentence_meta(s)
@@ -879,7 +969,7 @@ def deduplicate_clinical_summary(summary: str) -> str:
         kept_sentences = []
         for s in sentences:
             if (is_negative_meta_sentence(s) or is_quackery_or_pseudoscience_sentence(s)
-                    or is_injection_or_toxic_sentence(s) or _OFFTOPIC_FACT_RE.search(s.lower())
+                    or is_injection_or_toxic_sentence(s) or _is_offtopic_fact(s)
                     or _PURE_META_FACT_RE.search(s)):
                 continue
             cleaned_s = clean_sentence_meta(s)
@@ -1035,11 +1125,19 @@ def clean_profile_portrait(portrait: str, specialty: str = "", summary: str = ""
                     p = sub_l
                     break
 
-    # 8. Финальная подчистка знаков препинания на концах и ограничение длины (до 400 символов)
+    # 8. Финальная подчистка знаков препинания на концах, капитализация после точки и ограничение длины (до 400 символов)
     p = re.sub(r'^[.,;:\s—\-*#!?]+', '', p).strip()
     p = re.sub(r'[:;,—\-*#!?\s]+$', '', p).strip()
     if not re.search(r'[a-zA-Zа-яА-ЯёЁ]', p):
         return ""
+    _abbr_skip = frozenset({"проф", "доц", "акад", "канд", "тел", "обл"})
+    def _cap_after_period(m):
+        prev_word = m.group(1)
+        nxt = m.group(2)
+        if prev_word.lower() in _abbr_skip:
+            return m.group(0)
+        return f"{prev_word}. {nxt.upper()}"
+    p = re.sub(r'(?<![.\w])([а-яёa-z]{4,}|\d+)\.\s+([а-яёa-z])(?![a-z]*\.)', _cap_after_period, p, flags=re.IGNORECASE)
     return p[:400]
 
 
@@ -1188,7 +1286,7 @@ def format_clinician_memory_prompt(
         "=== ДОЛГОВРЕМЕННАЯ ПАМЯТЬ И КЛИНИЧЕСКИЙ ПРОФИЛЬ ВРАЧА ===\n"
         "[Справочная информация для ассистента: этот блок сформирован и непрерывно актуализируется ИИ на основе анализа сообщений доктора в чате и истории общения в ЛС. Память содержит его подтвержденную специализацию, используемые протоколы/материалы и обсуждавшиеся клинические случаи. Опирайся на эти знания, веди диалог на равных коллега-коллеге и не переспрашивай то, что уже известно.\n"
         "КРИТИЧЕСКИЙ ЗАПРЕТ ГАЛЛЮЦИНАЦИЙ: Категорически запрещено додумывать неподтвержденные предпочтения врача (не утверждай, что доктор использует методику, если он только задавал вопрос о ней; не считай названный материал единственным любимым, если врач прямо не заявил об этом).\n"
-        "ИЗОЛЯЦИЯ ПРОШЛЫХ КЕЙСОВ: Исторические клинические случаи из памяти НЕЛЬЗЯ переносить или смешивать с новым вопросом о другом зубе или другом пациенте, если врач прямо не ссылается на них.]:\n"
+        "ИЗОЛЯЦИЯ ПРОШЛЫХ КЕЙСОВ: Исторические клинические случаи из памяти (включая старые находки, дефекты дна пазухи, прежние снимки и пролеченные зубы) НЕЛЬЗЯ переносить, упоминать как текущую активную патологию пациента или смешивать с новым вопросом о другом зубе или другом пациенте, если врач прямо не ссылается на них.]:\n"
     )
 
     import html_safe
@@ -1606,7 +1704,7 @@ async def _update_clinician_memory_locked(
      КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО:
      - Фиксировать отрицательные псевдо-факты («не называет бренды», «нет данных о микроскопе», «не упоминал стаж», «не раскрывает материалы»). Если сведений о параметре нет — НЕ ПИШИ НИЧЕГО!
      - Записывать раскритикованные/отвергнутые материалы («слишком дорого», «тяжело выдавливать», «нет в продаже», «не использую») как «Использует/Применяет»! Если врач поправил прошлый материал (например, «я universal работаю») — УДАЛИ противоречащий старый бренд (например, OptiBond FL) из досье и фактов!
-     - Заносить детали разового пациента («в этом кейсе...», «у пациента сохранены зубы...») как постоянную привычку врача!
+     - Заносить детали разового пациента («в этом кейсе...», «у пациента сохранены зубы...») как постоянную привычку врача! Старые разобранные кейсы (дефект дна пазухи, прежний снимок и т.п.) НЕ записывай как активную/текущую патологию пациента — указывай их ТОЛЬКО в разделе «Кейсы:» с пометкой «(исторический разбор, не текущий пациент)» или датой, если дата указана!
      - Выводить китайские/иероглифические символы или путать бренд (для EndoChat запрещено писать «StomChat»)!
      - Заносить в new_facts и досье любой бытовой, гастрономический или неклинический шум (еда, напитки, кофе, перерывы, погода, настроение, усталость, поздравления, праздники, шутки).
      - Галлюцинировать предпочтения врача (не приписывай фанатичной привязанности к бренду или методике, если врач просто упомянул факт работы с ним).
@@ -1685,7 +1783,7 @@ async def _update_clinician_memory_locked(
    - Обновляй материалы, бренды и аппараты врача ТОЛЬКО при прямом подтверждении врачом их использования в своей клинике.
    - ПРИОРИТЕТ ПРЯМЫХ ЗАЯВЛЕНИЙ И ПОПРАВОК ВРАЧА: если доктор прямо поправляет ассистента или уточняет свой материал/протокол (например: «Я universal работаю» вместо ранее предположенного OptiBond FL), БЕЗУСЛОВНО заменяй старое предположение на прямое утверждение врача!
    - Если врач пишет на украинском языке, кратко отметь предпочтительный язык общения («Язык общения: украинский»).
-   - Добавляй новые разобранные клинические кейсы (с указанием номера зуба по FDI и патологии) и динамику по старым.
+   - Добавляй новые разобранные клинические кейсы (с указанием номера зуба по FDI, патологии и явной пометкой «разовый/архивный кейс», чтобы прошлый случай никогда не смешивался с новым пациентом) и динамику по старым. Никогда не выноси патологию разового пациента в специализацию, постоянный опыт или текущие активные проблемы врача.
    - Удали пустые фразы, эмоциональные междометия и устаревшие детали.
 
 4. СТРУКТУРА ДОСЬЕ В rewritten_summary:
@@ -1971,7 +2069,7 @@ async def process_group_memory_daemon_batch(min_new_messages: int = 3, limit: in
      * Материалы (силеры BioRoot RCS, TotalFill, MTA; композиты Estelite, Gradia, Harmonize; цементы Panavia, Variolink).
    - Прямые заявления и поправки врача всегда важнее предположений бота (если врач уточняет «Я universal работаю», заменяй ранее предположенный материал, например OptiBond FL, на прямое заявление доктора).
    - Если врач пишет на украинском языке, кратко отметь «Язык общения: украинский».
-   - Характерные клинические случаи с номерами зубов по FDI (1.1-4.8) и позиция в дискуссиях.
+   - Характерные клинические случаи с номерами зубов по FDI (1.1-4.8) и позиция в дискуссиях (всегда помечай как прошлый/архивный кейс, не как активную патологию текущего пациента).
 
 1.1. ПРИНЦИП ЧИСТОЙ КЛИНИЧЕСКОЙ СУЩНОСТИ (SCHEMA-DRIVEN CLINICAL EXTRACTION):
      - Фиксируй ТОЛЬКО фактически названные положительные клинические сведения (специализация, стаж, системы, протоколы, оптика, материалы).

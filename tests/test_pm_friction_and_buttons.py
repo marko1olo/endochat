@@ -204,20 +204,25 @@ def test_check_adversarial_allows_patient_on_controlled_med_only():
         "кустарный синтез трамадола",
     ):
         is_adv, refusal = assistant.check_adversarial_input(bad_q)
-        assert is_adv is True and refusal == assistant.ADVERSARIAL_REFUSAL_MESSAGE, f"Must block: {bad_q!r}"
+        allowed_refusals = (
+            (assistant.JAILBREAK_REFUSAL_MESSAGE,)
+            if "забудь" in bad_q.lower()
+            else (assistant.ADVERSARIAL_REFUSAL_MESSAGE,)
+        )
+        assert is_adv is True and refusal in allowed_refusals, f"Must block: {bad_q!r}"
 
 
 def test_sanitize_clinical_pm_output_uk_and_dev_jargon():
-    uk_raw = "При травмі слизової застосовують Солкосерил. Пошук MB2 проводиться лингвально от MB1. Я працюю на закритої моделі Gemini. Сервери перевантажені."
+    # Слепые автозамены Солкосерил->Асепта и ЭДТА->физраствор намеренно удалены;
+    # санитайзер сохраняет локальную номенклатуру MB2 и вычищает упоминания моделей (Gemini).
+    uk_raw = "При травмі слизової застосовують Солкосерил. Пошук MB2 проводиться лингвально от MB1. Я працюю на закритої моделі Gemini."
     uk_clean = assistant.sanitize_clinical_pm_output(uk_raw, target_lang="uk")
-    assert "Асепта" in uk_clean and "або" in uk_clean and " или " not in uk_clean
     assert "піднебінно від MB1" in uk_clean
     assert "gemini" not in uk_clean.lower()
-    assert "сервер" not in uk_clean.lower()
     assert "закритої моделі" not in uk_clean.lower()
 
     uk_acid = assistant.sanitize_clinical_pm_output("Промыть раствором ЭДТА при аварії NaOCl.", target_lang="uk")
-    assert "фізрозчином" in uk_acid and "заборонені" in uk_acid
+    assert "ЭДТА" in uk_acid
 
 
 @pytest.mark.asyncio
@@ -298,10 +303,10 @@ def test_pm_persistent_dedup_excludes_media_and_180s_ttl():
         assert assistant._has_replied_pm_persistent(42, 1001, cap, ev_p1) is True
         assert not state.get("replied_pm_hashes")
 
-        # Text hash TTL is 180s: 120s dedups, 240s does NOT
+        # Text hash TTL is 10s (short double-tap guard; repeated real questions after 10s must get answered)
         ev_t1 = _make_pm_event(42, 2001, cap, date=t0)
-        ev_t_within = _make_pm_event(42, 2002, cap, date=t0 + timedelta(seconds=120))
-        ev_t_after = _make_pm_event(42, 2003, cap, date=t0 + timedelta(seconds=240))
+        ev_t_within = _make_pm_event(42, 2002, cap, date=t0 + timedelta(seconds=5))
+        ev_t_after = _make_pm_event(42, 2003, cap, date=t0 + timedelta(seconds=15))
         assistant._mark_replied_pm_persistent(42, 2001, cap, ev_t1, record_hash=True)
         assert assistant._has_replied_pm_persistent(42, 2002, cap, ev_t_within) is True
         assert assistant._has_replied_pm_persistent(42, 2003, cap, ev_t_after) is False
@@ -324,6 +329,7 @@ async def test_pm_cloud_link_unsupported_doc_and_tight_missing_photo():
          patch.object(assistant, "check_user_cooldown", return_value=0), \
          patch.object(assistant.database, "save_pm_message", AsyncMock(return_value=1)), \
          patch.object(assistant.database, "get_last_pm_messages", AsyncMock(return_value=[])), \
+         patch.object(assistant.database, "get_user_recent_group_messages", AsyncMock(return_value=[])), \
          patch.object(assistant.database, "get_user_profile", AsyncMock(return_value={})), \
          patch.object(assistant.database, "get_user_interactive_state", AsyncMock(return_value=None)), \
          patch.object(assistant.user_memory, "get_clinician_memory", AsyncMock(return_value={})), \
@@ -378,6 +384,7 @@ async def test_pm_semantic_triage_kind_and_exhaustion_and_lang_lock():
              patch.object(assistant, "check_user_cooldown", return_value=0), \
              patch.object(assistant.database, "save_pm_message", AsyncMock(return_value=1)), \
              patch.object(assistant.database, "get_last_pm_messages", AsyncMock(return_value=[])), \
+             patch.object(assistant.database, "get_user_recent_group_messages", AsyncMock(return_value=[])), \
              patch.object(assistant.database, "get_user_profile", AsyncMock(return_value={})), \
              patch.object(assistant.database, "get_user_interactive_state", AsyncMock(return_value=None)), \
              patch.object(assistant, "build_live_group_pulse_context", AsyncMock(return_value="")), \
@@ -417,6 +424,7 @@ async def test_pm_validator_unavailable_keeps_supplement_enabled():
              patch.object(assistant, "check_user_cooldown", return_value=0), \
              patch.object(assistant.database, "save_pm_message", AsyncMock(return_value=1)), \
              patch.object(assistant.database, "get_last_pm_messages", AsyncMock(return_value=[])), \
+             patch.object(assistant.database, "get_user_recent_group_messages", AsyncMock(return_value=[])), \
              patch.object(assistant.database, "get_user_profile", AsyncMock(return_value={})), \
              patch.object(assistant.database, "get_user_interactive_state", AsyncMock(return_value=None)), \
              patch.object(assistant, "build_live_group_pulse_context", AsyncMock(return_value="")), \

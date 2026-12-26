@@ -195,6 +195,18 @@ def sanitize_telegram_html(text: str) -> str:
 
     s = re.sub(r"(?is)<(pre|code|a)\b[^>]*>[\s\S]*?</\1>", _stash_block, s)
 
+    # Убираем литерально экранированные неподдерживаемые теги-обёртки (&lt;div class="cl"&gt;...&lt;/div&gt;) вне code/pre
+    s = re.sub(
+        r"(?i)&lt;/?(?:div|section|article|header|footer|h[1-6])\b[^&\n]{0,200}&gt;",
+        "\n",
+        s,
+    )
+    s = re.sub(
+        r"(?i)&lt;/?(?:span|p|font)\b[^&\n]{0,200}&gt;",
+        "",
+        s,
+    )
+
     # Блочные HTML-теги -> Telegram-совместимые переводы строк / жирный / буллеты
     s = re.sub(r"(?is)<p\b[^>]*>\s*</p>", "\n", s)
     s = re.sub(r"(?is)</p>\s*<p\b[^>]*>", "\n\n", s)
@@ -254,6 +266,9 @@ def sanitize_telegram_html(text: str) -> str:
                         code_depth += 1
                     out_parts.append(norm_tag)
         # Неподдерживаемый тег (<div>, <font>, <span> без tg-spoiler и др.) отбрасывается с сохранением текста
+        elif name in _BLOCK_BREAK_TAGS:
+            if out_parts and not out_parts[-1].endswith("\n"):
+                out_parts.append("\n")
         pos = match.end()
 
     tail_seg = s[pos:]
@@ -1098,6 +1113,14 @@ def sanitize_telegram_allowlist_html(fragment: str) -> str:
 
     if not fragment:
         return ""
+
+    # Экранируем любые '<', которые НЕ открывают валидный HTML-тег или закрывающий тег
+    # (например, "1<x<3 мм" или "<x мм, 500 мг!"), иначе stdlib HTMLParser обрывает текст.
+    fragment = re.sub(
+        r"<(?!(?:/?[a-zA-Z][a-zA-Z0-9-]*(?:\s[^<>]{0,500})?/?>))",
+        "&lt;",
+        fragment,
+    )
 
     _src_lines = fragment.split("\n")
 

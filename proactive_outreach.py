@@ -157,6 +157,16 @@ _OPEN_CASE_PATIENT_RE = re.compile(
     r')'
 )
 
+_SPECIFIC_OPEN_CASE_RE = re.compile(
+    r'(?i)(?:'
+    r'\bу\s+меня\b|\bмо[йяеёи]\s+(?:пациент|случай|кейс|снимок|клинич)|\bмой\s+пациент\b|\bмоя\s+пациентка\b|'
+    r'\bприш[её]л\w*|\bобратил\w*ся|\bна\s+при[её]ме\b|\bв\s+кресле\b|'
+    r'\bболит\b|\bболят\b|\bснимок\b|\bна\s+снимке\b|\bприкрепл[её]н\s+клинический\s+снимок\b|'
+    r'\bу\s+пациент\w*\s+(?:болит|болят|отек|отёк|свищ|температур|кровит|вывел|сломал)|'
+    r'\bпосле\s+(?:удалени\w*|лечени\w*|фиксаци\w*|имплантаци\w*|обтураци\w*)\s+[^\n]{0,30}(?:болит|отек|отёк|кровит|свищ)'
+    r')'
+)
+
 _THEORETICAL_QUERY_RE = re.compile(
     r'(?i)^\s*(?:'
     r'что\s+значит|что\s+такое|какие\s+бывают|причины\b|накидай|топ[\s\-]*\d+|'
@@ -209,14 +219,11 @@ _BANNED_TOXIC_TERMS = (
 _BANNED_STYLE_REGEXES = (
     re.compile(r"(?i)\bя\s+бы\b"),
     re.compile(r"(?i)\bкак\s+сам\s+однажды\b"),
-    re.compile(r"(?i)\bиспользую\b"),
-    re.compile(r"(?i)\bделаю\b"),
-    re.compile(r"(?i)\bпробую\b"),
+    re.compile(r"(?i)\b(?:видел[аи]?|смотрю|наблюдал[аи]?)\b"),
     re.compile(r"(?i)\b(?:endochat|stomchat)[a-zа-яё]{2,}\b"),
     re.compile(r"(?i)файлы\s+кросса"),
     re.compile(r"(?i)биокерамическ\w*\s+сеял"),
     re.compile(r"(?i)профил[ья]\s+прорезинения"),
-    re.compile(r"(?i)(?:конус\w*|канал\w*|диапазон\w*|расширен\w*)[^.\n]{0,35}мм[³3]"),
 )
 
 
@@ -343,10 +350,25 @@ def _is_assistant_or_bot_pm_message(msg: dict) -> bool:
     return False
 
 
+_POLITE_WISH_AFTER_AND_RE = re.compile(
+    r"(?i)^(?:хорош\w*|добр\w*|отличн\w*|удачн\w*|приятн\w*|всего|вам|тебе|до\s+свидан\w*|на\s+связи|спокойн\w*|успешн\w*)\b"
+)
+
+
 def _is_polite_closure_text(text: str) -> bool:
     """Проверяет естественное вежливое закрытие диалога («спасибо», «понял»)."""
     if not text:
         return False
+    raw_low = text.strip().lower()
+    if "?" in raw_low:
+        return False
+    if re.search(r"(?i)(?:^|[\s,;.!—–-])(?:но|однако|але|проте)\s+\S", raw_low):
+        return False
+    m_and = re.search(r"(?i)(?:^|[\s,;.!—–-])и\s+(.+)", raw_low)
+    if m_and:
+        tail = m_and.group(1).strip()
+        if not _POLITE_WISH_AFTER_AND_RE.match(tail):
+            return False
     try:
         import assistant
         fn = getattr(assistant, "is_polite_dialog_closure", None)
@@ -434,9 +456,9 @@ def _detect_open_clinical_case(
     last_msg = episode_msgs[-1]
     combined_recent = "\n".join(episode_msgs)
 
-    # Теоретический вопрос без симптомов/снимков/пациента не считается открытым кейсом
+    # Теоретический вопрос без личных/активных маркеров кейса не считается открытым кейсом
     has_patient_marker = bool(_OPEN_CASE_PATIENT_RE.search(combined_recent))
-    if _THEORETICAL_QUERY_RE.search(last_msg) and not _OPEN_CASE_PATIENT_RE.search(last_msg):
+    if _THEORETICAL_QUERY_RE.search(last_msg) and not _SPECIFIC_OPEN_CASE_RE.search(last_msg):
         return False, ""
 
     if has_patient_marker:
@@ -608,7 +630,7 @@ def extract_clinician_outreach_profile(
     )
 
     # Сохраняем последний ответ ассистента (если он был после последнего вопроса врача),
-    # чтобы Режим А не переотвечал с нуля на уже разобранный вопрос.
+    # чтобы Режим А не переотвечал с нуля на уже разобранный вопрос и видел все оговорки/неопределённость.
     last_assistant_reply = ""
     if recent_messages:
         for m in reversed(recent_messages):
@@ -618,7 +640,9 @@ def extract_clinician_outreach_profile(
             if not txt_m:
                 continue
             if _is_assistant_or_bot_pm_message(m):
-                last_assistant_reply = txt_m[:600]
+                # Не режем оговорки и сроки наблюдения в хвосте ответа (было [:600])
+                last_assistant_reply = re.sub(r"<[^>]+>", " ", txt_m)
+                last_assistant_reply = re.sub(r"\s+", " ", last_assistant_reply).strip()[:2400]
                 break
             break
 
@@ -991,7 +1015,17 @@ def can_send_proactive_outreach(
     if not chat_id or chat_id <= 0:
         return False, "invalid_chat_id"
 
-    entry = state_entry or {}
+    if state_entry is None:
+        try:
+            import assistant
+            _st = assistant.load_state()
+            _pm_pings = _st.get("pm_pings", {}) if isinstance(_st, dict) else {}
+            _raw_entry = _pm_pings.get(str(chat_id))
+            entry = _raw_entry if isinstance(_raw_entry, dict) else {}
+        except Exception:
+            entry = {}
+    else:
+        entry = state_entry
 
     now_dt = _safe_parse_dt(now)
     if not now_dt:
@@ -1046,12 +1080,13 @@ def can_send_proactive_outreach(
         return False, f"interactive_session_active ({interactive_state.get('state_type')})"
 
     # 6. Кулдаун между пингами: не чаще 1 раза в 5-7 дней (120 часов >= 72ч кросс-канального окна)
-    last_ping_dt = _safe_parse_dt(entry.get("last_ping_time"))
-    if last_ping_dt:
-        hours_since_ping = (now_dt - last_ping_dt).total_seconds() / 3600.0
-        min_cooldown_hours = max(PROACTIVE_OUTREACH_COOLDOWN_DAYS * 24.0, CROSS_CHANNEL_COOLDOWN_HOURS)
-        if hours_since_ping < min_cooldown_hours:
-            return False, f"cooldown_active ({hours_since_ping:.1f}h < {min_cooldown_hours:.0f}h)"
+    min_cooldown_hours = max(PROACTIVE_OUTREACH_COOLDOWN_DAYS * 24.0, CROSS_CHANNEL_COOLDOWN_HOURS)
+    for _ts_key in ("last_ping_time", "last_outreach_time"):
+        _last_dt = _safe_parse_dt(entry.get(_ts_key))
+        if _last_dt:
+            _hours_since = (now_dt - _last_dt).total_seconds() / 3600.0
+            if _hours_since < min_cooldown_hours:
+                return False, f"cooldown_active ({_ts_key}: {_hours_since:.1f}h < {min_cooldown_hours:.0f}h)"
 
     # 6.1. Единый кросс-канальный 72ч кулдаун с групповыми тизерами (last_group_ping)
     last_group_dt = _safe_parse_dt(entry.get("last_group_ping"))
@@ -1070,11 +1105,24 @@ def can_send_proactive_outreach(
     return True, "eligible"
 
 
-def _validate_outreach_text(raw_text: str) -> Optional[str]:
+_OUTREACH_MM_RE = re.compile(r"(?i)\d+(?:[.,–\-]\d+)?\s*(?:мм|mm)\b")
+_OUTREACH_APPROX_MM_DISCLAIMER_RE = re.compile(
+    r"(?i)(?:не\s+(?:подда[её]тся|возможно|уда[её]тся)\s+точн\w*\s+измер|невозможн\w*\s+точн\w*\s+измер|"
+    r"без\s+(?:клкт|калибровк|шкал|точног\w*\s+масштаб)|2d[^\n.]{0,30}(?:искаж|не\s+позвол|ограничен)|"
+    r"фото\s+(?:с\s+)?монитор|не\s+измерить\s+в\s+мм|точн\w*\s+миллиметр\w*\s+не|судить\s+о\s+точн\w*\s+размер)"
+)
+
+
+def _validate_outreach_text(
+    raw_text: str,
+    mode: Optional[str] = None,
+    last_assistant_reply: str = "",
+) -> Optional[str]:
     """
     Жёстко валидирует ответ LLM:
     - Отсекает NO_PING и HTML-мусор (<p>, незакрытые теги).
-    - Запрещает шаблонные кликбейты, спам-клише, школярские допросы, «я бы», от 1-го лица и токсические методики.
+    - Запрещает шаблонные кликбейты, спам-клише, школярские допросы, «я бы», ложные наблюдения и токсические методики.
+    - В Режиме А дополнительно запрещает обращение «коллега»/«коллеги» и выдуманные точные мм при оговорке 2D/фото в ответе консилиума.
     """
     if not raw_text:
         return None
@@ -1103,6 +1151,13 @@ def _validate_outreach_text(raw_text: str) -> Optional[str]:
         return None
     if any(pat.search(plain) for pat in _BANNED_STYLE_REGEXES):
         return None
+    if mode == "A" and re.search(r"(?i)\bколлег[аи]\b", plain):
+        return None
+    if mode == "A" and last_assistant_reply and _OUTREACH_APPROX_MM_DISCLAIMER_RE.search(last_assistant_reply):
+        # Не позволяем фоллоу-апу придумывать точные мм (как в инциденте id=3387: "выход на 1–1,5 мм"),
+        # если сам консилиум ранее прямо оговорил невозможность измерения по 2D/фото монитора.
+        if _OUTREACH_MM_RE.search(plain):
+            return None
 
     return clean_text
 
@@ -1154,7 +1209,7 @@ async def _generate_outreach_with_reason(
 
     if profile.has_open_case and profile.open_case_context:
         already_replied_block = (
-            f"\nКраткое содержание уже данного ответа консилиума (ЗАПРЕЩЕНО повторять, переотвечать с нуля на тот же вопрос или додумывать другие зубы): {profile.last_assistant_reply[:400]}\n"
+            f"\nПолный текст уже данного ответа консилиума (СТРОГО СОБЛЮДАЙ все оговорки об ограничениях 2D/фото, невозможности точных измерений в мм и указанные там сроки наблюдения; ЗАПРЕЩЕНО противоречить ему, повторять, переотвечать с нуля или додумывать другие зубы/цифры):\n{profile.last_assistant_reply[:2400]}\n"
             if getattr(profile, "last_assistant_reply", "")
             else ""
         )
@@ -1171,13 +1226,14 @@ async def _generate_outreach_with_reason(
 - Материалы/протоколы: {mat_str}
 
 ПРАВИЛА:
-1. Опирайся СТРОГО на реальный кейс врача выше (конкретный зуб, жалобы, осложнение, снимок, динамика или контрольный нюанс для пациента). Если в «уже данном ответе консилиума» вопрос полностью разобран и нечего коротко уточнить по динамике — верни ровно: NO_PING.
-2. Если кейс на самом деле уже закрыт или по нему нечего полезного сказать — верни ровно одно слово: NO_PING.
-3. СТРОГО ЗАПРЕЩЕНО придумывать несуществующие клинические наблюдения или исследования.
-4. БЕЗ экзаменующих вопросов и школярских тестов («А как ты думаешь?», «Что ты выберешь?»).
-5. КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНЫ спам-клише («куда пропал», «как дела», «давно не общались», «есть интересное клиническое наблюдение») и обращение «коллега»/«коллеги».
-6. Никаких токсических методик (мышьяк, резорцин-формалин, солкосерил) и никакого «я бы» / советов от первого лица («я использую», «я делаю», «как сам однажды»).
-7. Формат: безличный живой тон на «ты» от коллеги к коллеге, 1–3 предложения, только валидный Telegram HTML (<b> при необходимости; НИКАКИХ <p>, <br>, <ul> или Markdown)."""
+1. Опирайся СТРОГО на реальный кейс врача выше (конкретный зуб, жалобы, осложнение, снимок, динамика или контрольный нюанс для пациента). Если в «уже данном ответе консилиума» вопрос или снимок уже полностью разобран и нечего коротко уточнить по динамике — верни ровно: NO_PING.
+2. КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО противоречить оговоркам уже данного ответа консилиума: не выдумывай точные миллиметры (например, «выход на 1–1,5 мм»), если ранее указано, что по 2D/фото монитора измерить нельзя, и не сокращай/не меняй сроки контрольного осмотра (например, 6–12 мес. не заменяй на 3–6 мес.).
+3. Если кейс на самом деле уже закрыт или по нему нечего полезного сказать — верни ровно одно слово: NO_PING.
+4. СТРОГО ЗАПРЕЩЕНО придумывать несуществующие клинические наблюдения или исследования.
+5. БЕЗ экзаменующих вопросов и школярских тестов («А как ты думаешь?», «Что ты выберешь?»).
+6. КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНЫ спам-клише («куда пропал», «как дела», «давно не общались», «есть интересное клиническое наблюдение») и обращение «коллега»/«коллеги».
+7. Никаких токсических методик (мышьяк, резорцин-формалин, солкосерил) и никакого «я бы» / советов от первого лица («я использую», «я делаю», «как сам однажды»).
+8. Формат: безличный живой тон на «ты» от коллеги к коллеге, 1–3 предложения, только валидный Telegram HTML (<b> при необходимости; НИКАКИХ <p>, <br>, <ul> или Markdown)."""
     else:
         group_lines = "\n".join(
             f"- [{d.get('date', '')}] {d.get('sender', 'Коллега')}: {d.get('text', '')}"
@@ -1232,7 +1288,12 @@ async def _generate_outreach_with_reason(
         if upper == "NO_PING" or upper.startswith("NO_PING") or "NO_PING" in upper.splitlines()[0]:
             return None, "no_ping"
 
-        validated = _validate_outreach_text(raw_text)
+        _outreach_mode = "A" if (profile.has_open_case and profile.open_case_context) else "B"
+        validated = _validate_outreach_text(
+            raw_text,
+            mode=_outreach_mode,
+            last_assistant_reply=getattr(profile, "last_assistant_reply", ""),
+        )
         if not validated:
             logger.debug("Personalized outreach LLM output rejected by validator for %s", chat_id)
             return None, "invalid_output"
@@ -1496,6 +1557,7 @@ async def check_and_send_personalized_outreach(bot_client: Any) -> int:
                 "ping_failures": 0,
                 "unanswered_pings": info.get("unanswered_pings", 0) + 1,
                 "last_ping_time": now.isoformat(),
+                "last_outreach_time": now.isoformat(),
                 "recent_outreach_hashes": _record_outreach_hashes(info, msg_topic_hashes, now),
                 "recent_outreach_stems": _record_outreach_stems(info, msg_text, now),
             }
@@ -1503,7 +1565,11 @@ async def check_and_send_personalized_outreach(bot_client: Any) -> int:
                 commit_kwargs["bot_id"] = current_bot_id
             assistant.commit_pm_ping(chat_id_str, **commit_kwargs)
             sent_count += 1
-            logger.info("Personalized proactive outreach delivered to chat_id=%s (%s): %s", chat_id, outreach_prof.specialty_category, msg_text[:80])
+            _mode_tag = "mode_a" if (outreach_prof.has_open_case and outreach_prof.open_case_context) else "mode_b"
+            logger.info(
+                "Personalized proactive outreach delivered to chat_id=%s (spec=%s, mode=%s, len=%d)",
+                chat_id, outreach_prof.specialty_category, _mode_tag, len(msg_text),
+            )
 
         except Exception as send_err:
             if tg_safety.classify(send_err) == tg_safety.KIND_FLOOD:

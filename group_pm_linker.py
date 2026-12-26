@@ -260,9 +260,9 @@ def extract_mentions(event, text: str) -> List[Tuple[Optional[int], Optional[str
             except Exception:
                 pass
 
-    # 2. Regex fallback на @username в тексте
+    # 2. Regex fallback на @username в тексте (исключаем email-адреса вида doc@stomclinic.ru)
     if text and "@" in text:
-        for match in re.finditer(r"@([a-zA-Z0-9_]{3,32})", text):
+        for match in re.finditer(r"(?<![\w.])@([a-zA-Z0-9_]{3,32})(?!\.\w)", text):
             uname = match.group(1).lower()
             if uname not in seen_unames:
                 seen_unames.add(uname)
@@ -907,12 +907,9 @@ def _topics_similar(topic_a: str, topic_b: str) -> bool:
     union = sa | sb
     if not inter:
         return False
-    if len(inter) >= 3:
-        return True
-    overlap_min = len(inter) / min(len(sa), len(sb))
     jaccard = len(inter) / len(union)
-    if len(inter) >= 2 and (jaccard >= 0.35 or overlap_min >= 0.40):
-        return True
+    if len(inter) >= 2:
+        return jaccard >= 0.55
     return jaccard >= 0.55 and len(union) <= 2
 
 
@@ -1361,7 +1358,7 @@ async def _generate_dispute_commentary(
 {thread_lines}
 
 ФОРМАТ И ПРАВИЛА:
-1. Начни естественно, примерно в таком ключе: «Привет! Смотрю, вы с коллегами в чате сейчас обсуждаете ... Вот что я думаю по делу: ...»
+1. Начни естественно и безлично, без обращения «коллега»/«коллеги», например: «В чате сейчас разбирается тема ... По сути клинической развилки: ...»
 2. Дай конкретные аргументы по биомеханике, тактике, материалам или рискам — строго по сути их спора, без воды, общих фраз и менторского тона.
 3. Тон: уважительный, живой, от коллеги к коллеге на «ты». Без экзаменующих вопросов и клише.
 4. Запрещены токсические методики (мышьяк, резорцин-формалин, солкосерил), «я бы» и фразы от первого лица («я использую», «как сам однажды»).

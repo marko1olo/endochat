@@ -71,13 +71,6 @@ CLINICAL_KEYWORDS = [
     "протез", "съемн", "бюгель", "фонетич"
 ]
 
-NON_CLINICAL_STOPWORDS = [
-    "скриншот", "интерфейс", "мем", "приложение", "меню", "текст",
-    "нет зубов", "зубы отсутствуют", "отсутствуют зубы", "зубов нет",
-    "не является рентгеном", "не содержит зубов", "не относится к стоматологии",
-    "не медицинск", "не клиническ"
-]
-
 # Кулдауны и лимиты
 RESCUE_COOLDOWN_SECONDS = 1800  # 30 минут между спасениями
 MAX_RESCUES_PER_DAY = 4
@@ -181,11 +174,6 @@ def is_clinical_rescue_candidate(
         return False
 
     desc_clean = strip_vision_negations(desc_raw).lower() if desc_raw else ""
-
-    # Если есть media_description и там слова неклинического содержимого — КАТЕГОРИЧЕСКИЙ ЗАПРЕТ спасения!
-    if desc_clean:
-        if any(sw in desc_clean for sw in NON_CLINICAL_STOPWORDS):
-            return False
 
     has_clin_text = has_dental_term(clean) or ("🦷" in (text or ""))
     has_clin_desc = has_dental_term(desc_clean)
@@ -586,19 +574,6 @@ async def generate_clinical_rescue_text(candidate: Dict[str, Any], db_path: str,
     if not has_text and clean_d and not has_dental_term(strip_vision_negations(clean_d)):
         logger.info("🛑 Media description has no dental terms after stripping negations for msg_id=%s. Suppressing rescue forever.",
                     msg_id)
-        await asyncio.to_thread(
-            mark_case_and_album_rescued,
-            db_path,
-            msg_id,
-            candidate.get("chat_id"),
-            candidate.get("sender_id"),
-            candidate.get("timestamp") or candidate.get("date")
-        )
-        return None
-
-    if clean_d and any(sw in clean_d.lower() for sw in NON_CLINICAL_STOPWORDS):
-        logger.info("🛑 Media description contains non-clinical markers for msg_id=%s ('%s'). Suppressing rescue forever.",
-                    msg_id, clean_d[:100])
         await asyncio.to_thread(
             mark_case_and_album_rescued,
             db_path,
