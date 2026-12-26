@@ -1039,7 +1039,14 @@ async def process_batch(messages, parent_lookup=None):
 
     import gemini_knowledge  # ленивый импорт: держит модуль импортируемым без .env
     loop = asyncio.get_running_loop()
-    raw_res = await loop.run_in_executor(None, gemini_knowledge.generate_fact_json, prompt)
+    try:
+        raw_res = await asyncio.wait_for(
+            loop.run_in_executor(None, gemini_knowledge.generate_fact_json, prompt),
+            timeout=150.0,
+        )
+    except asyncio.TimeoutError:
+        logger.error("Дедлайн 150 с в process_batch истёк на ожидании gemini_knowledge.generate_fact_json")
+        raw_res = None
     facts, status = parse_facts(raw_res)
     return facts, status, stats
 

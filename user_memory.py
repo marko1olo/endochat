@@ -1803,7 +1803,7 @@ async def _update_clinician_memory_locked(
 }}
 """
 
-        status_ctx = {"kind": "daemon_memory", "thinking_level": "MEDIUM", "max_tokens": 4096}
+        status_ctx = {"kind": "daemon_memory", "thinking_level": "MEDIUM"}
         response, error = await generate_gemini_text_async(prompt, status_ctx, timeout=120)
 
         if error or not response or not getattr(response, "text", None):
@@ -1839,11 +1839,23 @@ async def _update_clinician_memory_locked(
         )
         advance_pm_cursor = not (was_truncated or is_shrunk)
         if was_truncated:
-            logger.warning(
-                "Preserving current PM summary for user %s (truncated=True, old_len=%d, new_len=%d); cursor NOT advanced.",
-                user_id, len(cur_summary_dedup), len(new_summary_dedup),
-            )
-            return
+            trunc_sig = (len(cur_summary_dedup), cur_summary_dedup[:64], cur_summary_dedup[-64:])
+            prev_tsig, prev_tcnt = _PM_SHRINK_REJECT_STATE.get(f"trunc:{user_id}", (None, 0))
+            trunc_cnt = (prev_tcnt + 1) if prev_tsig == trunc_sig else 1
+            if trunc_cnt >= 2:
+                _PM_SHRINK_REJECT_STATE.pop(f"trunc:{user_id}", None)
+                advance_pm_cursor = True
+                logger.error(
+                    "Preserving current PM summary for user %s after %d consecutive truncations (old_len=%d, new_len=%d); advancing cursor to break loop.",
+                    user_id, trunc_cnt, len(cur_summary_dedup), len(new_summary_dedup),
+                )
+            else:
+                _PM_SHRINK_REJECT_STATE[f"trunc:{user_id}"] = (trunc_sig, trunc_cnt)
+                logger.warning(
+                    "Preserving current PM summary for user %s (truncated=True, old_len=%d, new_len=%d, retry=%d/2); cursor NOT advanced.",
+                    user_id, len(cur_summary_dedup), len(new_summary_dedup), trunc_cnt,
+                )
+                return
         if is_shrunk:
             shrink_sig = (len(cur_summary_dedup), cur_summary_dedup[:64], cur_summary_dedup[-64:])
             prev_sig, prev_cnt = _PM_SHRINK_REJECT_STATE.get(user_id, (None, 0))
@@ -1876,7 +1888,7 @@ async def _update_clinician_memory_locked(
         if len(current_facts) > 30:
             current_facts = current_facts[-30:]
 
-        final_summary = cur_summary_dedup if is_shrunk else (new_summary_dedup if new_summary_dedup else cur_summary_dedup)
+        final_summary = cur_summary_dedup if (is_shrunk or was_truncated) else (new_summary_dedup if new_summary_dedup else cur_summary_dedup)
 
         # Жесткий потолок 64 КБ с безопасной обрезкой по предложению/строке
         if len(final_summary) > PM_USER_MEMORY_LIMIT:
@@ -2041,6 +2053,44 @@ async def process_group_memory_daemon_batch(min_new_messages: int = 3, limit: in
 
             msgs_text = "\n".join([f"- {m['text']}" for m in clinical_msgs])
 
+            # Decisions API pre-gate (0 output tokens, изолированные квоты): отсекаем анекдоты/быт со словом «зуб».
+            try:
+                import gemini_client as _gc_dec
+                _dec_ans, _dec_err = await _gc_dec.create_decision_async(
+                    msgs_text[:8000],
+                    {
+                        "has_practice_fact": {
+                            "type": "noul",
+                            "instructions": "Do any of these messages reveal a verifiable clinical fact about the doctor's own practice (specialty, experience, equipment, materials, protocols, or real patient case)?",
+                            "criteria": {
+                                "true_description": "Contains clinical practice info, equipment, materials, technique, specialty, or patient case.",
+                                "false_description": "Pure joke, meme, salary rant, bot chatter, or greeting with no practice fact.",
+                            },
+                        }
+                    },
+                    timeout=6.0,
+                )
+                if _dec_ans and isinstance(_dec_ans.get("has_practice_fact"), dict):
+                    _pf_prob = float(_dec_ans["has_practice_fact"].get("noul", 1.0))
+                    if _pf_prob < 0.25:
+                        await asyncio.wait_for(
+                            database.save_user_memory(
+                                user_id=user_id,
+                                group_message_count=mem.get("group_message_count", 0) + len(msgs),
+                                last_group_analyzed_id=last_processed_id,
+                                username=sender_username,
+                                first_name=sender_name,
+                            ),
+                            timeout=30.0,
+                        )
+                        logger.info(
+                            "Group memory daemon: Decisions gate skipped LLM for doctor %s (noul=%.2f); cursor -> %s",
+                            user_id, _pf_prob, last_processed_id,
+                        )
+                        continue
+            except Exception as _dec_exc:
+                logger.debug("Group memory Decisions pre-gate skipped: %s", _dec_exc)
+
             # Промпт для дешёвой нейронки
             prompt = f"""Ты — клинический аналитик сообщества StomChat/EndoChat.
 Проанализируй реплики врача в стоматологическом чате и обнови его клинический профиль и ключевые факты.
@@ -2101,7 +2151,7 @@ async def process_group_memory_daemon_batch(min_new_messages: int = 3, limit: in
 }}
 """
 
-            status_ctx = {"kind": "daemon_memory", "thinking_level": "MEDIUM", "max_tokens": 4096}
+            status_ctx = {"kind": "daemon_memory", "thinking_level": "MEDIUM"}
             response, error = await generate_gemini_text_async(prompt, status_ctx, timeout=120)
 
             if error or not response or not getattr(response, "text", None):
@@ -2135,11 +2185,23 @@ async def process_group_memory_daemon_batch(min_new_messages: int = 3, limit: in
             )
             advance_grp_cursor = not (was_truncated or is_shrunk)
             if was_truncated:
-                logger.warning(
-                    "Preserving current group summary for user %s (truncated=True, old_len=%d, new_len=%d); cursor NOT advanced.",
-                    user_id, len(cur_grp_dedup), len(cleaned_new_summary),
-                )
-                continue
+                g_tsig = (len(cur_grp_dedup), cur_grp_dedup[:64], cur_grp_dedup[-64:])
+                prev_gts, prev_gtc = _GROUP_SHRINK_REJECT_STATE.get(f"trunc:{user_id}", (None, 0))
+                g_tcnt = (prev_gtc + 1) if prev_gts == g_tsig else 1
+                if g_tcnt >= 2:
+                    _GROUP_SHRINK_REJECT_STATE.pop(f"trunc:{user_id}", None)
+                    advance_grp_cursor = True
+                    logger.error(
+                        "Preserving current group summary for user %s after %d consecutive truncations (old_len=%d, new_len=%d); advancing cursor to break loop.",
+                        user_id, g_tcnt, len(cur_grp_dedup), len(cleaned_new_summary),
+                    )
+                else:
+                    _GROUP_SHRINK_REJECT_STATE[f"trunc:{user_id}"] = (g_tsig, g_tcnt)
+                    logger.warning(
+                        "Preserving current group summary for user %s (truncated=True, old_len=%d, new_len=%d, retry=%d/2); cursor NOT advanced.",
+                        user_id, len(cur_grp_dedup), len(cleaned_new_summary), g_tcnt,
+                    )
+                    continue
             if is_shrunk:
                 grp_shrink_sig = (len(cur_grp_dedup), cur_grp_dedup[:64], cur_grp_dedup[-64:])
                 prev_grp_sig, prev_grp_cnt = _GROUP_SHRINK_REJECT_STATE.get(user_id, (None, 0))
@@ -2163,7 +2225,7 @@ async def process_group_memory_daemon_batch(min_new_messages: int = 3, limit: in
             final_spec = resolve_clinician_specialty(current_spec, new_spec, is_group_daemon=True)
             final_grp_summary = (
                 cur_grp_dedup
-                if is_shrunk
+                if (is_shrunk or was_truncated)
                 else (cleaned_new_summary if cleaned_new_summary else cur_grp_dedup)
             )
 

@@ -268,7 +268,7 @@ def test_gc_dummy_response_model_and_daemon_memory_skips_qwen(isolated_env, monk
     assert resp is not None and resp.model == "openai/gpt-oss-120b"
     assert len(captured_kwargs) == 1
     assert captured_kwargs[0]["model"] == "openai/gpt-oss-120b"
-    assert captured_kwargs[0]["max_tokens"] == 4096
+    assert captured_kwargs[0]["max_tokens"] == 2048
 
 
 def test_gc_compact_prompt_for_groq_rules_and_trim(isolated_env):
@@ -474,7 +474,7 @@ async def test_vision_error_classification_groq_413_ar_tuning_and_passive_order(
     ar_calls = [kw for m, kw in calls if m == "deepseek-v4.1-flash"]
     assert ar_calls
     assert ar_calls[0]["reasoning_effort"] == "high"
-    assert ar_calls[0]["max_tokens"] == 32768
+    assert ar_calls[0]["max_tokens"] == 100000
     ar_text = ar_calls[0]["messages"][0]["content"][0]["text"]
     assert "ключевое" not in ar_text.lower()
     assert "главное" in ar_text.lower()

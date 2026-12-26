@@ -393,7 +393,7 @@ def test_vision_resolution_budget_groq_compression_max_tokens_and_short_endings(
     assert vision.VISION_MAX_TOTAL_RAW_BYTES == 900_000
     assert vision.VISION_PREFLIGHT_TIERS[0] == (1280, 82)
 
-    # 3. Groq gets compressed <=220KB batch while Gemini/AgentRouter keep full-res; Gemini max_tokens=8192
+    # 3. Groq gets compressed <=220KB batch while Gemini/AgentRouter keep full-res; Gemini omits max_tokens
     big_frames = []
     for seed in range(2):
         f_arr = np.random.default_rng(100 + seed).integers(0, 256, size=(600, 600, 3), dtype=np.uint8)
@@ -435,7 +435,7 @@ def test_vision_resolution_budget_groq_compression_max_tokens_and_short_endings(
     assert res.image_urls == full_urls
     gem_call = next(c for c in seen_calls if c[0].startswith("gemini-"))
     groq_call = next(c for c in seen_calls if c[0] == "qwen/qwen3.8-27b")
-    assert gem_call[1] == 8192
+    assert gem_call[1] is None
     assert gem_call[3] == full_urls
     assert groq_call[2] <= 220_500, f"Groq batch not compressed: {groq_call[2]}"
 
@@ -461,7 +461,7 @@ def test_vision_resolution_budget_groq_compression_max_tokens_and_short_endings(
             )
         assert r_ok is not None, f"Clinical short ending falsely flagged truncated: {phrase}"
 
-    # 5. _translate_description_to_russian uses max_tokens=4096
+    # 5. _translate_description_to_russian omits max_tokens on Gemini (no artificial 4096 cap)
     seen_tr_tokens = []
 
     class _TrComp:
@@ -481,7 +481,7 @@ def test_vision_resolution_budget_groq_compression_max_tokens_and_short_endings(
         patch.object(vision, "AsyncOpenAI", lambda **kw: SimpleNamespace(chat=SimpleNamespace(completions=_TrComp()))),
     ):
         tr = asyncio.run(vision._translate_description_to_russian("Tooth 36 periapical lesion.", provider="groq"))
-    assert tr and seen_tr_tokens == [4096]
+    assert tr and seen_tr_tokens == [None]
 
 
 if __name__ == "__main__":

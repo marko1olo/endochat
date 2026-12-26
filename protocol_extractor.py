@@ -243,6 +243,31 @@ async def extract_protocol_from_text_async(
 
         return None
 
+    # Decisions API pre-gate (0 output tokens, изолированные квоты): отсекаем вопросы/жалобы до LLM.
+    try:
+        import gemini_client as _gc_dec
+        _dec_ans, _dec_err = await _gc_dec.create_decision_async(
+            text[:12000],
+            {
+                "is_protocol": {
+                    "type": "noul",
+                    "instructions": "Does this message from a dentist describe a concrete step-by-step clinical protocol, technique, or treatment algorithm (not a question asking for advice or a complaint without a solution)?",
+                    "criteria": {
+                        "true_description": "Contains actionable clinical steps, sequence, technique, or materials protocol.",
+                        "false_description": "Question asking for advice, casual chat, complaint without steps, or meme.",
+                    },
+                }
+            },
+            timeout=6.0,
+        )
+        if _dec_ans and isinstance(_dec_ans.get("is_protocol"), dict):
+            _p_prob = float(_dec_ans["is_protocol"].get("noul", 1.0))
+            if _p_prob < 0.25:
+                logger.info("Protocol extraction: Decisions pre-gate rejected msg_id=%s (noul=%.2f)", source_msg_id, _p_prob)
+                return None
+    except Exception as _dec_exc:
+        logger.debug("Protocol extraction Decisions pre-gate skipped: %s", _dec_exc)
+
 
 
     prompt = f"""Ты — ведущий эксперт-методолог доказательной стоматологии (Evidence-Based Dentistry).
@@ -257,7 +282,7 @@ async def extract_protocol_from_text_async(
 
 <text>
 
-{text[:3500]}
+{text[:12000]}
 
 </text>
 
@@ -321,9 +346,9 @@ async def extract_protocol_from_text_async(
 
     try:
 
-        status_ctx = {"kind": "protocol_extraction", "thinking_level": "HIGH", "max_tokens": 2048}
+        status_ctx = {"kind": "protocol_extraction", "thinking_level": "HIGH"}
 
-        response, error = await generate_gemini_text_async(prompt, status_ctx, timeout=60)
+        response, error = await generate_gemini_text_async(prompt, status_ctx, timeout=120)
 
         if error or not response or not getattr(response, "text", None):
 

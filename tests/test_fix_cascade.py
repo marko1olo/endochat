@@ -279,6 +279,8 @@ for kind in sorted(real_kinds):
         expected = VALIDATOR_FIRST
     elif kind in ("vision", "image_description", "chairside_vision"):
         expected = VISION_FIRST
+    elif kind == "protocol_extraction":
+        expected = "gemini-3.5-flash-lite"
     elif kind in ("pm_web_lookup", "group_web_lookup"):
         expected = WEB_LOOKUP_FIRST
     elif kind in ("assistant_media", "media_fallback", "media_ebm_fallback"):

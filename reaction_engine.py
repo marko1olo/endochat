@@ -391,7 +391,6 @@ def evaluate_batch_sync(messages: List[BufferedMessage], timeout: float = 30.0, 
     status_context = {
         "kind": "react_standalone_triage",
         "thinking_level": "LOW",
-        "max_tokens": 200
     }
 
     # Строгий пейсинг не менее 3.0 секунд перед вызовом LLM для защиты API-ключей (thread-safe)

@@ -150,7 +150,7 @@ async def test_user_memory_pm_and_group_daemon_windows_and_max_tokens(tmp_path, 
     await user_memory.update_clinician_memory_async(uid, cur_msg, bot_resp, username="doc", first_name="Олег")
     assert len(captured_pm) == 1
     pm_prompt, pm_ctx = captured_pm[0]
-    assert pm_ctx["max_tokens"] == 4096
+    assert "max_tokens" not in pm_ctx
     assert "EARLY_MARKER" in pm_prompt
     assert "MID_MARKER" in pm_prompt
     assert "ROWTAIL" in pm_prompt
@@ -181,10 +181,12 @@ async def test_user_memory_pm_and_group_daemon_windows_and_max_tokens(tmp_path, 
     ]))
     monkeypatch.setattr(user_memory, "has_clinical_profile_signal", lambda _t: True)
     monkeypatch.setattr(user_memory, "generate_gemini_text_async", fake_grp_llm)
+    import gemini_client as _gc_mock
+    monkeypatch.setattr(_gc_mock, "create_decision_async", AsyncMock(return_value=(None, "offline_mock")))
 
     await user_memory.process_group_memory_daemon_batch(min_new_messages=1, limit=5)
     assert len(captured_grp) == 1
-    assert captured_grp[0][1]["max_tokens"] == 4096
+    assert "max_tokens" not in captured_grp[0][1]
 
 
 @pytest.mark.asyncio

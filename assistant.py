@@ -13468,6 +13468,8 @@ def _query_groq_supplement_sync(user_question: str, initial_answer: str, timeout
             for idx, key in enumerate(candidates):
                 try:
                     client = _gc.get_provider_client("groq", key, timeout=timeout)
+                    _est_gs = _gc._estimate_groq_tokens(f"{system_prompt}\n\n{user_prompt}", model_name)
+                    _gs_max = max(1536, min(7800 - _est_gs, 4096))
                     resp = client.chat.completions.create(
                         model=model_name,
                         messages=[
@@ -13475,7 +13477,7 @@ def _query_groq_supplement_sync(user_question: str, initial_answer: str, timeout
                             {"role": "user", "content": user_prompt},
                         ],
                         temperature=0.2,
-                        max_tokens=900,
+                        max_tokens=_gs_max,
                     )
                     content = (resp.choices[0].message.content or "").strip() if resp.choices else ""
                     if content:
@@ -13545,7 +13547,7 @@ async def generate_fast_pm_supplement_async(user_question: str, initial_answer: 
         resp, err = await generate_gemini_text_async(
             fallback_prompt,
             {"kind": "pm_chat", "thinking_level": "MEDIUM", "enable_web_tools": False},
-            timeout=min(20.0, timeout)
+            timeout=min(45.0, timeout)
         )
         if resp and getattr(resp, "text", None):
             cleaned = _gc.sanitize_supplement_output(resp.text)
@@ -25133,6 +25135,30 @@ async def check_and_send_group_activity_pings(bot_client):
                     return
 
         chat_sample = "\n".join(f"{m[1] or 'Врач'}: {(m[3] or '').strip()[:200]}" for m in text_msgs[-20:])
+        # Decisions API pre-gate (0 output tokens, изолированные квоты): тихий чат отсекается до 60с LLM-проверки.
+        try:
+            import gemini_client as _gc_dec
+            _dec_ans, _dec_err = await _gc_dec.create_decision_async(
+                chat_sample,
+                {
+                    "is_hot": {
+                        "type": "noul",
+                        "instructions": "Is there currently an active, substantive clinical dental discussion, peer debate, complex case breakdown, or high-value practical insight in these chat messages?",
+                        "criteria": {
+                            "true_description": "Active clinical case discussion, debate on materials/methods, complication, or practical tip.",
+                            "false_description": "Small talk, greetings, jokes, off-topic chatter, or very low activity.",
+                        },
+                    }
+                },
+                timeout=6.0,
+            )
+            if _dec_ans and isinstance(_dec_ans.get("is_hot"), dict):
+                _hot_prob = float(_dec_ans["is_hot"].get("noul", 1.0))
+                if _hot_prob < 0.25:
+                    logger.debug("Group ping: Decisions pre-gate marked discussion not hot (noul=%.2f), skipping LLM.", _hot_prob)
+                    return
+        except Exception as _dec_exc:
+            logger.debug("Group ping Decisions pre-gate skipped: %s", _dec_exc)
         status_ctx = {"kind": "group_ping_hot_check"}
         prompt = (
             "Ты — клинический координатор стоматологического сообщества.\n"

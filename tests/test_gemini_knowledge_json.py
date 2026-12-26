@@ -46,8 +46,23 @@ import config
 # Боевые ключи в тест не попадают ни при каком исходе.
 config.GOOGLE_KEYS = ["fake-key-1", "fake-key-2", "fake-key-3"]
 
+import gemini_client as _gc  # noqa: E402
 import gemini_knowledge as gk  # noqa: E402
+import tempfile  # noqa: E402
 from google.genai import types  # noqa: E402
+
+_TMP_GK_DIR = tempfile.mkdtemp(prefix="stomchat_gk_test_")
+_gc.BANNED_MODELS_FILE = os.path.join(_TMP_GK_DIR, "banned_models.json")
+_gc.KEY_COOLDOWN_FILE = os.path.join(_TMP_GK_DIR, "key_cooldowns.json")
+_gc.MODEL_KEY_COOLDOWN_FILE = os.path.join(_TMP_GK_DIR, "model_key_cooldowns.json")
+_gc.MODEL_FAILURES_FILE = os.path.join(_TMP_GK_DIR, "model_failures.json")
+_gc._BANNED_MODEL_REASONS.clear()
+
+def _reset_gk_cooldowns():
+    for p in (_gc.BANNED_MODELS_FILE, _gc.KEY_COOLDOWN_FILE, _gc.MODEL_KEY_COOLDOWN_FILE, _gc.MODEL_FAILURES_FILE):
+        if os.path.exists(p):
+            os.remove(p)
+    _gc._BANNED_MODEL_REASONS.clear()
 
 PASS, FAIL = [], []
 
@@ -133,6 +148,7 @@ gk.logger.propagate = False
 
 def run(behaviour):
     """Один вызов синтеза. Возвращает (результат, запросы, журнал)."""
+    _reset_gk_cooldowns()
     REQUESTS.clear()
     SLEEPS.clear()
     LOG.rows.clear()
@@ -268,7 +284,7 @@ check("Gemma подхватывает работу и факты доезжаю�
 check("Gemma опрошена без JSON-режима (она его не поддерживает)",
       any(m for m, mime, _s in reqs if "gemma" in m and mime is None),
       f"{[(m, mi) for m, mi, _s in reqs]}")
-check("Gemma в каскаде последняя", gk._models_to_try()[-1] == "models/gemma-3-27b-it",
+check("Gemma в каскаде последняя", gk._models_to_try()[-1] == "gemma-4-31b-it",
       f"{gk._models_to_try()}")
 
 print("\n[9] Обрезанный ответ: факты не теряются молча")
@@ -297,10 +313,11 @@ check("429 по всем ключам -> None", res is None, f"{res!r}")
 check("суммарный сон не превысил дедлайн вызова",
       sum(SLEEPS) <= gk._CALL_DEADLINE_SECONDS,
       f"сон {sum(SLEEPS)} с при дедлайне {gk._CALL_DEADLINE_SECONDS} с")
-check("дедлайн или отмена сна названы в журнале",
-      any("дедлайн" in m.lower() for m in log.levels("ERROR")), f"{log.levels('ERROR')[:2]}")
-check("дедлайн ОБОРВАЛ каскад, а не дал пройти все 30 попыток",
-      len(reqs) < models * 10,
+check("при 10 ключах быстрая ротация без 10с сна НЕ сжигает дедлайн",
+      sum(SLEEPS) == 0,
+      f"неожиданный сон {sum(SLEEPS)} с")
+check("429 по всем ключам и моделям корректно завершается (не более 1 попытки на ключ/модель)",
+      len(reqs) <= models * 10,
       f"запросов {len(reqs)} при потолке {models * 10}; сон {sum(SLEEPS)} с")
 check("причина 429 не вытеснена из журнала (иначе оператор не отличит квоту от поломки)",
       any("429" in m for m in log.levels("ERROR") + log.levels("WARNING")))

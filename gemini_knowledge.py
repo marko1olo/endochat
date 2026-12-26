@@ -428,285 +428,189 @@ def generate_fact_json(prompt):
 
 
 
-    keys = list(config.GOOGLE_KEYS)
+    try:
+        import gemini_client as _gc
+    except Exception:
+        _gc = None
 
+    keys = list(config.GOOGLE_KEYS)
     random.shuffle(keys)
 
-
-
     deadline = time.monotonic() + _CALL_DEADLINE_SECONDS
-
     rejections = []
-
-    salvageable = None  # лучший непригодный-но-спасаемый ответ
-
-
+    salvageable = None  # лучший непригодный-но-спасаемый ответ (по длине/числу фактов)
 
     models = _models_to_try()
-
     for position, model_id in enumerate(models):
-
-        # Ранние модели не имеют права съесть весь бюджет: последней в каскаде
-
-        # всегда остаётся окно, иначе она не получает ни одной попытки.
-
-        # Вложенность соблюдена: мягкий дедлайн строго меньше общего.
-
         is_last = position == len(models) - 1
-
         model_deadline = deadline if is_last else deadline - _LAST_RESORT_RESERVE_SECONDS
+        is_gemma = "gemma" in model_id
+        # Gemma 4 имеет реальный лимит 16K TPM (input + output): не отправляем переполненную пачку.
+        if is_gemma and len(prompt) > 22000:
+            logger.info("Skipping %s: prompt len=%d exceeds safe 16K TPM input budget.", model_id, len(prompt))
+            rejections.append(f"{model_id}: prompt слишком велик для 16K TPM")
+            continue
 
-        for api_key in keys:
+        if _gc is not None:
+            live_keys, _, cd_wait = _gc.available_keys("gemini", keys, model_name=model_id)
+            if not live_keys:
+                logger.info("Skipping %s: all %d keys on cooldown (%ss left).", model_id, len(keys), cd_wait)
+                rejections.append(f"{model_id}: все ключи на кулдауне ({cd_wait}s)")
+                continue
+            cand_keys = live_keys
+        else:
+            cand_keys = keys
 
+        rate_limit_hits = 0
+        for api_key in cand_keys:
             if time.monotonic() > model_deadline:
-
                 logger.error(
-
                     "Дедлайн %d с на синтез исчерпан на модели %s — дальше не пробую, "
-
                     "иначе сито стоит на одной пачке вместо того, чтобы двигать архив",
-
                     _CALL_DEADLINE_SECONDS, model_id,
-
                 )
-
                 rejections.append(f"{model_id}: дедлайн вызова исчерпан")
-
                 break
-
+            client = None
             try:
-
-                client = genai.Client(api_key=api_key)
-
-
+                per_req_sec = max(10.0, min(60.0, model_deadline - time.monotonic()))
+                try:
+                    client = genai.Client(
+                        api_key=api_key,
+                        http_options=types.HttpOptions(timeout=int(per_req_sec * 1000)),
+                    )
+                except Exception:
+                    client = genai.Client(api_key=api_key)
 
                 # ДИНАМИЧЕСКИЙ КОНФИГ
-
                 # Gemma не поддерживает response_mime_type, Gemini - поддерживает.
-
-                is_gemma = "gemma" in model_id
-
-
-
                 config_params = {
-
                     "temperature": 0.0,
-
-                    "max_output_tokens": 8192,
-
                     "safety_settings": [
-
                         types.SafetySetting(category="HARM_CATEGORY_HATE_SPEECH", threshold="BLOCK_NONE"),
-
                         types.SafetySetting(category="HARM_CATEGORY_HARASSMENT", threshold="BLOCK_NONE"),
-
                         types.SafetySetting(category="HARM_CATEGORY_SEXUALLY_EXPLICIT", threshold="BLOCK_NONE"),
-
                         types.SafetySetting(category="HARM_CATEGORY_DANGEROUS_CONTENT", threshold="BLOCK_NONE")
-
                     ]
-
                 }
-
-
-
-                if not is_gemma:
-
+                if is_gemma:
+                    est_in = int(len(prompt) / 1.7)
+                    config_params["max_output_tokens"] = max(1024, 15500 - est_in)
+                else:
+                    # Gemini: не ограничиваем max_output_tokens (thinking tokens делят его с JSON!).
                     config_params["response_mime_type"] = "application/json"
-
                     config_params["response_schema"] = _FACTS_SCHEMA
 
-
-
                 response = client.models.generate_content(
-
                     model=model_id,
-
                     contents=prompt,
-
                     config=types.GenerateContentConfig(**config_params)
-
                 )
 
-
-
                 text = getattr(response, "text", None) if response else None
-
                 reason = _finish_reason(response)
 
-
-
                 if not text:
-
-                    # Раньше пустой кандидат просто уходил на следующий ключ, и
-
-                    # отказ по фильтрам выглядел как «модель промолчала».
-
                     logger.error(
-
                         "Модель %s вернула пустой ответ (finish_reason=%s): пачка реплик "
-
                         "не даст ни одного факта, и без этой строки в журнале причина неизвестна",
-
                         model_id, reason or "неизвестен",
-
                     )
-
                     rejections.append(f"{model_id}: пустой ответ (finish_reason={reason or 'неизвестен'})")
-
                     continue
-
-
 
                 verdict, why = validate_fact_payload(text)
 
-
-
                 if verdict == "ok":
-
                     if reason and reason.upper() not in ("STOP", "FINISH_REASON_UNSPECIFIED"):
-
                         logger.error(
-
                             "Модель %s остановилась по %s: ответ разобрался, но он неполный — "
-
-                            "часть фактов этой пачки в вики не попадёт",
-
+                            "сохраняю как спасаемый и пробую следующую модель для полной пачки",
                             model_id, reason,
-
                         )
-
+                        if salvageable is None or len(text) > len(salvageable):
+                            salvageable = text
+                        rejections.append(f"{model_id}: неполный ответ (finish_reason={reason})")
+                        continue
+                    if _gc is not None:
+                        _gc.note_success("gemini", api_key, model_name=model_id)
                     return text
 
-
-
                 if verdict == "unparsed":
-
                     logger.warning(
-
                         "Модель %s: %s (finish_reason=%s). Пробую следующего кандидата; если лучше "
-
                         "никто не ответит, отдам этот ответ на спасение целых фактов",
-
                         model_id, why, reason or "неизвестен",
-
                     )
-
-                    if salvageable is None:
-
+                    if salvageable is None or len(text) > len(salvageable):
                         salvageable = text
-
                     rejections.append(f"{model_id}: {why}")
-
                     continue
-
-
 
                 # verdict == "contract"
-
                 logger.error(
-
                     "ОТКАЗ от ответа %s: %s. Такой ответ разбирается штатно и именно поэтому "
-
                     "молча портил вики — записываю пачку как отказ, а не как факты без провенанса",
-
                     model_id, why,
-
                 )
-
                 rejections.append(f"{model_id}: контракт нарушен — {why}")
-
                 continue
-
-
 
             except Exception as e:
-
                 err = str(e).lower()
 
-
-
                 if "429" in err or "resource_exhausted" in err:
-
-                    # ВАЖНО: Делаем паузу, чтобы не долбить API
-
-                    if time.monotonic() + 10 > model_deadline:
-
-                        logger.error(
-
-                            "Лимит на %s и до дедлайна меньше 10 с — сон отменён, пачка уйдёт в отказ",
-
-                            model_id,
-
-                        )
-
-                        rejections.append(f"{model_id}: лимит 429, дедлайн не даёт ждать")
-
-                        break
-
-                    logger.warning(f"Rate limit for {model_id}. Sleeping 10s...")
-
-                    # Причину надо записать ИМЕННО здесь: без неё итоговая строка
-
-                    # отказа говорила «Причины: нет данных» на самом частом отказе
-
-                    # (33 строки лимита в distiller.log), и оператор не мог
-
-                    # отличить исчерпанную квоту от сломанной модели.
-
+                    rate_limit_hits += 1
+                    if _gc is not None:
+                        # Изолированный кулдаун строго для пары (model_id, api_key):
+                        # 429 на 3.5-flash-lite НЕ имеет права замораживать gemma-4-31b-it (14.4K RPD/ключ) или чат!
+                        _gc.set_model_key_cooldown("gemini", model_id, api_key, seconds=60)
                     rejections.append(f"{model_id}: лимит 429")
-
-                    time.sleep(10)
-
-                    continue
-
-
+                    # На пуле из 13 ключей не спим 10с на каждом 429: мгновенно переключаемся на следующий ключ.
+                    if rate_limit_hits < len(cand_keys):
+                        continue
+                    if time.monotonic() + 2 > model_deadline:
+                        logger.error(
+                            "Лимит на %s и до дедлайна меньше 2 с — пачка уйдёт в следующую модель",
+                            model_id,
+                        )
+                        break
+                    logger.warning(f"All keys hit 429 for {model_id}; moving to next model.")
+                    break
 
                 if "400" in err and "json mode" in err:
-
-                    # Это страховка, если логика is_gemma не сработала
-
                     logger.error(
-
                         "Модель %s отвергла JSON-режим: перехожу к следующей, иначе те же "
-
-                        "10 ключей сгорят на одной и той же ошибке", model_id,
-
+                        "ключи сгорят на одной и той же ошибке", model_id,
                     )
-
                     rejections.append(f"{model_id}: JSON-режим не поддержан")
-
                     break
-
-
 
                 if "404" in err:
-
-                    # Раньше 404 не логировался ВООБЩЕ. При одной модели в списке
-
-                    # это значит: синтез знаний умер целиком, вики перестала
-
-                    # расти, и в журнале об этом ни строки.
-
+                    if _gc is not None:
+                        _gc.note_key_failure("gemini", api_key, str(e), model_name=model_id)
                     logger.error(
-
                         "Модель %s недоступна (404) — снята с обслуживания или id опечатан; "
-
                         "перехожу к следующей", model_id,
-
                     )
-
                     rejections.append(f"{model_id}: 404, модель недоступна")
-
                     break
 
-
+                if _gc is not None:
+                    g_fail = _gc.note_key_failure("gemini", api_key, str(e), model_name=model_id)
+                    if g_fail in ("model_overloaded", "model_not_found"):
+                        rejections.append(f"{model_id}: {g_fail}")
+                        break
 
                 logger.error(f"Error {model_id}: {err[:100]}")
-
                 rejections.append(f"{model_id}: {err[:60]}")
-
                 continue
+            finally:
+                if client is not None and hasattr(client, "close"):
+                    try:
+                        client.close()
+                    except Exception:
+                        pass
 
 
 

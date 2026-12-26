@@ -1933,7 +1933,7 @@ async def synthesize_dynamic_evening_poll_debrief(
     payload: PollPayload,
     vote_stats: Dict[str, Any],
     llm_caller: Callable,
-    timeout: float = 30.0,
+    timeout: float = 120.0,
 ) -> str:
     """
     Генерирует расширенный вечерний дебрифинг с динамическим анализом результатов
@@ -2115,7 +2115,7 @@ async def triage_topic_and_format(
 Ты — клинический триажер стоматологического сообщества {_poll_brand_name()}.
 Проанализируй последние сообщения врачей в чате:
 \"\"\"
-{chat_text[:2500]}
+{chat_text[:12000]}
 \"\"\"
 
 День недели: {rubric['day_name']}. Тема рубрикатора на сегодня: {rubric['topic']}.
@@ -2283,7 +2283,7 @@ async def generate_poll_content(
     if recent_polls:
         recent_q_list = [p.get("question") for p in recent_polls if p.get("question")]
         if recent_q_list:
-            formatted_recent = "\n".join(f"- {q}" for q in recent_q_list[:25])
+            formatted_recent = "\n".join(f"- {q}" for q in recent_q_list[:45])
             antidup_questions_block = (
                 f"""
 === КАТЕГОРИЧЕСКИЙ ЗАПРЕТ НА ДУБЛИРОВАНИЕ ВОПРОСОВ (CRITICAL ANTI-DUPLICATION) ===
@@ -2954,7 +2954,7 @@ class PollEngine:
                 # Клинический рецензент
                 try:
                     passed, defects = await review_poll_quality(
-                        payload=candidate, llm_caller=active_llm
+                        payload=candidate, llm_caller=active_llm, timeout=120.0
                     )
                 except Exception as review_err:
                     logger.warning("Reviewer raised exception (attempt %d): %s — failing safe", attempt, review_err)

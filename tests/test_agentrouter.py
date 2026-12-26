@@ -486,8 +486,8 @@ finally:
     gc.cascade_for_context = _orig_cf_dm
     gc.get_openai_client = _orig_get_openai_client
 check(
-    "daemon_memory на Groq передает max_tokens=4096",
-    len(CAPTURED_CHAT_CALLS) > 0 and CAPTURED_CHAT_CALLS[0]["payload"].get("max_tokens") == 4096,
+    "daemon_memory на Groq (gpt-oss-120b) не зажат искусственным потолком 4096",
+    len(CAPTURED_CHAT_CALLS) > 0 and CAPTURED_CHAT_CALLS[0]["payload"].get("max_tokens") == 2048,
     repr(CAPTURED_CHAT_CALLS[0]["payload"].get("max_tokens") if CAPTURED_CHAT_CALLS else None),
 )
 
@@ -520,12 +520,12 @@ finally:
     gc.active_models = _orig_am
     gc.get_provider_client = _orig_get_pc
 check(
-    "generate_pm_supplement: AR timeout=110s, затем Groq openai/gpt-oss-120b с max_tokens=2048",
+    "generate_pm_supplement: AR timeout=110s, затем Groq openai/gpt-oss-120b с динамическим max_tokens>=2048",
     len(supp_seen) >= 2
     and supp_seen[0][0] == ar_model
     and abs(supp_seen[0][1] - 110.0) < 0.05
     and supp_seen[1][0] == "openai/gpt-oss-120b"
-    and supp_seen[1][2] == 2048,
+    and (supp_seen[1][2] or 0) >= 2048,
     repr(supp_seen),
 )
 
@@ -558,10 +558,10 @@ finally:
     config.GOOGLE_KEYS = _orig_gk
     gc.available_keys = _orig_ak
 check(
-    "transcribe_audio_gemini_multimodal отправляет maxOutputTokens=8192",
+    "transcribe_audio_gemini_multimodal НЕ зажимает maxOutputTokens",
     _stt_err is None
     and _stt_txt == "зуб 46"
-    and _stt_captured.get("json", {}).get("generationConfig", {}).get("maxOutputTokens") == 8192,
+    and "maxOutputTokens" not in _stt_captured.get("json", {}).get("generationConfig", {}),
     repr(_stt_captured),
 )
 

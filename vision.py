@@ -901,7 +901,7 @@ async def _translate_description_to_russian(
         random.shuffle(shuffled_g)
         for gm in ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite"):
             live_g, _, _ = gemini_client.available_keys("gemini", shuffled_g, model_name=gm)
-            for gk in live_g[:2]:
+            for gk in live_g[:4]:
                 if gk == api_key and provider == "gemini":
                     continue
                 candidates.append(("gemini", gm, gk, None))
@@ -927,12 +927,14 @@ async def _translate_description_to_russian(
                     max_retries=0,
                     timeout=GROQ_HTTP_TIMEOUT_SECONDS,
                 )
+            tr_kwargs = {
+                "model": t_model,
+                "messages": [{"role": "user", "content": translate_prompt}],
+            }
+            if t_provider == "groq" and "qwen" in t_model.lower():
+                tr_kwargs["max_tokens"] = 950
             resp = await asyncio.wait_for(
-                t_client.chat.completions.create(
-                    model=t_model,
-                    messages=[{"role": "user", "content": translate_prompt}],
-                    max_tokens=4096,
-                ),
+                t_client.chat.completions.create(**tr_kwargs),
                 timeout=GROQ_HTTP_TIMEOUT_SECONDS + 10.0,
             )
             raw = resp.choices[0].message.content if (resp.choices and len(resp.choices) > 0) else None
@@ -1137,9 +1139,11 @@ async def _describe_bytes_cascade(
                         }
                         if provider == "agentrouter":
                             chat_kwargs["reasoning_effort"] = "high"
-                            chat_kwargs["max_tokens"] = 32768
-                        else:
-                            chat_kwargs["max_tokens"] = 3072 if provider == "groq" else 8192
+                            chat_kwargs["max_tokens"] = 100000
+                        elif provider == "groq" and "qwen" in str(model_name).lower():
+                            chat_kwargs["max_tokens"] = 950
+                        elif provider == "groq":
+                            chat_kwargs["max_tokens"] = 4096
                         wait_timeout = min(call_http_timeout + 10.0, max(10.0, deadline - time.monotonic() + 2.0))
                         for _kw_retry in range(3):
                             try:
