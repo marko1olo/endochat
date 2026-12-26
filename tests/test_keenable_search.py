@@ -538,3 +538,47 @@ def test_keenable_fetch_smart_merge_preserves_long_snippet_and_extracted_facts(t
         assert "[Extracted key facts]" in res_ws[0]["text"]
         assert "Monobond Plus 60s" in res_ws[0]["text"]
         assert len(res_ws[0]["text"]) > len(long_raw)
+
+
+def test_keenable_multi_search_deduplicates_urls_across_queries(tmp_path, monkeypatch):
+    monkeypatch.setattr(bt, "_KEENABLE_COOLDOWNS_FILE", str(tmp_path / "cd2.json"))
+    bt._KEENABLE_KEY_COOLDOWNS.clear()
+    bt._WEB_SEARCH_CACHE.clear()
+
+    short_dup = "Short duplicate excerpt for eIFU 67313. " * 4
+    long_best = "[Extracted key facts] Complete eIFU 67313 cementation protocol 5% HF 20 s, Monobond Plus 60 s. " * 6
+
+    class _FakeResp:
+        def __init__(self, payload):
+            self.status_code = 200
+            self._payload = payload
+        def json(self):
+            return self._payload
+
+    class _FakeClient:
+        def __init__(self, *a, **kw):
+            pass
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+        def post(self, url, headers=None, json=None, timeout=None):
+            if url == "https://api.keenable.ai/v1/fetch":
+                return _FakeResp({"results": []})
+            q = json["query"]
+            if "q1" in q:
+                return _FakeResp({"results": [{"title": "eIFU", "url": "https://ivoclar.com/en_us/eifu/download/67313", "snippet": short_dup}]})
+            return _FakeResp({"results": [
+                {"title": "eIFU", "url": "https://ivoclar.com/en_us/eifu/download/67313", "snippet": long_best},
+                {"title": "PubMed", "url": "https://pubmed.ncbi.nlm.nih.gov/38198813", "snippet": "Distinct PubMed study excerpt with bond strength data."},
+            ]})
+
+    with patch.dict("sys.modules", {"config": _fake_config(KEENABLE_API_KEYS=["keen_dedup_1"])}), \
+         patch("httpx.Client", _FakeClient):
+        txt, urls = bt.keenable_multi_search_sync(["q1 Variolink", "q2 Variolink"], max_results=3, max_fetch=0, timeout=15.0)
+
+    assert txt.count("• URL: https://ivoclar.com/en_us/eifu/download/67313") == 1
+    assert "Complete eIFU 67313" in txt
+    assert "Short duplicate excerpt" not in txt
+    assert "https://pubmed.ncbi.nlm.nih.gov/38198813" in urls
+    assert txt.count("• URL: https://pubmed.ncbi.nlm.nih.gov/38198813") == 1

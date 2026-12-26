@@ -1720,7 +1720,21 @@ def keenable_multi_search_sync(queries, max_results=4, max_fetch=2, timeout=28.0
     except Exception:
         _wl_san = None
 
-    for q_str, out_items, f_ok, _ms, q_err, f_req, f_no_info in results:
+    # Дедупликация URL между параллельными запросами: храним лучшую выдержку на каждый URL
+    # (предпочитая [Extracted key facts], при равенстве — более длинную), чтобы один PDF не
+    # сжигал весь бюджет Turn 2 в 3 копиях.
+    best_url_choice = {}
+    for q_idx, (q_str, out_items, _f_ok, _ms, _q_err, _f_req, _f_no_info) in enumerate(results):
+        for it in out_items:
+            nu = _norm_u(it.get("url"))
+            txt_c = str(it.get("text") or "")
+            score = (1 if txt_c.startswith("[Extracted key facts]") else 0, len(txt_c))
+            prev = best_url_choice.get(nu)
+            if prev is None or score > prev[0]:
+                best_url_choice[nu] = (score, q_idx)
+
+    emitted_urls = set()
+    for q_idx, (q_str, out_items, f_ok, _ms, q_err, f_req, f_no_info) in enumerate(results):
         total_fetched += f_ok
         total_fetch_req += f_req
         total_fetch_no_info += f_no_info
@@ -1728,18 +1742,22 @@ def keenable_multi_search_sync(queries, max_results=4, max_fetch=2, timeout=28.0
             total_errs += 1
         if not out_items:
             continue
-        lines = [f"=== QUERY: {q_str} ==="]
+        lines = []
         for it in out_items:
+            raw_url = str(it["url"] or "")
+            nu = _norm_u(raw_url)
+            if nu in emitted_urls or (best_url_choice.get(nu) or (None, q_idx))[1] != q_idx:
+                continue
+            emitted_urls.add(nu)
             txt = (_wl_san.sanitize_excerpt(it["text"]) if _wl_san is not None else it["text"]).strip()
             txt = _xml_break_re.sub(" ", txt)
-            raw_url = str(it["url"] or "")
             safe_url = _xml_break_re.sub("", raw_url).replace("<", "%3C").replace(">", "%3E").replace("\r", "").replace("\n", "")
             lines.append(f"• URL: {safe_url}\n{txt[:5000]}")
-            nu = _norm_u(raw_url)
             if nu not in seen_all_urls:
                 seen_all_urls.add(nu)
                 all_urls.append(safe_url)
-        blocks.append("\n".join(lines))
+        if lines:
+            blocks.append(f"=== QUERY: {q_str} ===\n" + "\n".join(lines))
 
     unavailable = (not blocks) and (total_errs == len(clean_queries))
     logger.info(

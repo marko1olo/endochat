@@ -240,6 +240,73 @@ check(
     res_san is not None and "ключевое" not in sent_user_text.lower() and "Главное — NaOCl 3%" in sent_user_text,
     repr(sent_user_text),
 )
+check(
+    "Outbound AgentRouter user message содержит прозрачный clinical dentistry context prefix",
+    sent_user_text.startswith("Clinical dentistry reference request from a licensed dentist"),
+    repr(sent_user_text[:120]),
+)
+
+print("\n[8] AgentRouter: Turn 2 content-blocked очищает мультиязычный EU-IFU мусор и повторяет DeepSeek")
+multilang_eu_noise = (
+    "Variolink® Esthetic Try-In Paste_eIFU_WW\n"
+    "[de] Gebrauchsinformation Wasserlösliche Try-In Paste\n"
+    "[fr] Mode d'emploi Pâte d'essayage à la glycérine hydrosoluble\n"
+    "[es] Instrucciones de uso Pastas de prueba con base de glicerina\n"
+    "[sv] Bruksanvisning Vattenlöslig glycerinbaserad Try-In-pasta för\n"
+    "[da] Brugsanvisning Vandopløselig glycerinpasta og gennemsigtighed\n"
+    "[pl] Pasty try-in wykazują ten sam kolor i translucencję gdy są nakładane\n"
+    "[sl] Paste za pomerjanje imajo enak odtenek in translucenco kot strjeni\n"
+) * 3
+fake_t2_payload = (
+    "=== QUERY: Variolink Esthetic DC eIFU ===\n"
+    "• URL: https://ivoclar.com/en_us/eifu/download/67313\n"
+    "Variolink Esthetic DC radiopacity 300% Al. Etch IPS e.max with 5% HF for 20 s, Monobond Plus 60 s.\n"
+    "• URL: https://ivoclar.com/en_us/eifu/download/66135\n"
+    + multilang_eu_noise
+    + "\n• URL: https://pubmed.ncbi.nlm.nih.gov/38198813\n"
+    "Abstract confirms HF 20 s and silane primer yield optimal bond strength for IPS e.max CAD.\n"
+)
+cleaned_tp = gc._strip_multilingual_pdf_noise(fake_t2_payload)
+check("Очистка вырезает мультиязычный 66135", "66135" not in cleaned_tp and "67313" in cleaned_tp and "38198813" in cleaned_tp, repr(cleaned_tp[:200]))
+
+t2_calls = []
+class _FakeT2RetryClient:
+    def __init__(self):
+        self.chat = self
+        self.completions = self
+    def create(self, **kwargs):
+        t2_calls.append(dict(kwargs))
+        if "tools" in kwargs:
+            tc = type("TC", (), {"function": type("Fn", (), {"name": "web_search", "arguments": '{"queries": ["Variolink Esthetic DC eIFU"]}'})()})()
+            return type("Resp", (), {"choices": [type("C", (), {"message": type("M", (), {"content": "", "tool_calls": [tc]})(), "finish_reason": "tool_calls"})()]})()
+        user_txt = next((m.get("content", "") for m in kwargs["messages"] if m.get("role") == "user"), "")
+        if "66135" in user_txt:
+            raise RuntimeError("Error code: 400 - {'error': {'code': 'content-blocked', 'message': 'content-blocked'}}")
+        return type("Resp", (), {"choices": [type("C", (), {"message": type("M", (), {"content": "HF 5% 20s, Monobond Plus 60s, radiopacity 300% Al."})(), "finish_reason": "stop"})()]})()
+
+import blocking_tools as _bt_t2
+_orig_keen_t2 = _bt_t2.keenable_multi_search_sync
+_orig_has_k = gc._has_keenable_keys
+_orig_get_pc = gc.get_provider_client
+_bt_t2.keenable_multi_search_sync = lambda *a, **kw: (fake_t2_payload, ["https://ivoclar.com/en_us/eifu/download/67313"])
+gc._has_keenable_keys = lambda: True
+gc.get_provider_client = lambda p, k, timeout=None: _FakeT2RetryClient()
+try:
+    res_t2 = gc.generate_text(
+        "Variolink Esthetic DC protocol for IPS e.max?",
+        status_context={"kind": "pm_chat", "thinking_level": "HIGH", "enable_web_tools": True},
+        timeout=120.0,
+    )
+finally:
+    _bt_t2.keenable_multi_search_sync = _orig_keen_t2
+    gc._has_keenable_keys = _orig_has_k
+    gc.get_provider_client = _orig_get_pc
+
+check(
+    "После Turn 2 content-blocked DeepSeek повторяется без 66135 и отвечает успешно",
+    res_t2 is not None and "300% Al" in res_t2.text and len(t2_calls) == 3,
+    f"res={res_t2} calls={len(t2_calls)}",
+)
 
 def test_agentrouter_all_passed():
     assert len(FAIL) == 0, f"FAILED: {FAIL}"

@@ -43,6 +43,7 @@ from datetime import datetime
 import hashlib
 import json
 import logging
+import os
 import re
 from typing import Any, Dict, List, Optional, Tuple
 from unittest.mock import NonCallableMock
@@ -1138,6 +1139,13 @@ async def _generate_outreach_with_reason(
 
     opt_out_button = [Button.inline("🔕 Не присылать напоминания", data="ping:opt_out")]
 
+    custom_title = str(getattr(config, "COMMUNITY_TITLE", "") or "").strip()
+    if custom_title:
+        community_title = custom_title
+    elif "endo" in os.path.basename(str(getattr(config, "DB_PATH", "") or "")).lower() or "endochat" in os.path.dirname(os.path.abspath(__file__)).lower():
+        community_title = "EndoHelper чат"
+    else:
+        community_title = "Чат УЧИМСЯ ВМЕСТЕ"
     spec_disp = profile.specialty_display
     teeth_str = ", ".join(profile.tracked_teeth) if profile.tracked_teeth else "не указаны"
     mat_str = ", ".join(profile.materials + profile.protocols) if (profile.materials or profile.protocols) else "не указаны"
@@ -1150,7 +1158,7 @@ async def _generate_outreach_with_reason(
             if getattr(profile, "last_assistant_reply", "")
             else ""
         )
-        prompt = f"""Ты — оперирующий врач-стоматолог, коллега в консилиуме «EndoHelper чат».
+        prompt = f"""Ты — оперирующий врач-стоматолог, коллега в консилиуме «{community_title}».
 Напиши короткое (1–3 предложения), честное и уважительное сообщение коллеге в ЛС.
 
 РЕЖИМ А — КЛИНИЧЕСКИЙ ФОЛЛОУ-АП ПО РЕАЛЬНОМУ ОТКРЫТОМУ КЕЙСУ В ЛС:
@@ -1185,7 +1193,7 @@ async def _generate_outreach_with_reason(
                 f"{pm_lines}\n"
             )
 
-        prompt = f"""Ты — оперирующий врач-стоматолог, коллега в консилиуме «EndoHelper чат».
+        prompt = f"""Ты — оперирующий врач-стоматолог, коллега в консилиуме «{community_title}».
 Напиши короткое (1–3 предложения), честное и полезное сообщение коллеге в ЛС — ТОЛЬКО если есть реальный повод.
 
 РЕЖИМ Б — РЕАЛЬНАЯ ТЕМА ИЗ ОБЩЕГО ЧАТА ИЛИ ПРОФИЛЯ ВРАЧА:

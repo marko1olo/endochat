@@ -1008,7 +1008,8 @@ async def _describe_bytes_cascade(
                         max_images = 3 if provider == "groq" else min(len(cur_image_urls), 6)
                         batch_urls = cur_image_urls[:max_images]
                         outbound_prompt = (
-                            gemini_client._sanitize_agentrouter_text(system_prompt)
+                            gemini_client._AR_CLINICAL_CONTEXT_PREFIX
+                            + gemini_client._sanitize_agentrouter_text(system_prompt)
                             if provider == "agentrouter"
                             else system_prompt
                         )
