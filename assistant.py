@@ -1369,10 +1369,91 @@ def _format_chain_item(item) -> str:
     return str(item or "")
 
 
+async def _extract_decision_noul(input_text: str, question_id: str, instructions: str, true_desc: str, false_desc: str, timeout: float = 8.0) -> Optional[float]:
+    """Вызывает Google Decisions API для одного noul-вопроса и возвращает float in [0, 1] или None."""
+    try:
+        import gemini_client as _gc
+        fn = getattr(_gc, "create_decision_async", None)
+    except Exception:
+        return None
+    if not callable(fn):
+        return None
+    questions = {
+        question_id: {
+            "type": "noul",
+            "instructions": instructions,
+            "criteria": {
+                "true_description": true_desc,
+                "false_description": false_desc,
+            },
+        }
+    }
+    try:
+        answers, err = await fn(input_text, questions, timeout=timeout)
+    except Exception as exc:
+        logger.debug("Decisions API noul error (%s): %s", question_id, exc)
+        return None
+    if err or not isinstance(answers, dict):
+        return None
+    ans = answers.get(question_id)
+    if not isinstance(ans, dict) or "noul" not in ans:
+        return None
+    try:
+        val = float(ans["noul"])
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(val) or val < 0.0 or val > 1.0:
+        return None
+    return val
+
+
 async def check_dialogue_continuation_triage(dialogue_chain, recent_chat=None, is_direct_reply: bool = False):
     try:
         safe_chain = [_format_chain_item(x) for x in (dialogue_chain or []) if x]
         context_str = "\n".join(safe_chain)
+        last_msg = safe_chain[-1] if safe_chain else ""
+        last_text = last_msg.split(": ", 1)[-1].strip().lower() if ": " in last_msg else last_msg.lower()
+
+        # Быстрый пре-гейт через Google Decisions API (noul, 0 output tokens)
+        safe_recent_for_dec = [_format_chain_item(x) for x in (recent_chat or []) if x]
+        dec_input = (
+            context_str
+            if is_direct_reply or not safe_recent_for_dec
+            else f"Dialogue chain:\n{context_str}\n\nRecent group messages:\n" + "\n".join(safe_recent_for_dec)
+        )
+        dec_score = await _extract_decision_noul(
+            dec_input,
+            "should_continue",
+            (
+                f"In dental community «{_get_community_title()}», determine whether the AI clinical assistant "
+                "should reply to continue this dialogue chain."
+            ),
+            (
+                "Clinical question, clarification, added patient/radiograph details, protocol doubt, "
+                "appeal or dispute of the assistant's prior verdict/finding (even emotional or sarcastic), "
+                "or question about the assistant's features."
+            ),
+            (
+                "Conversation closed (thanks, ok, got it, emoji), explicit request to be silent/stop, "
+                "meta-chatter/jokes about robots or AI without a clinical question, pure insults with no "
+                "clinical question, or complete shift to unrelated non-medical off-topic."
+            ),
+            timeout=8.0,
+        )
+        if dec_score is not None:
+            if dec_score >= 0.50:
+                logger.info("Dialogue continuation Decisions API: YES (p=%.2f, direct=%s)", dec_score, is_direct_reply)
+                return True
+            if dec_score < 0.30:
+                if is_direct_reply and has_dental_term(last_text) and not is_conversation_closer(last_text) and not is_negative_feedback(last_text):
+                    logger.warning(
+                        "Dialogue continuation Decisions API returned NO (p=%.2f) on clinical direct reply %r. Overriding to YES.",
+                        dec_score, last_text,
+                    )
+                    return True
+                logger.info("Dialogue continuation Decisions API: NO (p=%.2f, direct=%s)", dec_score, is_direct_reply)
+                return False
+            logger.debug("Dialogue continuation Decisions API gray zone (p=%.2f), falling back to LLM.", dec_score)
 
         if is_direct_reply:
             triage_prompt = f"""Ты — клинический координатор профессионального врачебного сообщества «{_get_community_title()}».
@@ -5946,6 +6027,43 @@ async def check_llm_triage(context_msgs):
     """
     try:
         context_str = "\n".join(context_msgs)
+        dec_score = await _extract_decision_noul(
+            context_str,
+            "should_reply",
+            (
+                f"In dental Telegram chat «{_get_bot_brand_name()}», decide whether the AI assistant should "
+                "join the conversation right now. Default is silence unless clearly warranted."
+            ),
+            (
+                "Direct call or question to the bot/assistant or its features, OR an explicit unanswered "
+                "clinical question (dosage, isolation, broken instrument, perforation, material/protocol) "
+                "or dental software/CBCT/DICOM/Exocad/3Shape question that no colleague answered meaningfully."
+            ),
+            (
+                "Live conversation between two or more doctors, message addressed to a specific colleague by name, "
+                "question already answered by a colleague, case showcase/brag without a question, off-topic/humor/prices, "
+                "closing remarks (thanks, ok, got it), jokes/meta-talk about AI/bots, or request to stop."
+            ),
+            timeout=8.0,
+        )
+        if dec_score is not None:
+            if dec_score >= 0.70:
+                logger.info("Passive group Decisions API triage: YES (p=%.2f)", dec_score)
+                return True
+            if dec_score < 0.40:
+                if context_msgs:
+                    last_msg = context_msgs[-1].strip().lower()
+                    last_text = last_msg.split(": ", 1)[-1] if ": " in last_msg else last_msg
+                    bot_inquiry_kws = (
+                        "ты сможешь", "ты умеешь", "сделай базу", "подскажи бот", "бот ответь",
+                        "как тебя настроить", "что ты умеешь", "бот,", "бот ", "docendobot", "stomchat_bot"
+                    )
+                    if any(kw in last_text for kw in bot_inquiry_kws) or re.search(r'\bбот\b', last_text):
+                        logger.warning("Passive Decisions API rejected direct inquiry to bot (%r, p=%.2f). Overriding to True.", last_text, dec_score)
+                        return True
+                logger.info("Passive group Decisions API triage: NO (p=%.2f)", dec_score)
+                return False
+            logger.debug("Passive group Decisions API gray zone (p=%.2f), falling back to LLM.", dec_score)
         triage_prompt = f"""Ты — клинический координатор Telegram-чата стоматологов "{_get_bot_brand_name()}" (терапия, эндодонтия, ортопедия, хирургия, имплантология, цифровая стоматология).
 Твоя задача — решить, стоит ли боту-ассистенту вступить в разговор прямо сейчас.
 
@@ -19015,7 +19133,33 @@ async def check_bot_mention_trigger(bot_client, event, msg_id, text, sender_firs
         )
         decision = "YES (DIRECT_MENTION)"
         if not is_direct_explicit_call:
-            triage_prompt = f"""Ты — модератор стоматологического Telegram-чата «{_get_community_title()}».
+            mention_dec_score = await _extract_decision_noul(
+                context_str,
+                "should_reply",
+                (
+                    f"In dental Telegram chat «{_get_community_title()}», someone mentioned the word 'bot'. "
+                    "Decide whether the AI assistant should jump in with a live reply."
+                ),
+                (
+                    "Person directly addresses the bot, asks a clinical question, asks for advice, invites it to "
+                    "consilium, or makes a friendly joke/remark aimed specifically at the bot."
+                ),
+                (
+                    "Complaint about bot speed, bugs, glitches, or quality, third-person discussion about the bot "
+                    "between doctors without addressing it, random mention, another bot, profanity, or context needing no reply."
+                ),
+                timeout=8.0,
+            )
+            if mention_dec_score is not None and mention_dec_score >= 0.55:
+                decision = f"YES (DECISION p={mention_dec_score:.2f})"
+                logger.info("Bot mention Decisions API triage: %s for msg_id=%s", decision, msg_id)
+            elif mention_dec_score is not None and mention_dec_score < 0.30:
+                logger.info("Bot mention Decisions API triage: NO (p=%.2f) for msg_id=%s", mention_dec_score, msg_id)
+                return False
+            else:
+                if mention_dec_score is not None:
+                    logger.debug("Bot mention Decisions API gray zone (p=%.2f) for msg_id=%s, falling back to LLM.", mention_dec_score, msg_id)
+                triage_prompt = f"""Ты — модератор стоматологического Telegram-чата «{_get_community_title()}».
 Кто-то написал слово "бот" в переписке. Вот контекст:
 
 {context_str}
@@ -19029,22 +19173,22 @@ NO — если это:
 - обсуждение бота в третьем лице между врачами («он просто машина», «что ты хочешь от алгоритма», «бот опять чудит») БЕЗ прямого обращения к боту;
 - случайное упоминание, обсуждение другого бота, ругательство, или контекст не требует ответа бота.
 """
-            triage_ctx = {"kind": "bot_mention_triage", "chat_id": chat_id, "thinking_level": "LOW"}
-            triage_resp, triage_err = await generate_gemini_text_async(triage_prompt, triage_ctx, timeout=30)
+                triage_ctx = {"kind": "bot_mention_triage", "chat_id": chat_id, "thinking_level": "LOW"}
+                triage_resp, triage_err = await generate_gemini_text_async(triage_prompt, triage_ctx, timeout=30)
 
-            if triage_err or not triage_resp:
-                if has_dental_term(text or "") or "?" in (text or ""):
-                    logger.warning("Bot mention triage failed (%s), proceeding for clinical/question trigger msg_id=%s", triage_err, msg_id)
-                    decision = "YES (TRIAGE_FAIL_SAFE)"
+                if triage_err or not triage_resp:
+                    if has_dental_term(text or "") or "?" in (text or ""):
+                        logger.warning("Bot mention triage failed (%s), proceeding for clinical/question trigger msg_id=%s", triage_err, msg_id)
+                        decision = "YES (TRIAGE_FAIL_SAFE)"
+                    else:
+                        logger.warning(f"Bot mention triage failed: {triage_err}")
+                        return False
                 else:
-                    logger.warning(f"Bot mention triage failed: {triage_err}")
-                    return False
-            else:
-                decision = (getattr(triage_resp, "text", "") or "").strip().upper()
-                logger.info(f"Bot mention triage decision: {decision!r} for msg_id={msg_id}")
+                    decision = (getattr(triage_resp, "text", "") or "").strip().upper()
+                    logger.info(f"Bot mention triage decision: {decision!r} for msg_id={msg_id}")
 
-                if not decision.startswith("YES"):
-                    return False
+                    if not decision.startswith("YES"):
+                        return False
         else:
             logger.info(f"Direct @username call detected for msg_id={msg_id}, bypassing mention triage.")
 
@@ -24039,10 +24183,82 @@ async def handle_quiz_callback(bot_client, event):
 handle_callback_query = handle_quiz_callback
 
 
+async def _referee_decision_gate(convo_text: str) -> Optional[bool]:
+    """Один 2-вопросный вызов Google Decisions API для арбитра (needs_dispute + dangerous_practice).
+    Возвращает True (вмешаться), False (молчать) или None (серая зона / недоступность => fallback на LLM).
+    """
+    if not convo_text:
+        return False
+    try:
+        import gemini_client as _gc
+        fn = getattr(_gc, "create_decision_async", None)
+    except Exception:
+        return None
+    if not callable(fn):
+        return None
+    questions = {
+        "needs_dispute": {
+            "type": "noul",
+            "instructions": (
+                f"In dental community «{_get_community_title()}», determine whether this conversation contains "
+                "an acute toxic conflict, personal attacks, or emotional dead-end requiring a neutral clinical referee."
+            ),
+            "criteria": {
+                "true_description": "Acute toxic quarrel, mutual insults, aggressive personal attacks, or dead-end conflict demanding arbitration.",
+                "false_description": "Normal professional discussion, polite comparison of methods, clinical experience sharing, joke, or calm dialogue.",
+            },
+        },
+        "dangerous_practice": {
+            "type": "noul",
+            "instructions": (
+                "Does someone aggressively promote or endorse a dangerous, illegal, or toxic dental method "
+                "(resorcinol-formalin, depophoresis, arsenic devitalization) as standard of care?"
+            ),
+            "criteria": {
+                "true_description": "Aggressive recommendation or defense of toxic, banned, or hazardous methods like resorcinol-formalin, depophoresis, or arsenic.",
+                "false_description": "Evidence-based or routine clinical debate without endorsing toxic banned practices.",
+            },
+        },
+    }
+    try:
+        answers, err = await fn(convo_text, questions, timeout=8.0)
+    except Exception as exc:
+        logger.debug("Referee Decisions API error: %s", exc)
+        return None
+    if err or not isinstance(answers, dict):
+        return None
+
+    def _safe_noul(qid: str) -> Optional[float]:
+        item = answers.get(qid)
+        if not isinstance(item, dict) or "noul" not in item:
+            return None
+        try:
+            v = float(item["noul"])
+        except (TypeError, ValueError):
+            return None
+        return v if math.isfinite(v) and 0.0 <= v <= 1.0 else None
+
+    dispute_p = _safe_noul("needs_dispute")
+    danger_p = _safe_noul("dangerous_practice")
+    if dispute_p is None and danger_p is None:
+        return None
+    if (dispute_p is not None and dispute_p >= 0.70) or (danger_p is not None and danger_p >= 0.70):
+        logger.info("Referee Decisions API gate: INTERVENE (dispute=%s, danger=%s)", dispute_p, danger_p)
+        return True
+    if dispute_p is not None and danger_p is not None and dispute_p < 0.35 and danger_p < 0.35:
+        logger.info("Referee Decisions API gate: SILENT (dispute=%.2f, danger=%.2f)", dispute_p, danger_p)
+        return False
+    logger.debug("Referee Decisions API gate gray zone (dispute=%s, danger=%s), falling back to LLM.", dispute_p, danger_p)
+    return None
+
+
 async def analyze_dispute_need(context_msgs):
     if not context_msgs:
         return False
     context_str = "\n".join(context_msgs)
+    gate = await _referee_decision_gate(context_str)
+    if gate is not None:
+        return gate
     prompt = f"""
 Ты — модератор клинического чата стоматологов. Проанализируй переписку врачей и определи, есть ли в ней острый токсичный конфликт, эмоциональная перепалка или тупиковый спор, требующий вмешательства арбитра для разрядки обстановки.
 
@@ -24071,6 +24287,9 @@ async def check_referee_triage(context_msgs):
     """
     try:
         context_str = "\n".join(context_msgs)
+        gate = await _referee_decision_gate(context_str)
+        if gate is not None:
+            return gate
         triage_prompt = f"""Ты — независимый клинический координатор стоматологического сообщества «{_get_community_title()}».
 Твоя задача — оценить контекст переписки врачей и определить, возникла ли в чате острая токсичная перепалка, деструктивный конфликт или переход на личности, требующий разрядки обстановки клиническим арбитром.
 

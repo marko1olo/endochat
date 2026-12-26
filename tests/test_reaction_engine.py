@@ -64,8 +64,9 @@ class TestBatchReactionEngine(unittest.TestCase):
         self.assertIn("НЕ БОЛЕЕ 2", prompt)
         self.assertIn("НИКОГДА не ставить легкомысленные или радостные реакции", prompt)
 
+    @patch("gemini_client.create_decision", return_value=(None, "mock_disabled"))
     @patch("gemini_client.generate_text")
-    def test_evaluate_batch_sync(self, mock_gen):
+    def test_evaluate_batch_sync(self, mock_gen, _mock_dec):
         """Проверка работы evaluate_batch_sync и лимита MAX_REACTIONS_PER_BATCH."""
         mock_resp = MagicMock()
         mock_resp.text = '[{"msg_id": 1, "reaction": "🔥", "reason": "ок"}, {"msg_id": 2, "reaction": "👍", "reason": "ок2"}, {"msg_id": 3, "reaction": "👏", "reason": "ок3"}]'
@@ -141,7 +142,8 @@ class TestBatchReactionEngine(unittest.TestCase):
             timestamp=105.0, event=MagicMock()
         )
         mock_json = '[{"msg_id": 701, "reaction": "🔥", "reason": "Обтурация"}, {"msg_id": 702, "reaction": "👏", "reason": "Фиксация"}]'
-        with patch("gemini_client.generate_text") as mock_gen:
+        with patch("gemini_client.create_decision", return_value=(None, "mock_disabled")), \
+             patch("gemini_client.generate_text") as mock_gen:
             mock_gen.return_value = MagicMock(text=mock_json)
             results = reaction_engine.evaluate_batch_sync([m1, m2])
             self.assertEqual(len(results), 1)
@@ -193,7 +195,8 @@ class TestBatchReactionEngine(unittest.TestCase):
             timestamp=100.0, event=MagicMock()
         )
         mock_json = '[{"msg_id": 801, "reaction": "😂", "reason": "Смешно"}]'
-        with patch("gemini_client.generate_text") as mock_gen:
+        with patch("gemini_client.create_decision", return_value=(None, "mock_disabled")), \
+             patch("gemini_client.generate_text") as mock_gen:
             mock_gen.return_value = MagicMock(text=mock_json)
             results = reaction_engine.evaluate_batch_sync([m_bad])
             self.assertEqual(len(results), 0, "Celebratory reaction on clinical tragedy was NOT blocked!")
@@ -216,7 +219,8 @@ class TestBatchReactionEngine(unittest.TestCase):
             timestamp=100.0, event=MagicMock()
         )
         mock_json = '[{"msg_id": 802, "reaction": "🤔", "reason": "Вопрос"}]'
-        with patch("gemini_client.generate_text") as mock_gen:
+        with patch("gemini_client.create_decision", return_value=(None, "mock_disabled")), \
+             patch("gemini_client.generate_text") as mock_gen:
             mock_gen.return_value = MagicMock(text=mock_json)
             results = reaction_engine.evaluate_batch_sync([m_q])
             self.assertEqual(len(results), 0, "Reaction on clinical question was NOT blocked!")
@@ -239,7 +243,8 @@ class TestBatchReactionEngine(unittest.TestCase):
             timestamp=100.0, event=MagicMock()
         )
         mock_json = '[{"msg_id": 803, "reaction": "😂", "reason": "Глюк"}]'
-        with patch("gemini_client.generate_text") as mock_gen:
+        with patch("gemini_client.create_decision", return_value=(None, "mock_disabled")), \
+             patch("gemini_client.generate_text") as mock_gen:
             mock_gen.return_value = MagicMock(text=mock_json)
             results = reaction_engine.evaluate_batch_sync([m_c])
             self.assertEqual(len(results), 0, "Reaction on bot complaint was NOT blocked!")

@@ -189,6 +189,8 @@ def test_offline_group_direct_ask_and_mention_bypass_cooldowns_and_dedup(isolate
             return (types.SimpleNamespace(text="Кальций + NaOCl 3% по протоколу."), None)
 
         monkeypatch.setattr(assistant, "generate_gemini_text_async", fake_gemini)
+        import gemini_client as _gc
+        monkeypatch.setattr(_gc, "create_decision_async", AsyncMock(return_value=(None, "mock_disabled")))
         monkeypatch.setattr(assistant, "check_response_quality", AsyncMock(return_value=(True, "ok")))
         monkeypatch.setattr(assistant.database, "get_user_profile", AsyncMock(return_value={"selected_style": "colleague_friendly"}))
         monkeypatch.setattr(assistant.database, "save_bot_sent_message", AsyncMock())

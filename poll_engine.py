@@ -2109,8 +2109,122 @@ async def triage_topic_and_format(
         if used_topics:
             antidup_topics_hint = "КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО выбирать недавно использованные темы:\n" + "\n".join(f"- {t}" for t in used_topics[:15])
 
-    # Если передан LLM caller и есть достаточный контекст сообщений — используем AI-триаж
+    # Если передан LLM caller и есть достаточный контекст сообщений — гибридный AI-триаж
     if llm_caller is not None and len(chat_text) >= 50:
+        valid_cats = set(CATEGORY_NAMES.keys())
+        # Шаг 1a: быстрый пре-гейт через Google Decisions API (0 output tokens)
+        try:
+            import gemini_client as _gc
+            _decision_fn = getattr(_gc, "create_decision_async", None)
+        except Exception:
+            _decision_fn = None
+
+        if callable(_decision_fn):
+            try:
+                decision_questions = {
+                    "is_from_chat": {
+                        "type": "noul",
+                        "instructions": (
+                            f"In dental community {_poll_brand_name()}, do these recent chat messages contain "
+                            "an active clinical discussion of a specific case, complication, technique, or material battle "
+                            "suitable for generating a poll?"
+                        ),
+                        "criteria": {
+                            "true_description": "Active clinical discussion of a concrete dental case, complication, protocol, or material comparison.",
+                            "false_description": "Quiet chat, greetings, small talk, off-topic chatter, or generic remarks without a concrete clinical discussion.",
+                        },
+                    },
+                    "category": {
+                        "type": "choice",
+                        "instructions": "Select the closest dental specialty category for this discussion.",
+                        "criteria": dict(CATEGORY_NAMES),
+                    },
+                    "format_type": {
+                        "type": "choice",
+                        "instructions": "Choose the best poll format for this clinical topic.",
+                        "criteria": {
+                            "quiz": "Clinical problem with one evidence-based best answer and explanation.",
+                            "regular": "Opinion poll, material battle, or consensus across valid approaches with no single right answer.",
+                        },
+                    },
+                    "needs_case_intro": {
+                        "type": "noul",
+                        "instructions": "Does this poll benefit from a short clinical case vignette intro post before the poll?",
+                        "criteria": {
+                            "true_description": "Specific patient scenario or clinical dilemma where a brief case vignette frames the decision.",
+                            "false_description": "Self-contained question or material comparison that needs no separate case intro.",
+                        },
+                    },
+                }
+                d_answers, d_err = await _decision_fn(chat_text[:12000], decision_questions, timeout=8.0)
+                if not d_err and isinstance(d_answers, dict):
+                    chat_ans = d_answers.get("is_from_chat")
+                    if isinstance(chat_ans, dict) and "noul" in chat_ans:
+                        try:
+                            is_chat_prob = float(chat_ans["noul"])
+                        except (TypeError, ValueError):
+                            is_chat_prob = None
+                        if is_chat_prob is not None and is_chat_prob < 0.45:
+                            logger.info("Poll triage Decisions API: quiet chat (p=%.2f), using rubric.", is_chat_prob)
+                            return TriageResult(
+                                topic=rubric["topic"],
+                                category=rubric["category"],
+                                is_from_chat=False,
+                                format_type=rubric["default_type"],
+                                needs_case_intro=(rubric["default_type"] == PollType.QUIZ),
+                                rationale=f"Затишье в чате (p={is_chat_prob:.2f}). Тема выбрана из рубрикатора дня недели ({rubric['day_name']}).",
+                            )
+                        if is_chat_prob is not None and is_chat_prob >= 0.45:
+                            cat_ans = d_answers.get("category") if isinstance(d_answers.get("category"), dict) else {}
+                            raw_d_cat = str(cat_ans.get("choice", "")).strip().lower()
+                            d_cat = raw_d_cat if raw_d_cat in valid_cats else rubric["category"]
+
+                            fmt_ans = d_answers.get("format_type") if isinstance(d_answers.get("format_type"), dict) else {}
+                            raw_d_fmt = str(fmt_ans.get("choice", "quiz")).strip().lower()
+                            d_fmt = PollType.REGULAR if raw_d_fmt == "regular" else PollType.QUIZ
+
+                            intro_ans = d_answers.get("needs_case_intro") if isinstance(d_answers.get("needs_case_intro"), dict) else {}
+                            try:
+                                d_needs_intro = float(intro_ans["noul"]) >= 0.5 if "noul" in intro_ans else (d_fmt == PollType.QUIZ)
+                            except (TypeError, ValueError):
+                                d_needs_intro = (d_fmt == PollType.QUIZ)
+
+                            topic_only_prompt = f"""Ты — клинический триажер стоматологического сообщества {_poll_brand_name()}.
+На базе последних сообщений врачей сформулируй ОДНУ узкую практическую тему опроса (строго на русском языке, категория: {d_cat}).
+\"\"\"
+{chat_text[:12000]}
+\"\"\"
+{antidup_topics_hint}
+СТРОЖАЙШИЙ ЗАПРЕТ на бытовой юмор, кринж и материаловедческую зубрежку (марки стали, фазы циркония, доли миллиметров).
+Выдай СТРОГО JSON:
+{{"topic": "Краткая тема опроса на русском", "rationale": "Краткое обоснование выбора"}}
+"""
+                            try:
+                                status_ctx = {"kind": "poll_triage", "thinking_level": "LOW", "temperature": 0.2}
+                                resp, err = await _call_llm_adapter(llm_caller, topic_only_prompt, status_ctx, timeout=30)
+                                text_resp = getattr(resp, "text", "") if resp else ""
+                                if not err and text_resp:
+                                    cleaned = text_resp.strip()
+                                    start = cleaned.find("{")
+                                    end = cleaned.rfind("}")
+                                    if start != -1 and end != -1:
+                                        data = json.loads(cleaned[start:end+1])
+                                        chosen_topic = str(data.get("topic", "")).strip()
+                                        rationale = str(data.get("rationale", "")).strip()
+                                        if chosen_topic:
+                                            return TriageResult(
+                                                topic=chosen_topic,
+                                                category=d_cat,
+                                                is_from_chat=True,
+                                                format_type=d_fmt,
+                                                needs_case_intro=d_needs_intro,
+                                                rationale=rationale or f"Тема из активного обсуждения (p={is_chat_prob:.2f}).",
+                                            )
+                            except Exception as topic_err:
+                                logger.warning("Topic-only LLM extraction after Decisions API failed: %s", topic_err)
+            except Exception as dec_err:
+                logger.debug("Decisions API poll triage error, falling back to full LLM: %s", dec_err)
+
         triage_prompt = f"""
 Ты — клинический триажер стоматологического сообщества {_poll_brand_name()}.
 Проанализируй последние сообщения врачей в чате:

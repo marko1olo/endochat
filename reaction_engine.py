@@ -369,10 +369,183 @@ def build_batch_prompt(messages: List[BufferedMessage], allowed_emojis_str: str)
 """
 
 
+_EMOJI_DECISION_DESCRIPTIONS: Dict[str, str] = {
+    "👍": "Approval or solid clinical point",
+    "🔥": "Impressive clinical result, radiograph, obturation, or restoration",
+    "🤝": "Valuable clinical advice or collegial support",
+    "💯": "Exact, spot-on clinical truth",
+    "❤": "Warm gratitude or heartfelt collegial support",
+    "👏": "Applause for a complex successful case",
+    "💡": "Insightful clinical tip or nuance",
+    "⚡": "Quick, sharp, high-impact clinical insight",
+    "😂": "Witty professional humor or self-irony, never complications or pain",
+    "🤣": "Very funny professional joke, never complications or pain",
+    "🙏": "Gratitude or respectful thanks",
+    "🫡": "Respectful collegial acknowledgment",
+    "👌": "Clear confirmation or well-executed detail",
+}
+
+
+def _validate_and_filter_reactions(
+    parsed: List[Dict[str, Any]],
+    messages: List[BufferedMessage],
+    allowed_reactions: Set[str],
+) -> List[Dict[str, Any]]:
+    """Применяет все детерминированные клинические фильтры, дедуп по автору и лимиты к вердиктам."""
+    msg_map = {m.msg_id: m for m in messages}
+    valid_results: List[Dict[str, Any]] = []
+    seen_senders_in_batch: Set[Tuple[int, int]] = set()
+    for item in parsed:
+        mid = item.get("msg_id")
+        emoji = item.get("reaction")
+        if not mid or not emoji or mid not in msg_map:
+            continue
+
+        msg_obj = msg_map[mid]
+
+        # 1. Валидация разрешенных эмодзи
+        if emoji not in allowed_reactions and f"{emoji}\ufe0f" not in allowed_reactions:
+            logger.debug("[BatchReactions] Rejected emoji %r not in ALLOWED_REACTIONS", emoji)
+            continue
+
+        # 2. ЖЕЛЕЗНЫЙ КЛИНИЧЕСКИЙ ГАРД: запрет реакций на осложнения, вопросы и мета-жалобы
+        if is_clinical_complication(msg_obj.text):
+            logger.info("[BatchReactions] Hard blocked reaction %r on clinical complication msg_id=%s: %r", emoji, mid, msg_obj.text[:80])
+            continue
+
+        if not msg_obj.has_media and is_question_or_doubt(msg_obj.text):
+            logger.info("[BatchReactions] Hard blocked reaction %r on text-only question msg_id=%s: %r", emoji, mid, msg_obj.text[:80])
+            continue
+
+        if is_meta_or_bot_complaint(msg_obj.text):
+            logger.info("[BatchReactions] Hard blocked reaction %r on meta/bot complaint msg_id=%s: %r", emoji, mid, msg_obj.text[:80])
+            continue
+
+        # 3. Защита от дублирования реакций одному врачу в одном батче
+        sender_key = (msg_obj.chat_id, msg_obj.sender_id)
+        if sender_key in seen_senders_in_batch:
+            logger.debug("[BatchReactions] Sender %s already selected in current batch. Skipping duplicate reaction.", msg_obj.sender_id)
+            continue
+
+        # 4. Лимиты частоты отправки
+        if _is_rate_limited(msg_obj.chat_id, msg_obj.sender_id):
+            continue
+
+        chat_hist = _CHAT_REACTION_HISTORY.setdefault(msg_obj.chat_id, [])
+        if len(chat_hist) + len(valid_results) >= MAX_REACTIONS_PER_HOUR:
+            logger.debug("[BatchReactions] Hourly reaction rate limit reached for chat %s with current batch (%d/hr)", msg_obj.chat_id, len(chat_hist) + len(valid_results))
+            break
+
+        seen_senders_in_batch.add(sender_key)
+        valid_results.append(item)
+        if len(valid_results) >= MAX_REACTIONS_PER_BATCH:
+            break
+
+    return valid_results
+
+
+def _evaluate_batch_via_decisions(
+    gemini_client_mod: Any,
+    messages: List[BufferedMessage],
+    allowed_list: List[str],
+    allowed_reactions: Set[str],
+    timeout: float = 8.0,
+) -> Optional[List[Dict[str, Any]]]:
+    """Один синхронный батч-вызов Google Decisions API (до 10 сообщений). None => fallback на LLM."""
+    decision_fn = getattr(gemini_client_mod, "create_decision", None)
+    if not callable(decision_fn) or not messages:
+        return None
+    if not allowed_list:
+        return []
+
+    batch = messages[:BATCH_SIZE_THRESHOLD]
+    emoji_key_map = {f"r{idx}": em for idx, em in enumerate(allowed_list)}
+    emoji_criteria: Dict[str, str] = {
+        key: _EMOJI_DECISION_DESCRIPTIONS.get(em, f"Appropriate collegial reaction emoji {key}")
+        for key, em in emoji_key_map.items()
+    }
+    emoji_criteria["none"] = "No reaction should be placed on this message."
+
+    lines: List[str] = []
+    questions: Dict[str, Any] = {}
+    for i, m in enumerate(batch):
+        media_tag = " (MEDIA/PHOTO)" if m.has_media else ""
+        clean_text = (m.text or "").replace("\n", " ")[:250] or "[no text]"
+        lines.append(f"[{i}] (#{m.msg_id}) {m.sender_name}{media_tag}: «{clean_text}»")
+        questions[f"w_{i}"] = {
+            "type": "noul",
+            "instructions": (
+                f"In a professional dental chat, does message [{i}] deserve a positive collegial emoji reaction "
+                "(impressive clinical result/image, witty professional humor, valuable advice, or gratitude)?"
+            ),
+            "criteria": {
+                "true_description": "Strong clinical result/case, helpful collegial tip, witty professional humor, or warm gratitude.",
+                "false_description": "Question, request for help, complication, pain, broken file, perforation, bot complaint, spam, filler, or ordinary neutral statement.",
+            },
+        }
+        questions[f"e_{i}"] = {
+            "type": "choice",
+            "instructions": (
+                f"Pick the single best allowed reaction emoji for message [{i}], or 'none' if it should stay unreacted "
+                "(never celebratory on complications, questions, or complaints)."
+            ),
+            "criteria": emoji_criteria,
+        }
+
+    input_text = "\n".join(lines)
+    try:
+        d_answers, d_err = decision_fn(input_text, questions, timeout=min(10.0, float(timeout or 8.0)))
+    except Exception as exc:
+        logger.debug("[BatchReactions] Decisions API call raised, falling back to LLM: %s", exc)
+        return None
+    if d_err or not isinstance(d_answers, dict):
+        logger.debug("[BatchReactions] Decisions API unavailable (%s), falling back to LLM", d_err)
+        return None
+
+    has_any_expected_key = any(f"w_{i}" in d_answers for i in range(len(batch)))
+    if not has_any_expected_key:
+        logger.debug("[BatchReactions] Decisions API returned unexpected answer keys, falling back to LLM")
+        return None
+
+    candidates: List[Tuple[float, Dict[str, Any]]] = []
+    for i, m in enumerate(batch):
+        w_ans = d_answers.get(f"w_{i}")
+        e_ans = d_answers.get(f"e_{i}")
+        if not isinstance(w_ans, dict) or not isinstance(e_ans, dict):
+            continue
+        try:
+            w_score = float(w_ans.get("noul", 0.0))
+        except (TypeError, ValueError):
+            continue
+        e_key = str(e_ans.get("choice", "")).strip()
+        try:
+            e_conf = float(e_ans.get("confidence", 0.0))
+        except (TypeError, ValueError):
+            e_conf = 0.0
+        if not (0.65 <= w_score <= 1.0) or e_key == "none" or e_key not in emoji_key_map:
+            continue
+        emoji = emoji_key_map[e_key]
+        candidates.append((
+            w_score * (e_conf if e_conf > 0.0 else 1.0),
+            {
+                "msg_id": m.msg_id,
+                "reaction": emoji,
+                "reason": f"Decisions API batch (w={w_score:.2f}, conf={e_conf:.2f})",
+            },
+        ))
+
+    candidates.sort(key=lambda pair: pair[0], reverse=True)
+    parsed = [item for _, item in candidates]
+    return _validate_and_filter_reactions(parsed, batch, allowed_reactions)
+
+
 def evaluate_batch_sync(messages: List[BufferedMessage], timeout: float = 30.0, check_mode: bool = False) -> List[Dict[str, Any]]:
     """Синхронный вызов нейросети на батч сообщений с детерминированной клинической валидацией и пейсингом."""
     if check_mode and not is_passive_mode_enabled():
         logger.debug("[BatchReactions] evaluate_batch_sync skipped: passive mode disabled or SUMMON_ONLY_GROUP_MODE is True")
+        return []
+
+    if not messages:
         return []
 
     import assistant
@@ -385,6 +558,20 @@ def evaluate_batch_sync(messages: List[BufferedMessage], timeout: float = 30.0, 
     chat_id = messages[0].chat_id if messages else 0
     chat_disabled = _DISABLED_CHAT_REACTIONS.get(chat_id, set())
     allowed_list = sorted({e.rstrip('\ufe0f') for e in assistant.ALLOWED_REACTIONS if e not in chat_disabled and e.rstrip('\ufe0f') not in chat_disabled})
+    allowed_effective = {e for e in assistant.ALLOWED_REACTIONS if e not in chat_disabled and e.rstrip('\ufe0f') not in chat_disabled}
+
+    # 1. Primary: один синхронный батч-вызов Decisions API (0 output tokens, изолированный пул 5200 RPM)
+    decisions_result = _evaluate_batch_via_decisions(
+        gemini_client,
+        messages,
+        allowed_list,
+        allowed_effective,
+        timeout=min(10.0, float(timeout or 8.0)),
+    )
+    if decisions_result is not None:
+        return decisions_result
+
+    # 2. Fallback: текстовая LLM с пейсингом
     allowed_str = " ".join(allowed_list)
 
     prompt = build_batch_prompt(messages, allowed_str)
@@ -410,57 +597,7 @@ def evaluate_batch_sync(messages: List[BufferedMessage], timeout: float = 30.0, 
             return []
         raw_text = getattr(response, "text", "") or ""
         parsed = parse_batch_reactions_json(raw_text)
-
-        msg_map = {m.msg_id: m for m in messages}
-        valid_results = []
-        seen_senders_in_batch = set()
-        for item in parsed:
-            mid = item.get("msg_id")
-            emoji = item.get("reaction")
-            if not mid or not emoji or mid not in msg_map:
-                continue
-
-            msg_obj = msg_map[mid]
-
-            # 1. Валидация разрешенных эмодзи
-            if emoji not in assistant.ALLOWED_REACTIONS and f"{emoji}\ufe0f" not in assistant.ALLOWED_REACTIONS:
-                logger.debug("[BatchReactions] Rejected emoji %r not in ALLOWED_REACTIONS", emoji)
-                continue
-
-            # 2. ЖЕЛЕЗНЫЙ КЛИНИЧЕСКИЙ ГАРД: запрет реакций на осложнения, вопросы и мета-жалобы
-            if is_clinical_complication(msg_obj.text):
-                logger.info("[BatchReactions] Hard blocked reaction %r on clinical complication msg_id=%s: %r", emoji, mid, msg_obj.text[:80])
-                continue
-
-            if not msg_obj.has_media and is_question_or_doubt(msg_obj.text):
-                logger.info("[BatchReactions] Hard blocked reaction %r on text-only question msg_id=%s: %r", emoji, mid, msg_obj.text[:80])
-                continue
-
-            if is_meta_or_bot_complaint(msg_obj.text):
-                logger.info("[BatchReactions] Hard blocked reaction %r on meta/bot complaint msg_id=%s: %r", emoji, mid, msg_obj.text[:80])
-                continue
-
-            # 3. Защита от дублирования реакций одному врачу в одном батче
-            sender_key = (msg_obj.chat_id, msg_obj.sender_id)
-            if sender_key in seen_senders_in_batch:
-                logger.debug("[BatchReactions] Sender %s already selected in current batch. Skipping duplicate reaction.", msg_obj.sender_id)
-                continue
-
-            # 4. Лимиты частоты отправки
-            if _is_rate_limited(msg_obj.chat_id, msg_obj.sender_id):
-                continue
-
-            chat_hist = _CHAT_REACTION_HISTORY.setdefault(msg_obj.chat_id, [])
-            if len(chat_hist) + len(valid_results) >= MAX_REACTIONS_PER_HOUR:
-                logger.debug("[BatchReactions] Hourly reaction rate limit reached for chat %s with current batch (%d/hr)", msg_obj.chat_id, len(chat_hist) + len(valid_results))
-                break
-
-            seen_senders_in_batch.add(sender_key)
-            valid_results.append(item)
-            if len(valid_results) >= MAX_REACTIONS_PER_BATCH:
-                break
-
-        return valid_results
+        return _validate_and_filter_reactions(parsed, messages, allowed_effective)
     except Exception as exc:
         logger.warning("evaluate_batch_sync error: %s", exc)
         return []

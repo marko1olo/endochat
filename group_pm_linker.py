@@ -1220,6 +1220,45 @@ async def _run_dispute_triage(
     if topic_hint or teaser_hint:
         hints_block = f"\nКонтекстная подсказка: topic={topic_hint!r}, teaser={teaser_hint!r}\n"
 
+    # 2a. Быстрый пре-гейт через Google Decisions API (choice, 0 output tokens)
+    try:
+        import gemini_client as _gc
+        _decision_fn = getattr(_gc, "create_decision_async", None)
+    except Exception:
+        _decision_fn = None
+
+    if callable(_decision_fn):
+        try:
+            decision_input = "\n".join(lines) + hints_block
+            decision_questions = {
+                "batch_kind": {
+                    "type": "choice",
+                    "instructions": (
+                        f"Evaluate recent doctor messages in dental community «{get_community_title()}» "
+                        "to classify whether they contain a multi-doctor clinical dispute, a strong clinical highlight, or neither."
+                    ),
+                    "criteria": {
+                        "dispute": "Two or more doctors actively disagree, debate, or analyze a complex clinical dilemma (tactics, material, protocol, complication).",
+                        "highlight": "Two or more doctors share a strong, useful clinical case review, rare case, or practical nuance exchange.",
+                        "none": "Small talk, off-topic chatter, memes, greetings, simple logistical questions, or no substantive clinical discussion.",
+                    },
+                }
+            }
+            d_answers, d_err = await _decision_fn(decision_input, decision_questions, timeout=8.0)
+            if not d_err and isinstance(d_answers, dict):
+                b_ans = d_answers.get("batch_kind")
+                if isinstance(b_ans, dict):
+                    b_kind = str(b_ans.get("choice", "")).strip().lower()
+                    try:
+                        b_conf = float(b_ans.get("confidence", 0.0))
+                    except (TypeError, ValueError):
+                        b_conf = 0.0
+                    if b_kind == "none" and b_conf >= 0.65:
+                        logger.info("Dispute triage Decisions API pre-gate: none (conf=%.2f), skipping LLM.", b_conf)
+                        return None
+        except Exception as dec_err:
+            logger.debug("Dispute triage Decisions API pre-gate failed, falling back to LLM: %s", dec_err)
+
     prompt = (
         f"Ты — клинический координатор эндодонтического сообщества «{get_community_title()}».\n"
         "Оцени свежие сообщения врачей из общего чата ниже:\n"

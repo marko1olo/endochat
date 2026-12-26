@@ -245,11 +245,13 @@ async def test_context_and_format_triage() -> None:
     async def fake_triage_llm(prompt, status_ctx=None, timeout=None):
         return FakeLLMResponse(ai_triage_json), None
 
-    triage_ai = await triage_topic_and_format(
-        chat_context="Доктор сломал кончик файла при распломбировке, что делать?! Срочно!",
-        now=tuesday_dt,
-        llm_caller=fake_triage_llm
-    )
+    from unittest.mock import AsyncMock, patch
+    with patch("gemini_client.create_decision_async", new=AsyncMock(return_value=(None, "mock_disabled"))):
+        triage_ai = await triage_topic_and_format(
+            chat_context="Доктор сломал кончик файла при распломбировке, что делать?! Срочно!",
+            now=tuesday_dt,
+            llm_caller=fake_triage_llm
+        )
     check("AI триаж: тема извлечена из LLM", "отлом" in triage_ai.topic or "инструмент" in triage_ai.topic)
     check("AI триаж: is_from_chat == True", triage_ai.is_from_chat)
     check("AI триаж: needs_case_intro == True", triage_ai.needs_case_intro)

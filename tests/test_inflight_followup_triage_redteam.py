@@ -185,12 +185,13 @@ class TestInFlightFollowupTriageRedTeam(unittest.IsolatedAsyncioTestCase):
             return mock_response, None
 
         followups = [{"msg_id": 204, "text": "зуб депульпирован, делаем оверлей", "has_media": False}]
-        res = await run_inflight_followup_triage(
-            original_query="Зуб 16 препарирование",
-            followups=followups,
-            bot_name="EndoChat",
-            generate_gemini_fn=mock_gemini
-        )
+        with patch("gemini_client.create_decision_async", new=AsyncMock(return_value=(None, "mock_disabled"))):
+            res = await run_inflight_followup_triage(
+                original_query="Зуб 16 препарирование",
+                followups=followups,
+                bot_name="EndoChat",
+                generate_gemini_fn=mock_gemini
+            )
         self.assertEqual(res["action"], "SUPPLEMENT")
         self.assertIn("оверлей при депульпированном", res["merged_query"])
 

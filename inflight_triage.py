@@ -470,7 +470,66 @@ async def run_inflight_followup_triage(
             "reason": "Initial query was empty or placeholder; user provided the actual question.",
         }
 
-    # 2. LLM-триаж через Gemini Flash
+    # 2a. Быстрый Decisions API триаж (choice, 0 output tokens) с безопасным фолбэком на LLM
+    try:
+        import gemini_client as _gc
+        _decision_fn = getattr(_gc, "create_decision_async", None)
+    except Exception:
+        _decision_fn = None
+
+    if callable(_decision_fn):
+        try:
+            decision_input = (
+                f"Сообщество: {bot_name}\n"
+                f"Исходный запрос врача:\n{orig_clean}\n\n"
+                f"Догоняющее сообщение того же врача:\n{combined_followup}"
+            )
+            decision_questions = {
+                "action": {
+                    "type": "choice",
+                    "instructions": (
+                        f"In dental community {bot_name}, a doctor sent an original query while the assistant "
+                        "is still generating an answer, then sent a follow-up message. Choose the action."
+                    ),
+                    "criteria": {
+                        "SUPPLEMENT": "Follow-up clarifies, adds tooth, symptoms, material, anamnesis, or expands the original query.",
+                        "REPLACE": "Follow-up completely switches topic or replaces the original query with a different unrelated question.",
+                        "WAIT_FOR_ANSWER": "Follow-up is just a ping, reminder, impatience, or filler without new clinical details; keep generating original answer.",
+                        "CANCEL": "Follow-up explicitly cancels or declines needing an answer.",
+                    },
+                }
+            }
+            d_answers, d_err = await _decision_fn(decision_input, decision_questions, timeout=8.0)
+            if not d_err and isinstance(d_answers, dict):
+                ans = d_answers.get("action")
+                if isinstance(ans, dict):
+                    d_action = str(ans.get("choice", "")).strip().upper()
+                    try:
+                        d_conf = float(ans.get("confidence", 0.0))
+                    except (TypeError, ValueError):
+                        d_conf = 0.0
+                    if d_action in ("SUPPLEMENT", "REPLACE", "WAIT_FOR_ANSWER", "CANCEL") and d_conf >= 0.55:
+                        if d_action == "WAIT_FOR_ANSWER":
+                            merged = orig_clean
+                        elif d_action == "CANCEL":
+                            merged = ""
+                        elif d_action == "REPLACE":
+                            merged = combined_followup
+                        else:
+                            merged = f"{orig_clean}\nДополнение от коллеги: {combined_followup}".strip()
+                        logger.info(
+                            "In-flight Decisions API triage: action=%s conf=%.2f",
+                            d_action, d_conf,
+                        )
+                        return {
+                            "action": d_action,
+                            "merged_query": merged.strip(),
+                            "reason": f"Decisions API triage (conf={d_conf:.2f})",
+                        }
+        except Exception as dec_err:
+            logger.debug("Decisions API error in run_inflight_followup_triage, falling back to LLM: %s", dec_err)
+
+    # 2b. LLM-триаж через Gemini Flash (fallback при сбое или низкой уверенности Decisions API)
     triage_prompt = f"""Ты — клинический координатор врачебного сообщества {bot_name}.
 Врач задал вопрос (или вызвал команду /ask), и бот уже формирует клинический ответ.
 Исходный запрос:

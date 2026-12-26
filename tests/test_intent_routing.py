@@ -570,11 +570,12 @@ class TestIntentRouterGroupTriageAndParity(unittest.TestCase):
             async def _mock_llm(prompt, ctx, timeout=25.0):
                 return SimpleNamespace(text='{"action":"SUPPLEMENT","merged_query":"Адентия 3.6: имплант или мост?","reason":"added clinical choice"}'), None
 
-            triage_res = await inflight_triage.run_inflight_followup_triage(
-                original_query="Пациент с адентией 3.6",
-                followups=[{"text": "ну что, имплант ставить или мостовидный?"}],
-                generate_gemini_fn=_mock_llm,
-            )
+            with patch("gemini_client.create_decision_async", new=AsyncMock(return_value=(None, "mock_disabled"))):
+                triage_res = await inflight_triage.run_inflight_followup_triage(
+                    original_query="Пациент с адентией 3.6",
+                    followups=[{"text": "ну что, имплант ставить или мостовидный?"}],
+                    generate_gemini_fn=_mock_llm,
+                )
             self.assertEqual(triage_res["action"], "SUPPLEMENT")
         asyncio.run(_check_inflight())
 
