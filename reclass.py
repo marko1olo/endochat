@@ -14,7 +14,7 @@ from google import genai
 from google.genai import types
 
 DB_PATH = "stomat_wiki.db"
-MODEL_ID = "models/gemma-3-27b-it"
+MODEL_ID = "models/gemma-4-31b-it"
 BACKUP_PREFIX = "wiki_backup_"
 # Пауза между фактами: 15k TPM на ключ. Вынесена в константу, чтобы прогон можно
 # было проверить, не ожидая полутора часов реального сна.
@@ -301,7 +301,7 @@ async def main():
         facts = await cursor.fetchall()
         total_remaining = len(facts)
 
-        print(f"--- Processing {total_remaining} facts with Gemma 3 27B ---")
+        print(f"--- Processing {total_remaining} facts with Gemma 4 31B ---")
 
         key_idx = 0
         idx = 0

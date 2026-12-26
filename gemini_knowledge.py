@@ -500,12 +500,36 @@ def generate_fact_json(prompt):
                     # Gemini: не ограничиваем max_output_tokens (thinking tokens делят его с JSON!).
                     config_params["response_mime_type"] = "application/json"
                     config_params["response_schema"] = _FACTS_SCHEMA
+                    if model_id in (
+                        "gemini-3-flash-preview",
+                        "gemini-3.6-flash",
+                        "gemini-3.8-flash",
+                        "gemini-4-hydrogen",
+                        "gemini-helium",
+                    ):
+                        config_params["thinking_config"] = types.ThinkingConfig(thinking_level="LOW")
 
-                response = client.models.generate_content(
-                    model=model_id,
-                    contents=prompt,
-                    config=types.GenerateContentConfig(**config_params)
-                )
+                try:
+                    response = client.models.generate_content(
+                        model=model_id,
+                        contents=prompt,
+                        config=types.GenerateContentConfig(**config_params)
+                    )
+                except Exception as think_exc:
+                    if (
+                        "thinking_config" in config_params
+                        and "thinking" in str(think_exc).lower()
+                        and ("400" in str(think_exc) or "invalid_argument" in str(think_exc).lower())
+                    ):
+                        logger.info("Модель %s отвергла thinking_config (%s); повторяю без него", model_id, str(think_exc)[:120])
+                        config_params.pop("thinking_config", None)
+                        response = client.models.generate_content(
+                            model=model_id,
+                            contents=prompt,
+                            config=types.GenerateContentConfig(**config_params)
+                        )
+                    else:
+                        raise
 
                 text = getattr(response, "text", None) if response else None
                 reason = _finish_reason(response)

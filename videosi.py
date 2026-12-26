@@ -17,7 +17,7 @@ from datetime import datetime
 INPUT_FILE = "videos.txt"
 DB_PATH = "stomat_wiki.db"
 ARCHIVE_PATH = "stomat_archive.db"
-MODEL_ID = "models/gemma-3-27b-it"
+MODEL_ID = "models/gemma-4-31b-it"
 # Начало каждого видео-факта. Байт-в-байт как у 53 записей, уже лежащих в базе
 # (U+1F3A5 = 🎥): по нему и опознаётся «этот протокол уже импортирован». Стоит
 # изменить хоть пробел — защита от повтора перестанет видеть старые записи и

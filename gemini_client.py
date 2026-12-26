@@ -3783,6 +3783,7 @@ async def transcribe_audio_gemini_multimodal(
     stt_deadline = time.monotonic() + min(180.0, gemini_timeout + 30.0)
     httpx_timeout = _httpx.Timeout(gemini_timeout, connect=15.0)
 
+    _stt_thinking_models = frozenset({"gemini-3-flash-preview", "gemini-3.6-flash", "gemini-3.8-flash"})
     for gkey in available[:6]:
         if time.monotonic() >= stt_deadline:
             last_error = "gemini multimodal stt overall deadline exceeded"
@@ -3797,12 +3798,31 @@ async def transcribe_audio_gemini_multimodal(
                 f"https://generativelanguage.googleapis.com/v1beta/models/"
                 f"{model_name}:generateContent?key={gkey}"
             )
+            use_thinking = model_name in _stt_thinking_models
+            req_payload = (
+                {
+                    **payload,
+                    "generationConfig": {
+                        **payload["generationConfig"],
+                        "thinkingConfig": {"thinkingLevel": "LOW"},
+                    },
+                }
+                if use_thinking
+                else payload
+            )
             for proxy in proxies_to_try:
                 if time.monotonic() >= stt_deadline:
                     break
                 try:
                     async with _httpx.AsyncClient(proxy=proxy, verify=tls_verify, timeout=httpx_timeout) as hc:
-                        resp = await hc.post(url, json=payload)
+                        resp = await hc.post(url, json=req_payload)
+                        if (
+                            resp.status_code == 400
+                            and use_thinking
+                            and "thinking" in (getattr(resp, "text", "") or "").lower()
+                        ):
+                            logger.info("Gemini multimodal STT: %s rejected thinkingConfig; retrying without it", model_name)
+                            resp = await hc.post(url, json=payload)
                         if resp.status_code == 200:
                             gdata = resp.json()
                             parts = (
@@ -3810,8 +3830,13 @@ async def transcribe_audio_gemini_multimodal(
                                 .get("content", {})
                                 .get("parts", [])
                             )
-                            if parts and "text" in parts[0]:
-                                raw = parts[0]["text"].strip()
+                            text_parts = [
+                                p.get("text", "")
+                                for p in parts
+                                if isinstance(p, dict) and not p.get("thought") and isinstance(p.get("text"), str)
+                            ]
+                            if text_parts:
+                                raw = "".join(text_parts).strip()
                                 note_success("gemini", gkey, model_name=model_name)
                                 if not raw or re.match(
                                     r"^\[?(тишина|silence|тишина\.+)\]?\.?$",
@@ -4388,16 +4413,41 @@ def generate_google_grounding(prompt_or_query, timeout=160.0):
                     client = genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=int(rem_call * 1000)))
                 except Exception:
                     client = genai.Client(api_key=api_key)
-                cfg = types.GenerateContentConfig(
-                    tools=[grounding_tool],
-                    temperature=0.3,
-                    system_instruction=system_instruction,
-                )
-                response = client.models.generate_content(
-                    model=model_name,
-                    contents=prompt_or_query,
-                    config=cfg,
-                )
+                _cfg_kwargs = {
+                    "tools": [grounding_tool],
+                    "temperature": 0.3,
+                    "system_instruction": system_instruction,
+                }
+                if model_name in (
+                    "gemini-helium",
+                    "gemini-4-hydrogen",
+                    "gemini-3.8-flash",
+                    "gemini-3.6-flash",
+                    "gemini-3-flash-preview",
+                ):
+                    _cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_level="LOW")
+                cfg = types.GenerateContentConfig(**_cfg_kwargs)
+                try:
+                    response = client.models.generate_content(
+                        model=model_name,
+                        contents=prompt_or_query,
+                        config=cfg,
+                    )
+                except Exception as think_exc:
+                    if (
+                        "thinking_config" in _cfg_kwargs
+                        and "thinking" in str(think_exc).lower()
+                        and ("400" in str(think_exc) or "invalid_argument" in str(think_exc).lower())
+                    ):
+                        logger.info("Google Search Grounding: %s rejected thinking_config; retrying without it", model_name)
+                        _cfg_kwargs.pop("thinking_config", None)
+                        response = client.models.generate_content(
+                            model=model_name,
+                            contents=prompt_or_query,
+                            config=types.GenerateContentConfig(**_cfg_kwargs),
+                        )
+                    else:
+                        raise
                 text = (response.text or "").strip()
                 text = strip_reasoning(text)
                 if not text:
