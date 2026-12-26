@@ -1058,14 +1058,15 @@ def compute_call_timeout(
 
     # 5. Интерактивные потолки для предотвращения зависания
     if is_validator:
-        # Валидатор несёт длинный контекст + черновик: при бюджете >= 20s даём до 15s (<= 15s инвариант),
-        # при коротком бюджете (например 15s) держим 7.0s, чтобы резерв Groq гарантированно успел.
+        # Валидатор несёт длинный контекст + справку + черновик и работает с максимальным мышлением.
         if timeout and timeout < 20.0:
             ceiling = 7.0
-        elif timeout:
+        elif timeout and timeout < 30.0:
             ceiling = min(15.0, round(max(12.0, timeout * 0.55), 2))
+        elif timeout:
+            ceiling = min(45.0, round(max(20.0, timeout * 0.55), 2))
         else:
-            ceiling = 15.0
+            ceiling = 45.0
     elif is_triage:
         # Для триажа таймаут одного запроса не должен раздуваться,
         # чтобы гарантировать возможность опроса резервных моделей
@@ -1864,18 +1865,20 @@ def generate_text(prompt, status_context=None, timeout=None):
         comfort_step = 4.0 if (is_triage or is_validator) else 12.0
         max_attempts = max(1, min(max_attempts, int(model_share // comfort_step)))
         req_timeout = model_share / max_attempts
-        if is_triage or is_validator:
+        if is_triage:
             req_timeout = max(7.0 if budget >= 7.0 else 2.5, min(req_timeout, 15.0))
+        elif is_validator:
+            val_cap = 45.0 if budget >= 30.0 else 15.0
+            req_timeout = max(7.0 if budget >= 7.0 else 2.5, min(req_timeout, val_cap))
         elif is_chatbot:
-            # Для AgentRouter ограничиваем попытку до min(180s, usable * 0.40), если в каскаде
-            # есть резервные модели и бюджет >= 120s — иначе один зависший вызов съедает весь бюджет.
+            # Для AgentRouter ограничиваем попытку до min(180s, usable * 0.65), если в каскаде
+            # есть резервные модели и бюджет >= 120s: даём полный простор под HIGH-мышление и 2-turn tool-loop,
+            # но сохраняем гарантированный запас для резервных моделей (Groq/Gemini).
             has_agentrouter_cascade = any(p == "agentrouter" for _, p in active_cascade)
             is_reasoning_cascade = (thinking_level == "HIGH") or has_agentrouter_cascade
             if has_agentrouter_cascade:
                 if len(active_cascade) > 1 and usable >= 120.0:
-                    # Ограничиваем попытку AgentRouter, чтобы два таймаута не съедали весь 635s-бюджет
-                    # и не оставляли резервные модели (Groq/Gemini) без шанса (инцидент doc_7452 #3267).
-                    chat_ceiling = min(85.0, usable * 0.30)
+                    chat_ceiling = min(180.0, usable * 0.65)
                 else:
                     chat_ceiling = min(480.0, usable)
             elif is_reasoning_cascade:
@@ -2221,11 +2224,6 @@ def generate_text(prompt, status_context=None, timeout=None):
                             create_kwargs["max_tokens"] = max(gemini_default_max, int(ctx_max_tokens or gemini_default_max))
                         if is_triage or thinking_level in ("NONE", "none"):
                             pass
-                        elif "lite" in model_name.lower() and call_timeout < 45.0:
-                            # Lite-модели на коротком бюджете зависают в HIGH-размышлениях (Request timed out)
-                            create_kwargs["reasoning_effort"] = "low" if (call_timeout < 20.0 or thinking_level == "LOW") else "medium"
-                        elif call_timeout < 25.0 and thinking_level == "HIGH":
-                            create_kwargs["reasoning_effort"] = "medium"
                         elif thinking_level == "LOW":
                             create_kwargs["reasoning_effort"] = "low"
                         elif thinking_level == "HIGH":
@@ -2255,8 +2253,6 @@ def generate_text(prompt, status_context=None, timeout=None):
                         tool_turn1_effort = create_kwargs.get("reasoning_effort")
                         create_kwargs["tools"] = [WEB_SEARCH_TOOL_SCHEMA]
                         create_kwargs["tool_choice"] = "auto"
-                        if tool_turn1_effort == "high":
-                            create_kwargs["reasoning_effort"] = "medium"
                         msgs_for_tools = list(_orig_messages_no_tool_note)
                         if msgs_for_tools and msgs_for_tools[0].get("role") == "system":
                             msgs_for_tools[0] = {
@@ -2291,7 +2287,7 @@ def generate_text(prompt, status_context=None, timeout=None):
                                 timeout=min(14.0, max(5.0, _fb_rem - 12.0)),
                             )
                             if _fb_txt and _fb_txt != "[SEARCH_UNAVAILABLE]":
-                                tool_grounding_ref = _sanitize_agentrouter_text(_fb_txt)[:9000]
+                                tool_grounding_ref = _sanitize_agentrouter_text(_fb_txt)[:18000]
                         except Exception as _fb_k_err:
                             logger.warning("Fallback Keenable grounding skipped on %s/%s: %s", provider, model_name, _fb_k_err)
                     # Если предыдущая попытка (например, AgentRouter Turn 2) уже получила результаты Keenable,
@@ -2477,7 +2473,7 @@ def generate_text(prompt, status_context=None, timeout=None):
                                     _rem_tool = (_eff_dl - time.monotonic()) if _eff_dl is not None else 45.0
                                     if _tool_queries and _rem_tool >= 12.0:
                                         import blocking_tools as _bt_tool
-                                        _search_to = min(22.0, max(5.0, _rem_tool - 15.0)) if _rem_tool >= 20.0 else max(4.0, _rem_tool - 8.0)
+                                        _search_to = min(30.0, max(6.0, _rem_tool - 15.0)) if _rem_tool >= 22.0 else max(4.0, _rem_tool - 8.0)
                                         _found_text, _found_urls = _bt_tool.keenable_multi_search_sync(
                                             _tool_queries,
                                             max_results=4,
@@ -2486,7 +2482,7 @@ def generate_text(prompt, status_context=None, timeout=None):
                                         )
                                         _is_search_unavailable = (_found_text == "[SEARCH_UNAVAILABLE]")
                                         if _found_text and not _is_search_unavailable:
-                                            tool_grounding_ref = _sanitize_agentrouter_text(_found_text)[:9000]
+                                            tool_grounding_ref = _sanitize_agentrouter_text(_found_text)[:18000]
                                         _base_msgs = (
                                             [dict(m) for m in _orig_messages_no_tool_note]
                                             if _orig_messages_no_tool_note is not None
@@ -2558,11 +2554,7 @@ def generate_text(prompt, status_context=None, timeout=None):
                                             create_kwargs["messages"] = [dict(m) for m in _orig_messages_no_tool_note]
                                         create_kwargs.pop("tools", None)
                                         create_kwargs.pop("tool_choice", None)
-                                        # При малом остатке времени не возвращаем reasoning_effort="high", чтобы не улететь в таймаут
-                                        if tool_turn1_effort and _rem_tool >= 15.0:
-                                            create_kwargs["reasoning_effort"] = tool_turn1_effort
-                                        else:
-                                            create_kwargs["reasoning_effort"] = "low"
+                                        create_kwargs["reasoning_effort"] = tool_turn1_effort or "high"
                                         use_web_tools = False
                                         if _eff_dl is not None:
                                             _t2_to = max(MIN_REQUEST_SECONDS, min(call_timeout, _eff_dl - time.monotonic()))
@@ -2846,6 +2838,11 @@ def generate_text(prompt, status_context=None, timeout=None):
                         logger.info(
                             f"{provider.capitalize()} last chance in cascade failed; "
                             f"skipping the {sleep_time:.1f}s backoff before giving up."
+                        )
+                        continue
+                    if is_validator and "timed out" in err_msg and attempt + 1 >= attempts_planned:
+                        logger.info(
+                            f"{provider.capitalize()} validator timed out; skipping {sleep_time:.1f}s sleep before next model."
                         )
                         continue
                     if deadline is not None:

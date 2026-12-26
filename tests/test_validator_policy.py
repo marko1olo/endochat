@@ -137,7 +137,7 @@ check("сказано, что справка не исчерпывающая",
       "НЕ исчерпывающая" in prompt, "нет оговорки — рецензент начнёт отклонять лишнее")
 check("есть правило про конкретные цифры",
       "КОНКРЕТНЫЕ ЦИФРЫ" in prompt, "правило о выдуманных числах не добавлено")
-check("валидатор вызывается с thinking_level LOW", CAPTURED.get("ctx", {}).get("thinking_level") == "LOW")
+check("валидатор вызывается с thinking_level HIGH", CAPTURED.get("ctx", {}).get("thinking_level") == "HIGH")
 check("валидатор имеет kind response_validator", CAPTURED.get("ctx", {}).get("kind") == "response_validator")
 check("есть запрет требования снимков на технологические вопросы",
       "ЗАПРЕТ ТРЕБОВАНИЯ СНИМКОВ И ЛОКАЛИЗАЦИИ НА ТЕХНОЛОГИЧЕСКИЕ ВОПРОСЫ" in prompt)

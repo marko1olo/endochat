@@ -115,6 +115,24 @@ def test_routing_kinds_and_validator_timeout_contract():
     )
     assert 7.0 < t_prod <= 15.0
 
+    t_high_val = gemini_client.compute_call_timeout(
+        provider="gemini",
+        model_name="gemini-3.1-flash-lite",
+        model_index=0,
+        active_cascade=cascade,
+        remaining_time=71.25,
+        timeout=75.0,
+        is_triage=False,
+        is_chatbot=False,
+        thinking_level="HIGH",
+        summary_kinds=summary_kinds,
+        kind="response_validator",
+        attempt=0,
+        attempts_planned=1,
+        is_validator=True,
+    )
+    assert 35.0 < t_high_val <= 45.0
+
     t_short = gemini_client.compute_call_timeout(
         provider="gemini",
         model_name="gemini-3.1-flash-lite",

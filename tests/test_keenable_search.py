@@ -63,8 +63,8 @@ def test_keenable_primary_parses_results_and_rotates_on_429():
         def post(self, url, headers=None, json=None, timeout=None):
             if url == "https://api.keenable.ai/v1/fetch":
                 assert json["urls"] == ["https://pubmed.ncbi.nlm.nih.gov/41290279"]
-                assert json["content"]["max_chars"] == 2000
-                assert "clinical findings" in json["content"].get("prompt", "")
+                assert json["content"]["max_chars"] == 6000
+                assert "clinical facts" in json["content"].get("prompt", "")
                 return FakeResp(
                     200,
                     {
@@ -455,3 +455,83 @@ def test_web_lookup_prefix_fdi_uk_tiers_and_fast_cascade_and_pm_guards():
         assert assistant._DEV_JARGON_RE.search(term), f"missed dev jargon: {term}"
     with patch.object(assistant, "config", _fake_config(KEENABLE_API_KEYS="  ,  ")):
         assert assistant._is_keenable_primary() is False
+
+
+def test_keenable_fetch_smart_merge_preserves_long_snippet_and_extracted_facts(tmp_path, monkeypatch):
+    monkeypatch.setattr(bt, "_KEENABLE_COOLDOWNS_FILE", str(tmp_path / "cd.json"))
+    bt._KEENABLE_KEY_COOLDOWNS.clear()
+    bt._WEB_SEARCH_CACHE.clear()
+
+    long_raw = "Table of contents and multilingual legal intro. " * 70  # ~3290 chars
+    distilled = (
+        "Cementation Protocol: apply HF etch 20s, Monobond Plus 60s, air dry, "
+        "light-cure Variolink Esthetic 10s per surface at >= 1000 mW/cm2. " * 3
+    )
+
+    class _FakeResp:
+        def __init__(self, status_code, payload):
+            self.status_code = status_code
+            self._payload = payload
+
+        def json(self):
+            return self._payload
+
+    class _FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def post(self, url, headers=None, json=None, timeout=None):
+            if url == "https://api.keenable.ai/v1/search":
+                return _FakeResp(
+                    200,
+                    {
+                        "results": [
+                            {
+                                "title": "Variolink eIFU",
+                                "url": "https://ivoclar.com/en_us/eifu/download/67313",
+                                "snippet": long_raw,
+                            }
+                        ]
+                    },
+                )
+            assert url == "https://api.keenable.ai/v1/fetch"
+            assert json["content"]["max_chars"] >= 6000
+            return _FakeResp(
+                200,
+                {
+                    "results": [
+                        {
+                            "url": "https://www.ivoclar.com/en_us",
+                            "title": "Variolink eIFU",
+                            "content": distilled,
+                        }
+                    ]
+                },
+            )
+
+    with patch.object(bt, "config", _fake_config(KEENABLE_API_KEYS=["keen_merge_1"], SEARCH_PROVIDER="keenable"), create=True), \
+         patch("config.KEENABLE_API_KEYS", ["keen_merge_1"], create=True), \
+         patch("config.SEARCH_PROVIDER", "keenable", create=True), \
+         patch("config.KEENABLE_SEARCH_MODE", "pro", create=True), \
+         patch("httpx.Client", _FakeClient):
+        txt, urls = bt.keenable_multi_search_sync(["Variolink Esthetic cementation protocol"], max_results=2, max_fetch=1, timeout=20.0)
+        assert urls == ["https://ivoclar.com/en_us/eifu/download/67313"]
+        assert "[Extracted key facts]" in txt
+        assert "Monobond Plus 60s" in txt
+        assert "Table of contents" in txt
+        # Verify cache recorded fetched_ok > 0 (30-min TTL instead of 60s snippet-only TTL)
+        cache_hits = [v for k, v in bt._WEB_SEARCH_CACHE.items() if k[0] == "keen_tool"]
+        assert cache_hits and cache_hits[0][2] == 1
+
+        bt._WEB_SEARCH_CACHE.clear()
+        res_ws, errs_ws = bt._web_search_sync("Variolink Esthetic eIFU", max_results=2, timeout=20.0)
+        assert not errs_ws and len(res_ws) == 1
+        assert "[Extracted key facts]" in res_ws[0]["text"]
+        assert "Monobond Plus 60s" in res_ws[0]["text"]
+        assert len(res_ws[0]["text"]) > len(long_raw)

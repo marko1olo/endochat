@@ -269,7 +269,7 @@ def test_agentrouter_pm_chat_timeout_does_not_starve_fallback_models():
     ar_calls = [c for c in calls if c[0] == "agentrouter"]
     fb_calls = [c for c in calls if c[0] != "agentrouter"]
     assert ar_calls, f"expected agentrouter attempt, got {calls}"
-    assert all(c[2] <= 85.0 for c in ar_calls), f"AgentRouter attempt timeout too high: {ar_calls}"
+    assert all(c[2] <= 180.05 for c in ar_calls), f"AgentRouter attempt timeout too high: {ar_calls}"
     assert fb_calls and resp is not None and "Fallback clinical answer" in resp.text
 
 
@@ -506,7 +506,7 @@ def test_agentrouter_native_web_tools_loop_and_fallback():
     mock_keen.assert_called_once()
     assert len(seen_calls) == 2
     assert seen_calls[0].get("tools") and seen_calls[0].get("tool_choice") == "auto"
-    assert seen_calls[0].get("reasoning_effort") == "medium"
+    assert seen_calls[0].get("reasoning_effort") == "high"
     assert "tools" not in seen_calls[1] and "tool_choice" not in seen_calls[1]
     assert seen_calls[1].get("reasoning_effort") == "high"
     assert any("14 days" in str(m.get("content", "")) and "<web_search_results>" in str(m.get("content", "")) for m in seen_calls[1]["messages"])

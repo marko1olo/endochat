@@ -1,11 +1,9 @@
 import asyncio
-import json
 import logging
 import os
 import sqlite3
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -134,7 +132,7 @@ def test_pm_supplement_skips_cooling_keys_without_hammering(isolated_env):
     assert called == []
 
 
-def test_lite_model_caps_reasoning_effort_on_tight_timeout(isolated_env):
+def test_lite_model_preserves_high_reasoning_effort_on_tight_timeout(isolated_env):
     captured_kwargs = []
 
     class FakeCompletions:
@@ -154,7 +152,7 @@ def test_lite_model_caps_reasoning_effort_on_tight_timeout(isolated_env):
 
     assert res is not None and res.text == "OK"
     assert len(captured_kwargs) == 1
-    assert captured_kwargs[0].get("reasoning_effort") in ("low", "medium")
+    assert captured_kwargs[0].get("reasoning_effort") == "high"
 
 
 def test_outbox_html_p_tag_sanitized_and_single_terminal_prefix(isolated_env):
@@ -230,6 +228,7 @@ def test_acquire_single_instance_lock_exits_75_and_start_bat_handles_75(tmp_path
                 main.acquire_single_instance_lock(max_retries=2, retry_interval=0.01)
             assert exc_info.value.code == 75
 
+        # Даже при свободном/подменённом Mutex конкурентный _acquire_pid_lockfile с другим PID блокируется!
         monkeypatch.setattr(main, "_PID_LOCK_HANDLES", {})
         with patch("ctypes.windll.kernel32.CreateMutexW", return_value=999), \
              patch("ctypes.windll.kernel32.GetLastError", return_value=0), \

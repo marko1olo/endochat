@@ -242,6 +242,33 @@ class TestLlmCascadeBudgetAudit(unittest.TestCase):
         ar_supp_calls = [t for m, _, t in self.requests_log if m == "deepseek-v4.1-flash"]
         self.assertTrue(ar_supp_calls and all(t <= 60.01 for t in ar_supp_calls), f"AR supplement timeouts exceeded 60s: {ar_supp_calls}")
 
+    def test_06_expanded_agentrouter_360_and_validator_75_ceilings(self):
+        """
+        При бюджете pm_chat=360с AgentRouter получает полный потолок 180с (а не 76.5с),
+        а при response_validator timeout=75с первая модель Gemini получает ~41.25с.
+        """
+        config.AGENTROUTER_KEYS = ["ar-test-1-keypart", "ar-test-2-keypart"]
+        self.requests_log.clear()
+        self.clock.t = 0.0
+        self.spend_full_timeout = True
+        self.model_outcomes = {
+            "deepseek-v4.1-flash": Exception("Request timed out."),
+            "gemini-3.1-flash-lite": "Ответ Gemini после таймаута DeepSeek.",
+        }
+        res = gc.generate_text("сложный клинический кейс", {"kind": "pm_chat", "thinking_level": "HIGH"}, timeout=360.0)
+        self.assertIsNotNone(res)
+        ar_calls = [t for m, _, t in self.requests_log if m == "deepseek-v4.1-flash"]
+        self.assertTrue(ar_calls and 160.0 <= sum(ar_calls) <= 180.05, f"Expected AR cap ~180s at budget=360s, got {ar_calls}")
+
+        self.requests_log.clear()
+        self.clock.t = 0.0
+        self.spend_full_timeout = False
+        self.model_outcomes = {"gemini-3.1-flash-lite": '{"ok": true, "reason": "ok"}'}
+        val = gc.generate_text("проверка", {"kind": "response_validator", "thinking_level": "HIGH"}, timeout=75.0)
+        self.assertIsNotNone(val)
+        val_calls = [t for m, _, t in self.requests_log if m == "gemini-3.1-flash-lite"]
+        self.assertTrue(val_calls and 25.0 <= val_calls[0] <= 45.0, f"Expected validator call timeout 25-45s, got {val_calls}")
+
 
 if __name__ == "__main__":
     unittest.main()

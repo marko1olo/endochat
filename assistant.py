@@ -5530,8 +5530,8 @@ async def check_response_quality(context_msgs: list, draft_reply: str, invited: 
 Отвечай СТРОГО в формате JSON без дополнительного текста:
 {{"ok": true/false, "reason": "одна фраза на русском — конкретно ПОЧЕМУ одобрил или ЧТО именно отклонил"}}
 """
-        ctx = {"kind": "response_validator", "thinking_level": "LOW"}
-        response, error = await generate_gemini_text_async(prompt, ctx, timeout=25.0)
+        ctx = {"kind": "response_validator", "thinking_level": "HIGH"}
+        response, error = await generate_gemini_text_async(prompt, ctx, timeout=75.0)
         if error or not response:
             return _unavailable(error or "empty response")
 
@@ -8091,7 +8091,7 @@ async def check_and_trigger_assistant(bot_client, event, msg_id, text, reply_to_
 
             _grp_gt = getattr(response, "grounding_text", None)
             if isinstance(_grp_gt, str) and _grp_gt.strip():
-                tool_grounding_grp = (tool_grounding_grp + "\n\n" + _grp_gt.strip())[:9000] if tool_grounding_grp else _grp_gt.strip()
+                tool_grounding_grp = (tool_grounding_grp + "\n\n" + _grp_gt.strip())[:18000] if tool_grounding_grp else _grp_gt.strip()
             _grp_ref = _build_validator_reference(wiki_corpus, web_corpus, tool_grounding_grp)
             quality_ok, quality_reason = await check_response_quality(
                 context_msgs, candidate_text, invited=is_dialogue, reference=_grp_ref
@@ -17941,12 +17941,12 @@ async def handle_private_message(bot_client, event):
                 pm_image_urls = getattr(media_description, "image_urls", None)
                 if pm_image_urls:
                     status_ctx["image_urls"] = pm_image_urls
-                attempt_timeout = min(max(15.0, rem_pm_budget - 35.0), 300.0)
+                attempt_timeout = min(max(15.0, rem_pm_budget - 85.0), 360.0)
                 if lang_lock_directive not in current_prompt[-400:]:
                     _gen_prompt = f"{current_prompt}\n\n{lang_lock_directive}"
                 else:
                     _gen_prompt = current_prompt
-                _gen_deadline_mono = time.monotonic() + max(15.0, (pm_deadline_ts - time.time()) - 35.0)
+                _gen_deadline_mono = time.monotonic() + max(15.0, (pm_deadline_ts - time.time()) - 85.0)
                 response, error = await generate_gemini_text_async(_gen_prompt, status_ctx, timeout=attempt_timeout, deadline_ts=_gen_deadline_mono)
 
                 if error:
@@ -18005,7 +18005,7 @@ async def handle_private_message(bot_client, event):
                 _raw_gt = getattr(response, "grounding_text", None)
                 _cur_gt = _raw_gt.strip() if isinstance(_raw_gt, str) else ""
                 if _cur_gt and _cur_gt not in tool_grounding_ref:
-                    tool_grounding_ref = (f"{tool_grounding_ref}\n\n{_cur_gt}" if tool_grounding_ref else _cur_gt)[:9000]
+                    tool_grounding_ref = (f"{tool_grounding_ref}\n\n{_cur_gt}" if tool_grounding_ref else _cur_gt)[:18000]
                 pm_reference_text = _build_validator_reference(wiki_corpus, web_grounding_pm, tool_grounding_ref)
                 _skip_llm_validator = bool(
                     (is_conversational_turn or is_emoji_or_interjection(text))
@@ -18604,7 +18604,7 @@ NO — если это:
 
             _mnt_gt = getattr(reply_resp, "grounding_text", None)
             if isinstance(_mnt_gt, str) and _mnt_gt.strip() and _mnt_gt.strip() not in tool_grounding_mnt:
-                tool_grounding_mnt = (f"{tool_grounding_mnt}\n\n{_mnt_gt.strip()}" if tool_grounding_mnt else _mnt_gt.strip())[:9000]
+                tool_grounding_mnt = (f"{tool_grounding_mnt}\n\n{_mnt_gt.strip()}" if tool_grounding_mnt else _mnt_gt.strip())[:18000]
             candidate_text = re.sub(r"[😅😂😎😤😏🤣🤡🙄]+", "", candidate_text).strip()
             last_mention_candidate = candidate_text
 
@@ -19594,7 +19594,7 @@ async def _execute_group_direct_ask(bot_client, event, question, chat_id, msg_id
 
                 _ask_gt = getattr(response, "grounding_text", None)
                 if isinstance(_ask_gt, str) and _ask_gt.strip() and _ask_gt.strip() not in tool_grounding_ask:
-                    tool_grounding_ask = (f"{tool_grounding_ask}\n\n{_ask_gt.strip()}" if tool_grounding_ask else _ask_gt.strip())[:9000]
+                    tool_grounding_ask = (f"{tool_grounding_ask}\n\n{_ask_gt.strip()}" if tool_grounding_ask else _ask_gt.strip())[:18000]
                 draft_text = re.sub(r"[😅😂😎😤😏🤣🤡🙄]+", "", draft_text).strip()
                 last_ask_candidate = draft_text
 
