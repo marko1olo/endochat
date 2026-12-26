@@ -4342,7 +4342,7 @@ async def search_knowledge_corpus(keywords, query_text="", context_type="default
                             if len(wiki_facts) >= _CORPUS_CANDIDATE_CAP:
                                 break
                 except Exception as e:
-                    logger.error(f"Error searching stomat_wiki.db: {e}")
+                    logger.error(f"Error searching {_wiki_db}: {e}")
 
             # 2. Search active bot DB (stomat_bot.db / endo_bot.db: live messages)
             allow_archive_search = not skip_archive and (has_clinical_kw or len(keywords) >= 2)

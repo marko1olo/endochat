@@ -262,12 +262,14 @@ fake_t2_payload = (
     "• URL: https://ivoclar.com/en_us/eifu/download/67313\n"
     "Variolink Esthetic DC radiopacity 300% Al. Etch IPS e.max with 5% HF for 20 s, Monobond Plus 60 s.\n"
     "• URL: https://ivoclar.com/en_us/eifu/download/66135\n"
-    + multilang_eu_noise
+    + (multilang_eu_noise * 12)
     + "\n• URL: https://pubmed.ncbi.nlm.nih.gov/38198813\n"
-    "Abstract confirms HF 20 s and silane primer yield optimal bond strength for IPS e.max CAD.\n"
+    + ("Abstract confirms HF 20 s and silane primer yield optimal bond strength for IPS e.max CAD. " * 150)
+    + "\n• URL: https://pmc.ncbi.nlm.nih.gov/articles/PMC9999999\n"
+    "Tail PMC clinical follow-up confirms 94.5% survival at 7 years.\n"
 )
 cleaned_tp = gc._strip_multilingual_pdf_noise(fake_t2_payload)
-check("Очистка вырезает мультиязычный 66135", "66135" not in cleaned_tp and "67313" in cleaned_tp and "38198813" in cleaned_tp, repr(cleaned_tp[:200]))
+check("Очистка вырезает мультиязычный 66135", "66135" not in cleaned_tp and "67313" in cleaned_tp and "38198813" in cleaned_tp and "PMC9999999" in cleaned_tp, repr(cleaned_tp[:200]))
 
 t2_calls = []
 class _FakeT2RetryClient:
@@ -306,6 +308,15 @@ check(
     "После Turn 2 content-blocked DeepSeek повторяется без 66135 и отвечает успешно",
     res_t2 is not None and "300% Al" in res_t2.text and len(t2_calls) == 3,
     f"res={res_t2} calls={len(t2_calls)}",
+)
+check(
+    "После очистки EU-мусора tool_grounding_ref обновляется без 66135 и сохраняет хвост PMC",
+    res_t2 is not None
+    and "66135" not in (res_t2.grounding_text or "")
+    and "67313" in (res_t2.grounding_text or "")
+    and "PMC9999999" in (res_t2.grounding_text or "")
+    and "66135" not in gc.get_last_grounding_text(),
+    repr((res_t2.grounding_text or "")[-200:] if res_t2 else None),
 )
 
 def test_agentrouter_all_passed():
