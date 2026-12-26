@@ -1534,15 +1534,17 @@ def cascade_for_context(status_context=None, prompt=None):
         ]
 
     # 3. Клинический разбор кейсов с медиа/фото/рентгеном:
+    # После DeepSeek пробуем полноценную мультимодальную gemini-3.6-flash (видит снимок напрямую),
+    # затем lite-модели Gemini, далее текстовый резерв Groq 120B и нестабильные 3.8/3.7-flash.
     if is_media_task(status_context, prompt):
         cascade = []
         if has_agentrouter:
             cascade.append((agentrouter_model, "agentrouter"))
         cascade.extend([
-            ("gemini-3.1-flash-lite", "gemini"),
-            ("gemini-3.5-flash-lite", "gemini"),
-            ("openai/gpt-oss-120b", "groq"),
             ("gemini-3.6-flash", "gemini"),
+            ("gemini-3.5-flash-lite", "gemini"),
+            ("gemini-3.1-flash-lite", "gemini"),
+            ("openai/gpt-oss-120b", "groq"),
             ("gemini-3.8-flash", "gemini"),
             ("gemini-3.7-flash", "gemini"),
             (groq_primary, "groq"),
@@ -1648,16 +1650,18 @@ def cascade_for_context(status_context=None, prompt=None):
         return cascade
     elif is_chatbot:
         # Развернутые клинические кейсы, сомнения, дифдиагнозы (HIGH):
-        # БЕЗУСЛОВНЫЙ ПРИОРИТЕТ: deepseek-v4.1-flash (AgentRouter) идёт ПЕРВЫМ,
-        # затем стабильные Gemini lite (84–88% успеха за 7д), далее Groq 120b и нестабильные 3.6/3.8/3.7-flash.
+        # 1) deepseek-v4.1-flash (AgentRouter),
+        # 2) openai/gpt-oss-120b (Groq, ~3с, автопропуск при >7200 TPM),
+        # 3) gemini-3.6-flash (полноценный Flash, 1M контекст),
+        # 4) lite-модели Gemini как быстрый надёжный резерв, затем 3.8/3.7-flash (частые 503).
         cascade = []
         if has_agentrouter:
             cascade.append((agentrouter_model, "agentrouter"))
         cascade.extend([
-            ("gemini-3.1-flash-lite", "gemini"),
-            ("gemini-3.5-flash-lite", "gemini"),
             ("openai/gpt-oss-120b", "groq"),
             ("gemini-3.6-flash", "gemini"),
+            ("gemini-3.5-flash-lite", "gemini"),
+            ("gemini-3.1-flash-lite", "gemini"),
             ("gemini-3.8-flash", "gemini"),
             ("gemini-3.7-flash", "gemini"),
             (groq_primary, "groq"),

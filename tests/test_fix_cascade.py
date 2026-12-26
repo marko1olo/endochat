@@ -251,7 +251,8 @@ check("виды работ найдены в вызывающих файлах",
 # Сводки — единственные, кому тяжёлый каскад положен: их ждут не в диалоге.
 HEAVY_ALLOWED = {"daily", "weekly", "group_summary"}
 TRIAGE_FIRST = "gemini-3.1-flash-lite"
-CHAT_FIRST = "gemini-3.1-flash-lite"
+CHAT_FIRST = "openai/gpt-oss-120b"
+MEDIA_FIRST = "gemini-3.6-flash"
 WEB_LOOKUP_FIRST = "openai/gpt-oss-120b"
 VISION_FIRST = "gemini-3.5-flash-lite"
 
@@ -273,10 +274,12 @@ for kind in sorted(real_kinds):
         expected = VISION_FIRST
     elif kind in ("pm_web_lookup", "group_web_lookup"):
         expected = WEB_LOOKUP_FIRST
+    elif kind in ("assistant_media", "media_fallback", "media_ebm_fallback"):
+        expected = MEDIA_FIRST
     else:
         expected = CHAT_FIRST
     check(f"«{kind}» начинает с {expected}", first == expected, f"got {first}")
-    if kind not in HEAVY_ALLOWED and first == config.GEMINI_MODEL:
+    if kind not in HEAVY_ALLOWED and kind not in ("assistant_media", "media_fallback", "media_ebm_fallback") and first == config.GEMINI_MODEL:
         misrouted.append(kind)
 
 check("ни один диалоговый вид не попадает в сводочный каскад", not misrouted,
@@ -468,13 +471,14 @@ check(f"«llama_triage» НЕ содержит {ar_model}", not any(m == ar_mode
 check("«llama_triage» НЕ содержит gemini-3.8-flash", not any(m == "gemini-3.8-flash" for m, _ in triage_cascade))
 
 # 2. Клинические ответы врачам (чат, ЛС, медиа): AgentRouter идет ПЕРВЫМ,
-# затем стабильные Gemini lite (84-88% успеха за 7д), далее Groq 120b и нестабильные 3.6/3.8/3.7-flash.
+# затем сильные резервы (gpt-oss-120b для текста / gemini-3.6-flash для медиа и длинного контекста),
+# далее lite-модели Gemini и нестабильные 3.8/3.7-flash.
 chat_cascade = gc.cascade_for_context({"kind": "pm_chat", "thinking_level": "HIGH"})
 check(f"«pm_chat» начинает с {ar_model} (agentrouter)", chat_cascade[0] == (ar_model, "agentrouter"))
-check("«pm_chat» 2-я модель gemini-3.1-flash-lite", chat_cascade[1] == ("gemini-3.1-flash-lite", "gemini"))
-check("«pm_chat» 3-я модель gemini-3.5-flash-lite", chat_cascade[2] == ("gemini-3.5-flash-lite", "gemini"))
-check("«pm_chat» 4-я модель openai/gpt-oss-120b", chat_cascade[3] == ("openai/gpt-oss-120b", "groq"))
-check("«pm_chat» 5-я модель gemini-3.6-flash", chat_cascade[4] == ("gemini-3.6-flash", "gemini"))
+check("«pm_chat» 2-я модель openai/gpt-oss-120b", chat_cascade[1] == ("openai/gpt-oss-120b", "groq"))
+check("«pm_chat» 3-я модель gemini-3.6-flash", chat_cascade[2] == ("gemini-3.6-flash", "gemini"))
+check("«pm_chat» 4-я модель gemini-3.5-flash-lite", chat_cascade[3] == ("gemini-3.5-flash-lite", "gemini"))
+check("«pm_chat» 5-я модель gemini-3.1-flash-lite", chat_cascade[4] == ("gemini-3.1-flash-lite", "gemini"))
 check("«pm_chat» 6-я модель gemini-3.8-flash", chat_cascade[5] == ("gemini-3.8-flash", "gemini"))
 check("«pm_chat» 7-я модель gemini-3.7-flash", chat_cascade[6] == ("gemini-3.7-flash", "gemini"))
 
@@ -483,10 +487,10 @@ check(f"«assistant» начинает с {ar_model} (agentrouter)", asst_cascad
 
 media_cascade = gc.cascade_for_context({"kind": "assistant_media", "has_media": True})
 check(f"«assistant_media» с has_media начинает с {ar_model} (agentrouter)", media_cascade[0] == (ar_model, "agentrouter"))
-check("«assistant_media» 2-я модель gemini-3.1-flash-lite", media_cascade[1] == ("gemini-3.1-flash-lite", "gemini"))
+check("«assistant_media» 2-я модель gemini-3.6-flash", media_cascade[1] == ("gemini-3.6-flash", "gemini"))
 check("«assistant_media» 3-я модель gemini-3.5-flash-lite", media_cascade[2] == ("gemini-3.5-flash-lite", "gemini"))
-check("«assistant_media» 4-я модель openai/gpt-oss-120b", media_cascade[3] == ("openai/gpt-oss-120b", "groq"))
-check("«assistant_media» 5-я модель gemini-3.6-flash", media_cascade[4] == ("gemini-3.6-flash", "gemini"))
+check("«assistant_media» 4-я модель gemini-3.1-flash-lite", media_cascade[3] == ("gemini-3.1-flash-lite", "gemini"))
+check("«assistant_media» 5-я модель openai/gpt-oss-120b", media_cascade[4] == ("openai/gpt-oss-120b", "groq"))
 check("«assistant_media» 6-я модель gemini-3.8-flash", media_cascade[5] == ("gemini-3.8-flash", "gemini"))
 check("«assistant_media» 7-я модель gemini-3.7-flash", media_cascade[6] == ("gemini-3.7-flash", "gemini"))
 check("«assistant_media» 8-я модель qwen/qwen3.8-27b", media_cascade[7] == (config.GROQ_MODEL, "groq"))

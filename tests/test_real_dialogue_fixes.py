@@ -334,7 +334,10 @@ def test_cascade_prefers_stable_lite_over_unstable_heavy_gemini():
             models = [m for m, _p in gc.cascade_for_context(ctx)]
             assert models.index("gemini-3.1-flash-lite") < models.index("gemini-3.8-flash"), ctx
             assert models.index("gemini-3.5-flash-lite") < models.index("gemini-3.7-flash"), ctx
-            assert models.index("gemini-3.1-flash-lite") < models.index("gemini-3.6-flash"), ctx
+            if ctx.get("kind") == "pm_web_lookup":
+                assert models.index("gemini-3.1-flash-lite") < models.index("gemini-3.6-flash"), ctx
+            else:
+                assert models.index("gemini-3.6-flash") < models.index("gemini-3.1-flash-lite"), ctx
 
 
 def test_validator_and_supplement_prompts_block_sycophancy_and_qwen():
