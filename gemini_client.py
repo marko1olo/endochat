@@ -476,6 +476,7 @@ def get_openai_client(api_key, base_url, timeout=650.0, **kwargs):
     return OpenAI(**client_kwargs)
 _BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 BANNED_MODELS_FILE = os.path.join(_BASE_DIR, "banned_models.json")
+BANNED_MODEL_REASONS_FILE = os.path.join(_BASE_DIR, "banned_model_reasons.json")
 KEY_COOLDOWN_FILE = os.path.join(_BASE_DIR, "key_cooldowns.json")
 MODEL_KEY_COOLDOWN_FILE = os.path.join(_BASE_DIR, "model_key_cooldowns.json")
 KEY_COOLDOWN_SECONDS = 300
@@ -618,9 +619,44 @@ def get_banned_models():
 _BANNED_MODEL_REASONS: dict[str, str] = {}
 
 
+def _load_banned_model_reasons() -> dict[str, str]:
+    """Читает {model_name: reason} из отдельного JSON (не меняя формат banned_models.json)."""
+    if not os.path.exists(BANNED_MODEL_REASONS_FILE):
+        return {}
+    try:
+        with open(BANNED_MODEL_REASONS_FILE, "r", encoding="utf-8") as handle:
+            raw = json.load(handle)
+        if isinstance(raw, dict):
+            return {str(k): str(v) for k, v in raw.items() if isinstance(k, str) and isinstance(v, str) and v}
+    except Exception:
+        return {}
+    return {}
+
+
+def _set_banned_model_reason(model_name: str, reason: str) -> None:
+    if not model_name or not reason:
+        return
+    _BANNED_MODEL_REASONS[model_name] = reason
+    with _expiry_file_lock(BANNED_MODEL_REASONS_FILE):
+        reasons = _load_banned_model_reasons()
+        reasons[model_name] = str(reason)
+        _save_expiry_map(BANNED_MODEL_REASONS_FILE, reasons)
+
+
+def _clear_banned_model_reason(model_name: str) -> None:
+    _BANNED_MODEL_REASONS.pop(model_name, None)
+    if not os.path.exists(BANNED_MODEL_REASONS_FILE):
+        return
+    with _expiry_file_lock(BANNED_MODEL_REASONS_FILE):
+        reasons = _load_banned_model_reasons()
+        if model_name in reasons:
+            reasons.pop(model_name, None)
+            _save_expiry_map(BANNED_MODEL_REASONS_FILE, reasons)
+
+
 def ban_model(model_name, duration_seconds, reason=None):
     if reason:
-        _BANNED_MODEL_REASONS[model_name] = reason
+        _set_banned_model_reason(model_name, reason)
     def _upd(models, now):
         models[model_name] = now + duration_seconds
         return models
@@ -924,6 +960,7 @@ def active_models(cascade):
     """
     now = time.time()
     banned = get_banned_models()
+    disk_reasons = _load_banned_model_reasons() if banned else {}
     active = []
     seen = set()
     for entry in cascade:
@@ -934,7 +971,7 @@ def active_models(cascade):
         ban_until = banned.get(model_name, 0)
         if ban_until > now:
             remaining = int(ban_until - now)
-            stored_reason = _BANNED_MODEL_REASONS.get(model_name)
+            stored_reason = _BANNED_MODEL_REASONS.get(model_name) or disk_reasons.get(model_name)
             if stored_reason:
                 reason = f"({stored_reason})"
             elif remaining > 3500:
@@ -992,6 +1029,7 @@ def note_success(provider, api_key, model_name=None):
         logger.info("%s key answered while on cooldown; cooldown lifted.", provider.capitalize())
     if model_name:
         if _clear_expiry_entry(BANNED_MODELS_FILE, model_name):
+            _clear_banned_model_reason(model_name)
             logger.info("Model %s answered while banned; ban lifted.", model_name)
         _clear_failure_history(model_name)
 
@@ -1291,12 +1329,20 @@ def compute_call_timeout(
 
     # 2. Если времени в обрез, защищаем хотя бы одну самую быструю модель из хвоста
     min_current = model_min_budget_seconds(model_name, provider, is_triage=(is_triage or is_validator))
-    if fallback_reserve > 0 and (remaining_time - fallback_reserve) < min_current:
+    min_current_eff = (
+        7.0
+        if (is_triage and model_index == 0 and timeout and timeout >= 14.0 and remaining_time >= 10.0)
+        else min_current
+    )
+    if fallback_reserve > 0 and (remaining_time - fallback_reserve) < min_current_eff:
         fastest_tail = min(
             model_min_budget_seconds(m, p, is_triage=(is_triage or is_validator))
             for m, p in tail
         )
-        fallback_reserve = fastest_tail
+        if is_triage and model_index == 0 and timeout and timeout >= 14.0 and remaining_time >= 10.0:
+            fallback_reserve = max(fastest_tail, remaining_time - min_current_eff)
+        else:
+            fallback_reserve = fastest_tail
 
     # 3. Доступное время текущей модели с защитой от голодания
     model_available = max(
@@ -1320,16 +1366,17 @@ def compute_call_timeout(
         if timeout and timeout < 20.0:
             ceiling = 7.0
         elif timeout and timeout < 30.0:
-            ceiling = min(15.0, round(max(12.0, timeout * 0.55), 2))
-        elif timeout:
+            ceiling = min(25.0, round(max(12.0, timeout * 0.55), 2))
+        elif timeout and timeout < 45.0:
             ceiling = min(25.0, round(max(15.0, timeout * 0.55), 2))
+        elif timeout:
+            ceiling = min(45.0, round(max(20.0, timeout * 0.55), 2))
         else:
-            ceiling = 25.0
+            ceiling = 45.0
     elif is_triage:
         # Для триажа таймаут одного запроса не должен раздуваться,
         # чтобы гарантировать возможность опроса резервных моделей
-        triage_ceiling = 7.0 if (timeout and timeout >= 14.0) else (min(15.0, timeout) if timeout else 15.0)
-        ceiling = triage_ceiling
+        ceiling = min(25.0, timeout) if timeout else 25.0
     elif kind in summary_kinds:
         ceiling = 720.0 if provider == "agentrouter" else 240.0
     elif provider == "agentrouter":
@@ -1352,15 +1399,14 @@ def compute_call_timeout(
     elif is_chatbot:
         # Для Gemini и Groq в интерактивном диалоге
         if thinking_level == "HIGH":
-            ceiling = 150.0 if (timeout and timeout >= 240.0) else (90.0 if (timeout and timeout >= 120.0) else 45.0)
+            ceiling = 240.0 if (timeout and timeout >= 300.0) else (150.0 if (timeout and timeout >= 180.0) else 90.0)
         elif thinking_level == "MEDIUM":
-            ceiling = 60.0 if (timeout and timeout >= 120.0) else 35.0
+            ceiling = 90.0 if (timeout and timeout >= 120.0) else 60.0
         else:
-            ceiling = 25.0
-        # Lite-модели в интерактивном чате обычно отвечают за 3–10с: не даём зависшей
-        # попытке сжигать 45–150с при наличии резервов в хвосте каскада.
+            ceiling = 45.0
+        # Lite-модели в интерактивном чате не должны бесконечно висеть при наличии резервов в хвосте каскада.
         if provider == "gemini" and "lite" in model_name.lower() and not is_last_model:
-            ceiling = min(ceiling, 25.0)
+            ceiling = min(ceiling, 45.0)
         # Если общий бюджет запроса невелик (<= 45с) и это не последняя модель,
         # первая модель не может съесть более 60% общего бюджета
         if timeout and timeout <= 45.0 and not is_last_model:
@@ -1782,6 +1828,9 @@ def cascade_for_context(status_context=None, prompt=None):
             ("gemini-3-flash-preview", "gemini"),
             ("gemini-3.5-flash-lite", "gemini"),
             ("openai/gpt-oss-120b", "groq"),
+            ("gemini-helium", "gemini"),
+            ("gemini-4-hydrogen", "gemini"),
+            ("gemini-3.8-flash", "gemini"),
         ]
 
     # 1b. triage (быстрый фильтр безопасности и короткие классификаторы):
@@ -1795,16 +1844,21 @@ def cascade_for_context(status_context=None, prompt=None):
             ("gemini-3-flash-preview", "gemini"),
             ("gemma-4-26b-a4b-it", "gemini"),
             ("gemma-4-31b-it", "gemini"),
+            ("qwen/qwen3.8-27b", "groq"),
+            ("gemini-3.6-flash", "gemini"),
         ]
 
     # 2. Фоновое распознавание картинок (vision):
-    # Высококвотные Flash-Lite (500 RPD/ключ) -> 3-flash-preview -> 3.6-flash.
+    # Высококвотные Flash-Lite (500 RPD/ключ) -> 3-flash-preview -> 3.6-flash -> умный резерв.
     if kind in ("vision", "image_description", "chairside_vision"):
         return [
             ("gemini-3.5-flash-lite", "gemini"),
             ("gemini-3.1-flash-lite", "gemini"),
             ("gemini-3-flash-preview", "gemini"),
             ("gemini-3.6-flash", "gemini"),
+            ("gemini-helium", "gemini"),
+            ("gemini-4-hydrogen", "gemini"),
+            ("gemini-3.8-flash", "gemini"),
         ]
 
     # 3. Клинический разбор кейсов с медиа/фото/рентгеном:
@@ -1835,7 +1889,7 @@ def cascade_for_context(status_context=None, prompt=None):
     is_poll_gen = kind in POLL_GEN_KINDS
     if kind == "daemon_memory":
         # Фоновое обновление досье врача: пропускаем Qwen (лимит 950 OTPM режет JSON на середине).
-        # Gemma 4 31B выступает огромным бесплатным резервом (14.4K RPD/ключ) при TPM <= 12K.
+        # Gemma 4 выступает огромным бесплатным резервом (14.4K RPD/ключ) при TPM <= 12K.
         daemon_groq = groq_secondary if "qwen" in groq_primary.lower() else groq_primary
         cascade = [
             ("gemini-3.5-flash-lite", "gemini"),
@@ -1843,19 +1897,27 @@ def cascade_for_context(status_context=None, prompt=None):
             (daemon_groq, "groq"),
             ("gemini-3-flash-preview", "gemini"),
             ("gemma-4-31b-it", "gemini"),
+            ("gemma-4-26b-a4b-it", "gemini"),
             ("gemini-3.6-flash", "gemini"),
+            ("gemini-3.8-flash", "gemini"),
+            ("gemini-4-hydrogen", "gemini"),
+            ("gemini-helium", "gemini"),
         ]
         if has_agentrouter:
             cascade.append((agentrouter_model, "agentrouter"))
         return cascade
     elif kind == "protocol_extraction":
-        # Фоновое извлечение пошаговых протоколов: бережём 20-RPD умные модели и DeepSeek.
+        # Фоновое извлечение пошаговых протоколов: бережём 20-RPD умные модели и DeepSeek, держа их в хвосте резерва.
         cascade = [
             ("gemini-3.5-flash-lite", "gemini"),
             ("gemini-3.1-flash-lite", "gemini"),
             (groq_secondary, "groq"),
             ("gemini-3-flash-preview", "gemini"),
+            ("gemma-4-31b-it", "gemini"),
             ("gemini-3.6-flash", "gemini"),
+            ("gemini-3.8-flash", "gemini"),
+            ("gemini-4-hydrogen", "gemini"),
+            ("gemini-helium", "gemini"),
         ]
         if has_agentrouter:
             cascade.append((agentrouter_model, "agentrouter"))
@@ -1903,7 +1965,7 @@ def cascade_for_context(status_context=None, prompt=None):
     )
 
     if is_chatbot and kind in ("pm_web_lookup", "group_web_lookup"):
-        # Ответ по уже найденным выдержкам: DeepSeek -> Groq 120B -> умный пул Gemini -> высококвотные lite -> 3.8 -> Qwen.
+        # Ответ по уже найденным выдержкам: DeepSeek -> Groq 120B -> умный пул Gemini -> высококвотные lite -> 3.8 -> Qwen -> Gemma 4.
         cascade = []
         if has_agentrouter:
             cascade.append((agentrouter_model, "agentrouter"))
@@ -1917,6 +1979,7 @@ def cascade_for_context(status_context=None, prompt=None):
             ("gemini-3.1-flash-lite", "gemini"),
             ("gemini-3.8-flash", "gemini"),
             (groq_primary, "groq"),
+            ("gemma-4-31b-it", "gemini"),
         ])
         return cascade
     if is_chatbot and is_quick_ref:
@@ -1931,6 +1994,7 @@ def cascade_for_context(status_context=None, prompt=None):
             ("gemini-helium", "gemini"),
             ("gemini-3.8-flash", "gemini"),
             (groq_primary, "groq"),
+            ("gemma-4-31b-it", "gemini"),
         ]
         if has_agentrouter:
             cascade.append((agentrouter_model, "agentrouter"))
@@ -1942,8 +2006,11 @@ def cascade_for_context(status_context=None, prompt=None):
             (groq_primary, "groq"),
             ("gemini-3-flash-preview", "gemini"),
             ("gemma-4-26b-a4b-it", "gemini"),
+            ("gemma-4-31b-it", "gemini"),
             ("gemini-3.6-flash", "gemini"),
             ("gemini-3.8-flash", "gemini"),
+            ("gemini-4-hydrogen", "gemini"),
+            ("gemini-helium", "gemini"),
         ]
         if has_agentrouter:
             cascade.append((agentrouter_model, "agentrouter"))
@@ -1953,7 +2020,7 @@ def cascade_for_context(status_context=None, prompt=None):
         # 1) deepseek-v4.1-flash (AgentRouter),
         # 2) openai/gpt-oss-120b (Groq, автопропуск при >7200 TPM),
         # 3) свежий 1M-ctx пул Google: gemini-helium -> gemini-4-hydrogen -> gemini-3.6-flash -> gemini-3-flash-preview,
-        # 4) надёжные высококвотные lite-модели (500 RPD/ключ), затем gemini-3.8-flash и Qwen.
+        # 4) надёжные высококвотные lite-модели (500 RPD/ключ), затем gemini-3.8-flash, Qwen и Gemma 4 (TPM guard).
         cascade = []
         if has_agentrouter:
             cascade.append((agentrouter_model, "agentrouter"))
@@ -1967,6 +2034,7 @@ def cascade_for_context(status_context=None, prompt=None):
             ("gemini-3.1-flash-lite", "gemini"),
             ("gemini-3.8-flash", "gemini"),
             (groq_primary, "groq"),
+            ("gemma-4-31b-it", "gemini"),
         ])
         return cascade
     elif kind in summary_kinds:
@@ -2200,23 +2268,23 @@ def generate_text(prompt, status_context=None, timeout=None):
         max_attempts = max(1, min(max_attempts, int(model_share // comfort_step)))
         req_timeout = model_share / max_attempts
         if is_triage:
-            req_timeout = max(7.0 if budget >= 7.0 else 2.5, min(req_timeout, 15.0))
+            req_timeout = max(7.0 if budget >= 7.0 else 2.5, min(req_timeout, 25.0))
         elif is_validator:
-            val_cap = 25.0 if budget >= 30.0 else 15.0
+            val_cap = 45.0 if budget >= 45.0 else 25.0
             req_timeout = max(7.0 if budget >= 7.0 else 2.5, min(req_timeout, val_cap))
         elif is_chatbot:
-            # Для AgentRouter ограничиваем попытку до min(240s, usable * 0.72), если в каскаде
+            # Для AgentRouter ограничиваем попытку до min(300s, usable * 0.72), если в каскаде
             # есть резервные модели и бюджет >= 120s: даём полный простор под HIGH-мышление и 2-turn tool-loop
             # с расширенным 42k Turn 2 payload, но сохраняем гарантированный запас для резервных моделей (Groq/Gemini).
             has_agentrouter_cascade = any(p == "agentrouter" for _, p in active_cascade)
             is_reasoning_cascade = (thinking_level == "HIGH") or has_agentrouter_cascade
             if has_agentrouter_cascade:
                 if len(active_cascade) > 1 and usable >= 120.0:
-                    chat_ceiling = min(240.0, usable * 0.72)
+                    chat_ceiling = min(300.0, usable * 0.72)
                 else:
                     chat_ceiling = min(480.0, usable)
             elif is_reasoning_cascade:
-                chat_ceiling = 150.0 if thinking_level == "HIGH" else 90.0
+                chat_ceiling = 240.0 if thinking_level == "HIGH" else 150.0
             else:
                 chat_ceiling = 45.0
             req_timeout = max(15.0, min(req_timeout, chat_ceiling))
@@ -2293,6 +2361,12 @@ def generate_text(prompt, status_context=None, timeout=None):
 
             # Бюджет попыток — это число РЕАЛЬНЫХ запросов, каждый на своём ключе.
             attempts_planned = min(max_attempts, len(available))
+            attempts_limit = attempts_planned
+            _fast_fail_bonus_cap = min(len(available), attempts_planned + 3)
+            _tail_reserve_fast = sum(
+                model_min_budget_seconds(sm, sp, is_triage=(is_triage or is_validator))
+                for sm, sp in active_cascade[model_index + 1:]
+            )
             is_last_model = (model_index == len(active_cascade) - 1) and (media_round + 1 >= max_media_rounds)
             ar_model_deadline = (
                 time.monotonic() + chat_ceiling
@@ -2307,7 +2381,9 @@ def generate_text(prompt, status_context=None, timeout=None):
                 )
                 else None
             )
-            for attempt in range(attempts_planned):
+            for attempt in range(len(available)):
+                if attempt >= attempts_limit:
+                    break
                 api_key = available[attempt]
                 key_id = f"{provider}...{api_key[-5:]}" if api_key else f"{provider}_none"
                 if ar_model_deadline is not None:
@@ -2463,6 +2539,7 @@ def generate_text(prompt, status_context=None, timeout=None):
 
                 client = None
                 adapted_prompt = None
+                _attempt_started = time.monotonic()
                 try:
                     client = get_provider_client(provider, api_key, timeout=call_timeout)
                     _write_generation_status(
@@ -2474,9 +2551,13 @@ def generate_text(prompt, status_context=None, timeout=None):
 
                     requests_made += 1
                     last_provider_used = provider
-                    # Поддержка мультимодальности: если переданы image_urls, прикрепляем их для Gemini и DeepSeek (AgentRouter)
+                    # Поддержка мультимодальности: если переданы image_urls, прикрепляем их для не-Gemma Gemini и DeepSeek (AgentRouter)
                     image_urls = status_context.get("image_urls") if isinstance(status_context, dict) else None
-                    can_vision = (provider == "gemini") or ("vision" in model_name.lower()) or (provider == "agentrouter")
+                    can_vision = (
+                        (provider == "gemini" and "gemma" not in str(model_name).lower())
+                        or ("vision" in model_name.lower())
+                        or (provider == "agentrouter")
+                    )
 
                     if can_vision and image_urls:
                         user_content = [{"type": "text", "text": call_prompt}]
@@ -2543,7 +2624,13 @@ def generate_text(prompt, status_context=None, timeout=None):
                             create_kwargs["max_tokens"] = min(int(create_kwargs.get("max_tokens") or 950), 950)
                         else:
                             _est_groq_in = _estimate_groq_tokens(call_prompt, model_name)
-                            _groq_headroom = max(512, 7800 - _est_groq_in)
+                            _groq_headroom = 7800 - _est_groq_in
+                            if _groq_headroom < 256:
+                                logger.info(
+                                    "Preemptively skipping %s on %s: est %d input tokens leaves %d (<256) output headroom",
+                                    model_name, provider, _est_groq_in, _groq_headroom,
+                                )
+                                break
                             if ctx_max_tokens:
                                 create_kwargs["max_tokens"] = min(int(ctx_max_tokens), _groq_headroom)
                             elif _est_groq_in > 3000:
@@ -2566,7 +2653,13 @@ def generate_text(prompt, status_context=None, timeout=None):
                         if is_gemma_model:
                             # Gemma 4 имеет реальный лимит 16K TPM (input + output): даём весь остаток вместо 4096.
                             _est_gemma_in = _estimate_groq_tokens(call_prompt, model_name)
-                            _gemma_headroom = max(1024, 15500 - _est_gemma_in)
+                            _gemma_headroom = 15500 - _est_gemma_in
+                            if _gemma_headroom < 512:
+                                logger.info(
+                                    "Preemptively skipping %s on %s: est %d input tokens leaves %d (<512) output headroom",
+                                    model_name, provider, _est_gemma_in, _gemma_headroom,
+                                )
+                                break
                             if ctx_max_tokens:
                                 create_kwargs["max_tokens"] = min(int(ctx_max_tokens), _gemma_headroom)
                             else:
@@ -2682,22 +2775,45 @@ def generate_text(prompt, status_context=None, timeout=None):
                                 + "\n</web_search_results>\n"
                                 "Отвечай сразу врачу на основе найденных данных (при расхождении с памятью приоритет у IFU/PDF/PubMed/PMC/Cochrane)."
                             )
-                            _fb_msgs = list(create_kwargs["messages"])
-                            _last_m = dict(_fb_msgs[-1])
-                            if _last_m.get("role") == "user":
-                                _mc = _last_m.get("content")
-                                if isinstance(_mc, list):
-                                    _last_m["content"] = list(_mc) + [{"type": "text", "text": _sanitize_agentrouter_text(_fb_note)}]
-                                else:
-                                    _last_m["content"] = str(_mc or "") + _sanitize_agentrouter_text(_fb_note)
-                                _fb_msgs[-1] = _last_m
-                                create_kwargs["messages"] = _fb_msgs
-                            if provider == "groq" and "qwen" not in model_name.lower() and "max_tokens" in create_kwargs:
+                            _fb_lim_override = None
+                            if provider == "groq" and "qwen" not in model_name.lower():
                                 _est_tot = _estimate_groq_tokens(call_prompt + _fb_note, model_name)
-                                create_kwargs["max_tokens"] = max(512, min(create_kwargs["max_tokens"], 7800 - _est_tot))
+                                _fb_lim = 7800 - _est_tot
+                                if _fb_lim < 256:
+                                    logger.info(
+                                        "Skipping %s/%s for grounded fallback: est total=%d leaves %d (<256) output headroom",
+                                        provider, model_name, _est_tot, _fb_lim,
+                                    )
+                                    _skip_for_fb_tpm = True
+                                else:
+                                    _fb_lim_override = _fb_lim
                             elif _is_gemma_fb:
                                 _est_tot = _estimate_groq_tokens(call_prompt + _fb_note, model_name)
-                                create_kwargs["max_tokens"] = max(1024, 15500 - _est_tot)
+                                _fb_lim = 15500 - _est_tot
+                                if _fb_lim < 512:
+                                    logger.info(
+                                        "Skipping %s/%s for grounded fallback: est total=%d leaves %d (<512) output headroom",
+                                        provider, model_name, _est_tot, _fb_lim,
+                                    )
+                                    _skip_for_fb_tpm = True
+                                else:
+                                    _fb_lim_override = _fb_lim
+                            if not _skip_for_fb_tpm:
+                                _fb_msgs = list(create_kwargs["messages"])
+                                _last_m = dict(_fb_msgs[-1])
+                                if _last_m.get("role") == "user":
+                                    _mc = _last_m.get("content")
+                                    if isinstance(_mc, list):
+                                        _last_m["content"] = list(_mc) + [{"type": "text", "text": _sanitize_agentrouter_text(_fb_note)}]
+                                    else:
+                                        _last_m["content"] = str(_mc or "") + _sanitize_agentrouter_text(_fb_note)
+                                    _fb_msgs[-1] = _last_m
+                                    create_kwargs["messages"] = _fb_msgs
+                                if _fb_lim_override is not None:
+                                    if "max_tokens" in create_kwargs:
+                                        create_kwargs["max_tokens"] = min(create_kwargs["max_tokens"], _fb_lim_override)
+                                    else:
+                                        create_kwargs["max_tokens"] = _fb_lim_override
                     if _skip_for_fb_tpm:
                         break
                     while True:
@@ -3309,6 +3425,18 @@ def generate_text(prompt, status_context=None, timeout=None):
                         provider, api_key, str(exc), model_name=model_name
                     )
                     last_failure_reason = failure_reason
+                    _attempt_elapsed = time.monotonic() - _attempt_started
+                    if failure_reason in ("key_rate_limited", "key_denied") and _attempt_elapsed < 2.0 and attempts_limit < _fast_fail_bonus_cap:
+                        _need_for_bonus = max(
+                            model_min_budget_seconds(model_name, provider, is_triage=(is_triage or is_validator)) * 2.0,
+                            model_min_budget_seconds(model_name, provider, is_triage=(is_triage or is_validator)) * 2.0 + _tail_reserve_fast,
+                        )
+                        if deadline is None or (deadline - time.monotonic()) >= _need_for_bonus:
+                            attempts_limit += 1
+                            logger.debug(
+                                "Fast %s (%.2fs) on %s/%s: extending key rotation limit to %d/%d",
+                                failure_reason, _attempt_elapsed, provider, model_name, attempts_limit, _fast_fail_bonus_cap,
+                            )
                     if failure_reason == "key_rate_limited":
                         if provider == "gemini" and is_gcp_project_quota_error(err_msg):
                             logger.warning(
@@ -3349,13 +3477,13 @@ def generate_text(prompt, status_context=None, timeout=None):
                     # попытке последней модели дальше стоит return None — 8-10 с сна
                     # перед ним врач ждал впустую. Остаток бюджета тоже режем: спать
                     # дольше, чем осталось на сам запрос, бессмысленно.
-                    if is_last_model and attempt + 1 >= attempts_planned:
+                    if is_last_model and attempt + 1 >= attempts_limit:
                         logger.info(
                             f"{provider.capitalize()} last chance in cascade failed; "
                             f"skipping the {sleep_time:.1f}s backoff before giving up."
                         )
                         continue
-                    if is_validator and "timed out" in err_msg and attempt + 1 >= attempts_planned:
+                    if is_validator and "timed out" in err_msg and attempt + 1 >= attempts_limit:
                         logger.info(
                             f"{provider.capitalize()} validator timed out; skipping {sleep_time:.1f}s sleep before next model."
                         )
@@ -3749,6 +3877,8 @@ async def transcribe_audio_gemini_multimodal(
         "gemini-3-flash-preview",
         "gemini-3.6-flash",
         "gemini-3.8-flash",
+        "gemini-4-hydrogen",
+        "gemini-helium",
     ]
     proxy_url = os.getenv("PROXY_URL") or os.getenv("HTTPS_PROXY") or os.getenv("HTTP_PROXY") or None
     proxies_to_try = [None, proxy_url] if proxy_url else [None]
@@ -3783,8 +3913,14 @@ async def transcribe_audio_gemini_multimodal(
     stt_deadline = time.monotonic() + min(180.0, gemini_timeout + 30.0)
     httpx_timeout = _httpx.Timeout(gemini_timeout, connect=15.0)
 
-    _stt_thinking_models = frozenset({"gemini-3-flash-preview", "gemini-3.6-flash", "gemini-3.8-flash"})
-    for gkey in available[:6]:
+    _stt_thinking_models = frozenset({
+        "gemini-3-flash-preview",
+        "gemini-3.6-flash",
+        "gemini-3.8-flash",
+        "gemini-4-hydrogen",
+        "gemini-helium",
+    })
+    for gkey in available[:8]:
         if time.monotonic() >= stt_deadline:
             last_error = "gemini multimodal stt overall deadline exceeded"
             break
@@ -4091,6 +4227,8 @@ def generate_pm_supplement(user_question, initial_answer, timeout=160.0):
     cascade.extend([
         (groq_secondary, "groq"),
         ("gemini-4-hydrogen", "gemini"),
+        ("gemini-helium", "gemini"),
+        ("gemini-3.8-flash", "gemini"),
         ("gemini-3.6-flash", "gemini"),
         ("gemini-3-flash-preview", "gemini"),
         ("gemini-3.5-flash-lite", "gemini"),
@@ -4115,16 +4253,16 @@ def generate_pm_supplement(user_question, initial_answer, timeout=160.0):
         tail_reserve = 5.0 if tail else 0.0
 
         if provider == "agentrouter":
-            # Ограничиваем попытку AgentRouter до 110.0s при наличии резерва Gemini/Groq,
+            # Ограничиваем попытку AgentRouter до 130.0s при наличии резерва Gemini/Groq,
             # чтобы дать простор HIGH-аудиту, но сохранить запас под резерв.
-            call_timeout = min(110.0, max(20.0, rem - tail_reserve)) if tail else rem
+            call_timeout = min(130.0, max(20.0, rem - tail_reserve)) if tail else rem
         elif provider == "gemini" and "lite" not in model_name.lower():
-            # Не душим умные Gemini с reasoning_effort="high": даем до 60 секунд!
-            call_timeout = min(60.0, max(20.0, rem - tail_reserve)) if tail else rem
+            # Не душим умные Gemini с reasoning_effort="high": даем до 90 секунд!
+            call_timeout = min(90.0, max(20.0, rem - tail_reserve)) if tail else rem
         elif provider == "groq":
-            call_timeout = min(25.0, rem)
+            call_timeout = min(40.0, rem)
         else:
-            call_timeout = min(20.0, rem)
+            call_timeout = min(35.0, rem)
         call_timeout = round(max(3.0, call_timeout), 2)
 
         keys = list(provider_pool(provider))
@@ -4138,7 +4276,7 @@ def generate_pm_supplement(user_question, initial_answer, timeout=160.0):
         candidates = live_keys
 
         model_deadline = (time.monotonic() + call_timeout) if (provider == "agentrouter" and tail) else None
-        for api_key in candidates[:4]:
+        for api_key in candidates[:6]:
             rem_now = deadline - time.monotonic()
             if rem_now <= 2.0:
                 break
@@ -4193,7 +4331,14 @@ def generate_pm_supplement(user_question, initial_answer, timeout=160.0):
                     if "qwen" in model_name.lower():
                         supp_kwargs["max_tokens"] = 950
                     else:
-                        supp_kwargs["max_tokens"] = max(1024, min(7800 - _est_supp_in, 6144))
+                        _supp_lim = min(7800 - _est_supp_in, 6144)
+                        if _supp_lim < 256:
+                            logger.info(
+                                "PM supplement: skipping %s on %s (est %d tokens leaves %d < 256 output headroom)",
+                                model_name, provider, _est_supp_in, _supp_lim,
+                            )
+                            break
+                        supp_kwargs["max_tokens"] = _supp_lim
                 elif provider == "gemini":
                     # Не ставим max_tokens: HIGH thinking + клиническая дельта свободно используют нативные 65536 токенов.
                     supp_kwargs["reasoning_effort"] = "high"
@@ -4317,6 +4462,7 @@ async def generate_pm_supplement_async(user_question, initial_answer, timeout=16
 
 _GROUNDING_LOCK = threading.Lock()
 _GROUNDING_KEY_COOLDOWNS: dict[tuple[str, str], float] = {}
+GROUNDING_COOLDOWN_FILE = os.path.join(_BASE_DIR, "grounding_cooldowns.json")
 _GROUNDING_CACHE: dict[str, tuple[float, dict]] = {}
 _GROUNDING_CACHE_TTL = 900.0
 _GROUNDING_429_COOLDOWN = 600.0
@@ -4395,14 +4541,19 @@ def generate_google_grounding(prompt_or_query, timeout=160.0):
         if not model_keys:
             continue
         now_g = time.monotonic()
+        now_wall = time.time()
+        persisted_gcd = _load_expiry_map(GROUNDING_COOLDOWN_FILE)
         with _GROUNDING_LOCK:
+            for _ck in [k for k, exp in _GROUNDING_KEY_COOLDOWNS.items() if exp <= now_g]:
+                _GROUNDING_KEY_COOLDOWNS.pop(_ck, None)
             model_keys = [
                 k for k in model_keys
                 if _GROUNDING_KEY_COOLDOWNS.get((model_name, k), 0.0) <= now_g
+                and persisted_gcd.get(f"{model_name}:{_key_fingerprint('gemini', k)}", 0.0) <= now_wall
             ]
         if not model_keys:
             continue
-        for api_key in model_keys[:5]:
+        for api_key in model_keys[:6]:
             if time.monotonic() >= deadline or consecutive_429 >= 2:
                 break
             key_id = f"gemini...{api_key[-5:]}" if api_key else "none"
@@ -4418,7 +4569,7 @@ def generate_google_grounding(prompt_or_query, timeout=160.0):
                     "temperature": 0.3,
                     "system_instruction": system_instruction,
                 }
-                if model_name in (
+                if hasattr(types, "ThinkingConfig") and model_name in (
                     "gemini-helium",
                     "gemini-4-hydrogen",
                     "gemini-3.8-flash",
@@ -4508,6 +4659,11 @@ def generate_google_grounding(prompt_or_query, timeout=160.0):
                     # zero/tiny quota on free-tier keys and must NOT poison healthy text/vision keys!
                     with _GROUNDING_LOCK:
                         _GROUNDING_KEY_COOLDOWNS[(model_name, api_key)] = time.monotonic() + _GROUNDING_429_COOLDOWN
+                    _gcd_key = f"{model_name}:{_key_fingerprint('gemini', api_key)}"
+                    def _upd_gcd(data, now_t):
+                        data[_gcd_key] = now_t + _GROUNDING_429_COOLDOWN
+                        return data
+                    _update_expiry_map(GROUNDING_COOLDOWN_FILE, _upd_gcd)
                     last_err = _sanitize_error_detail(f"429 quota_exhausted ({type(exc).__name__}): {exc}", extra_key=api_key)[:220]
                     consecutive_429 += 1
                     if consecutive_429 >= 2:
@@ -4531,13 +4687,21 @@ _DECISION_KEY_COOLDOWNS: dict[tuple[str, str], float] = {}
 _DECISION_429_COOLDOWN = 60.0
 _DECISION_5XX_COOLDOWN = 30.0
 _DECISION_404_COOLDOWN = 3600.0
-_DECISION_MAX_INPUT_CHARS = 200_000
+_DECISION_401_403_COOLDOWN = 3600.0
+_DECISION_COOLDOWN_MAX_ENTRIES = 200
+_DECISION_MAX_INPUT_CHARS = 75_000
+
+
+def _prune_decision_cooldowns_locked(now_d: float) -> None:
+    if len(_DECISION_KEY_COOLDOWNS) > _DECISION_COOLDOWN_MAX_ENTRIES:
+        for _ck in [k for k, exp in _DECISION_KEY_COOLDOWNS.items() if exp <= now_d]:
+            _DECISION_KEY_COOLDOWNS.pop(_ck, None)
 
 
 def create_decision(
     input_text: str,
     questions: dict,
-    timeout: float = 8.0,
+    timeout: float = 10.0,
     models: tuple = ("gemini-decision-2", "gemini-decision-1"),
 ) -> tuple:
     """
@@ -4562,83 +4726,136 @@ def create_decision(
         text_val = text_val[-_DECISION_MAX_INPUT_CHARS:]
 
     random.shuffle(keys)
-    deadline = time.monotonic() + max(2.0, float(timeout or 8.0))
+    deadline = time.monotonic() + max(0.5, float(timeout or 10.0))
     proxy_url = os.getenv("PROXY_URL") or os.getenv("HTTPS_PROXY") or os.getenv("HTTP_PROXY") or None
     proxies_to_try = [None, proxy_url] if proxy_url else [None]
     tls_verify = os.getenv("STOMCHAT_VISION_TLS_VERIFY", "1").strip().lower() not in ("0", "false", "no", "off")
     last_err = "all_decision_attempts_failed"
+    clients_by_proxy: dict = {}
 
-    for model_name in models:
-        if time.monotonic() >= deadline:
-            break
-        now_d = time.monotonic()
-        with _DECISION_LOCK:
-            if _DECISION_KEY_COOLDOWNS.get((model_name, "*"), 0.0) > now_d:
-                last_err = f"decision_model_cooling:{model_name}"
-                continue
-            model_keys = [
-                k for k in keys
-                if _DECISION_KEY_COOLDOWNS.get((model_name, k), 0.0) <= now_d
-            ]
-        if not model_keys:
-            last_err = f"all_decision_keys_cooling:{model_name}"
-            continue
-        payload = {
-            "model": model_name,
-            "input": [{"type": "text", "text": text_val}],
-            "questions": questions,
-        }
-        for api_key in model_keys[:6]:
-            rem = deadline - time.monotonic()
-            if rem <= 0.5:
+    try:
+        for m_idx, model_name in enumerate(models):
+            rem_total = deadline - time.monotonic()
+            if rem_total <= 0.0:
                 break
-            url = f"https://generativelanguage.googleapis.com/v1beta/decisions?key={api_key}"
-            per_req = max(2.0, min(6.0, rem))
-            model_skip = False
-            for proxy in proxies_to_try:
-                if time.monotonic() >= deadline:
-                    break
-                try:
-                    with _httpx.Client(proxy=proxy, verify=tls_verify, timeout=per_req) as hc:
-                        resp = hc.post(url, json=payload)
-                    if resp.status_code == 200:
-                        data = resp.json()
-                        answers = data.get("answers")
-                        if isinstance(answers, dict) and answers:
-                            return answers, None
-                        last_err = f"{model_name}: empty answers"
-                        break
-                    err_body = getattr(resp, "text", "") or ""
-                    last_err = _sanitize_error_detail(
-                        f"{model_name}: HTTP {resp.status_code} {err_body}",
-                        extra_key=api_key,
-                    )[:200]
-                    if resp.status_code in (400, 422):
-                        # Невалидная схема вопросов — нет смысла повторять ту же схему на второй модели.
-                        return None, last_err
-                    if resp.status_code == 404:
-                        with _DECISION_LOCK:
-                            _DECISION_KEY_COOLDOWNS[(model_name, "*")] = time.monotonic() + _DECISION_404_COOLDOWN
-                        model_skip = True
-                        break
-                    if resp.status_code == 429:
-                        with _DECISION_LOCK:
-                            _DECISION_KEY_COOLDOWNS[(model_name, api_key)] = time.monotonic() + _DECISION_429_COOLDOWN
-                        break
-                    if resp.status_code >= 500:
-                        with _DECISION_LOCK:
-                            _DECISION_KEY_COOLDOWNS[(model_name, api_key)] = time.monotonic() + _DECISION_5XX_COOLDOWN
-                        model_skip = True
-                        break
-                    break
-                except Exception as exc:
-                    last_err = _sanitize_error_detail(
-                        f"{model_name}: {type(exc).__name__}: {exc}",
-                        extra_key=api_key,
-                    )[:180]
+            has_next_model = (m_idx + 1 < len(models))
+            model_deadline = (deadline - 2.5) if (has_next_model and rem_total > 5.0) else deadline
+            now_d = time.monotonic()
+            with _DECISION_LOCK:
+                _prune_decision_cooldowns_locked(now_d)
+                if _DECISION_KEY_COOLDOWNS.get((model_name, "*"), 0.0) > now_d:
+                    last_err = f"decision_model_cooling:{model_name}"
                     continue
-            if model_skip:
-                break
+                model_keys = [
+                    k for k in keys
+                    if _DECISION_KEY_COOLDOWNS.get((model_name, k), 0.0) <= now_d
+                    and _DECISION_KEY_COOLDOWNS.get(("*", k), 0.0) <= now_d
+                ]
+            if not model_keys:
+                last_err = f"all_decision_keys_cooling:{model_name}"
+                continue
+            payload = {
+                "model": model_name,
+                "input": [{"type": "text", "text": text_val}],
+                "questions": questions,
+            }
+            server_err_keys: set[str] = set()
+            for api_key in model_keys[:8]:
+                rem = model_deadline - time.monotonic()
+                if rem <= 0.5:
+                    break
+                url = f"https://generativelanguage.googleapis.com/v1beta/decisions?key={api_key}"
+                per_req = min(5.0, rem)
+                model_skip = False
+                for proxy in proxies_to_try:
+                    rem_p = model_deadline - time.monotonic()
+                    if rem_p <= 0.5:
+                        break
+                    req_to = min(per_req, rem_p)
+                    try:
+                        hc = clients_by_proxy.get(proxy)
+                        if hc is None:
+                            hc = _httpx.Client(proxy=proxy, verify=tls_verify, timeout=req_to)
+                            hc.__enter__()
+                            clients_by_proxy[proxy] = hc
+                        try:
+                            resp = hc.post(url, json=payload, timeout=req_to)
+                        except TypeError as te:
+                            if "timeout" not in str(te).lower():
+                                raise
+                            resp = hc.post(url, json=payload)
+                        if resp.status_code == 200:
+                            try:
+                                data = resp.json()
+                            except ValueError as json_err:
+                                last_err = _sanitize_error_detail(
+                                    f"{model_name}: invalid JSON ({json_err})",
+                                    extra_key=api_key,
+                                )[:200]
+                                break
+                            answers = data.get("answers") if isinstance(data, dict) else None
+                            if isinstance(answers, dict) and answers:
+                                return answers, None
+                            last_err = f"{model_name}: empty answers"
+                            break
+                        err_body = getattr(resp, "text", "") or ""
+                        last_err = _sanitize_error_detail(
+                            f"{model_name}: HTTP {resp.status_code} {err_body}",
+                            extra_key=api_key,
+                        )[:200]
+                        if resp.status_code in (400, 422):
+                            # Невалидная схема вопросов — нет смысла повторять ту же схему на второй модели.
+                            return None, last_err
+                        if resp.status_code in (401, 403):
+                            now_auth = time.monotonic()
+                            with _DECISION_LOCK:
+                                _DECISION_KEY_COOLDOWNS[("*", api_key)] = now_auth + _DECISION_401_403_COOLDOWN
+                                _prune_decision_cooldowns_locked(now_auth)
+                            break
+                        if resp.status_code == 404:
+                            now_404 = time.monotonic()
+                            with _DECISION_LOCK:
+                                _DECISION_KEY_COOLDOWNS[(model_name, api_key)] = now_404 + _DECISION_404_COOLDOWN
+                                _DECISION_KEY_COOLDOWNS[(f"404:{model_name}", api_key)] = now_404 + _DECISION_404_COOLDOWN
+                                distinct_404 = sum(
+                                    1 for (cm, _ck), exp in _DECISION_KEY_COOLDOWNS.items()
+                                    if cm == f"404:{model_name}" and exp > now_404
+                                )
+                                if distinct_404 >= 2:
+                                    _DECISION_KEY_COOLDOWNS[(model_name, "*")] = now_404 + _DECISION_404_COOLDOWN
+                                    model_skip = True
+                                _prune_decision_cooldowns_locked(now_404)
+                            break
+                        if resp.status_code == 429:
+                            now_429 = time.monotonic()
+                            with _DECISION_LOCK:
+                                _DECISION_KEY_COOLDOWNS[(model_name, api_key)] = now_429 + _DECISION_429_COOLDOWN
+                                _prune_decision_cooldowns_locked(now_429)
+                            break
+                        if resp.status_code >= 500:
+                            now_5xx = time.monotonic()
+                            server_err_keys.add(api_key)
+                            with _DECISION_LOCK:
+                                _DECISION_KEY_COOLDOWNS[(model_name, api_key)] = now_5xx + _DECISION_5XX_COOLDOWN
+                                _prune_decision_cooldowns_locked(now_5xx)
+                            if len(server_err_keys) >= 2:
+                                model_skip = True
+                            break
+                        break
+                    except Exception as exc:
+                        last_err = _sanitize_error_detail(
+                            f"{model_name}: {type(exc).__name__}: {exc}",
+                            extra_key=api_key,
+                        )[:180]
+                        continue
+                if model_skip:
+                    break
+    finally:
+        for hc in clients_by_proxy.values():
+            try:
+                hc.__exit__(None, None, None)
+            except Exception as close_err:
+                logger.debug("create_decision client close error: %s", close_err)
 
     return None, last_err
 
@@ -4646,7 +4863,7 @@ def create_decision(
 async def create_decision_async(
     input_text: str,
     questions: dict,
-    timeout: float = 8.0,
+    timeout: float = 10.0,
     models: tuple = ("gemini-decision-2", "gemini-decision-1"),
 ) -> tuple:
     """Асинхронная обёртка над create_decision (без блокировки event loop)."""

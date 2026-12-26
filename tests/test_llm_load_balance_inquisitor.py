@@ -58,13 +58,13 @@ class TestLLMLoadBalanceInquisitor(unittest.TestCase):
     def test_chairside_chat_timeout_ceilings(self):
         """
         Инвариант 3: Потолок таймаута одного HTTP-запроса для интерактивного чата
-        составляет 120с при HIGH (для глубокого рассуждения) и 45с при MEDIUM.
+        составляет 240с при HIGH (для глубокого рассуждения) и 150с при MEDIUM.
         """
         src = inspect.getsource(gemini_client.generate_text)
         self.assertIn("is_reasoning_cascade", src)
-        self.assertIn("chat_ceiling = 150.0 if thinking_level == \"HIGH\" else 90.0", src)
+        self.assertIn("chat_ceiling = 240.0 if thinking_level == \"HIGH\" else 150.0", src)
         self.assertNotIn("chat_max = 240.0", src)
-        self.assertNotIn("chat_ceiling = 240.0", src)
+        self.assertNotIn("chat_ceiling = 240.0\n", src)
 
     def test_rate_limit_cooldown_duration_and_sleep(self):
         """

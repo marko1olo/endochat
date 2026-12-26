@@ -1098,6 +1098,17 @@ async def _describe_bytes_cascade(
                                 timeout=call_http_timeout,
                             )
                         max_images = 3 if provider == "groq" else min(len(attempt_urls), 6)
+                        if (
+                            provider == "groq"
+                            and "qwen" in str(model_name).lower()
+                            and len(attempt_urls[:max_images]) > 1
+                        ):
+                            logger.info(
+                                "Vision: skipping %s on %d-image album (950 OTPM truncation risk); switching to next model.",
+                                model_name, len(attempt_urls[:max_images]),
+                            )
+                            switch_model = True
+                            break
                         if provider == "groq" and groq_local_batch_urls is not None:
                             batch_urls = groq_local_batch_urls
                         else:

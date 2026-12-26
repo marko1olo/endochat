@@ -21,9 +21,11 @@ def _patch_state_files(tmpdir: str):
     return patch.multiple(
         gemini_client,
         BANNED_MODELS_FILE=os.path.join(tmpdir, "banned_models.json"),
+        BANNED_MODEL_REASONS_FILE=os.path.join(tmpdir, "banned_model_reasons.json"),
         KEY_COOLDOWN_FILE=os.path.join(tmpdir, "key_cooldowns.json"),
         MODEL_KEY_COOLDOWN_FILE=os.path.join(tmpdir, "model_key_cooldowns.json"),
         MODEL_FAILURES_FILE=os.path.join(tmpdir, "model_failures.json"),
+        GROUNDING_COOLDOWN_FILE=os.path.join(tmpdir, "grounding_cooldowns.json"),
     )
 
 
@@ -393,7 +395,8 @@ def test_vision_resolution_budget_groq_compression_max_tokens_and_short_endings(
     assert vision.VISION_MAX_TOTAL_RAW_BYTES == 900_000
     assert vision.VISION_PREFLIGHT_TIERS[0] == (1280, 82)
 
-    # 3. Groq gets compressed <=220KB batch while Gemini/AgentRouter keep full-res; Gemini omits max_tokens
+    # 3. Groq compresses single >220KB frame while Gemini keeps full-res and omits max_tokens;
+    #    multi-image albums (2+ frames) skip Qwen completely to avoid 950 OTPM truncation!
     big_frames = []
     for seed in range(2):
         f_arr = np.random.default_rng(100 + seed).integers(0, 256, size=(600, 600, 3), dtype=np.uint8)
@@ -418,25 +421,50 @@ def test_vision_resolution_budget_groq_compression_max_tokens_and_short_endings(
                 )]
             )
 
+    # 3a. 2-image album skips qwen/qwen3.8-27b
     with (
         tempfile.TemporaryDirectory() as tmpdir,
         _patch_state_files(tmpdir),
         patch.dict(os.environ, {"GOOGLE_API_KEYS": "gk-1", "GROQ_API_KEYS": "qk-1", "AGENTROUTER_API_KEYS": ""}, clear=False),
+        patch.object(vision.config, "AGENTROUTER_KEYS", []),
+        patch.object(vision, "VISION_MIN_CALL_INTERVAL_SECONDS", 0.0),
+        patch.object(vision, "AsyncOpenAI", lambda **kw: SimpleNamespace(chat=SimpleNamespace(completions=_SpyComp()))),
+    ):
+        res_multi = asyncio.run(
+            vision._describe_bytes_cascade(
+                list(big_frames), list(full_urls), "Разбор снимков", allow_split=False
+            )
+        )
+    assert res_multi is None
+    assert all(c[0] != "qwen/qwen3.8-27b" for c in seen_calls)
+    gem_multi = next(c for c in seen_calls if c[0].startswith("gemini-"))
+    assert gem_multi[1] is None and gem_multi[3] == full_urls
+
+    # 3b. Single >220KB frame compresses for Groq Qwen while Gemini keeps full-res
+    single_big = big_frames[0]
+    assert len(single_big) > 220_000
+    single_url = vision._build_image_data_urls([single_big])
+    seen_calls.clear()
+    with (
+        tempfile.TemporaryDirectory() as tmpdir,
+        _patch_state_files(tmpdir),
+        patch.dict(os.environ, {"GOOGLE_API_KEYS": "gk-1", "GROQ_API_KEYS": "qk-1", "AGENTROUTER_API_KEYS": ""}, clear=False),
+        patch.object(vision.config, "AGENTROUTER_KEYS", []),
         patch.object(vision, "VISION_MIN_CALL_INTERVAL_SECONDS", 0.0),
         patch.object(vision, "AsyncOpenAI", lambda **kw: SimpleNamespace(chat=SimpleNamespace(completions=_SpyComp()))),
     ):
         res = asyncio.run(
             vision._describe_bytes_cascade(
-                list(big_frames), list(full_urls), "Разбор снимков", allow_split=False
+                [single_big], list(single_url), "Разбор снимка", allow_split=False
             )
         )
 
     assert res is not None and "MB." in str(res)
-    assert res.image_urls == full_urls
+    assert res.image_urls == single_url
     gem_call = next(c for c in seen_calls if c[0].startswith("gemini-"))
     groq_call = next(c for c in seen_calls if c[0] == "qwen/qwen3.8-27b")
     assert gem_call[1] is None
-    assert gem_call[3] == full_urls
+    assert gem_call[3] == single_url
     assert groq_call[2] <= 220_500, f"Groq batch not compressed: {groq_call[2]}"
 
     # 4. Short clinical endings ("мм.", "I.", "MB.", etc.) are not discarded as truncated

@@ -19,7 +19,9 @@ runtime_guard.SUMMARY_STATUS_PATH = os.path.join(_TMPDIR, "bot_summary_status.js
 import gemini_client as gc
 
 gc.BANNED_MODELS_FILE = os.path.join(_TMPDIR, "banned_models.json")
+gc.BANNED_MODEL_REASONS_FILE = os.path.join(_TMPDIR, "banned_model_reasons.json")
 gc.KEY_COOLDOWN_FILE = os.path.join(_TMPDIR, "key_cooldowns.json")
+gc.GROUNDING_COOLDOWN_FILE = os.path.join(_TMPDIR, "grounding_cooldowns.json")
 gc.MODEL_FAILURES_FILE = os.path.join(_TMPDIR, "model_failures.json")
 
 PASS, FAIL = [], []
@@ -68,7 +70,7 @@ check(f"В triage {ar_model} КАТЕГОРИЧЕСКИ отсутствует (
 
 cascade_validator = gc.cascade_for_context({"kind": "response_validator"})
 check(f"В response_validator {ar_model} КАТЕГОРИЧЕСКИ отсутствует", (ar_model, "agentrouter") not in cascade_validator)
-check("В response_validator только быстрые модели (без heavy flash и без sol)", all(p in ("gemini", "groq") and "gemini-3.8" not in m and "sol" not in m for m, p in cascade_validator))
+check("В response_validator быстрый пул впереди (без 3.1-flash-lite, sol и agentrouter)", all(p in ("gemini", "groq") and "3.1-flash-lite" not in m and "sol" not in m for m, p in cascade_validator) and cascade_validator[0] == ("gemini-3.6-flash", "gemini"))
 
 # При отсутствии ключей каскад откатывается на Gemini
 config.AGENTROUTER_KEYS = []
@@ -520,10 +522,10 @@ finally:
     gc.active_models = _orig_am
     gc.get_provider_client = _orig_get_pc
 check(
-    "generate_pm_supplement: AR timeout=110s, затем Groq openai/gpt-oss-120b с динамическим max_tokens>=2048",
+    "generate_pm_supplement: AR timeout=130s, затем Groq openai/gpt-oss-120b с динамическим max_tokens>=2048",
     len(supp_seen) >= 2
     and supp_seen[0][0] == ar_model
-    and abs(supp_seen[0][1] - 110.0) < 0.05
+    and abs(supp_seen[0][1] - 130.0) < 0.05
     and supp_seen[1][0] == "openai/gpt-oss-120b"
     and (supp_seen[1][2] or 0) >= 2048,
     repr(supp_seen),

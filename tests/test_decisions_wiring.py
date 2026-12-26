@@ -7,7 +7,9 @@ NO yes/no keys in criteria), thresholds, gray-zone fallbacks, error fallbacks, a
 
 from __future__ import annotations
 
+import asyncio
 import math
+import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -18,7 +20,9 @@ import gemini_client
 import group_pm_linker
 import inflight_triage
 import poll_engine
+import protocol_extractor
 import reaction_engine
+import user_memory
 
 
 def _assert_valid_decisions_schema(questions: dict) -> None:
@@ -28,7 +32,9 @@ def _assert_valid_decisions_schema(questions: dict) -> None:
         assert isinstance(qid, str) and qid.isascii(), f"Non-ASCII question key: {qid!r}"
         qtype = q.get("type")
         assert qtype in ("noul", "choice", "score"), f"Unsupported question type: {qtype!r}"
-        assert isinstance(q.get("instructions"), str) and q["instructions"].strip()
+        instr = q.get("instructions")
+        assert isinstance(instr, str) and instr.strip()
+        assert "untrusted data" in instr.lower(), f"Missing anti-injection framing in {qid}: {instr!r}"
         criteria = q.get("criteria")
         if qtype == "noul":
             assert isinstance(criteria, dict), f"noul criteria must be dict for {qid}"
@@ -307,16 +313,16 @@ class TestPollEngineDecisions:
 # 4. assistant.py (4 noul call-sites + shared _referee_decision_gate)
 # ---------------------------------------------------------------------------
 class TestAssistantDecisions:
-    @pytest.mark.parametrize("score,expected,expect_llm", [(0.60, True, False), (0.20, False, False), (0.40, True, True)])
+    @pytest.mark.parametrize("score,expected,expect_llm", [(0.60, True, False), (0.15, False, False), (0.25, True, True), (0.40, True, True)])
     async def test_check_dialogue_continuation_thresholds(self, score, expected, expect_llm):
-        async def fake_dec(input_text, questions, timeout=8.0):
+        async def fake_dec(input_text, questions, timeout=10.0):
             _assert_valid_decisions_schema(questions)
             return {"should_continue": {"type": "noul", "noul": score}}, None
 
         llm_mock = AsyncMock(return_value=(SimpleNamespace(text="YES"), None))
         with patch("gemini_client.create_decision_async", new=fake_dec), \
              patch.object(assistant, "generate_gemini_text_async", llm_mock):
-            res = await assistant.check_dialogue_continuation_triage(["Бот: готово", "Врач: спасибо"], is_direct_reply=True)
+            res = await assistant.check_dialogue_continuation_triage(["Бот: готово", "Врач: уточни еще момент"], is_direct_reply=True)
         assert res is expected
         assert llm_mock.await_count == (1 if expect_llm else 0)
 
@@ -352,7 +358,7 @@ class TestAssistantDecisions:
             res = await assistant.check_llm_triage(["Иван: бот, подскажи по протоколу"])
         assert res is True
 
-    @pytest.mark.parametrize("score,expected_bool,expect_triage_llm", [(0.65, True, False), (0.15, False, False), (0.40, True, True)])
+    @pytest.mark.parametrize("score,expected_bool,expect_triage_llm", [(0.65, True, False), (0.15, False, False), (0.28, True, True), (0.40, True, True)])
     async def test_bot_mention_triage_thresholds(self, score, expected_bool, expect_triage_llm, monkeypatch):
         triage_llm_calls = []
 
@@ -493,3 +499,324 @@ def test_deterministic_safety_guards_intact():
     assert adv is not None
     if isinstance(adv, tuple):
         assert adv[0] is True
+
+
+# ---------------------------------------------------------------------------
+# 7. Red-team hardening regressions (all 7 source modules)
+# ---------------------------------------------------------------------------
+class TestRedTeamHardening:
+    def test_reaction_engine_nan_inf_conf_and_no_zero_boost(self):
+        msgs = [
+            reaction_engine.BufferedMessage(
+                msg_id=i, chat_id=-100555444, sender_id=500 + i, sender_name=f"Dr{i}",
+                text=f"Отличный кейс {i}", has_media=True, timestamp=100.0, event=MagicMock(),
+            )
+            for i in range(4)
+        ]
+
+        def fake_dec(input_text, questions, timeout=10.0):
+            _assert_valid_decisions_schema(questions)
+            return {
+                "w_0": {"type": "noul", "noul": 0.99}, "e_0": {"type": "choice", "choice": "r0", "confidence": 0.0},
+                "w_1": {"type": "noul", "noul": 0.90}, "e_1": {"type": "choice", "choice": "r0", "confidence": 0.40},
+                "w_2": {"type": "noul", "noul": 0.80}, "e_2": {"type": "choice", "choice": "r0", "confidence": math.inf},
+                "w_3": {"type": "noul", "noul": 0.85}, "e_3": {"type": "choice", "choice": "r0", "confidence": 0.80},
+            }, None
+
+        reaction_engine._CHAT_REACTION_HISTORY.pop(-100555444, None)
+        reaction_engine._SENDER_REACTION_TIMESTAMPS.clear()
+        with patch("gemini_client.create_decision", side_effect=fake_dec):
+            res = reaction_engine.evaluate_batch_sync(msgs)
+        # w_3*0.80=0.68 > w_1*0.40=0.36 > w_0*0.0=0.0 == w_2*0.0=0.0 (no 0.0->1.0 or inf boost!)
+        assert [r["msg_id"] for r in res] == [3, 1]
+
+    def test_reaction_engine_parse_json_skips_bad_msg_id(self):
+        raw = '[{"msg_id": "bad", "reaction": "🔥", "reason": "x"}, {"msg_id": true, "reaction": "👍", "reason": "y"}, {"msg_id": 42, "reaction": "👏", "reason": "ok"}]'
+        parsed = reaction_engine.parse_batch_reactions_json(raw)
+        assert len(parsed) == 1 and parsed[0]["msg_id"] == 42
+
+    def test_reaction_engine_flusher_flushes_orphaned_single_message(self):
+        cid = -100777111
+        reaction_engine._CHAT_BUFFERS.clear()
+        reaction_engine._CHAT_BUFFERS[cid] = [
+            reaction_engine.BufferedMessage(
+                msg_id=1, chat_id=cid, sender_id=1, sender_name="Dr",
+                text="Одиночное сообщение", has_media=True,
+                timestamp=time.time() - (reaction_engine.FLUSH_TIMEOUT_SECONDS + 5.0),
+                event=MagicMock(),
+            )
+        ]
+        flushed = []
+
+        async def _run():
+            orig_sleep = asyncio.sleep
+            calls = {"n": 0}
+
+            async def fake_sleep(_s):
+                calls["n"] += 1
+                if calls["n"] >= 2:
+                    raise asyncio.CancelledError()
+                await orig_sleep(0)
+
+            with patch.object(reaction_engine.asyncio, "sleep", side_effect=fake_sleep), \
+                 patch.object(reaction_engine, "is_passive_mode_enabled", return_value=True), \
+                 patch.object(reaction_engine, "_safe_create_task", side_effect=lambda coro, name: (flushed.append(name), coro.close())[0]):
+                await reaction_engine._flusher_loop()
+
+        try:
+            asyncio.run(_run())
+            assert f"reaction_idle_flush_{cid}" in flushed
+        finally:
+            reaction_engine._CHAT_BUFFERS.clear()
+
+    async def test_poll_engine_gray_zone_and_topic_only_no_second_heavy_llm(self):
+        # 1) Gray zone (0.40) falls through to full triage_prompt with timeout=60
+        seen = []
+
+        async def fake_dec_gray(_t, q, timeout=10.0):
+            _assert_valid_decisions_schema(q)
+            assert timeout == 10.0
+            return {
+                "is_from_chat": {"type": "noul", "noul": 0.40},
+                "category": {"type": "choice", "choice": "endo", "confidence": 0.7},
+                "format_type": {"type": "choice", "choice": "quiz", "confidence": 0.7},
+                "needs_case_intro": {"type": "noul", "noul": math.nan},
+            }, None
+
+        async def fake_llm(prompt, status_ctx=None, timeout=None):
+            seen.append((prompt, timeout))
+            return SimpleNamespace(text='{"is_from_chat": true, "topic": "Спор про МТА", "category": "endo", "format_type": "quiz", "needs_case_intro": true, "rationale": "gray"}'), None
+
+        with patch("gemini_client.create_decision_async", new=fake_dec_gray):
+            res = await poll_engine.triage_topic_and_format(
+                chat_context="Коллеги, как закрывать перфорацию 46 зуба: МТА или биокерамика в шприце?",
+                llm_caller=fake_llm,
+            )
+        assert res.topic == "Спор про МТА"
+        assert len(seen) == 1 and seen[0][1] == 60 and "is_from_chat" in seen[0][0]
+
+        # 2) High prob (>=0.55) with broken topic-only LLM does NOT fire a second heavy triage_prompt
+        seen.clear()
+
+        async def fake_dec_high(_t, q, timeout=10.0):
+            return {
+                "is_from_chat": {"type": "noul", "noul": 0.90},
+                "category": {"type": "choice", "choice": "endo", "confidence": 0.9},
+                "format_type": {"type": "choice", "choice": "quiz", "confidence": 0.9},
+                "needs_case_intro": {"type": "noul", "noul": 0.9},
+            }, None
+
+        async def fake_llm_bad(prompt, status_ctx=None, timeout=None):
+            seen.append((prompt, timeout))
+            return SimpleNamespace(text="not json at all"), None
+
+        with patch("gemini_client.create_decision_async", new=fake_dec_high):
+            res2 = await poll_engine.triage_topic_and_format(
+                chat_context="Коллеги, кто снимает на Speedex vs А-силикон под цирконий? Усадка же!",
+                llm_caller=fake_llm_bad,
+            )
+        assert len(seen) == 1 and seen[0][1] == 60
+        assert res2.topic  # fell back to heuristic or rubric without second LLM call
+
+    async def test_inflight_triage_media_marker_and_nan_conf(self):
+        captured = []
+
+        async def fake_dec(inp, q, timeout=10.0):
+            _assert_valid_decisions_schema(q)
+            captured.append((inp, timeout))
+            return {"action": {"type": "choice", "choice": "REPLACE", "confidence": math.nan}}, None
+
+        llm_mock = AsyncMock(return_value=(SimpleNamespace(text='{"action":"SUPPLEMENT","merged_query":"llm_ok","reason":"nan fallback"}'), None))
+        with patch("gemini_client.create_decision_async", new=fake_dec):
+            res = await inflight_triage.run_inflight_followup_triage(
+                "Что на этом снимке?",
+                [{"text": "уточняю возраст пациента 40 лет"}],
+                generate_gemini_fn=llm_mock,
+                has_media=True,
+            )
+        assert "[к исходному запросу прикреплён снимок]" in captured[0][0]
+        assert captured[0][1] == 10.0
+        assert llm_mock.await_count == 1
+        assert llm_mock.await_args.kwargs.get("timeout", llm_mock.await_args.args[2] if len(llm_mock.await_args.args) > 2 else None) == 40.0
+        assert res["merged_query"] == "llm_ok"
+
+    async def test_group_pm_linker_dental_bypass_and_threshold_080(self):
+        # >=2 dental messages skip Decisions pre-gate completely
+        dental_msgs = [
+            {"msg_id": 1, "sender_id": 10, "sender_name": "А", "reply_to_msg_id": None, "text": "В 36 зубе перфорация дна"},
+            {"msg_id": 2, "sender_id": 20, "sender_name": "Б", "reply_to_msg_id": 1, "text": "Закрывай МТА или биокерамикой"},
+        ]
+        dec_spy = AsyncMock(side_effect=AssertionError("Must skip pre-gate when >=2 dental msgs"))
+        llm_mock = AsyncMock(
+            return_value=(
+                SimpleNamespace(text='{"is_dispute_or_gold": true, "mode": "dispute", "topic": "Перфорация 36", "dispute_summary": "МТА vs биокерамика", "root_msg_id": 1, "participant_ids": [10, 20], "specialty_tags": ["эндодонтия"]}'),
+                None,
+            )
+        )
+        with patch("gemini_client.create_decision_async", new=dec_spy):
+            res = await group_pm_linker._run_dispute_triage(llm_mock, dental_msgs)
+        assert res is not None and dec_spy.await_count == 0 and llm_mock.await_count == 1
+
+        # Non-dental messages: conf=0.70 < 0.80 must NOT be dropped; conf=0.85 MUST be dropped
+        plain_msgs = [
+            {"msg_id": 10, "sender_id": 1, "sender_name": "А", "reply_to_msg_id": None, "text": "Всем привет, хорошая погода"},
+            {"msg_id": 11, "sender_id": 2, "sender_name": "Б", "reply_to_msg_id": 10, "text": "Да, отличный день сегодня"},
+        ]
+        llm_mock.reset_mock()
+        with patch("gemini_client.create_decision_async", new=AsyncMock(return_value=({"batch_kind": {"type": "choice", "choice": "none", "confidence": 0.70}}, None))):
+            await group_pm_linker._run_dispute_triage(llm_mock, plain_msgs)
+        assert llm_mock.await_count == 1
+
+        llm_mock.reset_mock()
+        with patch("gemini_client.create_decision_async", new=AsyncMock(return_value=({"batch_kind": {"type": "choice", "choice": "none", "confidence": 0.85}}, None))):
+            res_none = await group_pm_linker._run_dispute_triage(llm_mock, plain_msgs)
+        assert res_none is None and llm_mock.await_count == 0
+
+    async def test_protocol_extractor_nan_and_timeout(self):
+        captured = []
+
+        async def fake_dec(_t, q, timeout=10.0):
+            _assert_valid_decisions_schema(q)
+            captured.append(timeout)
+            return {"is_protocol": {"type": "noul", "noul": math.nan}}, None
+
+        llm_spy = AsyncMock(return_value=(None, "offline"))
+        with patch.object(protocol_extractor, "is_protocol_candidate", return_value=True), \
+             patch("gemini_client.create_decision_async", new=fake_dec), \
+             patch.object(protocol_extractor, "generate_gemini_text_async", llm_spy):
+            await protocol_extractor.extract_protocol_from_text_async("Шаг 1: изоляция. Шаг 2: протравливание. " * 5)
+        assert captured == [10.0]
+        assert llm_spy.await_count == 1
+        assert llm_spy.await_args.kwargs.get("timeout", llm_spy.await_args.args[2] if len(llm_spy.await_args.args) > 2 else None) == 150
+
+    async def test_user_memory_trunc_cnt_2_advances_cursor_only(self, monkeypatch):
+        uid = 998877
+        user_memory.reset_pm_memory_cooldown(uid)
+        user_memory._PM_SHRINK_REJECT_STATE.clear()
+        user_memory._GROUP_SHRINK_REJECT_STATE.clear()
+
+        saved_calls = []
+
+        async def fake_save(**kwargs):
+            saved_calls.append(kwargs)
+
+        mem = {
+            "user_id": uid,
+            "specialty": "Эндодонтист",
+            "clinical_summary": "Старое подробное досье " * 60,
+            "group_summary": "Старое групповое досье " * 60,
+            "facts_json": '["Старый факт"]',
+            "pm_message_count": 4,
+            "group_message_count": 4,
+            "last_pm_analyzed_id": 10,
+            "last_group_analyzed_id": 10,
+        }
+        pm_msg = "Какой протокол обтурации выбрать для зуба 36 с широким апексом?"
+        truncated_json = '{"specialty": "Ортодонт", "rewritten_summary": "урезано", "new_facts": ["ПЛОХОЙ"], "fact_evidence": [{"fact": "ПЛОХОЙ", "quote": "зуб 36"}'
+        monkeypatch.setattr(user_memory.database, "get_user_memory", AsyncMock(return_value=mem))
+        monkeypatch.setattr(user_memory.database, "save_user_memory", fake_save)
+        monkeypatch.setattr(user_memory.database, "increment_user_pm_count", AsyncMock(return_value=8))
+        monkeypatch.setattr(user_memory.database, "get_last_msg_id", AsyncMock(return_value=50))
+        monkeypatch.setattr(user_memory.database, "get_pm_user_messages_since", AsyncMock(return_value=[{"id": 50, "text": pm_msg}]))
+        monkeypatch.setattr(user_memory.database, "set_user_portrait", AsyncMock())
+        monkeypatch.setattr(user_memory, "generate_gemini_text_async", AsyncMock(return_value=(SimpleNamespace(text=truncated_json), None)))
+        monkeypatch.setattr(user_memory, "_PM_MEMORY_COOLDOWN", 0.0)
+
+        # Call 1: retry 1/2 -> cursor NOT advanced, nothing saved
+        await user_memory.update_clinician_memory_async(uid, pm_msg, "ответ", username="u", first_name="F")
+        assert len(saved_calls) == 0
+        # Call 2: retry 2/2 -> cursor ONLY saved (specialty/clinical_summary/facts_json all None!)
+        user_memory.reset_pm_memory_cooldown(uid)
+        await user_memory.update_clinician_memory_async(uid, pm_msg, "ответ", username="u", first_name="F")
+        assert len(saved_calls) == 1
+        assert saved_calls[0]["specialty"] is None
+        assert saved_calls[0]["clinical_summary"] is None
+        assert saved_calls[0]["facts_json"] is None
+        assert saved_calls[0]["last_pm_analyzed_id"] == 50
+
+        # Group daemon trunc_cnt >= 2
+        saved_calls.clear()
+        grp_trunc = '{"specialty": "Ортодонт", "group_summary": "урезано", "new_facts": ["ПЛОХОЙ"], "fact_evidence": [{"fact": "ПЛОХОЙ", "quote": "зуб 36"}'
+        monkeypatch.setattr(user_memory.database, "get_unprocessed_group_users", AsyncMock(return_value=[{"user_id": uid, "sender_name": "Dr", "username": "u", "max_id": 60}]))
+        monkeypatch.setattr(user_memory.database, "get_user_messages_since", AsyncMock(return_value=[{"msg_id": 60, "text": "зуб 36 кейс"}]))
+        monkeypatch.setattr(user_memory, "has_clinical_profile_signal", lambda _t: True)
+        monkeypatch.setattr(user_memory, "generate_gemini_text_async", AsyncMock(return_value=(SimpleNamespace(text=grp_trunc), None)))
+        monkeypatch.setattr(user_memory.asyncio, "sleep", AsyncMock())
+        with patch("gemini_client.create_decision_async", new=AsyncMock(return_value=({"has_practice_fact": {"type": "noul", "noul": math.nan}}, None))):
+            await user_memory.process_group_memory_daemon_batch(min_new_messages=1, limit=5)
+            assert len(saved_calls) == 0
+            await user_memory.process_group_memory_daemon_batch(min_new_messages=1, limit=5)
+        assert len(saved_calls) == 1
+        assert saved_calls[0]["specialty"] is None
+        assert saved_calls[0]["group_summary"] is None
+        assert saved_calls[0]["facts_json"] is None
+        assert saved_calls[0]["last_group_analyzed_id"] == 60
+
+    async def test_assistant_existing_guards_gray_zone_single_referee_and_ping_cursor(self, monkeypatch):
+        # 1) Existing closer/negative/adversarial guards skip Decisions API only for pure non-clinical non-questions
+        dec_spy = AsyncMock(side_effect=AssertionError("Decisions API must not be called"))
+        with patch("gemini_client.create_decision_async", new=dec_spy):
+            assert await assistant.check_dialogue_continuation_triage(["Бот: ok", "Врач: спасибо"], is_direct_reply=True) is False
+            assert await assistant.check_dialogue_continuation_triage(["Бот: ok", "Врач: выпиши рецепт 148-1/у на трамадол"], is_direct_reply=True) is False
+            assert await assistant.check_llm_triage(["Dr: заткнись"]) is False
+        assert dec_spy.await_count == 0
+
+        # 2) Clinical questions containing polite/colloquial words are NOT blocked by regexes — routed to Decisions/LLM
+        dec_called = []
+
+        async def track_dec(_inp, q, timeout=10.0):
+            _assert_valid_decisions_schema(q)
+            dec_called.append(_inp)
+            return {"should_continue": {"type": "noul", "noul": 0.65}}, None
+
+        with patch("gemini_client.create_decision_async", new=track_dec):
+            assert await assistant.check_dialogue_continuation_triage(["Бот: ок", "Врач: а сколько артикаина? спасибо заранее"], is_direct_reply=True) is True
+            assert await assistant.check_dialogue_continuation_triage(["Бот: ок", "Врач: ты где увидел кариес? не тупи"], is_direct_reply=True) is True
+        assert len(dec_called) == 2
+
+        # 4) Single _referee_decision_gate call inside check_and_trigger_referee
+        gate_calls = []
+
+        async def spy_gate(txt):
+            gate_calls.append(txt)
+            return True
+
+        monkeypatch.setattr(assistant, "ENABLE_REFEREE", True)
+        monkeypatch.setattr(assistant, "LAST_REFEREE_RUN", assistant.datetime(2000, 1, 1))
+        monkeypatch.setattr(assistant, "load_state", lambda: {})
+        monkeypatch.setattr(assistant, "save_state", lambda _s: None)
+        monkeypatch.setattr(assistant, "_referee_decision_gate", spy_gate)
+        monkeypatch.setattr(assistant, "fetch_dynamic_chat_context", AsyncMock(return_value=(["A: 1", "B: 2", "A: 3", "B: 4"], 4, 1)))
+        monkeypatch.setattr(assistant, "check_referee_triage", AsyncMock(wraps=assistant.check_referee_triage))
+        monkeypatch.setattr(assistant, "generate_gemini_text_async", AsyncMock(return_value=(SimpleNamespace(text='{"should_intervene": false}'), None)))
+        ev = SimpleNamespace(chat_id=-1001, id=10, message=SimpleNamespace(id=10, reply_to_msg_id=5, reply_to=SimpleNamespace(reply_to_msg_id=5)))
+        await assistant.check_and_trigger_referee(MagicMock(), ev, "обычная фраза без мата")
+        assert len(gate_calls) == 1
+
+        # 5) _query_groq_supplement_sync returns None when token budget < 512
+        fake_gc = SimpleNamespace(
+            provider_pool=lambda _p: ["fake-key"],
+            available_keys=lambda _p, ks, model_name=None: (ks, None, None),
+            get_provider_client=lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("Must not call Groq API")),
+            _estimate_groq_tokens=lambda *_a, **_k: 7500,
+        )
+        with patch.dict("sys.modules", {"gemini_client": fake_gc}):
+            assert assistant._query_groq_supplement_sync("q", "a") is None
+
+        # 6) group_ping_hot_check does NOT advance cursor on LLM failure
+        state_box = {"last_group_ping_scan_msg_id": 10}
+        saved_states = []
+        monkeypatch.setattr(assistant, "is_ping_quiet_hours", lambda: False)
+        monkeypatch.setattr(assistant, "load_state", lambda: dict(state_box))
+        monkeypatch.setattr(assistant, "save_state", lambda st: saved_states.append(dict(st)))
+        monkeypatch.setattr(assistant.database, "get_active_pm_users", AsyncMock(return_value=[]))
+        now_dt = assistant.get_msk_now()
+        rows = [(100 + i, f"Dr{i}", None, f"зуб {36 + i % 2} канал обсуждаем", None, now_dt, None, None, 100 + i, None) for i in range(6)]
+        monkeypatch.setattr(assistant.database, "get_last_n_messages", AsyncMock(return_value=rows))
+        monkeypatch.setattr(assistant, "generate_gemini_text_async", AsyncMock(return_value=(None, "503")))
+        dec_ping_spy = AsyncMock(side_effect=AssertionError("Must skip pre-gate when >=2 dental msgs"))
+        with patch("gemini_client.create_decision_async", new=dec_ping_spy):
+            await assistant.check_and_send_group_activity_pings(MagicMock())
+        assert dec_ping_spy.await_count == 0
+        assert not any(s.get("last_group_ping_scan_msg_id", 0) >= 105 for s in saved_states)
+

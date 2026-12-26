@@ -53,13 +53,15 @@ from google.genai import types  # noqa: E402
 
 _TMP_GK_DIR = tempfile.mkdtemp(prefix="stomchat_gk_test_")
 _gc.BANNED_MODELS_FILE = os.path.join(_TMP_GK_DIR, "banned_models.json")
+_gc.BANNED_MODEL_REASONS_FILE = os.path.join(_TMP_GK_DIR, "banned_model_reasons.json")
 _gc.KEY_COOLDOWN_FILE = os.path.join(_TMP_GK_DIR, "key_cooldowns.json")
 _gc.MODEL_KEY_COOLDOWN_FILE = os.path.join(_TMP_GK_DIR, "model_key_cooldowns.json")
 _gc.MODEL_FAILURES_FILE = os.path.join(_TMP_GK_DIR, "model_failures.json")
+_gc.GROUNDING_COOLDOWN_FILE = os.path.join(_TMP_GK_DIR, "grounding_cooldowns.json")
 _gc._BANNED_MODEL_REASONS.clear()
 
 def _reset_gk_cooldowns():
-    for p in (_gc.BANNED_MODELS_FILE, _gc.KEY_COOLDOWN_FILE, _gc.MODEL_KEY_COOLDOWN_FILE, _gc.MODEL_FAILURES_FILE):
+    for p in (_gc.BANNED_MODELS_FILE, _gc.BANNED_MODEL_REASONS_FILE, _gc.KEY_COOLDOWN_FILE, _gc.MODEL_KEY_COOLDOWN_FILE, _gc.MODEL_FAILURES_FILE, _gc.GROUNDING_COOLDOWN_FILE):
         if os.path.exists(p):
             os.remove(p)
     _gc._BANNED_MODEL_REASONS.clear()
@@ -292,13 +294,32 @@ res, reqs, log = run(lambda m: Resp(GOOD, finish_reason="MAX_TOKENS"))
 check("пригодный, но обрезанный ответ всё равно возвращён", res == GOOD, f"{res!r}")
 check("обрезка названа в журнале последствием",
       any("неполный" in m for m in log.levels("ERROR")), f"{log.levels('ERROR')[:1]}")
+check("was_last_call_truncated() выставлен в True при MAX_TOKENS (verdict=ok)",
+      gk.was_last_call_truncated() is True)
+check("при verdict=ok и MAX_TOKENS в логе нет ложного «неразобранный ответ»",
+      not any("неразобранный ответ" in m for m in log.levels("ERROR")),
+      f"{log.levels('ERROR')[-1:]}")
 
 truncated = '{"facts": [{"c": "2.3.2", "f": "первая статья", "s": [2421]}, {"c": "2.3.3", "f": "втор'
 res, reqs, log = run(lambda m: Resp(truncated, finish_reason="MAX_TOKENS"))
 check("нераспарсенный ответ отдан на спасение целых фактов, а не выброшен",
       res == truncated, f"{res!r}")
+check("was_last_call_truncated() выставлен в True при MAX_TOKENS (unparsed)",
+      gk.was_last_call_truncated() is True)
 check("спасение объявлено в журнале",
       any("спасение" in m for m in log.levels("ERROR")), f"{log.levels('ERROR')[:1]}")
+res_ok, _, _ = run(lambda m: Resp(GOOD))
+check("чистый ответ сбрасывает was_last_call_truncated() в False",
+      res_ok == GOOD and gk.was_last_call_truncated() is False)
+# Проверка потолка Gemma 19000 символов (20k > 19k -> Gemma пропущена)
+_reset_gk_cooldowns()
+REQUESTS.clear()
+LOG.rows.clear()
+install(lambda m: Resp(GOOD) if "gemma" in m.lower() else Exception("404 not found"))
+res_gm_big = gk.generate_fact_json("А" * 19500)
+check("Gemma пропускается при промпте > 19000 символов (16K TPM защита)",
+      res_gm_big is None and not any("gemma" in m.lower() for m, _, _ in REQUESTS),
+      f"reqs={REQUESTS}")
 
 print("\n[10] Дедлайн вызова: сито не встаёт на одной пачке")
 # На боевой машине ключей ДЕСЯТЬ (замерено: len(config.GOOGLE_KEYS) == 10), и

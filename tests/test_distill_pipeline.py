@@ -339,6 +339,29 @@ check("отказ транспорта: после MAX_BATCH_ATTEMPTS потер
       "ПОТЕРЯ" in io.open(D.LOG_PATH, encoding="utf-8").read(),
       "в логе нет строки ПОТЕРЯ — реплики исчезли бы бесследно")
 
+# Обрезанный ответ модели (was_last_call_truncated() == True): process_batch
+# помечает статус "truncated", а main() повторяет пачку вместо выжигания хвоста.
+import gemini_knowledge as _gk_trunc
+_saved_gk = (_gk_trunc.generate_fact_json, _gk_trunc.was_last_call_truncated)
+try:
+    _gk_trunc.generate_fact_json = lambda _p: _trunc
+    _gk_trunc.was_last_call_truncated = lambda: True
+    _tf, _ts, _tstats = asyncio.run(
+        D.process_batch([(10, "2026-01-01", "Врач", "Ирригация 3% NaOCl", None, None, None)])
+    )
+finally:
+    _gk_trunc.generate_fact_json, _gk_trunc.was_last_call_truncated = _saved_gk
+check("process_batch переводит MAX_TOKENS-salvage в статус truncated",
+      _ts == "truncated" and len(_tf) == 2, f"got {_ts}, {len(_tf)}")
+
+_a_tr, _w_tr = make_fixture(4)
+_marked_tr, _n_tr, _calls_tr = run_main(
+    _a_tr, _w_tr, [([], "truncated")], batch_size=4, overlap=1, max_attempts=2
+)
+check("статус truncated: пачка повторяется тем же составом до MAX_BATCH_ATTEMPTS",
+      len(_calls_tr) >= 2 and _calls_tr[1] == _calls_tr[0],
+      f"calls={_calls_tr}")
+
 _a, _w = make_fixture(4)
 _ok_fact = [{"c": "1.1.3", "f": "Ирригация 3% гипохлоритом с ультразвуковой активацией.", "s": [1, 2]}]
 _marked, _n, _calls = run_main(_a, _w, [(_ok_fact, "ok")], batch_size=4, overlap=1)

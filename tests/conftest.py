@@ -50,9 +50,11 @@ def _isolate_live_state_and_db(tmp_path_factory, monkeypatch):
     monkeypatch.setattr(runtime_guard, "WATCHDOG_DUMP_PATH", str(iso_dir / "bot_watchdog_dump.txt"), raising=False)
 
     monkeypatch.setattr(gemini_client, "BANNED_MODELS_FILE", str(iso_dir / "banned_models.json"), raising=False)
+    monkeypatch.setattr(gemini_client, "BANNED_MODEL_REASONS_FILE", str(iso_dir / "banned_model_reasons.json"), raising=False)
     monkeypatch.setattr(gemini_client, "KEY_COOLDOWN_FILE", str(iso_dir / "key_cooldowns.json"), raising=False)
     monkeypatch.setattr(gemini_client, "MODEL_KEY_COOLDOWN_FILE", str(iso_dir / "model_key_cooldowns.json"), raising=False)
     monkeypatch.setattr(gemini_client, "MODEL_FAILURES_FILE", str(iso_dir / "model_failures.json"), raising=False)
+    monkeypatch.setattr(gemini_client, "GROUNDING_COOLDOWN_FILE", str(iso_dir / "grounding_cooldowns.json"), raising=False)
 
     monkeypatch.setattr(blocking_tools, "_KEENABLE_COOLDOWNS_FILE", str(iso_dir / "keenable_cooldowns.json"), raising=False)
 

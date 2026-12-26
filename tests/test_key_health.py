@@ -79,9 +79,11 @@ runtime_guard.SUMMARY_STATUS_PATH = os.path.join(_TMPDIR, "bot_summary_status.js
 import gemini_client as gc
 
 gc.BANNED_MODELS_FILE = os.path.join(_TMPDIR, "banned_models.json")
+gc.BANNED_MODEL_REASONS_FILE = os.path.join(_TMPDIR, "banned_model_reasons.json")
 gc.KEY_COOLDOWN_FILE = os.path.join(_TMPDIR, "key_cooldowns.json")
 gc.MODEL_KEY_COOLDOWN_FILE = os.path.join(_TMPDIR, "model_key_cooldowns.json")
 gc.MODEL_FAILURES_FILE = os.path.join(_TMPDIR, "model_failures.json")
+gc.GROUNDING_COOLDOWN_FILE = os.path.join(_TMPDIR, "grounding_cooldowns.json")
 _ROOT_COOLDOWN_BEFORE = os.path.exists("key_cooldowns.json")
 
 GOOGLE_KEYS = [f"gk-{i:02d}-secretpart" for i in range(10)]
@@ -374,7 +376,7 @@ _assistant_models = ("deepseek-v4.1-flash", "gpt-6.2-sol", "gemini-helium", "gem
                      "gemma-4-26b-a4b-it", "gemma-4-31b-it",
                      "qwen/qwen3.8-27b", "openai/gpt-oss-120b",
                      "llama-3.3-70b-versatile")
-_last_model = "llama-3.3-70b-versatile"
+_last_model = "gemma-4-31b-it"
 reset({_last_model: "ответ резервной", "openai/gpt-oss-120b": "ответ резервной"})
 for model in _assistant_models:
     gc.ban_model(model, 1200)

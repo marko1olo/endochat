@@ -225,9 +225,15 @@ def test_gemini_omits_max_tokens_and_ar_daemon_memory_uses_100000():
 def test_protocol_extraction_and_poll_review_cascades():
     with patch.object(gc, "provider_pool", side_effect=lambda p: ["sk-ar"] if p == "agentrouter" else ["k"]):
         pe_c = gc.cascade_for_context({"kind": "protocol_extraction", "thinking_level": "HIGH"})
+        pe_models = [m for m, _ in pe_c]
         assert pe_c[0] == ("gemini-3.5-flash-lite", "gemini")
+        assert pe_c[1] == ("gemini-3.1-flash-lite", "gemini")
+        assert pe_c[2] == ("openai/gpt-oss-120b", "groq")
+        assert pe_c[3] == ("gemini-3-flash-preview", "gemini")
+        assert pe_c[4] == ("gemma-4-31b-it", "gemini")
+        assert pe_models.index("gemini-3.6-flash") < pe_models.index("gemini-4-hydrogen")
+        assert pe_models.index("gemini-3.6-flash") < pe_models.index("gemini-helium")
         assert ("deepseek-v4.1-flash", "agentrouter") == pe_c[-1]
-        assert not any(m in {"gemini-helium", "gemini-4-hydrogen"} for m, _ in pe_c)
 
         pr_c = gc.cascade_for_context({"kind": "poll_clinical_review", "thinking_level": "HIGH"})
         models = [m for m, _ in pr_c]
@@ -240,3 +246,310 @@ def test_sanitize_error_detail_strips_before_truncating():
     sanitized = gc._sanitize_error_detail(raw, extra_key=secret)
     assert "AIzaVeryLo" not in sanitized
     assert secret not in sanitized
+
+
+def test_groq_grounding_fallback_tpm_cap_without_floor():
+    """When tool_grounding_ref is appended and max_tokens was popped on short prompt, Groq still enforces 7800 - est_tot."""
+    import blocking_tools as bt
+
+    captured = []
+
+    class FakeComp:
+        def create(self, **kwargs):
+            captured.append(dict(kwargs))
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content="OK_GROUNDED"), finish_reason="stop")]
+            )
+
+    fake_client = SimpleNamespace(chat=SimpleNamespace(completions=FakeComp()), close=lambda: None)
+    # 2000-token search payload with short base prompt: gpt-oss-120b pops max_tokens initially,
+    # then _fb_note must re-compute and cap max_tokens <= 7800 - est_tot!
+    grounding_payload = "Clin data " * 600
+    with patch.object(gc.config, "GOOGLE_KEYS", []), \
+         patch.object(gc.config, "GROQ_KEYS", ["gsk-test-123"]), \
+         patch.object(gc.config, "AGENTROUTER_KEYS", []), \
+         patch.object(gc, "_has_keenable_keys", return_value=True), \
+         patch.object(bt, "keenable_multi_search_sync", return_value=(grounding_payload, ["https://pubmed.ncbi.nlm.nih.gov/1/"])), \
+         patch.object(gc, "get_provider_client", return_value=fake_client), \
+         patch.object(gc, "cascade_for_context", return_value=[("openai/gpt-oss-120b", "groq")]):
+        res = gc.generate_text(
+            "Короткий вопрос по зубу 36",
+            {"kind": "pm_chat", "enable_web_tools": True, "web_fallback_query": "tooth 36"},
+            timeout=60.0,
+        )
+    assert res is not None and res.text == "OK_GROUNDED"
+    assert len(captured) == 1
+    assert "max_tokens" in captured[0]
+    assert 256 <= captured[0]["max_tokens"] < 7800
+
+    # If base prompt + web results leaves < 256 tokens headroom, Groq MUST be skipped (never floored to 512!)
+    captured.clear()
+    huge_base = "Клинический протокол " * 650  # ~6900+ est tokens
+    with patch.object(gc.config, "GOOGLE_KEYS", []), \
+         patch.object(gc.config, "GROQ_KEYS", ["gsk-test-123"]), \
+         patch.object(gc.config, "AGENTROUTER_KEYS", []), \
+         patch.object(gc, "_has_keenable_keys", return_value=True), \
+         patch.object(bt, "keenable_multi_search_sync", return_value=("Web data " * 200, ["https://pubmed.ncbi.nlm.nih.gov/2/"])), \
+         patch.object(gc, "get_provider_client", return_value=fake_client), \
+         patch.object(gc, "cascade_for_context", return_value=[("openai/gpt-oss-120b", "groq")]):
+        res_skip = gc.generate_text(
+            huge_base,
+            {"kind": "pm_chat", "enable_web_tools": True, "web_fallback_query": "tooth 36"},
+            timeout=60.0,
+        )
+    assert res_skip is None
+    assert captured == []
+
+
+def test_create_decision_hardening_401_404_5xx_json_pooling_and_reserve():
+    assert gc._DECISION_MAX_INPUT_CHARS == 75_000
+
+    class FakeResp:
+        def __init__(self, status_code, payload=None, text="", json_exc=None):
+            self.status_code = status_code
+            self._payload = payload
+            self.text = text or str(payload)
+            self._json_exc = json_exc
+
+        def json(self):
+            if self._json_exc is not None:
+                raise self._json_exc
+            return self._payload
+
+    # 1) 401/403 cools ("*", key) for 3600s; single 503 does NOT skip model on 2 keys; client pooled per proxy
+    init_count = [0]
+    posts = []
+
+    class PoolClient:
+        def __init__(self, **kw):
+            init_count[0] += 1
+            self.closed = False
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            self.closed = True
+            return False
+
+        def post(self, url, json=None, timeout=None):
+            key = url.split("key=")[-1]
+            posts.append((json["model"], key, timeout))
+            if key == "AIzaRevoked01":
+                return FakeResp(403, {"error": "forbidden"})
+            if json["model"] == "gemini-decision-2" and key == "AIzaServerErr02":
+                return FakeResp(503, {"error": "unavailable"})
+            return FakeResp(200, {"answers": {"q": {"type": "noul", "noul": 0.9}}})
+
+    gc._DECISION_KEY_COOLDOWNS.clear()
+    with patch.object(gc.config, "GOOGLE_KEYS", ["AIzaRevoked01", "AIzaServerErr02", "AIzaGood03"]), \
+         patch.object(gc.random, "shuffle", lambda xs: None), \
+         patch.object(gc._httpx, "Client", PoolClient):
+        ans, err = gc.create_decision("test", {"q": {"type": "noul", "instructions": "x"}})
+    assert err is None and ans["q"]["noul"] == 0.9
+    assert init_count[0] == 1  # pooled 1 client for proxy=None
+    assert gc._DECISION_KEY_COOLDOWNS.get(("*", "AIzaRevoked01"), 0.0) > 0
+    assert ("gemini-decision-2", "AIzaGood03") in [(m, k) for m, k, _ in posts]  # single 503 did NOT skip model!
+    assert all(to is not None and to <= 5.0 for _m, _k, to in posts)
+
+    # 2) 404 cools (model, key) first, and sets (model, "*") only after >= 2 distinct keys
+    class NotFoundClient:
+        def __init__(self, **kw):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def post(self, url, json=None, timeout=None):
+            if json["model"] == "gemini-decision-2":
+                return FakeResp(404, {"error": "not found"})
+            return FakeResp(200, {"answers": {"q": {"type": "noul", "noul": 0.8}}})
+
+    gc._DECISION_KEY_COOLDOWNS.clear()
+    with patch.object(gc.config, "GOOGLE_KEYS", ["AIzaNF1"]), \
+         patch.object(gc._httpx, "Client", NotFoundClient):
+        gc.create_decision("test", {"q": {"type": "noul", "instructions": "x"}})
+    assert ("gemini-decision-2", "AIzaNF1") in gc._DECISION_KEY_COOLDOWNS
+    assert ("gemini-decision-2", "*") not in gc._DECISION_KEY_COOLDOWNS
+
+    with patch.object(gc.config, "GOOGLE_KEYS", ["AIzaNF2"]), \
+         patch.object(gc._httpx, "Client", NotFoundClient):
+        gc.create_decision("test", {"q": {"type": "noul", "instructions": "x"}})
+    assert ("gemini-decision-2", "*") in gc._DECISION_KEY_COOLDOWNS
+
+    # 3) HTML-200 invalid JSON does NOT retry second proxy
+    json_err_calls = []
+
+    class Html200Client:
+        def __init__(self, proxy=None, **kw):
+            self.proxy = proxy
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def post(self, url, json=None, timeout=None):
+            json_err_calls.append((json["model"], self.proxy))
+            return FakeResp(200, text="<html>captcha</html>", json_exc=ValueError("bad json"))
+
+    gc._DECISION_KEY_COOLDOWNS.clear()
+    with patch.dict("os.environ", {"PROXY_URL": "http://proxy.local:8080"}), \
+         patch.object(gc.config, "GOOGLE_KEYS", ["AIzaHtmlKey1"]), \
+         patch.object(gc._httpx, "Client", Html200Client):
+        ans_html, err_html = gc.create_decision("test", {"q": {"type": "noul", "instructions": "x"}}, models=("gemini-decision-2",))
+    assert ans_html is None and "invalid JSON" in (err_html or "")
+    assert json_err_calls == [("gemini-decision-2", None)]
+
+    # 4) 2.5s reserve for gemini-decision-1 when len(models) > 1 and timeout=10.0
+    clock_t = [100.0]
+
+    class FakeClock:
+        @staticmethod
+        def monotonic():
+            return clock_t[0]
+
+        @staticmethod
+        def time():
+            return 1731100000.0 + clock_t[0]
+
+    res_posts = []
+
+    class SlowModel0Client:
+        def __init__(self, **kw):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def post(self, url, json=None, timeout=None):
+            res_posts.append((json["model"], round(timeout, 2)))
+            if json["model"] == "gemini-decision-2":
+                clock_t[0] += timeout
+                raise TimeoutError("hang")
+            return FakeResp(200, {"answers": {"q": {"type": "noul", "noul": 0.77}}})
+
+    gc._DECISION_KEY_COOLDOWNS.clear()
+    with patch.object(gc, "time", FakeClock), \
+         patch.object(gc.config, "GOOGLE_KEYS", ["AIzaRes1", "AIzaRes2"]), \
+         patch.object(gc._httpx, "Client", SlowModel0Client):
+        ans_res, err_res = gc.create_decision(
+            "test", {"q": {"type": "noul", "instructions": "x"}}, timeout=10.0
+        )
+    assert err_res is None and ans_res["q"]["noul"] == 0.77
+    assert res_posts[0] == ("gemini-decision-2", 5.0)
+    assert res_posts[1] == ("gemini-decision-2", 2.5)
+    assert res_posts[2] == ("gemini-decision-1", 2.5)
+
+
+def test_grounding_and_banned_reasons_persist_and_gemma_excluded_from_vision(tmp_path):
+    # 1) Grounding 429 persists across cleared in-memory dict
+    gcd_file = str(tmp_path / "grounding_cooldowns.json")
+    reasons_file = str(tmp_path / "banned_model_reasons.json")
+    banned_file = str(tmp_path / "banned_models.json")
+    calls = []
+
+    class FakeModels:
+        def generate_content(self, model=None, contents=None, config=None):
+            calls.append(model)
+            raise RuntimeError("429 RESOURCE_EXHAUSTED: grounding quota")
+
+    class FakeGenaiClient:
+        def __init__(self, api_key=None, http_options=None):
+            self.models = FakeModels()
+
+        def close(self):
+            pass
+
+    fake_types = SimpleNamespace(
+        Tool=lambda **kw: kw,
+        GoogleSearch=lambda: {},
+        HttpOptions=lambda timeout=None: {"timeout": timeout},
+        GenerateContentConfig=lambda **kw: kw,
+        ThinkingConfig=lambda **kw: kw,
+    )
+    fake_genai = SimpleNamespace(Client=FakeGenaiClient, types=fake_types)
+
+    import sys
+    gc._GROUNDING_CACHE.clear()
+    gc._GROUNDING_KEY_COOLDOWNS.clear()
+    with patch.dict(sys.modules, {"google": SimpleNamespace(genai=fake_genai), "google.genai": fake_genai, "google.genai.types": fake_types}), \
+         patch.object(gc, "GROUNDING_COOLDOWN_FILE", gcd_file), \
+         patch.object(gc, "BANNED_MODELS_FILE", banned_file), \
+         patch.object(gc, "BANNED_MODEL_REASONS_FILE", reasons_file), \
+         patch.object(gc.config, "GOOGLE_KEYS", ["AIzaGcdPersist1"]), \
+         patch.object(gc, "available_keys", side_effect=lambda p, keys, model_name=None: (list(keys), [], 0)), \
+         patch.object(gc, "active_models", return_value=[("gemini-3.8-flash", "gemini")]):
+        gc.generate_google_grounding("persist test query", timeout=15.0)
+        assert len(calls) == 1
+        # Simulate fresh subprocess: clear in-memory map
+        gc._GROUNDING_KEY_COOLDOWNS.clear()
+        gc.generate_google_grounding("persist test query", timeout=15.0)
+        assert len(calls) == 1  # skipped via persisted JSON!
+
+        # 2) Ban reasons persist separately without altering banned_models.json float timestamps
+        gc.ban_model("gemini-3.8-flash", 600, reason="402/budget")
+        assert isinstance(gc.get_banned_models()["gemini-3.8-flash"], (int, float))
+        gc._BANNED_MODEL_REASONS.clear()
+        assert gc._load_banned_model_reasons().get("gemini-3.8-flash") == "402/budget"
+        gc.note_success("gemini", "AIzaGcdPersist1", model_name="gemini-3.8-flash")
+        assert "gemini-3.8-flash" not in gc._load_banned_model_reasons()
+
+    # 3) Gemma never receives image_url blocks
+    seen_msgs = []
+
+    class FakeTextComp:
+        def create(self, **kwargs):
+            seen_msgs.append(kwargs["messages"])
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content="OK"), finish_reason="stop")]
+            )
+
+    fake_c = SimpleNamespace(chat=SimpleNamespace(completions=FakeTextComp()), close=lambda: None)
+    with patch.object(gc.config, "GOOGLE_KEYS", ["AIzaGemmaVis1"]), \
+         patch.object(gc.config, "GROQ_KEYS", []), \
+         patch.object(gc.config, "AGENTROUTER_KEYS", []), \
+         patch.object(gc, "get_provider_client", return_value=fake_c), \
+         patch.object(gc, "cascade_for_context", return_value=[("gemma-4-31b-it", "gemini")]):
+        gc.generate_text(
+            "Разбери снимок",
+            {"kind": "assistant_media", "image_urls": ["data:image/jpeg;base64,AAAA"]},
+            timeout=30.0,
+        )
+    assert len(seen_msgs) == 1
+    assert isinstance(seen_msgs[0][-1]["content"], str)
+
+
+def test_fast_429_key_rotation_bonus_on_13_keys():
+    keys13 = [f"AIzaFastRotKey_{i:02d}_xxxx" for i in range(13)]
+    tried = []
+
+    class FakeComp:
+        def __init__(self, key):
+            self.key = key
+
+        def create(self, **kwargs):
+            tried.append(self.key)
+            if len(tried) <= 5:
+                raise RuntimeError("429 RESOURCE_EXHAUSTED: rate limit")
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content="OK_KEY6"), finish_reason="stop")]
+            )
+
+    with patch.object(gc.config, "GOOGLE_KEYS", keys13), \
+         patch.object(gc.config, "GROQ_KEYS", []), \
+         patch.object(gc.config, "AGENTROUTER_KEYS", []), \
+         patch.dict("os.environ", {"STOMCHAT_GEMINI_MAX_ATTEMPTS": "4"}), \
+         patch.object(gc, "_sleep_with_status"), \
+         patch.object(gc, "get_provider_client", side_effect=lambda p, k, timeout=None: SimpleNamespace(chat=SimpleNamespace(completions=FakeComp(k)), close=lambda: None)), \
+         patch.object(gc, "cascade_for_context", return_value=[("gemini-3.6-flash", "gemini")]):
+        res = gc.generate_text("вопрос", {"kind": "pm_chat"}, timeout=120.0)
+    assert res is not None and res.text == "OK_KEY6"
+    assert len(tried) == 6 and len(set(tried)) == 6

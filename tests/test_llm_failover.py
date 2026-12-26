@@ -35,8 +35,10 @@ _TMPDIR = tempfile.mkdtemp(prefix="stomchat_llm_")
 import gemini_client as gc
 
 gc.BANNED_MODELS_FILE = os.path.join(_TMPDIR, "banned_models.json")
+gc.BANNED_MODEL_REASONS_FILE = os.path.join(_TMPDIR, "banned_model_reasons.json")
 gc.KEY_COOLDOWN_FILE = os.path.join(_TMPDIR, "key_cooldowns.json")
 gc.MODEL_KEY_COOLDOWN_FILE = os.path.join(_TMPDIR, "model_key_cooldowns.json")
+gc.GROUNDING_COOLDOWN_FILE = os.path.join(_TMPDIR, "grounding_cooldowns.json")
 
 GOOGLE_KEYS = [f"gk-{i:02d}-secretpart" for i in range(10)]
 GROQ_KEYS = [f"qk-{i:02d}-secretpart" for i in range(7)]

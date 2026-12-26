@@ -16,7 +16,7 @@ from google.genai import types
 DB_PATH = "stomat_wiki.db"
 MODEL_ID = "models/gemma-4-31b-it"
 BACKUP_PREFIX = "wiki_backup_"
-# Пауза между фактами: 15k TPM на ключ. Вынесена в константу, чтобы прогон можно
+# Пауза между фактами: 16K TPM на ключ. Вынесена в константу, чтобы прогон можно
 # было проверить, не ожидая полутора часов реального сна.
 SLEEP_BETWEEN_FACTS = 1.8
 SLEEP_ON_ROTATE = 2
@@ -24,7 +24,7 @@ SLEEP_ON_ROTATE = 2
 # `idx` не двигался при ошибке классификатора, и скрипт бесконечно долбил один и
 # тот же факт: до врача не доходило НИ ОДНОГО обновления, а квота выгорала.
 MAX_FAILS_PER_FACT = 3
-MAX_ROTATIONS_PER_FACT = 12
+MAX_ROTATIONS_PER_FACT = max(12, len(getattr(config, "GOOGLE_KEYS", None) or []))
 
 # Дерево знаний 5.0 (все 10 разделов, включая Детскую, Материаловедение и Прочее)
 # берётся строго из taxonomy.py — единственного источника истины таксономии проекта.
@@ -109,7 +109,7 @@ async def classify_fact(client, content, f_id):
             client.models.generate_content,
             model=MODEL_ID,
             contents=prompt,
-            config=types.GenerateContentConfig(temperature=0.0, safety_settings=[
+            config=types.GenerateContentConfig(temperature=0.0, max_output_tokens=1024, safety_settings=[
             types.SafetySetting(category="HARM_CATEGORY_HATE_SPEECH", threshold="BLOCK_NONE"),
             types.SafetySetting(category="HARM_CATEGORY_HARASSMENT", threshold="BLOCK_NONE"),
             types.SafetySetting(category="HARM_CATEGORY_SEXUALLY_EXPLICIT", threshold="BLOCK_NONE"),
@@ -151,7 +151,17 @@ async def classify_fact(client, content, f_id):
         err = str(e).lower()
         # \b обязателен: без границ слова «limit» находится внутри «delimiter»,
         # и ошибка разбора выдавала себя за лимит квоты.
-        if "429" in err or "exhausted" in err or re.search(r"\b(limit|quota)\b", err):
+        if (
+            "429" in err
+            or "503" in err
+            or "504" in err
+            or "exhausted" in err
+            or "timeout" in err
+            or "timed out" in err
+            or "deadline" in err
+            or "unavailable" in err
+            or re.search(r"\b(limit|quota)\b", err)
+        ):
             return "RETRY"
         print(f"   [!] Error on ID {f_id}: {err[:100]}")
         return None
@@ -309,51 +319,69 @@ async def main():
         rotations = 0
         skipped = 0
         aborted = False
-        while idx < len(facts):
-            f_id, content = facts[idx]
-            current_key = config.GOOGLE_KEYS[key_idx % len(config.GOOGLE_KEYS)]
-            client = genai.Client(api_key=current_key)
+        clients_cache = {}
+        try:
+            while idx < len(facts):
+                f_id, content = facts[idx]
+                current_key = config.GOOGLE_KEYS[key_idx % len(config.GOOGLE_KEYS)]
+                client = clients_cache.get(current_key)
+                if client is None:
+                    try:
+                        client = genai.Client(
+                            api_key=current_key,
+                            http_options=types.HttpOptions(timeout=60000),
+                        )
+                    except TypeError:
+                        client = genai.Client(api_key=current_key)
+                    clients_cache[current_key] = client
 
-            new_codes = await classify_fact(client, content, f_id)
+                new_codes = await classify_fact(client, content, f_id)
 
-            if new_codes == "RETRY":
-                rotations += 1
-                if rotations > MAX_ROTATIONS_PER_FACT:
-                    print(f"   [СТОП] Все ключи в лимите на ID {f_id} после {rotations} ротаций. "
-                          f"Переклассифицировано {idx} из {total_remaining}, остальные ждут "
-                          f"следующего прогона со старыми кодами.")
-                    aborted = True
-                    break
-                print(f"   [!] Key {key_idx % len(config.GOOGLE_KEYS) + 1} TPM limit. Rotating...")
-                key_idx += 1
-                await asyncio.sleep(SLEEP_ON_ROTATE)
-                continue # Retry same index
+                if new_codes == "RETRY":
+                    rotations += 1
+                    if rotations > MAX_ROTATIONS_PER_FACT:
+                        print(f"   [СТОП] Все ключи в лимите на ID {f_id} после {rotations} ротаций. "
+                              f"Переклассифицировано {idx} из {total_remaining}, остальные ждут "
+                              f"следующего прогона со старыми кодами.")
+                        aborted = True
+                        break
+                    print(f"   [!] Key {key_idx % len(config.GOOGLE_KEYS) + 1} TPM/server limit. Rotating...")
+                    key_idx += 1
+                    await asyncio.sleep(SLEEP_ON_ROTATE)
+                    continue  # Retry same index
 
-            if new_codes:
-                # Прежний код уезжает в category_code_prev тем же UPDATE-ом: иначе
-                # ошибка классификатора хоронит разметку факта, и врач его не найдёт.
-                await db.execute('UPDATE distilled_facts SET category_code_prev = category_code, category_code = ?, is_reclassified = 1 WHERE id = ?', (new_codes, f_id))
-                await db.commit()
-                print(f"[{idx+1}/{total_remaining}] Key:{key_idx % len(config.GOOGLE_KEYS) + 1} | ID {f_id} -> {new_codes}")
-                idx += 1
-                key_idx += 1
-                fails = 0
-                rotations = 0
-            else:
-                # Без этой ветки idx стоял на месте и скрипт вечно долбил один
-                # факт: остальные так и не обновлялись, а квота выгорала молча.
-                fails += 1
-                if fails >= MAX_FAILS_PER_FACT:
-                    print(f"   [ПРОПУСК] ID {f_id} не классифицирован за {fails} попытки, "
-                          f"остаётся со старым кодом и is_reclassified = 0.")
+                if new_codes:
+                    # Прежний код уезжает в category_code_prev тем же UPDATE-ом: иначе
+                    # ошибка классификатора хоронит разметку факта, и врач его не найдёт.
+                    await db.execute('UPDATE distilled_facts SET category_code_prev = category_code, category_code = ?, is_reclassified = 1 WHERE id = ?', (new_codes, f_id))
+                    await db.commit()
+                    print(f"[{idx+1}/{total_remaining}] Key:{key_idx % len(config.GOOGLE_KEYS) + 1} | ID {f_id} -> {new_codes}")
                     idx += 1
                     key_idx += 1
                     fails = 0
                     rotations = 0
-                    skipped += 1
+                else:
+                    # Без этой ветки idx стоял на месте и скрипт вечно долбил один
+                    # факт: остальные так и не обновлялись, а квота выгорала молча.
+                    fails += 1
+                    if fails >= MAX_FAILS_PER_FACT:
+                        print(f"   [ПРОПУСК] ID {f_id} не классифицирован за {fails} попытки, "
+                              f"остаётся со старым кодом и is_reclassified = 0.")
+                        idx += 1
+                        key_idx += 1
+                        fails = 0
+                        rotations = 0
+                        skipped += 1
 
-            # Safe interval to respect 15k TPM limit per key
-            await asyncio.sleep(SLEEP_BETWEEN_FACTS)
+                # Safe interval to respect 16K TPM limit per key
+                await asyncio.sleep(SLEEP_BETWEEN_FACTS)
+        finally:
+            for cached_client in clients_cache.values():
+                if hasattr(cached_client, "close"):
+                    try:
+                        cached_client.close()
+                    except Exception:
+                        pass
 
     if aborted:
         # Прогон, оборванный на первом же факте, раньше заканчивался строкой

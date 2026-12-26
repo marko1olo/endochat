@@ -43,25 +43,8 @@ DB_BUSY_ATTEMPTS = 30
 # 53 x 2 секунды: непроверяемая защита от дублей — это просто надежда.
 SLEEP_BETWEEN_VIDEOS = 2
 
-KNOWLEDGE_TREE = """
-1. ТЕРАПИЯ
-   1.1. Эндодонтия: 1.1.1 Доступ/МБ2, 1.1.2 Инструментация/Файлы, 1.1.3 Ирригация/Активация, 1.1.4 Обтурация, 1.1.5 Перелечивание, 1.1.6 Апекслокаторы.
-   1.2. Реставрация: 1.2.1 Адгезивные протоколы, 1.2.2 Спиртовой протокол, 1.2.3 Морфология, 1.2.4 Матрицы/Клинья, 1.2.5 Билдап/Штифты, 1.2.6 Полировка.
-   1.3. Пародонтология: 1.3.1 Профгигиена/GBT, 1.3.2 SRP/Кюретаж, 1.3.3 Отбеливание.
-2. ОРТОПЕДИЯ
-   2.1. Конструкции: 2.1.1 Виниры, 2.1.2 Коронки, 2.1.3 Мосты, 2.1.4 Накладки.
-   2.2. Техника: 2.2.1 BOPT/Vertiprep, 2.2.2 Уступ, 2.2.3 Оттиски, 2.2.4 Ретракция, 2.2.5 Временные, 2.2.6 Фиксация/Цементы.
-   2.3. Гнатология: 2.3.1 Окклюзия, 2.3.2 ВНЧС, 2.3.3 Артикуляторы.
-   2.4. Съемное: 2.4.1 Полные/Акрил, 2.4.2 Бюгельные, 2.4.3 Перебазировка.
-3. ХИРУРГИЯ
-   3.1. Амбулаторная: 3.1.1 Удаление, 3.1.2 Резекция, 3.1.3 Зубосохраняющие.
-   3.2. Имплантация: 3.2.1 Планирование, 3.2.2 Системы, 3.2.3 Мультиюниты, 3.2.4 Осложнения.
-   3.3. Реконструкция: 3.3.1 Пластика десны, 3.3.2 Костная пластика.
-4. ОРТОДОНТИЯ: 4.1.1 Брекеты, 4.1.2 Элайнеры, 4.1.3 Диагностика.
-5. ЦИФРА: 5.1.1 Сканеры, 5.2.1 Exocad, 5.3.1 3D-печать.
-6. ОБЩЕЕ: 6.1.1 Оборудование, 6.2.1 Фармакология, 6.3.1 Фотопротокол.
-7. МЕНЕДЖМЕНТ: 7.1.1 Экономика, 7.2.1 Юридическое, 7.3.1 Психология.
-"""
+# Единый источник таксономии (все 10 разделов 5.0).
+from taxonomy import KNOWLEDGE_TREE
 
 def clean_codes(raw_codes):
     """Оставить в category_code только цифровые коды.
@@ -126,21 +109,32 @@ async def classify_video(body):
     5. ТОЛЬКО ЦИФРЫ: В массив "codes" пиши ТОЛЬКО цифровой код. Названия текстом писать КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО.
     """
 
+    keys = list(getattr(config, "GOOGLE_KEYS", None) or [])
+    if not keys:
+        return FALLBACK_CODE
+
     # Пробуем все ключи по очереди, если один не сработал
-    for api_key in config.GOOGLE_KEYS:
+    for api_key in keys:
+        client = None
         try:
-            client = genai.Client(api_key=api_key)
+            try:
+                client = genai.Client(
+                    api_key=api_key,
+                    http_options=types.HttpOptions(timeout=60000),
+                )
+            except TypeError:
+                client = genai.Client(api_key=api_key)
             response = await asyncio.wait_for(
                 asyncio.to_thread(
                     client.models.generate_content,
                     model=MODEL_ID,
                     contents=prompt,
-                    config=types.GenerateContentConfig(temperature=0.0, safety_settings=[
-                types.SafetySetting(category="HARM_CATEGORY_HATE_SPEECH", threshold="BLOCK_NONE"),
-                types.SafetySetting(category="HARM_CATEGORY_HARASSMENT", threshold="BLOCK_NONE"),
-                types.SafetySetting(category="HARM_CATEGORY_SEXUALLY_EXPLICIT", threshold="BLOCK_NONE"),
-                types.SafetySetting(category="HARM_CATEGORY_DANGEROUS_CONTENT", threshold="BLOCK_NONE")
-            ])
+                    config=types.GenerateContentConfig(temperature=0.0, max_output_tokens=1024, safety_settings=[
+                        types.SafetySetting(category="HARM_CATEGORY_HATE_SPEECH", threshold="BLOCK_NONE"),
+                        types.SafetySetting(category="HARM_CATEGORY_HARASSMENT", threshold="BLOCK_NONE"),
+                        types.SafetySetting(category="HARM_CATEGORY_SEXUALLY_EXPLICIT", threshold="BLOCK_NONE"),
+                        types.SafetySetting(category="HARM_CATEGORY_DANGEROUS_CONTENT", threshold="BLOCK_NONE"),
+                    ])
                 ),
                 timeout=60.0,
             )
@@ -155,8 +149,18 @@ async def classify_video(body):
             # повторный прогон разметит его нормально.
             print(f"\n   [ОТКАЗ РАЗБОРА] {exc}")
             break
-        except Exception:
-            continue # Пробуем следующий ключ молча
+        except Exception as exc:
+            err_low = str(exc).lower()
+            print(f"\n   [!] Error {type(exc).__name__}: {str(exc)[:120]}")
+            if re.search(r"\b(?:400|404)\b", err_low) or "not_found" in err_low or "invalid_argument" in err_low:
+                break
+            continue
+        finally:
+            if client is not None and hasattr(client, "close"):
+                try:
+                    client.close()
+                except Exception:
+                    pass
 
     return FALLBACK_CODE # Если все ключи сдохли
 

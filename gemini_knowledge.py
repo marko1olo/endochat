@@ -12,6 +12,8 @@ import logging
 
 import re
 
+import threading
+
 import time
 
 
@@ -88,39 +90,55 @@ _FACTS_SCHEMA = {
 
 # плюс строка в журнале — но не в тишину.
 
-_JSON_MODELS_DEFAULT = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3-flash-preview"]
+_JSON_MODELS_DEFAULT = [
+
+    "gemini-3.5-flash-lite",
+
+    "gemini-3.1-flash-lite",
+
+    "gemini-3-flash-preview",
+
+    "gemini-3.6-flash",
+
+    "gemini-3.8-flash",
+
+    "gemini-4-hydrogen",
+
+    "gemini-helium",
+
+]
 
 _LAST_RESORT_MODEL = "gemma-4-31b-it"
 
 
 
-# Дедлайн на ВЕСЬ вызов. Родительского дедлайна нет: distiller.process_batch
+# Дедлайн на ВЕСЬ вызов. Вложен в таймаут distiller.process_batch (210 с = 180 + 30).
 
-# зовёт эту функцию через run_in_executor без таймаута. До правки худший случай
-
-# был 10 ключей x 10 с сна на 429 = ~100 с при одной модели; цепочка из трёх
-
-# моделей без ограничения дала бы ~300 с, и сито стояло бы втрое дольше на
-
-# каждой пачке архива.
-
-_CALL_DEADLINE_SECONDS = 120
+_CALL_DEADLINE_SECONDS = 180
 
 
 
-# Резерв времени под ПОСЛЕДНЮЮ модель каскада. Замер без него: новые JSON-модели
+# Резерв времени под ПОСЛЕДНЮЮ модель каскада (gemma-4-31b-it) после 7 Gemini JSON-моделей.
 
-# отдают 429 на всех 10 ключах, сон 10 с съедает все 120 с, и до Gemma —
+_LAST_RESORT_RESERVE_SECONDS = 35
 
-# единственной проверенно рабочей модели — очередь не доходит ни разу. При
 
-# латентности запроса 2 с пачка уходит в отказ, хотя Gemma ответила бы. То есть
 
-# врач не получает статью не потому, что рабочей модели нет, а потому что её
+_LAST_CALL_LOCK = threading.Lock()
 
-# место в очереди выел сон на чужой исчерпанной квоте.
+LAST_CALL_TRUNCATED = False
 
-_LAST_RESORT_RESERVE_SECONDS = 25
+
+
+
+
+def was_last_call_truncated() -> bool:
+
+    """True, если последний generate_fact_json вернул MAX_TOKENS-обрезанный salvageable ответ."""
+
+    with _LAST_CALL_LOCK:
+
+        return bool(LAST_CALL_TRUNCATED)
 
 
 
@@ -420,6 +438,10 @@ def generate_fact_json(prompt):
 
     """
 
+    global LAST_CALL_TRUNCATED
+    with _LAST_CALL_LOCK:
+        LAST_CALL_TRUNCATED = False
+
     if not config.GOOGLE_KEYS:
 
         logger.error("No Google API keys found.")
@@ -438,15 +460,18 @@ def generate_fact_json(prompt):
 
     deadline = time.monotonic() + _CALL_DEADLINE_SECONDS
     rejections = []
-    salvageable = None  # лучший непригодный-но-спасаемый ответ (по длине/числу фактов)
+    salvageable = None  # лучший непригодный-но-спасаемый ответ (по длине)
+    salvageable_verdict = None
+    salvageable_reason = ""
+    salvageable_truncated = False
 
     models = _models_to_try()
     for position, model_id in enumerate(models):
         is_last = position == len(models) - 1
         model_deadline = deadline if is_last else deadline - _LAST_RESORT_RESERVE_SECONDS
-        is_gemma = "gemma" in model_id
+        is_gemma = "gemma" in model_id.lower()
         # Gemma 4 имеет реальный лимит 16K TPM (input + output): не отправляем переполненную пачку.
-        if is_gemma and len(prompt) > 22000:
+        if is_gemma and len(prompt) > 19000:
             logger.info("Skipping %s: prompt len=%d exceeds safe 16K TPM input budget.", model_id, len(prompt))
             rejections.append(f"{model_id}: prompt слишком велик для 16K TPM")
             continue
@@ -473,7 +498,7 @@ def generate_fact_json(prompt):
                 break
             client = None
             try:
-                per_req_sec = max(10.0, min(60.0, model_deadline - time.monotonic()))
+                per_req_sec = max(1.0, min(60.0, model_deadline - time.monotonic()))
                 try:
                     client = genai.Client(
                         api_key=api_key,
@@ -495,7 +520,12 @@ def generate_fact_json(prompt):
                 }
                 if is_gemma:
                     est_in = int(len(prompt) / 1.7)
-                    config_params["max_output_tokens"] = max(1024, 15500 - est_in)
+                    gemma_out = 15500 - est_in
+                    if gemma_out < 512:
+                        logger.info("Skipping %s: est_in=%d leaves %d (<512) tokens for 16K TPM.", model_id, est_in, gemma_out)
+                        rejections.append(f"{model_id}: недостаточно места под ответ в 16K TPM")
+                        break
+                    config_params["max_output_tokens"] = gemma_out
                 else:
                     # Gemini: не ограничиваем max_output_tokens (thinking tokens делят его с JSON!).
                     config_params["response_mime_type"] = "application/json"
@@ -554,6 +584,9 @@ def generate_fact_json(prompt):
                         )
                         if salvageable is None or len(text) > len(salvageable):
                             salvageable = text
+                            salvageable_verdict = "ok"
+                            salvageable_reason = reason
+                            salvageable_truncated = ("MAX_TOKENS" in reason.upper())
                         rejections.append(f"{model_id}: неполный ответ (finish_reason={reason})")
                         continue
                     if _gc is not None:
@@ -568,6 +601,9 @@ def generate_fact_json(prompt):
                     )
                     if salvageable is None or len(text) > len(salvageable):
                         salvageable = text
+                        salvageable_verdict = "unparsed"
+                        salvageable_reason = reason
+                        salvageable_truncated = bool(reason and "MAX_TOKENS" in reason.upper())
                     rejections.append(f"{model_id}: {why}")
                     continue
 
@@ -640,13 +676,33 @@ def generate_fact_json(prompt):
 
     if salvageable is not None:
 
-        logger.error(
+        if salvageable_truncated:
 
-            "Ни один кандидат не дал пригодный JSON. Отдаю неразобранный ответ на спасение "
+            with _LAST_CALL_LOCK:
 
-            "целых фактов. Причины: %s", "; ".join(rejections[:8]) or "нет данных",
+                LAST_CALL_TRUNCATED = True
 
-        )
+        if salvageable_verdict == "ok":
+
+            logger.error(
+
+                "Ни один кандидат не дал полный ответ. Отдаю разобранный, но обрезанный "
+
+                "ответ (%s) на спасение целых фактов. Причины: %s",
+
+                salvageable_reason or "неизвестен", "; ".join(rejections[:8]) or "нет данных",
+
+            )
+
+        else:
+
+            logger.error(
+
+                "Ни один кандидат не дал пригодный JSON. Отдаю неразобранный ответ на спасение "
+
+                "целых фактов. Причины: %s", "; ".join(rejections[:8]) or "нет данных",
+
+            )
 
         return salvageable
 

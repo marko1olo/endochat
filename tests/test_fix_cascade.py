@@ -44,11 +44,15 @@ import gemini_client as gc  # noqa: E402
 REPO_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 _ORIG_BANNED = gc.BANNED_MODELS_FILE
+_ORIG_BANNED_REASONS = gc.BANNED_MODEL_REASONS_FILE
 _ORIG_COOLDOWNS = gc.KEY_COOLDOWN_FILE
+_ORIG_GROUNDING_COOLDOWNS = gc.GROUNDING_COOLDOWN_FILE
 _ORIG_STATUS = runtime_guard.SUMMARY_STATUS_PATH
 
 gc.BANNED_MODELS_FILE = os.path.join(_TMPDIR, "banned_models.json")
+gc.BANNED_MODEL_REASONS_FILE = os.path.join(_TMPDIR, "banned_model_reasons.json")
 gc.KEY_COOLDOWN_FILE = os.path.join(_TMPDIR, "key_cooldowns.json")
+gc.GROUNDING_COOLDOWN_FILE = os.path.join(_TMPDIR, "grounding_cooldowns.json")
 # _write_generation_status пишет через runtime_guard в bot_summary_status.json.
 runtime_guard.SUMMARY_STATUS_PATH = os.path.join(_TMPDIR, "bot_summary_status.json")
 
@@ -476,15 +480,17 @@ ar_model = getattr(config, "AGENTROUTER_MODEL", "deepseek-v4.1-flash") or "deeps
 
 # 1. Валидатор ответов и триаж: ТОЛЬКО быстрые модели, AgentRouter и тяжёлые модели строго запрещены
 val_cascade = gc.cascade_for_context({"kind": "response_validator"})
-check("«response_validator» содержит ровно 4 быстрых модели", len(val_cascade) == 4, f"got {val_cascade}")
+check("«response_validator» содержит 7 моделей с быстрой головой и умным хвостом", len(val_cascade) == 7, f"got {val_cascade}")
 check("«response_validator» 1-я модель gemini-3.6-flash", val_cascade[0] == ("gemini-3.6-flash", "gemini"))
 check("«response_validator» 2-я модель gemini-3-flash-preview", val_cascade[1] == ("gemini-3-flash-preview", "gemini"))
 check("«response_validator» 3-я модель gemini-3.5-flash-lite", val_cascade[2] == ("gemini-3.5-flash-lite", "gemini"))
 check("«response_validator» 4-я модель openai/gpt-oss-120b", val_cascade[3] == ("openai/gpt-oss-120b", "groq"))
+check("«response_validator» хвост: helium -> 4-hydrogen -> 3.8-flash",
+      val_cascade[4:] == [("gemini-helium", "gemini"), ("gemini-4-hydrogen", "gemini"), ("gemini-3.8-flash", "gemini")],
+      f"got {val_cascade}")
 check("«response_validator» НЕ содержит слабую gemini-3.1-flash-lite", not any(m == "gemini-3.1-flash-lite" for m, _ in val_cascade))
 check("«response_validator» НЕ содержит agentrouter", not any(p == "agentrouter" for _, p in val_cascade))
 check(f"«response_validator» НЕ содержит {ar_model}", not any(m == ar_model for m, _ in val_cascade))
-check("«response_validator» НЕ содержит gemini-3.8-flash", not any(m == "gemini-3.8-flash" for m, _ in val_cascade))
 
 triage_cascade = gc.cascade_for_context({"kind": "llama_triage"})
 check("«llama_triage» НЕ содержит agentrouter", not any(p == "agentrouter" for _, p in triage_cascade))
@@ -549,11 +555,11 @@ check("«vision» 2-я модель gemini-3.1-flash-lite", vis_cascade[1] == ("
 check("«vision» 3-я модель gemini-3-flash-preview", vis_cascade[2] == ("gemini-3-flash-preview", "gemini"))
 check("«vision» 4-я модель gemini-3.6-flash", vis_cascade[3] == ("gemini-3.6-flash", "gemini"))
 
-# 4. Таймаут валидатора: максимум 25с на запрос при большом бюджете (MEDIUM)
-reset({m: ANY_FAIL for m in ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "qwen/qwen3.8-27b", "openai/gpt-oss-120b", "gemini-3.6-flash")}, spend_full_timeout=False)
+# 4. Таймаут валидатора: максимум 45с на запрос при большом бюджете (>= 45с)
+reset({m: ANY_FAIL for m in ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "qwen/qwen3.8-27b", "openai/gpt-oss-120b", "gemini-3.6-flash", "gemini-3-flash-preview", "gemini-helium", "gemini-4-hydrogen", "gemini-3.8-flash")}, spend_full_timeout=False)
 gc.generate_text("проверь черновик", {"kind": "response_validator"}, timeout=120)
 val_timeouts = timeouts_used()
-check("таймаут каждого запроса валидатора не превышает 25с", all(t <= 25.01 for t in val_timeouts), f"got {val_timeouts}")
+check("таймаут каждого запроса валидатора не превышает 45с", all(t <= 45.01 for t in val_timeouts), f"got {val_timeouts}")
 check("валидатор не делал запросов к agentrouter", not any(m == ar_model for m in models_used()))
 config.AGENTROUTER_KEYS = []
 
@@ -583,7 +589,9 @@ daily_groq_reqs = [m for m, p in [r for r in zip(models_used(), providers_used()
 check("сводка с промптом > 24k символов пропускает Groq", len(daily_groq_reqs) == 0, f"got {daily_groq_reqs}")
 
 gc.BANNED_MODELS_FILE = _ORIG_BANNED
+gc.BANNED_MODEL_REASONS_FILE = _ORIG_BANNED_REASONS
 gc.KEY_COOLDOWN_FILE = _ORIG_COOLDOWNS
+gc.GROUNDING_COOLDOWN_FILE = _ORIG_GROUNDING_COOLDOWNS
 gc.get_openai_client = _ORIG_GET_OPENAI_CLIENT
 gc._sleep_with_status = _ORIG_SLEEP_WITH_STATUS
 runtime_guard.SUMMARY_STATUS_PATH = _ORIG_STATUS

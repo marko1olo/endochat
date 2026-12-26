@@ -49,12 +49,16 @@ class TestLlmCascadeBudgetAudit(unittest.TestCase):
         self.orig_openai_client = gc.get_openai_client
         self.orig_sleep = gc._sleep_with_status
         self.orig_banned = gc.BANNED_MODELS_FILE
+        self.orig_banned_reasons = gc.BANNED_MODEL_REASONS_FILE
         self.orig_cooldowns = gc.KEY_COOLDOWN_FILE
+        self.orig_grounding_cooldowns = gc.GROUNDING_COOLDOWN_FILE
         self.orig_status_path = runtime_guard.SUMMARY_STATUS_PATH
 
         self.temp_dir = tempfile.mkdtemp()
         gc.BANNED_MODELS_FILE = os.path.join(self.temp_dir, "banned_models.json")
+        gc.BANNED_MODEL_REASONS_FILE = os.path.join(self.temp_dir, "banned_model_reasons.json")
         gc.KEY_COOLDOWN_FILE = os.path.join(self.temp_dir, "key_cooldowns.json")
+        gc.GROUNDING_COOLDOWN_FILE = os.path.join(self.temp_dir, "grounding_cooldowns.json")
         runtime_guard.SUMMARY_STATUS_PATH = os.path.join(self.temp_dir, "status.json")
 
         self.clock = Clock()
@@ -111,7 +115,9 @@ class TestLlmCascadeBudgetAudit(unittest.TestCase):
         gc.get_openai_client = self.orig_openai_client
         gc._sleep_with_status = self.orig_sleep
         gc.BANNED_MODELS_FILE = self.orig_banned
+        gc.BANNED_MODEL_REASONS_FILE = self.orig_banned_reasons
         gc.KEY_COOLDOWN_FILE = self.orig_cooldowns
+        gc.GROUNDING_COOLDOWN_FILE = self.orig_grounding_cooldowns
         runtime_guard.SUMMARY_STATUS_PATH = self.orig_status_path
 
     def test_01_budget_15s_reaches_groq_fallback(self):
@@ -232,11 +238,11 @@ class TestLlmCascadeBudgetAudit(unittest.TestCase):
         self.assertIn("Gemini", res.text)
         ar_calls = [(m, k, t) for m, k, t in self.requests_log if m == "deepseek-v4.1-flash"]
         self.assertGreaterEqual(len(ar_calls), 1)
-        self.assertLessEqual(sum(t for _, _, t in ar_calls), 240.05)
+        self.assertLessEqual(sum(t for _, _, t in ar_calls), 300.05)
         called_models = [m for m, _, _ in self.requests_log]
         self.assertIn("gemini-3.6-flash", called_models)
 
-        # Проверка потолка AgentRouter в generate_pm_supplement (<= 110с при наличии резерва)
+        # Проверка потолка AgentRouter в generate_pm_supplement (<= 130с при наличии резерва)
         self.requests_log.clear()
         self.clock.t = 0.0
         self.model_outcomes = {
@@ -246,7 +252,7 @@ class TestLlmCascadeBudgetAudit(unittest.TestCase):
         supp = gc.generate_pm_supplement("вопрос", "ответ", timeout=160.0)
         self.assertIsNotNone(supp)
         ar_supp_calls = [t for m, _, t in self.requests_log if m == "deepseek-v4.1-flash"]
-        self.assertTrue(ar_supp_calls and all(t <= 110.01 for t in ar_supp_calls), f"AR supplement timeouts exceeded 110s: {ar_supp_calls}")
+        self.assertTrue(ar_supp_calls and all(t <= 130.01 for t in ar_supp_calls), f"AR supplement timeouts exceeded 130s: {ar_supp_calls}")
 
     def test_06_expanded_agentrouter_360_and_validator_75_ceilings(self):
         """

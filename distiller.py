@@ -1039,15 +1039,19 @@ async def process_batch(messages, parent_lookup=None):
 
     import gemini_knowledge  # ленивый импорт: держит модуль импортируемым без .env
     loop = asyncio.get_running_loop()
+    truncated_call = False
     try:
         raw_res = await asyncio.wait_for(
             loop.run_in_executor(None, gemini_knowledge.generate_fact_json, prompt),
-            timeout=150.0,
+            timeout=210.0,
         )
+        truncated_call = bool(getattr(gemini_knowledge, "was_last_call_truncated", lambda: False)())
     except asyncio.TimeoutError:
-        logger.error("Дедлайн 150 с в process_batch истёк на ожидании gemini_knowledge.generate_fact_json")
+        logger.error("Дедлайн 210 с в process_batch истёк на ожидании gemini_knowledge.generate_fact_json")
         raw_res = None
     facts, status = parse_facts(raw_res)
+    if truncated_call and status in ("ok", "salvaged"):
+        status = "truncated"
     return facts, status, stats
 
 
@@ -1438,7 +1442,7 @@ async def main():
 
         facts, status, stats = await process_batch(rows)
 
-        if status in ("no_response", "parse_error"):
+        if status in ("no_response", "parse_error", "truncated"):
             # Ключевая правка (F2): отказ — НЕ повод выжигать реплики.
             if attempts < MAX_BATCH_ATTEMPTS:
                 logger.warning(
