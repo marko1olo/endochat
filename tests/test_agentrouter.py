@@ -461,11 +461,14 @@ check(
 config.AGENTROUTER_KEYS = ["sk-test-agentrouter-key-12345"]
 pm_web_c = gc.cascade_for_context({"kind": "pm_web_lookup", "thinking_level": "MEDIUM"})
 check(
-    "pm_web_lookup ставит AgentRouter первым и опускает gemini-3.1-flash-lite после 3.6/3.5-lite",
+    "pm_web_lookup ставит AgentRouter первым, затем Groq 120B и актуальный пул Gemini",
     pm_web_c[0] == (ar_model, "agentrouter")
-    and pm_web_c[1:5] == [
+    and pm_web_c[1:8] == [
         ("openai/gpt-oss-120b", "groq"),
+        ("gemini-helium", "gemini"),
+        ("gemini-4-hydrogen", "gemini"),
         ("gemini-3.6-flash", "gemini"),
+        ("gemini-3-flash-preview", "gemini"),
         ("gemini-3.5-flash-lite", "gemini"),
         ("gemini-3.1-flash-lite", "gemini"),
     ],

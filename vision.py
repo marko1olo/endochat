@@ -977,8 +977,9 @@ async def _describe_bytes_cascade(
     if deadline is None:
         deadline = time.monotonic() + float(vision_cascade_budget_seconds())
 
-    # Load balancing pool (fallback: gemini-3.8-flash, gemini-3.7-flash): высококвотные Flash-Lite для фонового разбора и Qwen (Groq) fallback.
-    # Не сжигает дефицитные квоты умных 3.8/3.7 на рутинные фоновые снимки.
+    # Load balancing pool (4 модели = макс 8 попыток, очередь <16ч по test_vision_budget.py):
+    # высококвотные Flash-Lite (500 RPD/ключ = 9000 RPD вместе) + Qwen (Groq) + DeepSeek (AgentRouter).
+    # Умные 20-RPD модели (helium/hydrogen/3.8) берегутся для клинического ответа, а не фоновых фото.
     models_pool = [
         ("gemini-3.5-flash-lite", "gemini"),
         ("gemini-3.1-flash-lite", "gemini"),

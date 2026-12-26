@@ -123,6 +123,8 @@ class TestLlmCascadeBudgetAudit(unittest.TestCase):
         """
         # Симулируем: gemini-3.1-flash-lite и gemini-3.5-flash-lite падают по таймауту
         self.model_outcomes = {
+            "gemini-3.6-flash": Exception("Request timed out."),
+            "gemini-3-flash-preview": Exception("Request timed out."),
             "gemini-3.1-flash-lite": Exception("Request timed out."),
             "gemini-3.5-flash-lite": Exception("Request timed out."),
             "openai/gpt-oss-120b": "Клинический вердикт валидатора: OK",
@@ -188,8 +190,10 @@ class TestLlmCascadeBudgetAudit(unittest.TestCase):
         никогда не превышает исходный бюджет при любых размерах бюджета (15c, 30c, 60c, 90c, 2100c).
         """
         self.model_outcomes = {m: Exception("deterministic error") for m in (
-            "deepseek-v4.1-flash", "gpt-6.2-sol", "openai/gpt-oss-120b", "gemini-3.6-flash", "gemini-3.8-flash",
-            "gemini-3.7-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "qwen/qwen3.8-27b"
+            "deepseek-v4.1-flash", "gpt-6.2-sol", "openai/gpt-oss-120b",
+            "gemini-helium", "gemini-4-hydrogen", "gemini-3.6-flash", "gemini-3-flash-preview",
+            "gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite",
+            "gemma-4-26b-a4b-it", "gemma-4-31b-it", "qwen/qwen3.8-27b"
         )}
         self.spend_full_timeout = True
 
@@ -215,6 +219,8 @@ class TestLlmCascadeBudgetAudit(unittest.TestCase):
         self.spend_full_timeout = True
         self.model_outcomes = {
             "deepseek-v4.1-flash": Exception("Request timed out."),
+            "gemini-helium": Exception("503 overloaded"),
+            "gemini-4-hydrogen": Exception("503 overloaded"),
             "gemini-3.1-flash-lite": Exception("503 overloaded"),
             "gemini-3.5-flash-lite": Exception("503 overloaded"),
             "openai/gpt-oss-120b": Exception("503 overloaded"),
@@ -253,6 +259,11 @@ class TestLlmCascadeBudgetAudit(unittest.TestCase):
         self.spend_full_timeout = True
         self.model_outcomes = {
             "deepseek-v4.1-flash": Exception("Request timed out."),
+            "gemini-helium": Exception("503 overloaded"),
+            "gemini-4-hydrogen": Exception("503 overloaded"),
+            "gemini-3.6-flash": Exception("503 overloaded"),
+            "gemini-3-flash-preview": Exception("503 overloaded"),
+            "gemini-3.5-flash-lite": Exception("503 overloaded"),
             "gemini-3.1-flash-lite": "Ответ Gemini после таймаута DeepSeek.",
         }
         res = gc.generate_text("сложный клинический кейс", {"kind": "pm_chat", "thinking_level": "HIGH"}, timeout=360.0)
@@ -263,10 +274,10 @@ class TestLlmCascadeBudgetAudit(unittest.TestCase):
         self.requests_log.clear()
         self.clock.t = 0.0
         self.spend_full_timeout = False
-        self.model_outcomes = {"gemini-3.1-flash-lite": '{"ok": true, "reason": "ok"}'}
+        self.model_outcomes = {"gemini-3.6-flash": '{"ok": true, "reason": "ok"}'}
         val = gc.generate_text("проверка", {"kind": "response_validator", "thinking_level": "MEDIUM"}, timeout=35.0)
         self.assertIsNotNone(val)
-        val_calls = [t for m, _, t in self.requests_log if m == "gemini-3.1-flash-lite"]
+        val_calls = [t for m, _, t in self.requests_log if m == "gemini-3.6-flash"]
         self.assertTrue(val_calls and 12.0 <= val_calls[0] <= 25.0, f"Expected validator call timeout 12-25s, got {val_calls}")
 
 
