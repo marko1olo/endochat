@@ -104,17 +104,25 @@ async def classify_fact(client, content, f_id):
     4. ФОРМАТ ОТВЕТА: СТРОГО JSON: {{"codes": ["X.X.X", "Y.Y.Y"]}}
     5. ТОЛЬКО ЦИФРЫ: В массив "codes" пиши ТОЛЬКО цифровой код. Названия текстом писать КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО.
     """
+    est_in = int(len(prompt) / 1.7)
+    if est_in > 13000:
+        print(f"   [ПРОПУСК] ID {f_id}: est_in={est_in} > 13000 (лимит Gemma 4 16K TPM).")
+        return None
+    gemma_max_out = max(1024, min(8192, 15500 - est_in))
     try:
-        response = await asyncio.to_thread(
-            client.models.generate_content,
-            model=MODEL_ID,
-            contents=prompt,
-            config=types.GenerateContentConfig(temperature=0.0, max_output_tokens=1024, safety_settings=[
-            types.SafetySetting(category="HARM_CATEGORY_HATE_SPEECH", threshold="BLOCK_NONE"),
-            types.SafetySetting(category="HARM_CATEGORY_HARASSMENT", threshold="BLOCK_NONE"),
-            types.SafetySetting(category="HARM_CATEGORY_SEXUALLY_EXPLICIT", threshold="BLOCK_NONE"),
-            types.SafetySetting(category="HARM_CATEGORY_DANGEROUS_CONTENT", threshold="BLOCK_NONE")
-        ])
+        response = await asyncio.wait_for(
+            asyncio.to_thread(
+                client.models.generate_content,
+                model=MODEL_ID,
+                contents=prompt,
+                config=types.GenerateContentConfig(temperature=0.0, max_output_tokens=gemma_max_out, safety_settings=[
+                types.SafetySetting(category="HARM_CATEGORY_HATE_SPEECH", threshold="BLOCK_NONE"),
+                types.SafetySetting(category="HARM_CATEGORY_HARASSMENT", threshold="BLOCK_NONE"),
+                types.SafetySetting(category="HARM_CATEGORY_SEXUALLY_EXPLICIT", threshold="BLOCK_NONE"),
+                types.SafetySetting(category="HARM_CATEGORY_DANGEROUS_CONTENT", threshold="BLOCK_NONE")
+            ])
+            ),
+            timeout=60.0,
         )
         if not response or not response.text:
             # Пустой ответ раньше уезжал в базу кодом 10.1 с is_reclassified = 1.

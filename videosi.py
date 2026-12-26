@@ -113,6 +113,12 @@ async def classify_video(body):
     if not keys:
         return FALLBACK_CODE
 
+    est_in = int(len(prompt) / 1.7)
+    if est_in > 13000:
+        print(f"\n   [ПРОПУСК] est_in={est_in} > 13000 (лимит Gemma 4 16K TPM).")
+        return FALLBACK_CODE
+    gemma_max_out = max(1024, min(8192, 15500 - est_in))
+
     # Пробуем все ключи по очереди, если один не сработал
     for api_key in keys:
         client = None
@@ -129,7 +135,7 @@ async def classify_video(body):
                     client.models.generate_content,
                     model=MODEL_ID,
                     contents=prompt,
-                    config=types.GenerateContentConfig(temperature=0.0, max_output_tokens=1024, safety_settings=[
+                    config=types.GenerateContentConfig(temperature=0.0, max_output_tokens=gemma_max_out, safety_settings=[
                         types.SafetySetting(category="HARM_CATEGORY_HATE_SPEECH", threshold="BLOCK_NONE"),
                         types.SafetySetting(category="HARM_CATEGORY_HARASSMENT", threshold="BLOCK_NONE"),
                         types.SafetySetting(category="HARM_CATEGORY_SEXUALLY_EXPLICIT", threshold="BLOCK_NONE"),

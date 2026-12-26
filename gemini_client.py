@@ -1280,6 +1280,41 @@ COMFORT_REQUEST_SECONDS = 92.0
 BUDGET_RESERVE_SHARE = 0.85
 
 
+_FAST_TAIL_MODELS = frozenset({
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-3-flash-preview",
+})
+_HEAVY_CASCADE_MODELS = frozenset({
+    "deepseek-v4.1-flash",
+    "gemini-helium",
+    "gemini-4-hydrogen",
+    "gemini-3.8-flash",
+    "gemini-3.6-flash",
+})
+
+
+def _is_fast_tail_model(model_name: str, provider: str) -> bool:
+    return provider == "gemini" and str(model_name or "").lower() in _FAST_TAIL_MODELS
+
+
+def _is_heavy_cascade_model(model_name: str, provider: str) -> bool:
+    if provider == "agentrouter":
+        return True
+    return str(model_name or "").lower() in _HEAVY_CASCADE_MODELS
+
+
+def _is_timeout_error(err_msg: str, exc: BaseException | None = None) -> bool:
+    if isinstance(exc, TimeoutError):
+        return True
+    if exc is not None and type(exc).__name__ in (
+        "APITimeoutError", "ReadTimeout", "ConnectTimeout", "PoolTimeout", "WriteTimeout"
+    ):
+        return True
+    low = str(err_msg or "").lower()
+    return any(tok in low for tok in ("timed out", "timeout", "deadline exceeded", "deadline_exceeded"))
+
+
 def model_min_budget_seconds(model_name: str, provider: str, is_triage: bool = False) -> float:
     """Минимальный бюджет, необходимый модели для осмысленной попытки ответа."""
     if provider == "groq":
@@ -2294,6 +2329,19 @@ def generate_text(prompt, status_context=None, timeout=None):
             budget, usable, guard_margin, len(active_cascade), max_attempts
         )
 
+    fast_tail_reserve = 0.0
+    if (
+        deadline is not None
+        and usable is not None
+        and (is_chatbot or is_media)
+        and not is_triage
+        and not is_validator
+        and usable >= 90.0
+        and any(_is_fast_tail_model(m, p) for m, p in active_cascade)
+    ):
+        fast_tail_reserve = round(min(45.0, usable * 0.22), 2)
+        logger.debug("Fast tail reserve active: %.1fs (usable=%.1fs)", fast_tail_reserve, usable)
+
     out_of_budget = False
     requests_made = 0
     max_media_rounds = 8 if is_media else 1
@@ -2360,23 +2408,60 @@ def generate_text(prompt, status_context=None, timeout=None):
                 )
 
             # Бюджет попыток — это число РЕАЛЬНЫХ запросов, каждый на своём ключе.
+            _tail_after = active_cascade[model_index + 1:]
+            _is_heavy_cur = _is_heavy_cascade_model(model_name, provider)
+            _tail_has_fast = any(_is_fast_tail_model(sm, sp) for sm, sp in _tail_after)
+            _tail_has_live_fast = (
+                _is_heavy_cur
+                and _tail_has_fast
+                and any(
+                    _is_fast_tail_model(sm, sp)
+                    and bool(available_keys(sp, provider_pool(sp), model_name=sm)[0])
+                    for sm, sp in _tail_after
+                )
+            )
+            if (
+                deadline is not None
+                and (is_chatbot or is_media)
+                and not is_triage
+                and not is_validator
+                and _tail_has_live_fast
+                and len(prompt) > 30000
+                and (deadline - time.monotonic()) < 60.0
+            ):
+                logger.info(
+                    "Skipping heavy model %s on oversized prompt (chars=%d, %.1fs left < 60.0s); going directly to fast fallback.",
+                    model_name, len(prompt), max(0.0, deadline - time.monotonic()),
+                )
+                continue
             attempts_planned = min(max_attempts, len(available))
             attempts_limit = attempts_planned
             _fast_fail_bonus_cap = min(len(available), attempts_planned + 3)
             _tail_reserve_fast = sum(
                 model_min_budget_seconds(sm, sp, is_triage=(is_triage or is_validator))
-                for sm, sp in active_cascade[model_index + 1:]
+                for sm, sp in _tail_after
             )
             is_last_model = (model_index == len(active_cascade) - 1) and (media_round + 1 >= max_media_rounds)
+            _ar_cap = (
+                min(
+                    chat_ceiling,
+                    max(
+                        model_min_budget_seconds(model_name, provider, is_triage=is_triage),
+                        usable - fast_tail_reserve,
+                    ),
+                )
+                if (chat_ceiling is not None and usable is not None and fast_tail_reserve > 0.0 and _tail_has_live_fast)
+                else chat_ceiling
+            )
             ar_model_deadline = (
-                time.monotonic() + chat_ceiling
+                time.monotonic() + _ar_cap
                 if (
                     provider == "agentrouter"
                     and is_chatbot
                     and timeout is not None
                     and usable is not None
                     and usable >= 120.0
-                    and chat_ceiling is not None
+                    and _ar_cap is not None
                     and len(active_cascade) > 1
                 )
                 else None
@@ -2391,7 +2476,26 @@ def generate_text(prompt, status_context=None, timeout=None):
                     if ar_rem < model_min_budget_seconds(model_name, provider, is_triage=is_triage):
                         logger.info(
                             "AgentRouter per-model cap exhausted (%.1fs left of %.1fs); proceeding to fallback models in cascade.",
-                            max(0.0, ar_rem), chat_ceiling,
+                            max(0.0, ar_rem), _ar_cap,
+                        )
+                        break
+
+                if (
+                    deadline is not None
+                    and fast_tail_reserve > 0.0
+                    and _tail_has_live_fast
+                ):
+                    _rem_for_heavy = deadline - time.monotonic()
+                    _min_heavy_slice = (
+                        10.0
+                        if (timeout and float(timeout) >= 180.0)
+                        else model_min_budget_seconds(model_name, provider, is_triage=is_triage)
+                    )
+                    if (_rem_for_heavy - fast_tail_reserve) < _min_heavy_slice:
+                        logger.info(
+                            "Preserving fast tail reserve (%.1fs): skipping heavy model %s (%.1fs left, %.1fs spare < %.1fs).",
+                            fast_tail_reserve, model_name, max(0.0, _rem_for_heavy),
+                            max(0.0, _rem_for_heavy - fast_tail_reserve), _min_heavy_slice,
                         )
                         break
 
@@ -2535,7 +2639,27 @@ def generate_text(prompt, status_context=None, timeout=None):
                         model_min_budget_seconds(model_name, provider, is_triage=is_triage),
                         ar_model_deadline - time.monotonic(),
                     )
-                    call_timeout = round(min(call_timeout, chat_ceiling, ar_rem), 2)
+                    call_timeout = round(min(call_timeout, _ar_cap, ar_rem), 2)
+                if (
+                    deadline is not None
+                    and fast_tail_reserve > 0.0
+                    and _tail_has_live_fast
+                ):
+                    _heavy_spare = max(0.0, (deadline - time.monotonic()) - fast_tail_reserve)
+                    _min_heavy_slice = (
+                        10.0
+                        if (timeout and float(timeout) >= 180.0)
+                        else model_min_budget_seconds(model_name, provider, is_triage=is_triage)
+                    )
+                    if provider != "agentrouter":
+                        _heavy_left = sum(
+                            1 for sm, sp in active_cascade[model_index:]
+                            if _is_heavy_cascade_model(sm, sp)
+                        )
+                        _heavy_slice = max(_min_heavy_slice, _heavy_spare / max(1, min(2, _heavy_left)))
+                        call_timeout = round(min(call_timeout, _heavy_spare, _heavy_slice), 2)
+                    else:
+                        call_timeout = round(min(call_timeout, _heavy_spare), 2)
 
                 client = None
                 adapted_prompt = None
@@ -2727,11 +2851,15 @@ def generate_text(prompt, status_context=None, timeout=None):
                         try:
                             import blocking_tools as _bt_fb
                             _fb_rem = (deadline - time.monotonic()) if deadline is not None else 30.0
+                            if fast_tail_reserve > 0.0 and _tail_has_live_fast:
+                                _fb_avail = _fb_rem - fast_tail_reserve
+                            else:
+                                _fb_avail = _fb_rem
                             _fb_txt, _fb_urls = _bt_fb.keenable_multi_search_sync(
                                 [str(status_context.get("web_fallback_query"))[:180]],
                                 max_results=4,
                                 max_fetch=2,
-                                timeout=min(14.0, max(5.0, _fb_rem - 12.0)),
+                                timeout=min(14.0, max(5.0, _fb_avail - 12.0)),
                             )
                             if _fb_txt and _fb_txt != "[SEARCH_UNAVAILABLE]":
                                 tool_grounding_ref = _sanitize_agentrouter_text(_fb_txt)[:36000]
@@ -3472,6 +3600,18 @@ def generate_text(prompt, status_context=None, timeout=None):
                     if failure_reason == "key_denied":
                         logger.info(f"{provider.capitalize()} key denied (403), switching key without sleeping.")
                         continue
+
+                    if (
+                        _is_heavy_cur
+                        and not is_last_model
+                        and _is_timeout_error(err_msg, exc)
+                        and _attempt_elapsed >= 10.0
+                    ):
+                        logger.warning(
+                            "Heavy model %s/%s hit slow timeout (%.1fs >= 10.0s); moving to next model instead of retrying second key.",
+                            provider, model_name, _attempt_elapsed,
+                        )
+                        break
 
                     # Сон нужен только тому, кто ещё будет повторять. На последней
                     # попытке последней модели дальше стоит return None — 8-10 с сна
@@ -4559,7 +4699,7 @@ def generate_google_grounding(prompt_or_query, timeout=160.0):
             key_id = f"gemini...{api_key[-5:]}" if api_key else "none"
             client = None
             try:
-                rem_call = max(5.0, min(deadline - time.monotonic(), 30.0))
+                rem_call = max(5.0, min(deadline - time.monotonic(), 60.0))
                 try:
                     client = genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=int(rem_call * 1000)))
                 except Exception:

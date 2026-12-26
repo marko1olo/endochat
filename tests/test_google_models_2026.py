@@ -553,3 +553,153 @@ def test_fast_429_key_rotation_bonus_on_13_keys():
         res = gc.generate_text("вопрос", {"kind": "pm_chat"}, timeout=120.0)
     assert res is not None and res.text == "OK_KEY6"
     assert len(tried) == 6 and len(set(tried)) == 6
+
+
+def test_fast_tail_reserve_single_timeout_per_heavy_and_grounding_preserved():
+    """
+    Reproduces the 18:09 bot.log failure mode (97k pm_chat with photo, budget=360s):
+    - deepseek-v4.1-flash hangs (~220s), gemini-helium times out, gemini-4-hydrogen times out
+    - heavy models try ONLY 1 key on slow timeout (>=10s), never 2 keys in a row
+    - fast_tail_reserve guarantees >= 30s left when reaching gemini-3.5-flash-lite
+    - tool_grounding_ref gathered before heavy failure is injected into gemini-3.5-flash-lite
+    - budget=31s oversized (97k) retry skips heavy models immediately straight to fast fallback
+    """
+    import blocking_tools as bt
+
+    clock_t = [0.0]
+
+    class FakeClock:
+        @staticmethod
+        def monotonic():
+            return clock_t[0]
+
+        @staticmethod
+        def time():
+            return 1731100000.0 + clock_t[0]
+
+        @staticmethod
+        def sleep(s):
+            clock_t[0] += float(s)
+
+    seen_calls = []
+
+    class FakeComp:
+        def __init__(self, key, timeout):
+            self.key = key
+            self.timeout = timeout
+
+        def create(self, **kwargs):
+            model = kwargs["model"]
+            rem_at_start = current_usable[0] - clock_t[0]
+            seen_calls.append((model, self.key, round(self.timeout, 2), round(rem_at_start, 2), kwargs["messages"]))
+            if model == "gemini-helium" and helium_503[0]:
+                raise RuntimeError("503 Service Unavailable")
+            if model in ("deepseek-v4.1-flash", "gemini-helium", "gemini-4-hydrogen", "gemini-3.6-flash"):
+                clock_t[0] += self.timeout
+                raise TimeoutError("Request timed out.")
+            if model == "gemini-3-flash-preview":
+                raise RuntimeError("503 Service Unavailable")
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content="OK_LITE_GROUNDED"), finish_reason="stop")]
+            )
+
+    current_usable = [306.0]
+    helium_503 = [True]
+
+    def fake_pool(provider):
+        if provider == "agentrouter":
+            return ["sk-ar-1", "sk-ar-2"]
+        if provider == "gemini":
+            return ["AIzaGk1", "AIzaGk2", "AIzaGk3"]
+        if provider == "groq":
+            return ["gsk-1"]
+        return []
+
+    def fake_keenable(queries, max_results=4, max_fetch=2, timeout=14.0):
+        clock_t[0] += 5.0
+        return ("KEENABLE_MARKER_36_PROTOCOL: NaOCl 3% + EDTA 17%", ["https://pubmed.ncbi.nlm.nih.gov/999/"])
+
+    def fake_note_failure(provider, key, err, model_name=None):
+        return "model_overloaded" if "503" in str(err) else "request_failed"
+
+    prompt_97k = "Клинический случай зуба 36. " * 4000
+    assert len(prompt_97k) > 90000
+    with patch.object(gc, "time", FakeClock), \
+         patch.object(gc, "provider_pool", side_effect=fake_pool), \
+         patch.object(gc, "available_keys", side_effect=lambda p, keys, model_name=None: (list(keys), [], 0)), \
+         patch.object(gc, "active_models", side_effect=lambda c: list(c)), \
+         patch.object(gc, "note_key_failure", side_effect=fake_note_failure), \
+         patch.object(gc, "note_success"), \
+         patch.object(gc, "_sleep_with_status", side_effect=lambda s, *a: FakeClock.sleep(s)), \
+         patch.object(gc, "_has_keenable_keys", return_value=True), \
+         patch.object(bt, "keenable_multi_search_sync", side_effect=fake_keenable), \
+         patch.object(gc, "get_provider_client", side_effect=lambda p, k, timeout=None: SimpleNamespace(chat=SimpleNamespace(completions=FakeComp(k, timeout)), close=lambda: None)):
+        res = gc.generate_text(
+            prompt_97k,
+            {
+                "kind": "pm_chat",
+                "has_media": True,
+                "thinking_level": "HIGH",
+                "enable_web_tools": True,
+                "web_fallback_query": "tooth 36 protocol",
+            },
+            timeout=360.0,
+        )
+
+    assert res is not None and res.text == "OK_LITE_GROUNDED"
+    assert "KEENABLE_MARKER_36_PROTOCOL" in (res.grounding_text or "")
+    models_called = [m for m, _, _, _, _ in seen_calls]
+    assert models_called.count("deepseek-v4.1-flash") == 1
+    assert models_called.count("gemini-helium") == 1
+    assert models_called.count("gemini-4-hydrogen") == 1
+    assert "gemini-3.5-flash-lite" in models_called
+    lite_call = next(c for c in seen_calls if c[0] == "gemini-3.5-flash-lite")
+    assert lite_call[3] >= 30.0, f"Expected >=30s remaining for 3.5-flash-lite, got {lite_call[3]}s; calls={[(m,t,r) for m,_,t,r,_ in seen_calls]}"
+    lite_user_txt = next(m["content"] for m in lite_call[4] if m["role"] == "user")
+    assert "KEENABLE_MARKER_36_PROTOCOL" in str(lite_user_txt)
+
+    # 2) budget=120s (usable=117.0 >= 90.0) activates fast_tail_reserve (25.74s)
+    clock_t[0] = 0.0
+    current_usable[0] = 117.0
+    helium_503[0] = False
+    seen_calls.clear()
+    with patch.object(gc, "time", FakeClock), \
+         patch.object(gc, "provider_pool", side_effect=fake_pool), \
+         patch.object(gc, "available_keys", side_effect=lambda p, keys, model_name=None: (list(keys), [], 0)), \
+         patch.object(gc, "active_models", side_effect=lambda c: list(c)), \
+         patch.object(gc, "note_key_failure", side_effect=fake_note_failure), \
+         patch.object(gc, "note_success"), \
+         patch.object(gc, "_sleep_with_status", side_effect=lambda s, *a: FakeClock.sleep(s)), \
+         patch.object(gc, "get_provider_client", side_effect=lambda p, k, timeout=None: SimpleNamespace(chat=SimpleNamespace(completions=FakeComp(k, timeout)), close=lambda: None)):
+        res_120 = gc.generate_text(
+            "Клинический случай зуба 36.",
+            {"kind": "pm_chat", "has_media": True, "thinking_level": "HIGH"},
+            timeout=120.0,
+        )
+    assert res_120 is not None and res_120.text == "OK_LITE_GROUNDED"
+    fast_120 = next(c for c in seen_calls if c[0] == "gemini-3-flash-preview")
+    lite_120 = next(c for c in seen_calls if c[0] == "gemini-3.5-flash-lite")
+    assert fast_120[3] >= 23.0, f"Expected >=23s remaining when entering fast tail at budget=120s, got {fast_120[3]}s; calls={[(m,t,r) for m,_,t,r,_ in seen_calls]}"
+    assert lite_120[3] >= 20.0, f"Expected >=20s remaining for 3.5-flash-lite at budget=120s, got {lite_120[3]}s; calls={[(m,t,r) for m,_,t,r,_ in seen_calls]}"
+
+    # 3) budget=31s oversized (97k) retry skips heavy models immediately straight to fast fallback
+    clock_t[0] = 0.0
+    current_usable[0] = 29.45
+    seen_calls.clear()
+    with patch.object(gc, "time", FakeClock), \
+         patch.object(gc, "provider_pool", side_effect=fake_pool), \
+         patch.object(gc, "available_keys", side_effect=lambda p, keys, model_name=None: (list(keys), [], 0)), \
+         patch.object(gc, "active_models", side_effect=lambda c: list(c)), \
+         patch.object(gc, "note_key_failure", side_effect=fake_note_failure), \
+         patch.object(gc, "note_success"), \
+         patch.object(gc, "_sleep_with_status", side_effect=lambda s, *a: FakeClock.sleep(s)), \
+         patch.object(gc, "get_provider_client", side_effect=lambda p, k, timeout=None: SimpleNamespace(chat=SimpleNamespace(completions=FakeComp(k, timeout)), close=lambda: None)):
+        res_31 = gc.generate_text(
+            prompt_97k,
+            {"kind": "pm_chat", "has_media": True, "thinking_level": "HIGH"},
+            timeout=31.0,
+        )
+    assert res_31 is not None and res_31.text == "OK_LITE_GROUNDED"
+    retry_models = [m for m, _, _, _, _ in seen_calls]
+    assert retry_models[0] == "gemini-3-flash-preview"
+    assert not (set(retry_models) & {"deepseek-v4.1-flash", "gemini-helium", "gemini-4-hydrogen", "gemini-3.6-flash"})
