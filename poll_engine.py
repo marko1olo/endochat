@@ -38,6 +38,7 @@
 from __future__ import annotations
 
 import datetime
+import html as _std_html
 import json
 import logging
 import os
@@ -1633,23 +1634,30 @@ POLL_FALLBACK_PRESETS: List[Dict[str, Any]] = [
 
 def truncate_html_aware(text: str, max_len: int, ellipsis: str = "...") -> str:
     """
-    Обрезает текст до max_len символов по границе слов без нарушения HTML-разметки.
+    Обрезает текст до max_len символов (UTF-16 единиц Telegram) по границе слов без нарушения HTML-разметки.
     Автоматически закрывает открытые HTML-теги в корректном порядке.
-    Гарантирует, что telethon.extensions.html.parse(result)[0] <= max_len.
+    Гарантирует, что tg_utf16_len(telethon.extensions.html.parse(result)[0]) <= max_len.
     """
     if not text:
         return ""
 
+    try:
+        import html_safe as _hs
+        _u16_len = _hs.tg_utf16_len
+    except Exception:
+        _u16_len = len
+
     text = text.strip()
     try:
-        plain_len = len(html.parse(text)[0])
+        plain_len = _u16_len(html.parse(text)[0])
     except Exception:
-        plain_len = len(text)
+        plain_len = _u16_len(text)
 
     if plain_len <= max_len:
         return text
 
-    target_plain_len = max_len - len(ellipsis) if max_len > len(ellipsis) else max_len
+    ellipsis_len = _u16_len(ellipsis)
+    target_plain_len = max_len - ellipsis_len if max_len > ellipsis_len else max_len
     if target_plain_len <= 0:
         return text[:max_len]
 
@@ -1679,17 +1687,30 @@ def truncate_html_aware(text: str, max_len: int, ellipsis: str = "...") -> str:
                 res_tokens.append(token)
         else:
             # Текстовый токен
-            if current_plain_len + len(token) <= target_plain_len:
+            tok_len = _u16_len(token)
+            if current_plain_len + tok_len <= target_plain_len:
                 res_tokens.append(token)
-                current_plain_len += len(token)
+                current_plain_len += tok_len
             else:
                 available = target_plain_len - current_plain_len
-                sub = token[:available]
+                if available <= 0:
+                    res_tokens.append(ellipsis)
+                    current_plain_len += ellipsis_len
+                    break
+                used = 0
+                cut_idx = 0
+                for ch_i, ch in enumerate(token):
+                    ch_w = _u16_len(ch)
+                    if used + ch_w > available:
+                        break
+                    used += ch_w
+                    cut_idx = ch_i + 1
+                sub = token[:cut_idx]
                 last_space = max(sub.rfind(" "), sub.rfind("\n"), sub.rfind("\t"))
                 if last_space > 0:
                     sub = sub[:last_space].rstrip(",.;:!? ")
                 res_tokens.append(sub + ellipsis)
-                current_plain_len += len(sub) + len(ellipsis)
+                current_plain_len += _u16_len(sub) + ellipsis_len
                 break
 
     # Закрываем все незакрытые теги в обратном порядке
@@ -1698,19 +1719,26 @@ def truncate_html_aware(text: str, max_len: int, ellipsis: str = "...") -> str:
 
     result = "".join(res_tokens).strip()
 
-    # Финальная страховка длины через html.parse
+    # Финальная страховка длины через html.parse в UTF-16 единицах Telegram
     try:
-        p_len = len(html.parse(result)[0])
-        if p_len > max_len:
-            plain_only = html.parse(result)[0]
-            cutoff = max_len - len(ellipsis) if max_len > len(ellipsis) else max_len
-            sub_cut = plain_only[:cutoff]
+        plain_only = html.parse(result)[0]
+        if _u16_len(plain_only) > max_len:
+            cutoff = max_len - ellipsis_len if max_len > ellipsis_len else max_len
+            used = 0
+            cut_idx = 0
+            for ch_i, ch in enumerate(plain_only):
+                ch_w = _u16_len(ch)
+                if used + ch_w > cutoff:
+                    break
+                used += ch_w
+                cut_idx = ch_i + 1
+            sub_cut = plain_only[:cut_idx]
             last_space = sub_cut.rfind(" ")
             if last_space > 0:
                 sub_cut = sub_cut[:last_space].rstrip(",.;:!? ")
             result = sub_cut + ellipsis
     except Exception:
-        if len(result) > max_len:
+        if _u16_len(result) > max_len:
             result = result[:max_len]
 
     return result
@@ -1866,14 +1894,18 @@ def generate_evening_poll_debrief(
         if 0 <= payload.correct_option_id < len(payload.options):
             resolved_corr = payload.options[payload.correct_option_id]
 
-    topic_badge = f" [{resolved_topic}]" if resolved_topic else ""
+    safe_topic = _std_html.escape(resolved_topic)
+    safe_q = _std_html.escape(resolved_q)
+    safe_corr = _std_html.escape(str(resolved_corr)) if resolved_corr else ""
+
+    topic_badge = f" [{safe_topic}]" if safe_topic else ""
     parts = [f"🏁 <b>Клинический разбор кейса{topic_badge}:</b>\n"]
 
-    if resolved_q:
-        parts.append(f"📋 <b>Кейс:</b> <i>{resolved_q}</i>\n")
+    if safe_q:
+        parts.append(f"📋 <b>Кейс:</b> <i>{safe_q}</i>\n")
 
-    if resolved_corr and str(resolved_poll_type).lower() == "quiz":
-        parts.append(f"✅ <b>Эталонная тактика:</b> <i>{resolved_corr}</i>\n")
+    if safe_corr and str(resolved_poll_type).lower() == "quiz":
+        parts.append(f"✅ <b>Эталонная тактика:</b> <i>{safe_corr}</i>\n")
 
     if vote_stats and vote_stats.get("total_votes", 0) > 0:
         total = vote_stats["total_votes"]

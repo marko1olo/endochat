@@ -364,6 +364,126 @@ def test_vision_cjk_translation_uses_gemini_not_groq_qwen():
     assert "периапикальный" in translated
 
 
+def test_vision_resolution_budget_groq_compression_max_tokens_and_short_endings():
+    import io
+    import numpy as np
+    from PIL import Image
+    import media_tools
+
+    # 1. media_tools._prepare_image_sync keeps up to 1280px at quality=85
+    rng = np.random.default_rng(7)
+    arr = rng.integers(0, 256, size=(1200, 1600, 3), dtype=np.uint8)
+    with tempfile.TemporaryDirectory() as tmpdir:
+        src_path = os.path.join(tmpdir, "big_rad.png")
+        Image.fromarray(arr, mode="RGB").save(src_path, format="PNG")
+        out_bytes, err = media_tools._prepare_image_sync(src_path)
+        assert err is None and out_bytes
+        with Image.open(io.BytesIO(out_bytes)) as out_img:
+            assert max(out_img.size) == 1280
+            assert out_img.size == (1280, 960)
+
+    # 2. Realistic vision_cascade_budget_seconds with 1 AgentRouter timeout + remaining models
+    expected_budget = int(
+        vision.AGENTROUTER_VISION_HTTP_TIMEOUT_SECONDS
+        + (vision.VISION_MODEL_POOL_SIZE - 1)
+        * vision.VISION_KEYS_PER_MODEL
+        * (vision.GROQ_HTTP_TIMEOUT_SECONDS + vision.VISION_MIN_CALL_INTERVAL_SECONDS)
+    )
+    assert vision.vision_cascade_budget_seconds() == expected_budget
+    assert vision.VISION_MAX_TOTAL_RAW_BYTES == 900_000
+    assert vision.VISION_PREFLIGHT_TIERS[0] == (1280, 82)
+
+    # 3. Groq gets compressed <=220KB batch while Gemini/AgentRouter keep full-res; Gemini max_tokens=8192
+    big_frames = []
+    for seed in range(2):
+        f_arr = np.random.default_rng(100 + seed).integers(0, 256, size=(600, 600, 3), dtype=np.uint8)
+        buf = io.BytesIO()
+        Image.fromarray(f_arr, mode="RGB").save(buf, format="JPEG", quality=85)
+        big_frames.append(buf.getvalue())
+    assert 220_000 < sum(len(b) for b in big_frames) < vision.VISION_MAX_TOTAL_RAW_BYTES
+    full_urls = vision._build_image_data_urls(big_frames)
+    seen_calls = []
+
+    class _SpyComp:
+        async def create(self, **kwargs):
+            urls = [c["image_url"]["url"] for c in kwargs["messages"][0]["content"] if c.get("type") == "image_url"]
+            raw_sum = sum(len(u.split(",", 1)[1]) * 3 // 4 for u in urls)
+            seen_calls.append((kwargs["model"], kwargs.get("max_tokens"), raw_sum, urls))
+            if kwargs["model"].startswith("gemini-"):
+                raise RuntimeError("429 quota exceeded")
+            return SimpleNamespace(
+                choices=[SimpleNamespace(
+                    message=SimpleNamespace(content="На рентгенограммах зуба 36 канал MB."),
+                    finish_reason="stop",
+                )]
+            )
+
+    with (
+        tempfile.TemporaryDirectory() as tmpdir,
+        _patch_state_files(tmpdir),
+        patch.dict(os.environ, {"GOOGLE_API_KEYS": "gk-1", "GROQ_API_KEYS": "qk-1", "AGENTROUTER_API_KEYS": ""}, clear=False),
+        patch.object(vision, "VISION_MIN_CALL_INTERVAL_SECONDS", 0.0),
+        patch.object(vision, "AsyncOpenAI", lambda **kw: SimpleNamespace(chat=SimpleNamespace(completions=_SpyComp()))),
+    ):
+        res = asyncio.run(
+            vision._describe_bytes_cascade(
+                list(big_frames), list(full_urls), "Разбор снимков", allow_split=False
+            )
+        )
+
+    assert res is not None and "MB." in str(res)
+    assert res.image_urls == full_urls
+    gem_call = next(c for c in seen_calls if c[0].startswith("gemini-"))
+    groq_call = next(c for c in seen_calls if c[0] == "qwen/qwen3.8-27b")
+    assert gem_call[1] == 8192
+    assert gem_call[3] == full_urls
+    assert groq_call[2] <= 220_500, f"Groq batch not compressed: {groq_call[2]}"
+
+    # 4. Short clinical endings ("мм.", "I.", "MB.", etc.) are not discarded as truncated
+    for ending in ("2 мм.", "5 см.", "4 мг.", "1 мл.", "3 г.", "2 ч.", "класс I.", "класс II.", "класс III.", "класс IV.", "тип A.", "тип B.", "тип C.", "тип D.", "канал MB.", "канал DB.", "канал ML.", "канал DL.", "п.", "№."):
+        phrase = f"Зуб 36: {ending}"
+
+        class _EndComp:
+            async def create(self, **kwargs):
+                return SimpleNamespace(
+                    choices=[SimpleNamespace(message=SimpleNamespace(content=phrase), finish_reason="stop")]
+                )
+
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            _patch_state_files(tmpdir),
+            patch.dict(os.environ, {"GOOGLE_API_KEYS": "gk-1", "GROQ_API_KEYS": "", "AGENTROUTER_API_KEYS": ""}, clear=False),
+            patch.object(vision, "VISION_MIN_CALL_INTERVAL_SECONDS", 0.0),
+            patch.object(vision, "AsyncOpenAI", lambda **kw: SimpleNamespace(chat=SimpleNamespace(completions=_EndComp()))),
+        ):
+            r_ok = asyncio.run(
+                vision._describe_bytes_cascade([b"jpeg"], ["data:image/jpeg;base64,AA=="], "Опиши", allow_split=False)
+            )
+        assert r_ok is not None, f"Clinical short ending falsely flagged truncated: {phrase}"
+
+    # 5. _translate_description_to_russian uses max_tokens=4096
+    seen_tr_tokens = []
+
+    class _TrComp:
+        async def create(self, **kwargs):
+            seen_tr_tokens.append(kwargs.get("max_tokens"))
+            return SimpleNamespace(
+                choices=[SimpleNamespace(
+                    message=SimpleNamespace(content="На снимке зуба 36 определяется периапикальный очаг деструкции у медиального корня.")
+                )]
+            )
+
+    with (
+        tempfile.TemporaryDirectory() as tmpdir,
+        _patch_state_files(tmpdir),
+        patch.dict(os.environ, {"GOOGLE_API_KEYS": "gk-1"}, clear=False),
+        patch.object(gemini_client, "available_keys", side_effect=lambda prov, keys, model_name=None: (list(keys), [], 0)),
+        patch.object(vision, "AsyncOpenAI", lambda **kw: SimpleNamespace(chat=SimpleNamespace(completions=_TrComp()))),
+    ):
+        tr = asyncio.run(vision._translate_description_to_russian("Tooth 36 periapical lesion.", provider="groq"))
+    assert tr and seen_tr_tokens == [4096]
+
+
 if __name__ == "__main__":
     test_vision_dual_parsing_clean()
     test_note_key_failure_request_id_402_404_sensitive_words_not_banned()

@@ -40,7 +40,60 @@ DAILY_CHAR_BUDGET = WEEKLY_HTML_LIMIT - 1000
 
 # Бюджет символов для НЕДЕЛЬНОГО отчета (масштабный клинический лонгрид за 7 дней).
 WEEKLY_CHAR_BUDGET = WEEKLY_HTML_LIMIT - 1200
-MAX_USERS_CONTEXT_CHARS = 2000
+MAX_USERS_CONTEXT_CHARS = 4000
+MAX_SUMMARY_LOG_CHARS = 300_000
+
+
+def _guard_extreme_summary_log(
+    full_text: str,
+    *,
+    kind: str,
+    chat_id,
+    max_chars: int = MAX_SUMMARY_LOG_CHARS,
+    head_chars: int = 40_000,
+    tail_chars: int = 255_000,
+) -> str:
+    """Страховочное усечение только для экстремально длинных логов (>300k символов)."""
+    if not full_text or len(full_text) <= max_chars:
+        return full_text
+    if len(full_text) <= head_chars + tail_chars:
+        return full_text
+    head = full_text[:head_chars]
+    tail = full_text[-tail_chars:]
+    head_win = max(10000, head_chars // 4)
+    nl_head = head.rfind("\n", max(0, head_chars - head_win))
+    if nl_head > 0:
+        head = head[:nl_head]
+    else:
+        sp_head = head.rfind(" ", max(0, head_chars - head_win))
+        if sp_head > 0:
+            head = head[:sp_head]
+        # Не обрываем маркер MSG_<digits> прямо на границе усечения
+        msg_cut = re.search(r"(?:\[?\s*MSG_\d*[^\s\]]*)$", head)
+        if msg_cut and msg_cut.start() > 0:
+            head = head[:msg_cut.start()].rstrip()
+    tail_win = max(10000, tail_chars // 4)
+    nl_tail = tail.find("\n", 0, min(len(tail), tail_win))
+    if nl_tail >= 0:
+        tail = tail[nl_tail + 1:]
+    else:
+        sp_tail = tail.find(" ", 0, min(len(tail), tail_win))
+        if sp_tail >= 0:
+            tail = tail[sp_tail + 1:]
+        # Если в самом начале хвоста остался обрывок MSG_<digits> или закрывающей скобки
+        tail = re.sub(r"^(?:MSG_\d*[^\s]*|\d+[^\s]*\])\s+", "", tail)
+    omitted = len(full_text) - len(head) - len(tail)
+    logger.warning(
+        "Extreme %s summary log truncated for chat=%s: orig_chars=%d > %d (head=%d, tail=%d, omitted=%d)",
+        kind,
+        chat_id,
+        len(full_text),
+        max_chars,
+        len(head),
+        len(tail),
+        omitted,
+    )
+    return f"{head}\n\n[... пропущена середина лога ({omitted} симв.) из-за экстремального объёма ...]\n\n{tail}"
 
 _summary_generation_lock = None
 
@@ -1726,14 +1779,14 @@ async def process_summary_batch(messages, client, chat_id, topic_id=None, msg_co
         f"replies={replies_count} quoted={quoted_context} media={len(media_map)}"
     )
 
-    # Формирование блока клинических профилей активных авторов (лимит до 2000 символов)
+    # Формирование блока клинических профилей активных авторов (лимит до 4000 символов)
     active_user_ids = [uid for uid, _ in author_counts.most_common(20)]
     users_chunk_context = ""
     if active_user_ids:
         try:
             users_chunk_context = await asyncio.wait_for(
                 user_memory.format_users_chunk_context(
-                    active_user_ids, max_chars=MAX_USERS_CONTEXT_CHARS
+                    active_user_ids, max_chars=MAX_USERS_CONTEXT_CHARS, max_users=15
                 ),
                 timeout=30.0,
             )
@@ -1772,6 +1825,7 @@ async def process_summary_batch(messages, client, chat_id, topic_id=None, msg_co
         "    Пиши как опытный врач-обзорщик: просто, связно, по делу, без лекторского пафоса и без сухого телеграфа."
     )
 
+    full_text_for_prompt = _guard_extreme_summary_log(full_text, kind="daily", chat_id=chat_id)
     prompt = f"""
     {role_desc} Запрещено заниматься поверхностным пересказом цитат и зеркалированием реплик.
     1.1. ЗАПРЕТ ЗЕРКАЛИРОВАНИЯ И ПЕРЕСКАЗА (ZERO MIRRORING & DEEP SYNTHESIS): не занимайся пустым пересказом чужих сообщений с другого ракурса. Извлекай фактуру и делай связный клинический разбор от первопричин.
@@ -1856,7 +1910,7 @@ async def process_summary_batch(messages, client, chat_id, topic_id=None, msg_co
     КРИТИЧЕСКИ ВАЖНО: Если в блоке «НАКОПЛЕННЫЕ ПРОФИЛИ УЧАСТНИКОВ ОБСУЖДЕНИЯ» содержатся профили врачей, обязательно сопоставляй советы доктора с его подтвержденной специализацией, клиническим арсеналом (оборудованием, микроскопом) и клиническими протоколами из досье. Приоритет отдавай обоснованным клиническим рекомендациям врачей с подтвержденным статусом в данной области, а не случайным или эмоциональным репликам. Укажи имя/ник эксперта, его подтвержденную специализацию и конкретную пользу, принесенную сообществу.
 {profiles_block}
     ТЕКСТ ПЕРЕПИСКИ:
-    {full_text}
+    {full_text_for_prompt}
 
     Инструкция для самопроверки: перед выдачей прикинь длину. Держи баланс между глубиной и бюджетом {DAILY_CHAR_BUDGET} символов. Если вышло больше {DAILY_CHAR_BUDGET} символов — сократи, убирая наименее содержательные кейсы целиком, а не подрезая каждый раздел: обрезанная на середине статья хуже короткой. Излагай клиническую логику, протоколы, цифры и бренды максимально подробно, но без воды.
     """
@@ -2162,14 +2216,14 @@ async def process_weekly_batch(messages, client, chat_id, topic_id=None, deliver
         f"replies={replies_count} quoted={quoted_context} media={len(media_map)}"
     )
 
-    # Формирование блока клинических профилей авторов недели (лимит до 2000 символов)
+    # Формирование блока клинических профилей авторов недели (лимит до 4000 символов)
     active_user_ids = [uid for uid, _ in author_counts.most_common(20)]
     users_chunk_context = ""
     if active_user_ids:
         try:
             users_chunk_context = await asyncio.wait_for(
                 user_memory.format_users_chunk_context(
-                    active_user_ids, max_chars=MAX_USERS_CONTEXT_CHARS
+                    active_user_ids, max_chars=MAX_USERS_CONTEXT_CHARS, max_users=15
                 ),
                 timeout=30.0,
             )
@@ -2225,6 +2279,7 @@ async def process_weekly_batch(messages, client, chat_id, topic_id=None, deliver
         f"    Твоя задача — написать живой, понятный и содержательный **КЛИНИЧЕСКИЙ ОБЗОР НЕДЕЛИ (ЛОНГРИД)** по реальным случаям и дискуссиям в стоматологическом чате в объёме 8 500 – {WEEKLY_CHAR_BUDGET} символов."
     )
 
+    full_text_for_prompt = _guard_extreme_summary_log(full_text, kind="weekly", chat_id=chat_id)
     prompt = f"""
     {weekly_role_desc}
 
@@ -2304,7 +2359,7 @@ async def process_weekly_batch(messages, client, chat_id, topic_id=None, deliver
     6. ЗАПРЕТ НА РИТОРИЧЕСКИЕ ВОПРОСЫ В КОНЦЕ: не заканчивай статью шаблонным «А как делаете вы? Делитесь в комментариях!».
 {profiles_block}
     ЛОГ НЕДЕЛИ:
-    {full_text}
+    {full_text_for_prompt}
     Инструкция для самопроверки перед выводом: Прочитай написанное глазами обычного врача-стоматолога. Если абзац читается как сухой GPT-телеграф с приказами в инфинитиве («Сверить... Снять... Приоритет — ...») или не объясняет по-человечески, в чём была проблема и что решили коллеги — перепиши его живым нормальным русским языком. Объём: 8 500 – {WEEKLY_CHAR_BUDGET} символов.
     """
 

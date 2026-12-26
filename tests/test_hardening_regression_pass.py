@@ -728,7 +728,7 @@ def test_groq_compaction_allows_fallback_preserving_clinical_context():
 
     assert resp is not None and "MTA" in resp.text
     assert len(captured) == 1
-    sent = captured[0]["messages"][0]["content"]
+    sent = next(m["content"] for m in captured[0]["messages"] if m["role"] == "user")
     assert len(sent) < len(bloated_prompt)
     for required in (
         "<pm_dialogue_history>",

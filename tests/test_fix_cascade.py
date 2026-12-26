@@ -485,6 +485,18 @@ check("«pm_chat» 7-я модель gemini-3.7-flash", chat_cascade[6] == ("gem
 asst_cascade = gc.cascade_for_context({"kind": "assistant", "thinking_level": "HIGH"})
 check(f"«assistant» начинает с {ar_model} (agentrouter)", asst_cascade[0] == (ar_model, "agentrouter"))
 
+web_cascade = gc.cascade_for_context({"kind": "pm_web_lookup", "thinking_level": "MEDIUM"})
+check(f"«pm_web_lookup» начинает с {ar_model} (agentrouter)", web_cascade[0] == (ar_model, "agentrouter"))
+check("«pm_web_lookup» порядок фолбэков: gpt-oss-120b -> 3.6-flash -> 3.5-flash-lite -> 3.1-flash-lite",
+      web_cascade[1:5] == [
+          ("openai/gpt-oss-120b", "groq"),
+          ("gemini-3.6-flash", "gemini"),
+          ("gemini-3.5-flash-lite", "gemini"),
+          ("gemini-3.1-flash-lite", "gemini"),
+      ], f"got {web_cascade}")
+check("«protocol_extraction» находится в CHAT_KINDS, а не в TRIAGE_KINDS",
+      "protocol_extraction" in gc.CHAT_KINDS and "protocol_extraction" not in gc.TRIAGE_KINDS)
+
 media_cascade = gc.cascade_for_context({"kind": "assistant_media", "has_media": True})
 check(f"«assistant_media» с has_media начинает с {ar_model} (agentrouter)", media_cascade[0] == (ar_model, "agentrouter"))
 check("«assistant_media» 2-я модель gemini-3.6-flash", media_cascade[1] == ("gemini-3.6-flash", "gemini"))

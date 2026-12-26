@@ -39,6 +39,8 @@ model_key_cooldowns.json
 model_key_cooldowns.json.tmp
 model_failures.json
 model_failures.json.tmp
+model_failures.json.lock
+bot_test_watchdog_dump.txt
 keenable_cooldowns.json
 keenable_cooldowns.json.tmp
 vision_cache.json

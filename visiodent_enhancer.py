@@ -22,10 +22,10 @@ visiodent_enhancer.py - Интеллектуальный модуль обраб
    - Защита: отсечение цветных фото, КТ, ОПТГ и немедицинских изображений.
 """
 
+import html
+import io
 import os
 import re
-import json
-import asyncio
 import logging
 from typing import Optional, Dict, Any, Tuple, Union
 
@@ -142,6 +142,129 @@ def draw_hud_pill_badge(
 draw_pill_badge = draw_hud_pill_badge
 
 
+MAX_XRAY_FILE_BYTES = 25 * 1024 * 1024
+MAX_XRAY_PIXELS = 49_000_000
+
+_STOPWORD_BOUNDARY_TOKENS = frozenset({"кт", "клкт", "оптг", "мем", "еда"})
+_NON_FDI_NEXT_FALLBACK_RE = re.compile(
+    r"^(?:(?:кг|kg|лет|год|года|рок\w*|міс\w*|мес\w*|тиж\w*|нед\w*|дн\w*|дней|час\w*|мин\w*|хв\w*|сек\w*|sec|"
+    r"мм|mm|см|cm|мкм|µm|μm|um|н|нм|nm|мл|ml|мг|mg|мкг|mcg|нсм|ncm|гпа|мпа|mpa|gpa|"
+    r"град\w*|мвт|mw|вт|бар|bar|psi|шт|раз|л|l|c|с|°c|°с|ч|м|"
+    r"диаметр\w*|длин\w*|length|diam\w*|высот\w*|толщин\w*|ширин\w*)\b|[%°](?![\w%]))",
+    re.IGNORECASE | re.UNICODE,
+)
+_NON_FDI_PREV_RE = re.compile(
+    r"^(?:диаметр\w*|длин\w*|length|diam\w*|высот\w*|толщин\w*|ширин\w*|торк\w*|torque|температур\w*)$",
+    re.IGNORECASE | re.UNICODE,
+)
+
+
+def _decode_xray_image_safe(input_source: Union[str, bytes]) -> Tuple[Optional[np.ndarray], Optional[str]]:
+    """Безопасное чтение снимка с лимитом размера/пикселей до cv2.imdecode и IMREAD_UNCHANGED."""
+    if isinstance(input_source, bytes):
+        raw_bytes = input_source
+        if not raw_bytes:
+            return None, "Поврежденный графический файл"
+        if len(raw_bytes) > MAX_XRAY_FILE_BYTES:
+            return None, f"Файл слишком велик ({len(raw_bytes)} > {MAX_XRAY_FILE_BYTES} байт)"
+    elif isinstance(input_source, str) and os.path.exists(input_source):
+        try:
+            fsize = os.path.getsize(input_source)
+        except OSError as exc:
+            return None, f"Не удалось открыть изображение: {exc}"
+        if fsize <= 0:
+            return None, "Поврежденный графический файл"
+        if fsize > MAX_XRAY_FILE_BYTES:
+            return None, f"Файл слишком велик ({fsize} > {MAX_XRAY_FILE_BYTES} байт)"
+        with open(input_source, "rb") as f:
+            raw_bytes = f.read(MAX_XRAY_FILE_BYTES + 1)
+        if not raw_bytes:
+            return None, "Поврежденный графический файл"
+        if len(raw_bytes) > MAX_XRAY_FILE_BYTES:
+            return None, f"Файл слишком велик (>{MAX_XRAY_FILE_BYTES} байт)"
+    else:
+        return None, "Не удалось открыть изображение"
+
+    prev_max = Image.MAX_IMAGE_PIXELS
+    Image.MAX_IMAGE_PIXELS = MAX_XRAY_PIXELS
+    try:
+        with Image.open(io.BytesIO(raw_bytes)) as probe:
+            pw, ph = probe.size
+            if pw <= 0 or ph <= 0 or (pw * ph) > MAX_XRAY_PIXELS:
+                return None, f"Превышен безопасный лимит разрешения ({pw}x{ph})"
+    except Image.DecompressionBombError as bomb_err:
+        return None, f"Превышен безопасный лимит пикселей (decompression bomb): {bomb_err}"
+    except Exception:
+        return None, "Поврежденный графический файл"
+    finally:
+        Image.MAX_IMAGE_PIXELS = prev_max
+
+    nparr = np.frombuffer(raw_bytes, np.uint8)
+    img = cv2.imdecode(nparr, cv2.IMREAD_UNCHANGED)
+    if img is None or img.size == 0:
+        return None, "Поврежденный графический файл"
+    return img, None
+
+
+def _percentile_u8(arr: np.ndarray) -> np.ndarray:
+    flt = arr.astype(np.float32)
+    p1, p99 = np.percentile(flt, (1, 99))
+    if p99 > p1:
+        return np.clip((flt - p1) * (255.0 / (p99 - p1)), 0, 255).astype(np.uint8)
+    mn, mx = float(np.min(flt)), float(np.max(flt))
+    if mx > mn:
+        return np.clip((flt - mn) * (255.0 / (mx - mn)), 0, 255).astype(np.uint8)
+    return np.zeros(flt.shape, dtype=np.uint8)
+
+
+def _normalize_xray_to_u8(img: np.ndarray) -> np.ndarray:
+    """Нормализует 16-bit/float изображения (1%-99% процентили) и альфа-канал (белый фон) в uint8."""
+    if img.ndim == 3 and img.shape[2] == 4:
+        max_scale = 65535.0 if img.dtype == np.uint16 else (255.0 if img.dtype == np.uint8 else float(max(1.0, np.max(img[:, :, 3]))))
+        alpha = img[:, :, 3:4].astype(np.float32) / max_scale
+        color = img[:, :, :3].astype(np.float32)
+        bg = np.full_like(color, max_scale)
+        comp = color * alpha + bg * (1.0 - alpha)
+        return _percentile_u8(comp) if img.dtype != np.uint8 else np.clip(comp, 0, 255).astype(np.uint8)
+    if img.ndim == 3 and img.shape[2] == 2:
+        max_scale = 65535.0 if img.dtype == np.uint16 else 255.0
+        alpha = img[:, :, 1].astype(np.float32) / max_scale
+        lum = img[:, :, 0].astype(np.float32)
+        comp = lum * alpha + max_scale * (1.0 - alpha)
+        return _percentile_u8(comp) if img.dtype != np.uint8 else np.clip(comp, 0, 255).astype(np.uint8)
+    if img.dtype != np.uint8:
+        return _percentile_u8(img)
+    return img
+
+
+def _extract_fdi_tooth_safe(text: str) -> Optional[str]:
+    """Извлекает постоянный (11-48) или молочный (51-85) зуб FDI, исключая единицы измерения."""
+    if not text:
+        return None
+    try:
+        import web_lookup as _wl
+        unit_next_re = _wl._NON_FDI_NEXT_UNIT_RE
+    except Exception:
+        unit_next_re = _NON_FDI_NEXT_FALLBACK_RE
+    low = text.lower()
+    explicit = re.search(r'(?:зуб\w*|tooth|fdi)\s+([1-4]\.?[1-8]|[5-8]\.?[1-5])(?!\d|\.\d|,\d)', low)
+    if explicit:
+        return explicit.group(1).replace(".", "")
+    for m in re.finditer(r'(?<!\d)(?<!\d[.,])([1-4]\.?[1-8]|[5-8]\.?[1-5])(?!\d|\.\d|,\d)', low):
+        after = low[m.end():].lstrip()
+        if after:
+            next_tok_m = re.match(r'^([^\s,;!?()]+)', after)
+            if next_tok_m and unit_next_re.match(next_tok_m.group(1)):
+                continue
+        before = low[:m.start()].rstrip()
+        if before:
+            prev_tok_m = re.search(r'([^\s,;!?()]+)$', before)
+            if prev_tok_m and _NON_FDI_PREV_RE.match(prev_tok_m.group(1)):
+                continue
+        return m.group(1).replace(".", "")
+    return None
+
+
 def generate_visiodent_collage(
     input_source: Union[str, bytes],
     output_path: Optional[str] = None,
@@ -160,31 +283,18 @@ def generate_visiodent_collage(
     """
     pil_img = None
     try:
-        if isinstance(input_source, bytes):
-            if len(input_source) == 0:
-                return None, None
-            nparr = np.frombuffer(input_source, np.uint8)
-            img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
-        elif isinstance(input_source, str) and os.path.exists(input_source):
-            with open(input_source, "rb") as f:
-                raw_bytes = f.read()
-            if not raw_bytes:
-                return None, None
-            nparr = np.frombuffer(raw_bytes, np.uint8)
-            img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
-        else:
-            logger.error("generate_visiodent_collage: невалидный источник изображения: %s", type(input_source))
+        img, dec_err = _decode_xray_image_safe(input_source)
+        if dec_err or img is None or img.size == 0:
+            logger.error("generate_visiodent_collage: %s", dec_err or "не удалось декодировать изображение")
             return None, None
 
-        if img is None or img.size == 0:
-            logger.error("generate_visiodent_collage: не удалось декодировать изображение")
-            return None, None
+        img_u8 = _normalize_xray_to_u8(img)
 
         # 1. Grayscale
-        if len(img.shape) == 3:
-            gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        if img_u8.ndim == 3 and img_u8.shape[2] == 3:
+            gray = cv2.cvtColor(img_u8, cv2.COLOR_BGR2GRAY)
         else:
-            gray = img.copy()
+            gray = img_u8.copy()
 
         orig_h, orig_w = gray.shape
         if orig_h < 40 or orig_w < 40:
@@ -326,8 +436,13 @@ def is_periapical_xray_heuristic(text: str = "", vision_description: str = "") -
     """Быстрый эвристический чекер: относится ли снимок к прицельному радиовизиографу."""
     combined = f"{text or ''} {vision_description or ''}".lower()
 
-    # Жесткий фильтр исключений
-    if any(stop in combined for stop in NON_PERIAPICAL_STOPWORDS):
+    # Жесткий фильтр исключений (граница слова для коротких стоп-слов вроде "кт")
+    def _matches_stopword(stop: str) -> bool:
+        if stop in _STOPWORD_BOUNDARY_TOKENS:
+            return bool(re.search(rf"(?<!\w){re.escape(stop)}(?!\w)", combined, re.UNICODE))
+        return stop in combined
+
+    if any(_matches_stopword(stop) for stop in NON_PERIAPICAL_STOPWORDS):
         if not any(per in combined for per in ["прицельн", "визиограф", "радиовизиограф"]):
             return False
 
@@ -353,30 +468,26 @@ def validate_visiodent_candidate(img_source: Union[str, bytes], user_text: str =
         if any(w in t_low for w in ["срез кт", "компьютерная томография", "клкт", "томограмм", "cbct"]):
             return False, "Обнаружен срез КТ/КЛКТ. Фильтры 2х2 разработаны строго для прицельных визиограмм."
 
-        if isinstance(img_source, bytes):
-            nparr = np.frombuffer(img_source, np.uint8)
-            img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
-        elif isinstance(img_source, str) and os.path.exists(img_source):
-            with open(img_source, "rb") as f:
-                raw_bytes = f.read()
-            if not raw_bytes:
-                return False, "Поврежденный графический файл"
-            nparr = np.frombuffer(raw_bytes, np.uint8)
-            img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
+        img, dec_err = _decode_xray_image_safe(img_source)
+        if dec_err or img is None:
+            return False, dec_err or "Поврежденный графический файл"
+
+        img_u8 = _normalize_xray_to_u8(img)
+        if img_u8.ndim == 2:
+            img_bgr = cv2.cvtColor(img_u8, cv2.COLOR_GRAY2BGR)
+        elif img_u8.ndim == 3 and img_u8.shape[2] == 3:
+            img_bgr = img_u8
         else:
-            return False, "Не удалось открыть изображение"
+            img_bgr = cv2.cvtColor(img_u8, cv2.COLOR_GRAY2BGR)
 
-        if img is None:
-            return False, "Поврежденный графический файл"
-
-        h, w = img.shape[:2]
+        h, w = img_bgr.shape[:2]
         aspect = max(w, h) / max(1, min(w, h))
         if aspect > 1.82:
             return False, f"Панорамный снимок (ОПТГ) или широкий скриншот (соотношение сторон {aspect:.2f} > 1.82)."
 
-        b, g, r = cv2.split(img)
+        b, g, r = cv2.split(img_bgr)
         diff = float(np.mean(np.abs(r.astype(int) - g.astype(int)) + np.abs(g.astype(int) - b.astype(int)) + np.abs(r.astype(int) - b.astype(int))) / 3.0)
-        hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+        hsv = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2HSV)
         sat = hsv[:, :, 1]
         mean_sat = float(np.mean(sat))
         p75_sat = float(np.percentile(sat, 75))
@@ -439,9 +550,8 @@ async def analyze_xray_context_and_doubt_async(
     if target_tooth:
         target_tooth = str(target_tooth).replace(".", "")
     else:
-        # 2. Если в метаданных не указан, извлекаем стандартную FDI-нотацию (11-48) из ввода врача или описания снимка
-        tooth_match = re.search(r'(?<!\d)([1-4]\.?[1-8])(?!\d)', combined_lower)
-        target_tooth = tooth_match.group(1).replace(".", "") if tooth_match else None
+        # 2. Если в метаданных не указан, извлекаем FDI-нотацию (11-48, 51-85), исключая единицы измерения
+        target_tooth = _extract_fdi_tooth_safe(combined_lower)
 
     has_doubt = bool(meta.get("has_clinical_doubt")) or has_clinical_doubt_heuristic(user_t) or is_denticle
 
@@ -507,8 +617,8 @@ def format_xray_collage_caption(analysis: Dict[str, Any]) -> str:
 
     caption = (
         "🔬 <b>Рентген-фильтры 2х2 HD (Визиограф)</b>\n\n"
-        f"🎯 <b>Фокус внимания:</b> {focus}\n"
-        f"💡 <b>Рекомендация:</b> обратите внимание на <b>{target_q_name}</b> — {rec_body}\n\n"
+        f"🎯 <b>Фокус внимания:</b> {html.escape(str(focus))}\n"
+        f"💡 <b>Рекомендация:</b> обратите внимание на <b>{html.escape(str(target_q_name))}</b> — {html.escape(str(rec_body))}\n\n"
         "<i>Сетка: 1 — Исходный | 2 — CLAHE | 3 — Негатив | 4 — Контурный шарп</i>"
     )
     return caption

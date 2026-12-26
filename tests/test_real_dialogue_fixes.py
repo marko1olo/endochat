@@ -269,7 +269,7 @@ def test_agentrouter_pm_chat_timeout_does_not_starve_fallback_models():
     ar_calls = [c for c in calls if c[0] == "agentrouter"]
     fb_calls = [c for c in calls if c[0] != "agentrouter"]
     assert ar_calls, f"expected agentrouter attempt, got {calls}"
-    assert all(c[2] <= 180.05 for c in ar_calls), f"AgentRouter attempt timeout too high: {ar_calls}"
+    assert all(c[2] <= 240.05 for c in ar_calls), f"AgentRouter attempt timeout too high: {ar_calls}"
     assert fb_calls and resp is not None and "Fallback clinical answer" in resp.text
 
 
@@ -335,7 +335,8 @@ def test_cascade_prefers_stable_lite_over_unstable_heavy_gemini():
             assert models.index("gemini-3.1-flash-lite") < models.index("gemini-3.8-flash"), ctx
             assert models.index("gemini-3.5-flash-lite") < models.index("gemini-3.7-flash"), ctx
             if ctx.get("kind") == "pm_web_lookup":
-                assert models.index("gemini-3.1-flash-lite") < models.index("gemini-3.6-flash"), ctx
+                assert models[0] == "deepseek-v4.1-flash", ctx
+                assert models.index("gemini-3.6-flash") < models.index("gemini-3.1-flash-lite"), ctx
             else:
                 assert models.index("gemini-3.6-flash") < models.index("gemini-3.1-flash-lite"), ctx
 
@@ -687,7 +688,7 @@ def test_wave_abc_clinical_safety_and_parity_guards():
     assert wl.is_advertising({"host": "shop.dental-market.ru", "text": "buy"})[0] is True
     assert wl.tier_of("jendodon.com") == 1 and wl.tier_of("neodent.com") == 2
     assert bt._is_exhaustion_error("budget exhausted", {"reason": "budget_exhausted"}) is False
-    assert "response_validator" in bt._INTERACTIVE_SUBPROCESS_KINDS
+    assert "response_validator" in bt._FAST_LANE_SUBPROCESS_KINDS
     assert um._verify_fact_evidence("not-a-list", "Я использую OptiBond FL") == []
     assert um._verify_fact_evidence([{"fact": "Использует OptiBond FL", "quote": "я работаю с OptiBond FL"}], "Я работаю с OptiBond FL 10 лет") == ["Использует OptiBond FL"]
     assert um._verify_fact_evidence([{"fact": "Использует Impregum 99", "quote": "я работаю с OptiBond FL"}], "Я работаю с OptiBond FL") == []

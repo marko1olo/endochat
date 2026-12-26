@@ -94,9 +94,18 @@ def _default_startup_state_path():
         return "bot_test_startup_state.json"
     return "bot_startup_state.json"
 
+def _default_watchdog_dump_path():
+    override = os.getenv("STOMCHAT_WATCHDOG_DUMP_PATH")
+    if override:
+        return override
+    if _is_test_runner():
+        return "bot_test_watchdog_dump.txt"
+    return "bot_watchdog_dump.txt"
+
+
 STARTUP_STATE_PATH = _default_startup_state_path()
 TELEGRAM_CONNECT_BACKOFF_STEPS = (10, 30, 60, 120, 300)
-WATCHDOG_DUMP_PATH = "bot_watchdog_dump.txt"
+WATCHDOG_DUMP_PATH = _default_watchdog_dump_path()
 HEARTBEAT_INTERVAL_SECONDS = 30
 WATCHDOG_STALE_SECONDS = 300
 

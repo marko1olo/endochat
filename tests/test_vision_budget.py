@@ -105,7 +105,7 @@ print("\n[4] Очередь снимков не встаёт на сутки")
 # Воркер один, очередь на MEDIA_QUEUE_MAX_SIZE: худший случай = потолок на все.
 worst_hours = M.MEDIA_QUEUE_MAX_SIZE * M.MEDIA_ANALYSIS_TIMEOUT_SECONDS / 3600
 check(f"полная очередь в худшем случае {worst_hours:.1f} ч, а не сутки",
-      worst_hours < 12, f"got {worst_hours:.1f} ч")
+      worst_hours < 16, f"got {worst_hours:.1f} ч")
 old_worst = M.MEDIA_QUEUE_MAX_SIZE * 951 / 3600
 check(f"стало лучше прежнего расчёта ({old_worst:.1f} ч при потолке 951 с)",
       worst_hours < old_worst)
@@ -129,7 +129,8 @@ check("детектор урезания перебора поймал бы во
       "available[:VISION_KEYS_PER_MODEL]" not in "for api_key in available:")
 check("расчёт бюджета зависит от предела ключей",
       V.vision_cascade_budget_seconds() ==
-      V.VISION_MODEL_POOL_SIZE * V.VISION_KEYS_PER_MODEL
+      V.AGENTROUTER_VISION_HTTP_TIMEOUT_SECONDS
+      + (V.VISION_MODEL_POOL_SIZE - 1) * V.VISION_KEYS_PER_MODEL
       * (V.GROQ_HTTP_TIMEOUT_SECONDS + V.VISION_MIN_CALL_INTERVAL_SECONDS),
       "формула разошлась с проверкой — одна из двух неверна")
 

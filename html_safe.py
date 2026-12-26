@@ -516,7 +516,7 @@ def _build_carry_prefix(tag_stack: list[tuple[str, str]], max_prefix_len: int) -
     total_len = 0
     for name, raw_open in tag_stack:
         if name == "a":
-            if "href" not in raw_open.lower() or tg_utf16_len(raw_open) > 256:
+            if "href" not in raw_open.lower() or tg_utf16_len(raw_open) > 1024:
                 continue
             tag_str = raw_open
         elif name in ("code", "span", "blockquote") and tg_utf16_len(raw_open) <= 128:

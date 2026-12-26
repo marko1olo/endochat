@@ -144,6 +144,34 @@ def is_clinical_question_candidate(
     return True
 
 
+def get_community_title() -> str:
+    """Возвращает динамическое название сообщества (config.COMMUNITY_TITLE или Endo/Stom)."""
+    try:
+        import config
+        custom = str(getattr(config, "COMMUNITY_TITLE", "") or "").strip()
+        if custom:
+            return custom
+        db_path = str(getattr(config, "DB_PATH", "") or "").lower()
+        bot_name = str(
+            getattr(config, "BOT_USERNAME", "")
+            or getattr(config, "BOT_DISPLAY_NAME", "")
+            or ""
+        ).lower()
+        if "endo" in db_path or "endo" in bot_name:
+            return "EndoHelper чат"
+        if "stomat" in db_path or "stomchat" in db_path or "docendo" in bot_name or "stom" in bot_name:
+            return "Чат УЧИМСЯ ВМЕСТЕ"
+    except Exception:
+        pass
+    try:
+        import summarizer
+        if summarizer._is_endo_repo():
+            return "EndoHelper чат"
+    except Exception:
+        pass
+    return "Чат УЧИМСЯ ВМЕСТЕ"
+
+
 @dataclass
 class PendingQuestion:
     msg_id: int
@@ -323,8 +351,11 @@ class QuestionLifelineManager:
                 if pq.chat_id != chat_id or pq.sender_id == sender_id:
                     continue
                 author_name = (pq.sender_name or "").strip().lower()
-                if author_name and len(author_name) >= 3 and author_name in lower_text:
-                    self.cancel_question(msg_id, reason=f"human_mentioned_author_{pq.sender_name}")
+                if author_name and len(author_name) >= 3:
+                    prefix_b = r"(?<!\w)" if author_name[0].isalnum() else ""
+                    suffix_b = r"(?!\w)" if author_name[-1].isalnum() else ""
+                    if re.search(rf"{prefix_b}{re.escape(author_name)}{suffix_b}", lower_text):
+                        self.cancel_question(msg_id, reason=f"human_mentioned_author_{pq.sender_name}")
 
     async def _timer_worker(self, pq: PendingQuestion) -> None:
         """Асинхронный воркер ожидания 20 минут."""
@@ -487,7 +518,8 @@ async def generate_lifeline_response(
 
     media_context = f"\nОписание прикрепленного снимка/фото: {media_desc}\n" if media_desc else ""
 
-    prompt = f"""Ты — опытный клинический эксперт и эндодонтист в профессиональном чате врачей «EndoHelper чат».
+    community_title = get_community_title()
+    prompt = f"""Ты — опытный клинический эксперт и эндодонтист в профессиональном чате врачей «{community_title}».
 ОБЯЗАТЕЛЬНЫЙ ФИЛЬТР БЕЗОПАСНОСТИ (ESCAPE HATCH):
 Если в вопросе или описании изображения НЕТ эндодонтического/стоматологического клинического случая
 (изображен скриншот интерфейса, смартфона, приложения, сайта, бота, программы, меню, текст переписки, мем, документ, лицо человека или бытовая фотография) —

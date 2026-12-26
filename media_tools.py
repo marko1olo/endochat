@@ -164,12 +164,12 @@ def _prepare_image_sync(file_path):
         except Exception as exc:
             return None, f"Невалидный файл изображения: {exc}"
 
-        max_size = 850
+        max_size = 1280
         if max(img.size) > max_size:
             img.thumbnail((max_size, max_size), Image.Resampling.LANCZOS)
 
         with io.BytesIO() as buffer:
-            img.save(buffer, format="JPEG", quality=70, optimize=True)
+            img.save(buffer, format="JPEG", quality=85, optimize=True)
             return buffer.getvalue(), None
     except Exception as exc:
         return None, f"Ошибка CPU обработки: {exc}"
@@ -274,15 +274,32 @@ def _extract_frame_sync(video_path: str):
                 out_f.write(enc_buf.tobytes())
             return frame_path, None
 
-        # Нормализация ячеек коллажа (целевая ширина ячейки 540px)
+        # Нормализация ячеек коллажа (целевая ширина ячейки 540px) с сохранением пропорций (letterbox/pillarbox)
         f0_h, f0_w = extracted_frames[0].shape[:2]
         cell_w = 540
         cell_h = int(cell_w * (f0_h / f0_w)) if f0_w > 0 else 360
         cell_h = max(270, min(cell_h, 540))
 
+        def _fit_cell_preserve_aspect(frame_in, tw_box, th_box):
+            fh, fw = frame_in.shape[:2]
+            if fw <= 0 or fh <= 0:
+                return np.zeros((th_box, tw_box, 3), dtype=np.uint8)
+            sc = min(tw_box / fw, th_box / fh)
+            nw = max(1, min(tw_box, int(round(fw * sc))))
+            nh = max(1, min(th_box, int(round(fh * sc))))
+            interp = cv2.INTER_AREA if sc < 1.0 else cv2.INTER_LINEAR
+            resized = cv2.resize(frame_in, (nw, nh), interpolation=interp)
+            if nw == tw_box and nh == th_box:
+                return resized
+            canvas = np.zeros((th_box, tw_box, 3), dtype=np.uint8)
+            y0 = (th_box - nh) // 2
+            x0 = (tw_box - nw) // 2
+            canvas[y0:y0 + nh, x0:x0 + nw] = resized
+            return canvas
+
         processed_cells = []
         for f, label in zip(extracted_frames, frame_labels):
-            cell = cv2.resize(f, (cell_w, cell_h), interpolation=cv2.INTER_AREA)
+            cell = _fit_cell_preserve_aspect(f, cell_w, cell_h)
             overlay = cell.copy()
             (tw, _th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.50, 1)
             badge_w = min(cell_w - 8, max(175, tw + 20))
@@ -706,7 +723,7 @@ async def extract_multimodal_images_async(client, chat_id, message_ids: list[int
         logger.warning("extract_multimodal_images_async get_messages error: %s", fetch_err)
         return [results[mid] for mid in unique_ids if mid in results]
 
-    sem = asyncio.Semaphore(2)
+    sem = asyncio.Semaphore(1)
 
     img_max_dim = 960 if len(unique_ids) > 4 else 1200
     img_quality = 75 if len(unique_ids) > 4 else 80
@@ -792,31 +809,97 @@ def clinical_media_kind(message):
     return None
 
 
+def _is_safe_public_http_url(url: str) -> bool:
+    if not url or not isinstance(url, str):
+        return False
+    try:
+        import web_lookup as _wl
+        if not _wl._is_valid_http_url(url):
+            return False
+        host = _wl._host_of(url)
+        return bool(host) and not _wl._is_ssrf_host(host)
+    except Exception as exc:
+        logger.warning("SSRF check failed for media URL %s: %s", str(url)[:60], exc)
+        return False
+
+
+def _safe_http_request_no_ssrf(method: str, url: str, headers=None, timeout=5, stream: bool = False, max_redirects: int = 5):
+    """Выполняет HTTP-запрос с ручной проверкой каждого redirect Location против SSRF."""
+    import requests
+    from urllib.parse import urljoin
+
+    cur_url = str(url or "").strip()
+    if not _is_safe_public_http_url(cur_url):
+        return None, cur_url
+    for _ in range(max_redirects + 1):
+        resp = requests.request(
+            method,
+            cur_url,
+            headers=headers,
+            timeout=timeout,
+            stream=stream,
+            allow_redirects=False,
+        )
+        if resp.status_code in (301, 302, 303, 307, 308):
+            loc = resp.headers.get("Location")
+            try:
+                resp.close()
+            except Exception:
+                pass
+            if not loc:
+                return None, cur_url
+            next_url = urljoin(cur_url, loc.strip())
+            if not _is_safe_public_http_url(next_url):
+                logger.warning("media_tools blocked unsafe redirect target: %s -> %s", cur_url[:80], next_url[:80])
+                return None, next_url
+            cur_url = next_url
+            continue
+        return resp, cur_url
+    return None, cur_url
+
+
 def _validate_image_url(url, timeout=5):
-    """Быстрая проверка доступности прямого URL изображения (200 OK, Content-Type image/*)."""
-    if not url or not url.startswith("http"):
+    """Быстрая проверка доступности прямого публичного URL изображения (200 OK, Content-Type image/*, без слепых редиректов)."""
+    if not _is_safe_public_http_url(url):
         return False
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
     }
     try:
-        import requests
-        resp = requests.head(url, headers=headers, timeout=timeout, allow_redirects=True)
+        resp, final_url = _safe_http_request_no_ssrf("HEAD", url, headers=headers, timeout=timeout)
+        if resp is None:
+            return False
         if resp.status_code in (405, 501):
-            with requests.get(url, headers=headers, timeout=timeout, stream=True, allow_redirects=True) as get_resp:
+            try:
+                resp.close()
+            except Exception:
+                pass
+            get_resp, final_get_url = _safe_http_request_no_ssrf("GET", final_url, headers=headers, timeout=timeout, stream=True)
+            if get_resp is None:
+                return False
+            try:
                 if get_resp.status_code == 200:
-                    final_url = getattr(get_resp, "url", url) or url
-                    if "removed.png" in final_url.lower():
+                    if "removed.png" in (final_get_url or "").lower():
                         return False
                     content_type = (get_resp.headers.get("Content-Type") or "").lower()
                     return content_type.startswith("image/")
                 return False
-        if resp.status_code == 200:
-            final_url = getattr(resp, "url", url) or url
-            if "removed.png" in final_url.lower():
-                return False
-            content_type = (resp.headers.get("Content-Type") or "").lower()
-            return content_type.startswith("image/")
+            finally:
+                try:
+                    get_resp.close()
+                except Exception:
+                    pass
+        try:
+            if resp.status_code == 200:
+                if "removed.png" in (final_url or "").lower():
+                    return False
+                content_type = (resp.headers.get("Content-Type") or "").lower()
+                return content_type.startswith("image/")
+        finally:
+            try:
+                resp.close()
+            except Exception:
+                pass
     except Exception:
         return False
     return False
@@ -889,17 +972,24 @@ def upload_clinical_image_sync(file_path):
                         logger.info("Pixhost direct image uploaded successfully: %s", cand)
                         return cand
 
-                # Кандидат 3: Извлечение contentUrl напрямую из страницы show_url
-                if show_url:
+                # Кандидат 3: Извлечение contentUrl напрямую из страницы show_url (с проверкой SSRF и редиректов)
+                if show_url and _is_safe_public_http_url(show_url):
                     try:
-                        page_resp = requests.get(show_url, headers=headers, timeout=5)
-                        if page_resp.status_code == 200:
-                            html_m = re.search(r'"contentUrl"\s*:\s*"([^"]+)"', page_resp.text)
-                            if html_m:
-                                page_cand = html_m.group(1).replace(r"\/", "/")
-                                if _validate_image_url(page_cand, timeout=5):
-                                    logger.info("Pixhost direct image resolved via page: %s", page_cand)
-                                    return page_cand
+                        page_resp, _page_final = _safe_http_request_no_ssrf("GET", show_url, headers=headers, timeout=5)
+                        if page_resp is not None:
+                            try:
+                                if page_resp.status_code == 200:
+                                    html_m = re.search(r'"contentUrl"\s*:\s*"([^"]+)"', page_resp.text)
+                                    if html_m:
+                                        page_cand = html_m.group(1).replace(r"\/", "/")
+                                        if _is_safe_public_http_url(page_cand) and _validate_image_url(page_cand, timeout=5):
+                                            logger.info("Pixhost direct image resolved via page: %s", page_cand)
+                                            return page_cand
+                            finally:
+                                try:
+                                    page_resp.close()
+                                except Exception:
+                                    pass
                     except Exception as page_err:
                         logger.debug("Pixhost page parsing failed: %s", page_err)
 
@@ -918,13 +1008,10 @@ def upload_clinical_image_sync(file_path):
         catbox_hash = os.getenv("CATBOX_USER_HASH")
         if not catbox_hash:
             try:
-                from pathlib import Path
-                dvach_env = Path.home() / "Desktop" / "dvachbot" / ".env"
-                if dvach_env.exists():
-                    import dotenv
-                    catbox_hash = dotenv.dotenv_values(str(dvach_env)).get("CATBOX_USER_HASH")
+                import config as _cfg
+                catbox_hash = getattr(_cfg, "CATBOX_USER_HASH", None)
             except Exception as exc:
-                logger.debug("Failed to read CATBOX_USER_HASH from dvachbot .env: %s", exc)
+                logger.debug("Failed to read CATBOX_USER_HASH from config: %s", exc)
 
         if catbox_hash:
             try:

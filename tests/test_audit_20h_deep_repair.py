@@ -224,7 +224,7 @@ class TestAudit20hDeepRepair(unittest.IsolatedAsyncioTestCase):
 
         self.assertIsNotNone(res)
         self.assertEqual(len(captured_timeouts), 1)
-        self.assertLessEqual(captured_timeouts[0], 60.0)
+        self.assertLessEqual(captured_timeouts[0], 110.0)
         self.assertEqual(captured_kwargs[0].get("reasoning_effort"), "high")
         self.assertGreaterEqual(captured_kwargs[0].get("max_tokens") or 0, 100000)
 

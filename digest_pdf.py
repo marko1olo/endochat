@@ -290,25 +290,22 @@ def _build_journal_html(
     html_body = re.sub(r'(?is)<(script|iframe|object|embed)\b[^>]*>', '', html_body)
 
     # 1. Если во входящем HTML уже присутствует текстовый CTA ассистента (из Telegraph),
-    # срезаем его, поскольку в конце журнала генерируется нативная полиграфическая карточка.
-    html_body = re.sub(
-        r'(?:<hr[^>]*>\s*)?<(?:h[2-4]|p|div)[^>]*>\s*(?:<b>|<strong>)?\s*🤖\s*(?:Клинический|Эндодонтический)\s+ассистент[\s\S]*$',
-        '',
-        html_body,
-        flags=re.IGNORECASE,
-    ).strip()
-    html_body = re.sub(
-        r'(?:<hr[^>]*>\s*)?<h3[^>]*>\s*🤖\s*(?:Клинический|Эндодонтический)\s+ассистент[\s\S]*$',
-        '',
-        html_body,
-        flags=re.IGNORECASE,
-    ).strip()
-    html_body = re.sub(
-        r'(?:<hr[^>]*>\s*)?<p[^>]*>\s*(?:🤖|💬)\s*(?:<b>|<strong>)?\s*(?:Клинический|Эндодонтический)\s+ассистент[\s\S]*$',
-        '',
-        html_body,
-        flags=re.IGNORECASE,
-    ).strip()
+    # срезаем его только в хвосте документа (последние 1200 символов), чтобы упоминание
+    # в середине статьи никогда не удалило остальной текст выпуска.
+    _cta_tail_window = 1200
+    for _cta_pat in (
+        r'(?:<hr[^>]*>\s*)?<(?:h[2-4]|p|div)[^>]*>\s*(?:<b>|<strong>)?\s*🤖\s*(?:Клинический|Эндодонтический)\s+ассистент',
+        r'(?:<hr[^>]*>\s*)?<h3[^>]*>\s*🤖\s*(?:Клинический|Эндодонтический)\s+ассистент',
+        r'(?:<hr[^>]*>\s*)?<p[^>]*>\s*(?:🤖|💬)\s*(?:<b>|<strong>)?\s*(?:Клинический|Эндодонтический)\s+ассистент',
+        r'(?:<hr[^>]*>\s*)?<(?:h[2-4]|p|div)[^>]*>\s*(?:<b>|<strong>)?\s*(?:🤖|💬|🩺)?\s*Ассистент\s+у\s+кресла',
+    ):
+        _cta_min_start = max(0, len(html_body) - _cta_tail_window)
+        _cta_tail_match = next(
+            (m for m in re.finditer(_cta_pat, html_body, flags=re.IGNORECASE) if m.start() >= _cta_min_start),
+            None,
+        )
+        if _cta_tail_match is not None:
+            html_body = html_body[:_cta_tail_match.start()].strip()
     # Удаляем служебную пометку об обрезке Telegraph, если она попала в PDF
     html_body = re.sub(r'<p>\s*\[Отчет сокращен[^\]]*\]\s*</p>', '', html_body, flags=re.IGNORECASE)
     html_body = re.sub(r'\[Отчет сокращен[^\]]*\]', '', html_body, flags=re.IGNORECASE)
@@ -1245,6 +1242,7 @@ async def generate_digest_pdf(
                     "--disable-setuid-sandbox",
                     "--disable-dev-shm-usage",
                     "--disable-gpu",
+                    "--disable-gpu-compositing",
                     "--disable-software-rasterizer",
                     "--disable-extensions",
                     "--disable-background-networking",
@@ -1272,7 +1270,19 @@ async def generate_digest_pdf(
                 if browser is None:
                     raise RuntimeError(f"Could not launch any chromium browser: {last_launch_err}")
                 try:
+                    async def _pdf_route_filter(route):
+                        req = route.request
+                        url = (req.url or "").lower()
+                        if url.startswith(("data:", "blob:", "about:", "file:")):
+                            await route.continue_()
+                            return
+                        if req.resource_type == "image":
+                            await route.continue_()
+                            return
+                        await route.abort()
+
                     page = await browser.new_page()
+                    await page.route("**/*", _pdf_route_filter)
 
                     # Устанавливаем контент: штатно ждем события 'load' (DOM + синхронные ресурсы)
                     # Избегаем 'networkidle', который искусственно сжигает 12 секунд из-за keep-alive соединений
@@ -1287,6 +1297,7 @@ async def generate_digest_pdf(
                             except Exception:
                                 pass
                             page = await browser.new_page()
+                            await page.route("**/*", _pdf_route_filter)
                             await page.set_content(full_html, wait_until="domcontentloaded", timeout=10000)
                             await asyncio.sleep(0.5)
                         except Exception as dcl_err:

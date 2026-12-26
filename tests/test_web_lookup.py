@@ -212,7 +212,7 @@ print("\n[6] Бюджет режет по предложению и не мол�
 # Выдержки уходят в тот же промпт, что корпус знаний. Провайдер иногда отдаёт
 # полстраницы, и одна такая выдержка съела бы блок целиком.
 long_entry = {"host": "pubmed.ncbi.nlm.nih.gov", "url": "https://pubmed.ncbi.nlm.nih.gov/1/",
-              "tier": 1, "text": ("Первое предложение обзора. " * 120) + "Обрывок без точки"}
+              "tier": 1, "text": ("Первое предложение обзора. " * 260) + "Обрывок без точки"}
 fitted, dropped = W.fit_budget([long_entry])
 check("длинная выдержка обрезана", len(fitted[0]["text"]) <= W.WEB_ENTRY_MAX_CHARS,
       f"got {len(fitted[0]['text'])}")
@@ -249,7 +249,7 @@ else:
     check("единица измерения не отрезана от числа", True)
 
 bulk = [{"host": f"h{i}.example", "url": f"https://h{i}.example/", "tier": 5,
-         "text": "Т" * 1200} for i in range(10)]
+         "text": "Т" * 3500} for i in range(10)]
 fitted, dropped = W.fit_budget(bulk)
 total = sum(len(e["text"]) for e in fitted)
 check("блок влезает в потолок", total <= W.WEB_MAX_CHARS, f"got {total}")
@@ -701,6 +701,57 @@ finally:
 check("словарь из пробелов не считается находкой",
       len(_blank_out) == 1 and _entry(_blank_out).get("text") == "Живая выдержка",
       f"got {_blank_out!r}")
+
+print("\n[13] Актуальные лимиты Keenable/PM /web и точность фильтра рекламы")
+# 5000-символьная прочитанная страница Keenable не должна урезаться до старого лимита 1800.
+_src_5k = "Протокол цементирования e.max: плавиковая кислота 5% на 20 с, силан 60 с. " * 69
+_src_5k = _src_5k[:5000]
+_fitted_5k, _dropped_5k = W.fit_budget([{
+    "host": "ivoclar.com",
+    "url": "https://ivoclar.com/en_us/eifu/67313",
+    "tier": 2,
+    "text": _src_5k,
+}])
+check("выдержка 5000 символов целиком проходит fit_budget",
+      _dropped_5k == 0 and len(_fitted_5k) == 1 and _fitted_5k[0]["text"] == _src_5k,
+      f"dropped={_dropped_5k} len={len(_fitted_5k[0]['text']) if _fitted_5k else 0}")
+
+# run_lookup: max_answer_chars=12000 не режет длинный PM-ответ до 3400, дефолт режет.
+_long_ans = ("Подробный протокол препарирования и адгезивной фиксации с дозировками и ссылками [1]. " * 70)
+async def _fake_search(q, timeout):
+    return [{"text": "Факт по протоколу [1].", "url": "https://pubmed.ncbi.nlm.nih.gov/77777/"}], None
+
+async def _fake_gen(prompt, timeout):
+    return _long_ans, None
+
+_res_pm = _run(W.run_lookup("протокол фиксации", _fake_search, _fake_gen, max_answer_chars=12000))
+_res_grp = _run(W.run_lookup("протокол фиксации", _fake_search, _fake_gen))
+check("run_lookup с max_answer_chars=12000 сохраняет длинный ответ >3400",
+      _res_pm["outcome"] == W.OUTCOME_OK and len(_res_pm["text"]) > 5000 and len(_res_pm["text"]) <= 12000,
+      f"outcome={_res_pm['outcome']} len={len(_res_pm['text'])}")
+check("run_lookup по умолчанию ограничивает ответ MESSAGE_MAX_CHARS (3400)",
+      _res_grp["outcome"] == W.OUTCOME_OK and len(_res_grp["text"]) <= W.MESSAGE_MAX_CHARS,
+      f"outcome={_res_grp['outcome']} len={len(_res_grp['text'])}")
+
+# Фильтр рекламы: слово-граница для «акция» и исключения научных/IFU-хостов.
+_rx_entry = {
+    "host": "unknown-clinical-note.example",
+    "text": "Аллергическая реакция и атравматичная экстракция зуба; стоимость лечения не анализировалась.",
+}
+check("«реакция» и «экстракция» не считаются рекламой по подстроке «акция»",
+      not W.is_advertising(_rx_entry)[0],
+      f"got {W.is_advertising(_rx_entry)}")
+_real_ad_word = {
+    "host": "unknown-clinical-note.example",
+    "text": "Акция! Только до пятницы стоимость лечения импланта снижена.",
+}
+check("отдельное слово «акция» со вторым маркером остаётся рекламой",
+      W.is_advertising(_real_ad_word)[0],
+      f"got {W.is_advertising(_real_ad_word)}")
+check("gc.dental не режется как рекламный хост",
+      not W.is_advertising({"host": "gc.dental", "text": "Composite resin IFU"})[0])
+check("спуфинг ada.org.implant-msk.ru по-прежнему отсеивается как реклама",
+      W.is_advertising({"host": "ada.org.implant-msk.ru", "text": "Методика имплантации"})[0])
 
 print(f"\n{'='*62}\nPASSED: {len(PASS)}   FAILED: {len(FAIL)}")
 if FAIL:

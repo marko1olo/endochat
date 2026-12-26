@@ -250,24 +250,24 @@ async def run():
           f"{assistant._CORPUS_ENTRY_MAX_CHARS} против {assistant._CORPUS_MAX_CHARS}")
 
     print("\n[10] Red-Team: профили контекста и инквизиционный фильтр")
-    # 1. Vision profile: strict archive isolation & 3500 limit
+    # 1. Vision profile: strict archive isolation & 6000 limit
     v_wiki, v_arch = await assistant.search_knowledge_corpus(["гипохлорит", "канал"], context_type="vision")
     check("vision: архив чата строго исключен", v_arch == "")
-    check("vision: вики укладывается в бюджет 3500", len(v_wiki) <= 3500)
+    check("vision: вики укладывается в бюджет 6000", len(v_wiki) <= 6000)
 
-    # 2. PM profile: 4000 limit
+    # 2. PM profile: 12000 limit
     pm_wiki, pm_arch = await assistant.search_knowledge_corpus(["бопт", "уступ"], context_type="pm")
-    check("pm: вики укладывается в бюджет 4000", len(pm_wiki) <= 4000)
-    check("pm: архив укладывается в бюджет 4000", len(pm_arch) <= 4000)
+    check("pm: вики укладывается в бюджет 12000", len(pm_wiki) <= 12000)
+    check("pm: архив укладывается в бюджет 12000", len(pm_arch) <= 12000)
 
     # 3. Wiki-only profile
     wo_wiki, wo_arch = await assistant.search_knowledge_corpus(["емакс"], context_type="wiki_only")
     check("wiki_only: архив не запрашивается", wo_arch == "")
 
-    # 4. Group reply profile: 2500 limit
+    # 4. Group reply profile: 6000 limit
     gr_wiki, gr_arch = await assistant.search_knowledge_corpus(["цирконий"], context_type="group_reply")
-    check("group_reply: вики <= 2500", len(gr_wiki) <= 2500)
-    check("group_reply: архив <= 2500", len(gr_arch) <= 2500)
+    check("group_reply: вики <= 6000", len(gr_wiki) <= 6000)
+    check("group_reply: архив <= 6000", len(gr_arch) <= 6000)
 
     # 5. Inquisition filter: candidate with ONLY non-dental words rejected when query has dental words
     raw_entries = [

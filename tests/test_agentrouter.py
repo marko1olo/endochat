@@ -319,6 +319,249 @@ check(
     repr((res_t2.grounding_text or "")[-200:] if res_t2 else None),
 )
 
+print("\n[9] P0/P1: diacritic math guard, safe hosts, prompt adaptation, payload caps, cascade & budgets")
+# 9.1 _strip_multilingual_pdf_noise: math ×/÷ kept, sciencedirect kept, ivodent.hu >1.3% stripped
+math_and_hosts_payload = (
+    "=== QUERY: implant dimensions ===\n"
+    "• URL: https://straumann.com/en/bone-level.pdf\n"
+    + ("3.5×8 mm 4.1×10 mm 4.8÷2 mm. " * 20)
+    + "\n• URL: https://www.sciencedirect.com/science/article/pii/S0022391324001234\n"
+    + ("éàüößčšžłøã " * 40)
+    + "Clinical ceramic survival 97%.\n"
+    "• URL: https://ivodent.hu/ifu/multilingual_eu_paste.pdf\n"
+    + (multilang_eu_noise * 8)
+)
+cleaned_mh = gc._strip_multilingual_pdf_noise(math_and_hosts_payload)
+check(
+    "_strip_multilingual_pdf_noise сохраняет таблицы 3.5×8 mm и sciencedirect.com, но режет ivodent.hu",
+    "3.5×8 mm" in cleaned_mh
+    and "sciencedirect.com" in cleaned_mh
+    and "ivodent.hu" not in cleaned_mh,
+    repr(cleaned_mh[:260]),
+)
+only_math_payload = (
+    "=== QUERY: dimensions ===\n"
+    "• URL: https://vendor.example/table.pdf\n"
+    "Sizes: 3.5×8 4.0×10 4.5×12 5.0×14 6.0÷2\n"
+)
+check(
+    "Блок с одними математическими символами × и ÷ не считается диаритиками (ratio == 0)",
+    gc._latin_diacritic_ratio("3.5×8 4.0×10 4.5÷2") == 0.0
+    and gc._strip_multilingual_pdf_noise(only_math_payload) == "",
+)
+
+# 9.2 _adapt_prompt_for_text_model: single-newline clinical line & backslash safety
+adapted_single_nl = gc._adapt_prompt_for_text_model(
+    "[МУЛЬТИМОДАЛЬНОЕ ЗРЕНИЕ: фото зуба 4.6]\nКлиническая строка после одиночного переноса.\n\nВторой абзац.",
+    status_context={"media_description": "R-снимок C:\\temp\\xray_1 \\1 периапикальный очаг"},
+)
+check(
+    "_adapt_prompt_for_text_model сохраняет строку после одиночного \\n",
+    "Клиническая строка после одиночного переноса." in adapted_single_nl
+    and "[МУЛЬТИМОДАЛЬНОЕ ЗРЕНИЕ:" not in adapted_single_nl,
+    repr(adapted_single_nl),
+)
+adapted_backslash = gc._adapt_prompt_for_text_model(
+    "[Оригинальное изображение прикреплено к запросу №1]\nВопрос: тактика?",
+    status_context={"media_description": r"Путь C:\foo\bar и группа \1 без ошибки"},
+)
+check(
+    "_adapt_prompt_for_text_model безопасен к \\1 и C:\\foo в media_description",
+    r"C:\foo\bar" in adapted_backslash and r"\1" in adapted_backslash,
+    repr(adapted_backslash),
+)
+
+# 9.3 42k Turn 2 / 36k tool_grounding_ref / context_length_exceeded half-trim capped at 12k
+big_search_payload = (
+    "=== QUERY: long protocol ===\n"
+    "• URL: https://pubmed.ncbi.nlm.nih.gov/12345678\n"
+    + ("A" * 20000)
+    + " MARKER_PAST_18K "
+    + ("B" * 14000)
+    + " MARKER_34K "
+    + ("C" * 5000)
+    + " MARKER_39K "
+    + ("D" * 6000)
+    + " MARKER_45K "
+)
+big_t2_calls = []
+class _FakeBigT2Client:
+    def __init__(self, fail_ctx=False):
+        self.fail_ctx = fail_ctx
+        self.chat = self
+        self.completions = self
+    def create(self, **kwargs):
+        big_t2_calls.append(dict(kwargs))
+        if "tools" in kwargs:
+            tc = type("TC", (), {"function": type("Fn", (), {"name": "web_search", "arguments": '{"queries": ["long protocol"]}'})()})()
+            return type("Resp", (), {"choices": [type("C", (), {"message": type("M", (), {"content": "", "tool_calls": [tc]})(), "finish_reason": "tool_calls"})()]})()
+        if self.fail_ctx and len(big_t2_calls) == 2:
+            raise RuntimeError("Error code: 400 - context_length_exceeded")
+        return type("Resp", (), {"choices": [type("C", (), {"message": type("M", (), {"content": "OK_BIG_T2"})(), "finish_reason": "stop"})()]})()
+
+_bt_t2.keenable_multi_search_sync = lambda *a, **kw: (big_search_payload, ["https://pubmed.ncbi.nlm.nih.gov/12345678"])
+gc._has_keenable_keys = lambda: True
+gc.get_provider_client = lambda p, k, timeout=None: _FakeBigT2Client(fail_ctx=False)
+try:
+    res_big = gc.generate_text(
+        "Long protocol?",
+        status_context={"kind": "pm_chat", "thinking_level": "HIGH", "enable_web_tools": True},
+        timeout=120.0,
+    )
+finally:
+    _bt_t2.keenable_multi_search_sync = _orig_keen_t2
+    gc._has_keenable_keys = _orig_has_k
+    gc.get_provider_client = _orig_get_pc
+
+big_t2_user = next((m.get("content", "") for m in big_t2_calls[1]["messages"] if m.get("role") == "user"), "") if len(big_t2_calls) >= 2 else ""
+check(
+    "Turn 2 сохраняет payload до 42k (MARKER_PAST_18K и MARKER_39K есть, MARKER_45K отрезан)",
+    res_big is not None
+    and "MARKER_PAST_18K" in big_t2_user
+    and "MARKER_39K" in big_t2_user
+    and "MARKER_45K" not in big_t2_user,
+    f"len_user={len(big_t2_user)}",
+)
+check(
+    "tool_grounding_ref сохраняет до 36k (MARKER_34K есть, MARKER_39K отрезан)",
+    res_big is not None
+    and "MARKER_34K" in (res_big.grounding_text or "")
+    and "MARKER_39K" not in (res_big.grounding_text or ""),
+    f"len_ref={len(res_big.grounding_text or '') if res_big else -1}",
+)
+
+big_t2_calls.clear()
+_bt_t2.keenable_multi_search_sync = lambda *a, **kw: (big_search_payload, ["https://pubmed.ncbi.nlm.nih.gov/12345678"])
+gc._has_keenable_keys = lambda: True
+gc.get_provider_client = lambda p, k, timeout=None: _FakeBigT2Client(fail_ctx=True)
+try:
+    res_ctx_trim = gc.generate_text(
+        "Long protocol?",
+        status_context={"kind": "pm_chat", "thinking_level": "HIGH", "enable_web_tools": True},
+        timeout=120.0,
+    )
+finally:
+    _bt_t2.keenable_multi_search_sync = _orig_keen_t2
+    gc._has_keenable_keys = _orig_has_k
+    gc.get_provider_client = _orig_get_pc
+
+trim_user = next((m.get("content", "") for m in big_t2_calls[2]["messages"] if m.get("role") == "user"), "") if len(big_t2_calls) >= 3 else ""
+trim_inner = trim_user.split("<web_search_results>\n", 1)[1].split("\n</web_search_results>", 1)[0] if "<web_search_results>\n" in trim_user else ""
+check(
+    "context_length_exceeded режет 42k payload до 12000 (а не до 3000)",
+    res_ctx_trim is not None and len(trim_inner) == 12000,
+    f"len_trim={len(trim_inner)}",
+)
+
+# 9.4 protocol_extraction moved out of TRIAGE_KINDS into CHAT_KINDS; pm_web_lookup puts AR first
+check(
+    "protocol_extraction в CHAT_KINDS и отсутствует в TRIAGE_KINDS",
+    "protocol_extraction" in gc.CHAT_KINDS and "protocol_extraction" not in gc.TRIAGE_KINDS,
+)
+config.AGENTROUTER_KEYS = ["sk-test-agentrouter-key-12345"]
+pm_web_c = gc.cascade_for_context({"kind": "pm_web_lookup", "thinking_level": "MEDIUM"})
+check(
+    "pm_web_lookup ставит AgentRouter первым и опускает gemini-3.1-flash-lite после 3.6/3.5-lite",
+    pm_web_c[0] == (ar_model, "agentrouter")
+    and pm_web_c[1:5] == [
+        ("openai/gpt-oss-120b", "groq"),
+        ("gemini-3.6-flash", "gemini"),
+        ("gemini-3.5-flash-lite", "gemini"),
+        ("gemini-3.1-flash-lite", "gemini"),
+    ],
+    repr(pm_web_c),
+)
+
+# 9.5 daemon_memory max_tokens == 4096 on Groq (Gemini uses 8192) & generate_pm_supplement order/timeout/groq max_tokens
+CAPTURED_CHAT_CALLS.clear()
+gc.get_openai_client = _fake_ar_openai_client
+_orig_cf_dm = gc.cascade_for_context
+gc.cascade_for_context = lambda ctx, prompt=None: [("openai/gpt-oss-120b", "groq")]
+try:
+    gc.generate_text("Обнови досье", status_context={"kind": "daemon_memory", "max_tokens": 2048})
+finally:
+    gc.cascade_for_context = _orig_cf_dm
+    gc.get_openai_client = _orig_get_openai_client
+check(
+    "daemon_memory на Groq передает max_tokens=4096",
+    len(CAPTURED_CHAT_CALLS) > 0 and CAPTURED_CHAT_CALLS[0]["payload"].get("max_tokens") == 4096,
+    repr(CAPTURED_CHAT_CALLS[0]["payload"].get("max_tokens") if CAPTURED_CHAT_CALLS else None),
+)
+
+supp_seen = []
+class _FakeSuppClient:
+    def __init__(self, timeout):
+        self._to = timeout
+        self.chat = self
+        self.completions = self
+    def create(self, **kwargs):
+        supp_seen.append((kwargs.get("model"), self._to, kwargs.get("max_tokens")))
+        if kwargs.get("model") == ar_model:
+            raise RuntimeError("504 timeout")
+        return type("Resp", (), {"choices": [type("C", (), {"message": type("M", (), {"content": "NONE"})(), "finish_reason": "stop"})()]})()
+    def close(self):
+        pass
+
+_orig_pp = gc.provider_pool
+_orig_ak = gc.available_keys
+_orig_am = gc.active_models
+gc.provider_pool = lambda p: ["k1"]
+gc.available_keys = lambda p, keys, model_name=None: (list(keys), [], 0)
+gc.active_models = lambda c: list(c)
+gc.get_provider_client = lambda p, k, timeout=None: _FakeSuppClient(timeout)
+try:
+    gc.generate_pm_supplement("зуб 36", "ответ", timeout=160.0)
+finally:
+    gc.provider_pool = _orig_pp
+    gc.available_keys = _orig_ak
+    gc.active_models = _orig_am
+    gc.get_provider_client = _orig_get_pc
+check(
+    "generate_pm_supplement: AR timeout=110s, затем Groq openai/gpt-oss-120b с max_tokens=2048",
+    len(supp_seen) >= 2
+    and supp_seen[0][0] == ar_model
+    and abs(supp_seen[0][1] - 110.0) < 0.05
+    and supp_seen[1][0] == "openai/gpt-oss-120b"
+    and supp_seen[1][2] == 2048,
+    repr(supp_seen),
+)
+
+# 9.6 transcribe_audio_gemini_multimodal maxOutputTokens == 8192
+import asyncio as _asyncio_t
+_stt_captured = {}
+class _FakeSttAsyncClient:
+    def __init__(self, *a, **kw):
+        pass
+    async def __aenter__(self):
+        return self
+    async def __aexit__(self, *a):
+        return False
+    async def post(self, url, json=None):
+        _stt_captured["json"] = json
+        return type("Resp", (), {"status_code": 200, "json": lambda self: {"candidates": [{"content": {"parts": [{"text": "зуб 46"}]}}]}})()
+
+_stt_tmp = os.path.join(_TMPDIR, "stt_test.ogg")
+with open(_stt_tmp, "wb") as _f:
+    _f.write(b"OggS" + b"\x00" * 64)
+_orig_httpx_ac = gc._httpx.AsyncClient
+_orig_gk = config.GOOGLE_KEYS
+gc._httpx.AsyncClient = _FakeSttAsyncClient
+config.GOOGLE_KEYS = ["gk-stt-test-key"]
+gc.available_keys = lambda p, keys, model_name=None: (list(keys), [], 0)
+try:
+    _stt_txt, _stt_err = _asyncio_t.run(gc.transcribe_audio_gemini_multimodal(_stt_tmp, duration_secs=5))
+finally:
+    gc._httpx.AsyncClient = _orig_httpx_ac
+    config.GOOGLE_KEYS = _orig_gk
+    gc.available_keys = _orig_ak
+check(
+    "transcribe_audio_gemini_multimodal отправляет maxOutputTokens=8192",
+    _stt_err is None
+    and _stt_txt == "зуб 46"
+    and _stt_captured.get("json", {}).get("generationConfig", {}).get("maxOutputTokens") == 8192,
+    repr(_stt_captured),
+)
+
 def test_agentrouter_all_passed():
     assert len(FAIL) == 0, f"FAILED: {FAIL}"
 

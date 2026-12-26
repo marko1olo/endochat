@@ -1224,7 +1224,7 @@ async def _run_dispute_triage(
         hints_block = f"\nКонтекстная подсказка: topic={topic_hint!r}, teaser={teaser_hint!r}\n"
 
     prompt = (
-        "Ты — клинический координатор эндодонтического сообщества «EndoHelper чат».\n"
+        f"Ты — клинический координатор эндодонтического сообщества «{get_community_title()}».\n"
         "Оцени свежие сообщения врачей из общего чата ниже:\n"
         + "\n".join(lines)
         + hints_block
@@ -1352,7 +1352,7 @@ async def _generate_dispute_commentary(
         f"- {m['sender_name']}: {m['text']}"
         for m in recent_msgs[-18:]
     )
-    prompt = f"""Ты — опытный врач-стоматолог и клинический коллега в «EndoHelper чат».
+    prompt = f"""Ты — опытный врач-стоматолог и клинический коллега в «{get_community_title()}».
 Напиши короткий, живой и предметный комментарий (3–6 предложений) в ЛС участникам спора/разбора из общего чата.
 
 Тема спора: {triage['topic']}
@@ -1394,6 +1394,34 @@ def _sanitize_colleague_display_name(raw_name: Any) -> str:
     return cleaned if len(cleaned) >= 2 else ""
 
 
+def get_community_title() -> str:
+    """Возвращает динамическое название сообщества (config.COMMUNITY_TITLE или Endo/Stom)."""
+    try:
+        import config
+        custom = str(getattr(config, "COMMUNITY_TITLE", "") or "").strip()
+        if custom:
+            return custom
+        db_path = str(getattr(config, "DB_PATH", "") or "").lower()
+        bot_name = str(
+            getattr(config, "BOT_USERNAME", "")
+            or getattr(config, "BOT_DISPLAY_NAME", "")
+            or ""
+        ).lower()
+        if "endo" in db_path or "endo" in bot_name:
+            return "EndoHelper чат"
+        if "stomat" in db_path or "stomchat" in db_path or "docendo" in bot_name or "stom" in bot_name:
+            return "Чат УЧИМСЯ ВМЕСТЕ"
+    except Exception:
+        pass
+    try:
+        import summarizer
+        if summarizer._is_endo_repo():
+            return "EndoHelper чат"
+    except Exception:
+        pass
+    return "Чат УЧИМСЯ ВМЕСТЕ"
+
+
 async def _generate_highlight_teaser(
     llm_fn: Any,
     triage: Dict[str, Any],
@@ -1407,7 +1435,7 @@ async def _generate_highlight_teaser(
         f"- {m['sender_name']}: {m['text']}"
         for m in recent_msgs[-14:]
     )
-    prompt = f"""Ты — координатор эндодонтического консилиума «EndoHelper чат».
+    prompt = f"""Ты — координатор эндодонтического консилиума «{get_community_title()}».
 Напиши короткий живой тизер в ЛС (2–4 предложения) для профильного коллеги о сильном обсуждении в общем чате.
 
 Тема: {triage['topic']}

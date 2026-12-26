@@ -5,7 +5,7 @@
 Гарантии безопасности:
 - Жёсткий лимит размера файла (10 МБ для PDF/DOCX, 2 МБ для TXT/MD).
 - Защита от zip-bomb в DOCX (проверка размера и коэффициента сжатия word/document.xml).
-- Лимит страниц PDF (15 стр.) и итогового объёма текста (12 000 символов).
+- Лимит страниц PDF (40 стр.) и итогового объёма текста (36 000 символов).
 - Изолированное XML-экранирование при вставке в промпт (защита от prompt-injection).
 """
 from __future__ import annotations
@@ -13,6 +13,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+import time
 import xml.etree.ElementTree as ET
 import zipfile
 from typing import Dict, Optional
@@ -21,10 +22,10 @@ logger = logging.getLogger("doc_extractor")
 
 MAX_DOC_BYTES = 10 * 1024 * 1024
 MAX_TEXT_DOC_BYTES = 2 * 1024 * 1024
-MAX_PDF_PAGES = 15
+MAX_PDF_PAGES = 40
 MAX_DOCX_XML_BYTES = 5 * 1024 * 1024
 MAX_DOCX_COMPRESSION_RATIO = 100
-MAX_EXTRACTED_CHARS = 12000
+MAX_EXTRACTED_CHARS = 36000
 
 _DOC_EXTENSIONS = (".pdf", ".docx", ".txt", ".md")
 _DOC_MIME_MAP = {
@@ -157,6 +158,7 @@ def _extract_docx_text(path: str) -> Dict[str, object]:
 
     parts = []
     total_xml_read = 0
+    truncated = False
     _extra_part_re = re.compile(r"^word/(?:header\d*|footer\d*|footnotes|endnotes|comments)\.xml$", re.IGNORECASE)
     with zipfile.ZipFile(path, "r") as zf:
         names = set(zf.namelist())
@@ -167,10 +169,12 @@ def _extract_docx_text(path: str) -> Dict[str, object]:
             info = zf.getinfo(part_name)
             remaining = MAX_DOCX_XML_BYTES - total_xml_read
             if remaining <= 0:
+                truncated = True
                 break
             if info.file_size > remaining:
                 if part_name == "word/document.xml":
                     return {"ok": False, "kind": "docx", "text": "", "pages": 0, "truncated": False, "error": "doc_too_large"}
+                truncated = True
                 continue
             if info.file_size > 0 and info.compress_size <= 0:
                 return {"ok": False, "kind": "docx", "text": "", "pages": 0, "truncated": False, "error": "zip_bomb_rejected"}
@@ -183,6 +187,7 @@ def _extract_docx_text(path: str) -> Dict[str, object]:
             if total_xml_read > MAX_DOCX_XML_BYTES:
                 if part_name == "word/document.xml":
                     return {"ok": False, "kind": "docx", "text": "", "pages": 0, "truncated": False, "error": "doc_too_large"}
+                truncated = True
                 break
 
             part_paras = _extract_docx_xml_paragraphs(raw_xml)
@@ -199,15 +204,21 @@ def _extract_docx_text(path: str) -> Dict[str, object]:
     text = _normalize_whitespace("\n".join(parts))
     if not text:
         return {"ok": False, "kind": "docx", "text": "", "pages": 0, "truncated": False, "error": "empty_document"}
-    return {"ok": True, "kind": "docx", "text": text, "pages": 0, "truncated": False, "error": ""}
+    return {"ok": True, "kind": "docx", "text": text, "pages": 0, "truncated": truncated, "error": ""}
 
 
-def _extract_pdf_text(path: str) -> Dict[str, object]:
+def _extract_pdf_text(
+    path: str,
+    max_chars: int = MAX_EXTRACTED_CHARS,
+    deadline_sec: float = 13.0,
+) -> Dict[str, object]:
     with open(path, "rb") as _fh:
         _head = _fh.read(1024)
     if b"%PDF-" not in _head:
         return {"ok": False, "kind": "pdf", "text": "", "pages": 0, "truncated": False, "error": "invalid_pdf"}
 
+    deadline = (time.monotonic() + float(deadline_sec)) if (deadline_sec is not None and deadline_sec > 0) else None
+    timed_out = False
     pages_text = []
     total_pages = 0
     truncated = False
@@ -231,10 +242,21 @@ def _extract_pdf_text(path: str) -> Dict[str, object]:
             total_pages = len(reader.pages)
             limit = min(total_pages, MAX_PDF_PAGES)
             truncated = total_pages > MAX_PDF_PAGES
+            acc_chars = 0
             for idx in range(limit):
+                if deadline is not None and time.monotonic() >= deadline:
+                    timed_out = True
+                    truncated = True
+                    logger.warning("pypdf deadline reached for %s at page %d/%d", os.path.basename(path), idx + 1, limit)
+                    break
                 page_txt = (reader.pages[idx].extract_text() or "").strip()
                 if page_txt:
-                    pages_text.append(f"[Стр. {idx + 1}]\n{page_txt}")
+                    entry = f"[Стр. {idx + 1}]\n{page_txt}"
+                    pages_text.append(entry)
+                    acc_chars += len(entry) + 2
+                    if acc_chars >= max_chars:
+                        truncated = True
+                        break
     except ImportError:
         pass
     except Exception as pypdf_err:
@@ -242,8 +264,10 @@ def _extract_pdf_text(path: str) -> Dict[str, object]:
         logger.warning("pypdf extraction failed for %s: %s", os.path.basename(path), pypdf_err)
 
     _non_ws_len = len(re.sub(r"\s+", "", "".join(re.sub(r"^\[Стр\. \d+\]\s*", "", p) for p in pages_text)))
-    need_fitz = (not pages_text) or backend_error or pypdf_encrypted or (_non_ws_len < 30)
-    if need_fitz:
+    need_fitz = (not timed_out) and (
+        (not pages_text) or backend_error or pypdf_encrypted or (_non_ws_len < 30)
+    )
+    if need_fitz and (deadline is None or time.monotonic() < deadline):
         try:
             import fitz  # type: ignore
             used_backend = True
@@ -254,10 +278,21 @@ def _extract_pdf_text(path: str) -> Dict[str, object]:
                 fitz_total = len(doc)
                 fitz_limit = min(fitz_total, MAX_PDF_PAGES)
                 fitz_truncated = fitz_total > MAX_PDF_PAGES
+                fitz_acc_chars = 0
                 for idx in range(fitz_limit):
+                    if deadline is not None and time.monotonic() >= deadline:
+                        timed_out = True
+                        fitz_truncated = True
+                        logger.warning("fitz deadline reached for %s at page %d/%d", os.path.basename(path), idx + 1, fitz_limit)
+                        break
                     page_txt = (doc[idx].get_text("text") or "").strip()
                     if page_txt:
-                        fitz_pages.append(f"[Стр. {idx + 1}]\n{page_txt}")
+                        entry = f"[Стр. {idx + 1}]\n{page_txt}"
+                        fitz_pages.append(entry)
+                        fitz_acc_chars += len(entry) + 2
+                        if fitz_acc_chars >= max_chars:
+                            fitz_truncated = True
+                            break
                 fitz_non_ws = len(re.sub(r"\s+", "", "".join(re.sub(r"^\[Стр\. \d+\]\s*", "", p) for p in fitz_pages)))
                 if fitz_pages and (not pages_text or fitz_non_ws >= _non_ws_len):
                     pages_text = fitz_pages
@@ -281,7 +316,7 @@ def _extract_pdf_text(path: str) -> Dict[str, object]:
 
     text = _normalize_whitespace("\n\n".join(pages_text))
     if not text:
-        err_code = "invalid_pdf" if backend_error else "pdf_no_text_layer"
+        err_code = "extraction_timeout" if timed_out else ("invalid_pdf" if backend_error else "pdf_no_text_layer")
         return {"ok": False, "kind": "pdf", "text": "", "pages": total_pages, "truncated": truncated, "error": err_code}
     return {"ok": True, "kind": "pdf", "text": text, "pages": total_pages, "truncated": truncated, "error": ""}
 
@@ -309,6 +344,7 @@ def extract_document_text(
     filename: str = "",
     mime_type: str = "",
     max_chars: int = MAX_EXTRACTED_CHARS,
+    deadline_sec: float = 13.0,
 ) -> Dict[str, object]:
     """Извлекает очищенный текст из локального файла PDF/DOCX/TXT/MD с лимитами безопасности."""
     kind = detect_document_kind(filename or path, mime_type)
@@ -329,7 +365,7 @@ def extract_document_text(
         if kind == "docx":
             res = _extract_docx_text(path)
         elif kind == "pdf":
-            res = _extract_pdf_text(path)
+            res = _extract_pdf_text(path, max_chars=max_chars, deadline_sec=deadline_sec)
         else:
             res = _extract_plain_text(path)
     except Exception as exc:

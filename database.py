@@ -2463,7 +2463,7 @@ async def get_pm_user_messages_since(user_id: int, after_id: int = 0, limit: int
             rows = db.execute(
                 "SELECT id, sender_name, text, date FROM pm_messages "
                 "WHERE user_id = ? AND id > ? "
-                "AND LOWER(COALESCE(sender_name, '')) NOT IN ('assistant', 'bot', 'бот', 'Бот', 'proactive') "
+                "AND LOWER(COALESCE(sender_name, '')) NOT IN ('assistant', 'bot', 'бот', 'Бот', 'proactive', 'stomchat', 'endochat') "
                 "AND LOWER(COALESCE(message_kind, '')) != 'proactive' "
                 "ORDER BY id DESC LIMIT ?",
                 (user_id, int(after_id or 0), max(1, min(int(limit or 10), 30))),
@@ -2844,7 +2844,7 @@ async def get_user_messages_since(user_id, since_msg_id=0, limit=30):
             rows = db.execute(
                 """
                 SELECT msg_id, text, date FROM messages
-                WHERE sender_id = ? AND msg_id > ? AND text IS NOT NULL AND LENGTH(TRIM(text)) > 10
+                WHERE sender_id = ? AND msg_id > ? AND text IS NOT NULL AND LENGTH(TRIM(text)) > 2
                 ORDER BY msg_id ASC LIMIT ?
                 """,
                 (user_id, since_msg_id, limit)

@@ -58,8 +58,10 @@ AGENTROUTER_VISION_HTTP_TIMEOUT_SECONDS = max(
 )
 VISION_IMAGE_PREP_TIMEOUT_SECONDS = max(5, _env_int("STOMCHAT_VISION_IMAGE_PREP_TIMEOUT_SECONDS", 45))
 VISION_MIN_CALL_INTERVAL_SECONDS = 3.0
-VISION_MAX_TOTAL_RAW_BYTES = max(40_000, _env_int("STOMCHAT_VISION_MAX_PAYLOAD_BYTES", 220_000))
-VISION_PREFLIGHT_TIERS = ((720, 65), (600, 56), (480, 48), (384, 40), (320, 34))
+VISION_MAX_TOTAL_RAW_BYTES = max(40_000, _env_int("STOMCHAT_VISION_MAX_PAYLOAD_BYTES", 900_000))
+VISION_PREFLIGHT_TIERS = ((1280, 82), (1024, 76), (850, 68), (640, 56), (480, 46))
+GROQ_VISION_MAX_TOTAL_RAW_BYTES = 220_000
+GROQ_VISION_PREFLIGHT_TIERS = ((720, 65), (600, 56), (480, 48), (384, 40), (320, 34))
 VISION_413_RETRY_TIERS = ((560, 50), (420, 40), (300, 32))
 
 # Сколько моделей в пуле каскада зрения. Держим рядом с константами, потому что
@@ -87,9 +89,13 @@ def vision_cascade_budget_seconds():
     уходит запрос плюс пауза троттлинга. Подготовка снимка (до 45 с) считается
     отдельно вызывающим, потому что делается один раз на файл, а не на попытку.
     """
-    attempts = VISION_MODEL_POOL_SIZE * VISION_KEYS_PER_MODEL
     per_attempt = GROQ_HTTP_TIMEOUT_SECONDS + VISION_MIN_CALL_INTERVAL_SECONDS
-    return int(attempts * per_attempt)
+    if VISION_MODEL_POOL_SIZE <= 1:
+        return int(AGENTROUTER_VISION_HTTP_TIMEOUT_SECONDS)
+    return int(
+        AGENTROUTER_VISION_HTTP_TIMEOUT_SECONDS
+        + (VISION_MODEL_POOL_SIZE - 1) * VISION_KEYS_PER_MODEL * per_attempt
+    )
 
 # Проверка TLS-сертификата. Здесь стояло жёсткое verify=False, то есть API-ключ
 # уходил провайдеру по соединению, подлинность которого не проверялась: любой,
@@ -604,7 +610,9 @@ _VISION_CACHE: dict = _load_vision_cache()
 
 def _compute_vision_cache_key(image_bytes_list: list[bytes], caption: str = None) -> str:
     hasher = hashlib.sha256()
+    hasher.update(len(image_bytes_list).to_bytes(4, "big"))
     for b in image_bytes_list:
+        hasher.update(len(b).to_bytes(8, "big"))
         hasher.update(b)
     if caption:
         hasher.update(b"\x00caption:\x00")
@@ -849,7 +857,7 @@ async def _translate_description_to_russian(
                 t_client.chat.completions.create(
                     model=t_model,
                     messages=[{"role": "user", "content": translate_prompt}],
-                    max_tokens=1000,
+                    max_tokens=4096,
                 ),
                 timeout=GROQ_HTTP_TIMEOUT_SECONDS + 10.0,
             )
@@ -865,6 +873,13 @@ async def _translate_description_to_russian(
                 gemini_client.note_key_failure(t_provider, t_key, str(exc), model_name=t_model)
 
     return ""
+
+
+_CLINICAL_SHORT_ENDINGS_EXACT = frozenset({
+    "мм", "см", "мг", "мл", "г", "ч", "п", "№",
+    "I", "II", "III", "IV", "A", "B", "C", "D",
+    "MB", "DB", "ML", "DL", "mb", "db", "ml", "dl",
+})
 
 
 def _single_frame_prompt(base_prompt: str, frame_idx: int, total_frames: int) -> str:
@@ -927,6 +942,9 @@ async def _describe_bytes_cascade(
         pool=5.0,
     )
 
+    partial_album_fallback = None
+    partial_album_covered = 0
+
     async with httpx.AsyncClient(verify=VISION_TLS_VERIFY, trust_env=False, timeout=timeout) as http_client:
         idx_model = 0
         while idx_model < len(models_cascade):
@@ -965,6 +983,10 @@ async def _describe_bytes_cascade(
                     continue
 
                 switch_model = False
+                attempt_bytes = list(cur_bytes_list)
+                attempt_urls = list(cur_image_urls)
+                groq_already_compressed = False
+                groq_local_batch_urls = None
                 for _compress_attempt in range(3):
                     if time.monotonic() >= deadline:
                         logger.warning("Vision cascade budget exhausted during attempts; stopping.")
@@ -1005,8 +1027,32 @@ async def _describe_bytes_cascade(
                                 max_retries=0,
                                 timeout=call_http_timeout,
                             )
-                        max_images = 3 if provider == "groq" else min(len(cur_image_urls), 6)
-                        batch_urls = cur_image_urls[:max_images]
+                        max_images = 3 if provider == "groq" else min(len(attempt_urls), 6)
+                        if provider == "groq" and groq_local_batch_urls is not None:
+                            batch_urls = groq_local_batch_urls
+                        else:
+                            batch_urls = attempt_urls[:max_images]
+                            if (
+                                provider == "groq"
+                                and attempt_bytes
+                                and sum(len(b) for b in attempt_bytes[:max_images]) > GROQ_VISION_MAX_TOTAL_RAW_BYTES
+                            ):
+                                groq_bytes, groq_shrank = await asyncio.to_thread(
+                                    _fit_images_to_budget_sync,
+                                    attempt_bytes[:max_images],
+                                    GROQ_VISION_MAX_TOTAL_RAW_BYTES,
+                                    GROQ_VISION_PREFLIGHT_TIERS,
+                                )
+                                if groq_shrank:
+                                    logger.info(
+                                        "Vision Groq budget: compressed %s images %sB -> %sB (keeping full-res for Gemini/AgentRouter)",
+                                        len(groq_bytes),
+                                        sum(len(b) for b in attempt_bytes[:max_images]),
+                                        sum(len(b) for b in groq_bytes),
+                                    )
+                                    batch_urls = _build_image_data_urls(groq_bytes)
+                                    groq_local_batch_urls = batch_urls
+                                    groq_already_compressed = True
                         outbound_prompt = (
                             gemini_client._AR_CLINICAL_CONTEXT_PREFIX
                             + gemini_client._sanitize_agentrouter_text(system_prompt)
@@ -1025,7 +1071,7 @@ async def _describe_bytes_cascade(
                             chat_kwargs["reasoning_effort"] = "high"
                             chat_kwargs["max_tokens"] = 32768
                         else:
-                            chat_kwargs["max_tokens"] = 3072 if provider == "groq" else 4096
+                            chat_kwargs["max_tokens"] = 3072 if provider == "groq" else 8192
                         wait_timeout = min(call_http_timeout + 10.0, max(10.0, deadline - time.monotonic() + 2.0))
                         for _kw_retry in range(3):
                             try:
@@ -1078,7 +1124,13 @@ async def _describe_bytes_cascade(
                                         is_truncated = True
                                     else:
                                         last_w = t_str.split()[-1] if t_str.split() else ""
-                                        if len(last_w) <= 2 and last_w.isalpha():
+                                        last_clean = last_w.rstrip(".!?…»\"'}]")
+                                        if (
+                                            len(last_clean) <= 2
+                                            and last_clean.isalpha()
+                                            and last_clean not in _CLINICAL_SHORT_ENDINGS_EXACT
+                                            and last_clean.lower() not in {"мм", "см", "мг", "мл", "г", "ч", "п"}
+                                        ):
                                             is_truncated = True
 
                                 if is_truncated:
@@ -1134,9 +1186,12 @@ async def _describe_bytes_cascade(
                                     # Если альбом больше лимита изображений за один запрос (например >3 на Groq), добираем хвост
                                     if allow_split and len(cur_bytes_list) > max_images:
                                         extra_results = [(1, primary_desc)]
+                                        failed_ranges = []
+                                        covered_frames = max_images
                                         for offset in range(max_images, len(cur_bytes_list), max_images):
-                                            chunk_b = cur_bytes_list[offset:offset + max_images]
-                                            chunk_u = cur_image_urls[offset:offset + max_images]
+                                            end_frame = min(len(cur_bytes_list), offset + max_images)
+                                            chunk_b = cur_bytes_list[offset:end_frame]
+                                            chunk_u = cur_image_urls[offset:end_frame]
                                             chunk_prompt = _single_frame_prompt(
                                                 system_prompt, offset + 1, len(cur_bytes_list)
                                             )
@@ -1152,8 +1207,42 @@ async def _describe_bytes_cascade(
                                             )
                                             if chunk_res:
                                                 extra_results.append((offset + 1, chunk_res))
-                                        if len(extra_results) > 1:
+                                                covered_frames += len(chunk_b)
+                                            else:
+                                                failed_ranges.append((offset + 1, end_frame))
+                                                logger.warning(
+                                                    "Vision album chunk %d-%d of %d failed on %s (%s).",
+                                                    offset + 1, end_frame, len(cur_bytes_list), provider, model_name,
+                                                )
+                                        if not failed_ranges:
                                             return _merge_album_descriptions(extra_results, cur_image_urls)
+                                        merged_partial = _merge_album_descriptions(extra_results, cur_image_urls)
+                                        miss_labels = ", ".join(
+                                            f"{a}-{b}" if a != b else str(a) for a, b in failed_ranges
+                                        )
+                                        marker = (
+                                            f"\n\n[Неполный разбор альбома: кадры {miss_labels} из "
+                                            f"{len(cur_bytes_list)} не удалось проанализировать из-за сбоя/таймаута.]"
+                                        )
+                                        marked_desc = VisionDescription(
+                                            str(merged_partial).rstrip() + marker,
+                                            image_urls=cur_image_urls,
+                                            short_caption=getattr(merged_partial, "short_caption", None),
+                                            metadata=getattr(merged_partial, "metadata", None),
+                                        )
+                                        marked_desc._is_fallback = True
+                                        if covered_frames > partial_album_covered:
+                                            partial_album_covered = covered_frames
+                                            partial_album_fallback = marked_desc
+                                        has_next_model = (idx_model < len(models_cascade)) and (time.monotonic() < deadline)
+                                        if has_next_model:
+                                            logger.warning(
+                                                "Vision album incomplete on %s (%s) (missing frames %s of %d); falling through to next multimodal model.",
+                                                provider, model_name, miss_labels, len(cur_bytes_list),
+                                            )
+                                            switch_model = True
+                                            break
+                                        return partial_album_fallback
                                     return primary_desc
 
                                 if english_fallback is None:
@@ -1225,10 +1314,40 @@ async def _describe_bytes_cascade(
                                 switch_model = True
                                 break
 
-                            cur_total = sum(len(b) for b in cur_bytes_list)
+                            if provider == "groq" and (len(attempt_bytes) <= 1 or groq_already_compressed):
+                                logger.warning(
+                                    "Vision %s (%s) hit 413 on %d-image/already-compressed request; skipping to next model without mutating originals.",
+                                    provider, model_name, len(attempt_bytes),
+                                )
+                                switch_model = True
+                                break
+
+                            if provider == "groq":
+                                groq_src = attempt_bytes[:max_images]
+                                groq_total = sum(len(b) for b in groq_src)
+                                compressed, shrank = await asyncio.to_thread(
+                                    _fit_images_to_budget_sync,
+                                    groq_src,
+                                    max(20_000, int(groq_total * 0.6)),
+                                    VISION_413_RETRY_TIERS,
+                                    True,
+                                )
+                                if shrank and _compress_attempt < 2:
+                                    new_total = sum(len(b) for b in compressed)
+                                    logger.warning(
+                                        "Vision Groq payload too large (413) for %s images; local batch downscale %sB -> %sB (originals preserved).",
+                                        len(groq_src), groq_total, new_total,
+                                    )
+                                    groq_local_batch_urls = _build_image_data_urls(compressed)
+                                    groq_already_compressed = True
+                                    continue
+                                switch_model = True
+                                break
+
+                            cur_total = sum(len(b) for b in attempt_bytes)
                             compressed, shrank = await asyncio.to_thread(
                                 _fit_images_to_budget_sync,
-                                cur_bytes_list,
+                                attempt_bytes,
                                 max(20_000, int(cur_total * 0.6)),
                                 VISION_413_RETRY_TIERS,
                                 True,
@@ -1236,11 +1355,11 @@ async def _describe_bytes_cascade(
                             if shrank and _compress_attempt < 2:
                                 new_total = sum(len(b) for b in compressed)
                                 logger.warning(
-                                    "Vision payload too large (413) for %s images; downscaled %sB -> %sB and retrying %s (%s).",
-                                    len(cur_bytes_list), cur_total, new_total, provider, model_name,
+                                    "Vision payload too large (413) for %s images; downscaled %sB -> %sB (model-local) and retrying %s (%s).",
+                                    len(attempt_bytes), cur_total, new_total, provider, model_name,
                                 )
-                                cur_bytes_list = compressed
-                                cur_image_urls = _build_image_data_urls(cur_bytes_list)
+                                attempt_bytes = compressed
+                                attempt_urls = _build_image_data_urls(attempt_bytes)
                                 continue
 
                             logger.warning(
@@ -1299,6 +1418,9 @@ async def _describe_bytes_cascade(
                 if switch_model:
                     break
 
+    if partial_album_fallback is not None:
+        logger.warning("Vision: returning partial album fallback with explicit missing-frame marker.")
+        return partial_album_fallback
     if english_fallback:
         logger.warning("Vision: no Russian answer from cascade, using sanitized non-Russian fallback")
         fb_desc = VisionDescription(clean_vision_artifacts(english_fallback), image_urls=cur_image_urls)

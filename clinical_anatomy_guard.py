@@ -217,9 +217,9 @@ _MANDIBLE_FORBIDDEN_ROOT_RE = re.compile(
 _MANDIBLE_FORBIDDEN_SURFACE_RE = re.compile(
     r'\b(?:'
     r'(?:н[её]бн\w*|палатинальн\w*|піднебінн\w*|palat\w*)\s+'
-    r'(?:поверхн\w*|ст[еі]нк\w*|кра[ея]\w*|wall\w*|surface\w*)'
+    r'(?:поверхн\w*|ст[еі]нк\w*|сторон\w*|кра[ея]\w*|wall\w*|surface\w*|side\w*)'
     r'|'
-    r'(?:поверхн\w*|ст[еі]нк\w*|кра[ея]\w*|wall\w*|surface\w*)\s+'
+    r'(?:поверхн\w*|ст[еі]нк\w*|сторон\w*|кра[ея]\w*|wall\w*|surface\w*|side\w*)\s+'
     r'(?:н[её]бн\w*|палатинальн\w*|піднебінн\w*|palat\w*)'
     r')\b',
     re.IGNORECASE
@@ -243,9 +243,9 @@ _MAXILLA_FORBIDDEN_ROOT_RE = re.compile(
 _MAXILLA_FORBIDDEN_SURFACE_RE = re.compile(
     r'\b(?:'
     r'(?:язычн\w*|л[иі]нгвальн\w*|язиков\w*|lingual)\s+'
-    r'(?:поверхн\w*|ст[еі]нк\w*|кра[ея]\w*|wall\w*|surface\w*)'
+    r'(?:поверхн\w*|ст[еі]нк\w*|сторон\w*|кра[ея]\w*|wall\w*|surface\w*|side\w*)'
     r'|'
-    r'(?:поверхн\w*|ст[еі]нк\w*|кра[ея]\w*|wall\w*|surface\w*)\s+'
+    r'(?:поверхн\w*|ст[еі]нк\w*|сторон\w*|кра[ея]\w*|wall\w*|surface\w*|side\w*)\s+'
     r'(?:язычн\w*|л[иі]нгвальн\w*|язиков\w*|lingual)'
     r')\b',
     re.IGNORECASE
@@ -267,9 +267,11 @@ _CLAUSE_SPLIT_RE = re.compile(r'(?:[.!?;\n]|,\s*(?:зато|но|однако|а
 
 
 def _is_negated_match(text: str, start_pos: int, end_pos: int, window: int = 50) -> bool:
-    """Проверяет, окружено ли вхождение отрицанием внутри той же клаузы (например, 'нет небного корня')."""
+    """Проверяет, окружено ли вхождение отрицанием внутри той же клаузы (например, 'нет небного корня', 'а не небная сторона')."""
     raw_prefix = text[max(0, start_pos - window):start_pos]
     raw_suffix = text[end_pos:min(len(text), end_pos + window)]
+    if re.search(r'(?i)(?:^|[\s,(—–-])не\s+$', raw_prefix):
+        return True
     prefix_parts = _CLAUSE_SPLIT_RE.split(raw_prefix)
     prefix = prefix_parts[-1] if prefix_parts else raw_prefix
     suffix_parts = _CLAUSE_SPLIT_RE.split(raw_suffix)
@@ -378,9 +380,16 @@ def verify_and_guard_anatomy(
             target_teeth.append(16)  # Репрезентативный моляр верхней челюсти
 
     # 3. Валидация по целевым зубам (с контекстной изоляцией предложений, если в тексте обе челюсти)
+    _opposing_unit_tail_re = re.compile(
+        r'^\s*(?:мм|mm|дней|дн\w*|мин|хв|лет|год\w*|мл|ml|мг|mg|см|cm|мкм|нед\w*|тиж\w*|мес\w*|міс\w*|час\w*|рок\w*|%)',
+        re.IGNORECASE,
+    )
+
     def _has_opposing_tooth_near(seg_text: str, pos: int, expected_jaw: str) -> bool:
         win = seg_text[max(0, pos - 22):pos]
-        for _tm in re.finditer(r'\b([1-4][1-8]|[5-8][1-5])\b', win):
+        for _tm in re.finditer(r'(?<![\d.,])([1-4][1-8]|[5-8][1-5])\b(?![\d.,])', win):
+            if _opposing_unit_tail_re.search(win[_tm.end():]):
+                continue
             _inv = FDI_ANATOMY_INVARIANTS.get(int(_tm.group(1)))
             if _inv and _inv.jaw != expected_jaw:
                 return True

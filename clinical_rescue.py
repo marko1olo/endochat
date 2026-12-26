@@ -310,7 +310,9 @@ def find_unanswered_clinical_candidates(
                 params.insert(0, chat_id)
 
             chat_match = "AND m_other.chat_id = m.chat_id" if "chat_id" in cols else ""
-            bot_sent_match = f"OR r_other.{id_col} IN (SELECT msg_id FROM bot_sent_messages)" if "msg_id" in bot_cols else ""
+            bot_has_chat = "chat_id" in bot_cols
+            bot_chat_sub = " WHERE chat_id = ?" if bot_has_chat else ""
+            bot_sent_match = f"OR r_other.{id_col} IN (SELECT msg_id FROM bot_sent_messages{bot_chat_sub})" if "msg_id" in bot_cols else ""
 
             # Дедупликация альбомов и серий (Turn/Album Deduplication):
             # Если бот или врачи ответили на ДРУГОЕ сообщение того же автора в пределах 10 минут — кейс отвечен!
@@ -324,6 +326,8 @@ def find_unanswered_clinical_candidates(
                   AND m_other.{date_col} <= datetime(m.{date_col}, '+10 minutes')
             )""")
             params.append(bot_id)
+            if "msg_id" in bot_cols and bot_has_chat:
+                params.append(chat_id)
 
             # Если любой пир того же автора в пределах 45 сек уже помечен в clinical_rescues:
             where_clauses.append(f"""NOT EXISTS (
@@ -336,15 +340,21 @@ def find_unanswered_clinical_candidates(
 
             # Если в bot_sent_messages есть reply_to_msg_id (старая схема / тесты)
             if "reply_to_msg_id" in bot_cols:
-                where_clauses.append(f"m.{id_col} NOT IN (SELECT reply_to_msg_id FROM bot_sent_messages WHERE reply_to_msg_id IS NOT NULL)")
+                reply_chat_cond = " AND chat_id = ?" if bot_has_chat else ""
+                b_other_chat_cond = " AND b_other.chat_id = ?" if bot_has_chat else ""
+                where_clauses.append(f"m.{id_col} NOT IN (SELECT reply_to_msg_id FROM bot_sent_messages WHERE reply_to_msg_id IS NOT NULL{reply_chat_cond})")
+                if bot_has_chat:
+                    params.append(chat_id)
                 where_clauses.append(f"""NOT EXISTS (
                     SELECT 1 FROM messages m_other
-                    JOIN bot_sent_messages b_other ON b_other.reply_to_msg_id = m_other.{id_col}
+                    JOIN bot_sent_messages b_other ON b_other.reply_to_msg_id = m_other.{id_col}{b_other_chat_cond}
                     WHERE m_other.sender_id = m.sender_id
                       {chat_match}
                       AND m_other.{date_col} >= datetime(m.{date_col}, '-10 minutes')
                       AND m_other.{date_col} <= datetime(m.{date_col}, '+10 minutes')
                 )""")
+                if bot_has_chat:
+                    params.append(chat_id)
 
             query = f"""
                 SELECT m.{id_col} as target_msg_id, m.sender_id, m.sender_name, m.{text_col} as msg_text, m.{date_col} as msg_date, m.has_media, {media_desc_col}
@@ -759,32 +769,38 @@ async def execute_rescue_for_candidate(
         logger.warning("Empty rescue text generated for msg_id=%s (rejected or suppressed)", msg_id)
         return False
 
-    # Безопасная отправка с защитой от удаленного сообщения (Ghost Reply) и таймаутом
+    # Безопасная отправка через tg_safety с защитой от удаленного сообщения (Ghost Reply) и таймаутом
+    import tg_safety
     sent_msg = None
-    try:
-        sent_msg = await asyncio.wait_for(
-            bot_client.send_message(
-                entity=chat_id,
-                message=rescue_text,
-                reply_to=msg_id,
-                parse_mode="html"
-            ),
-            timeout=30.0,
-        )
-    except Exception as reply_err:
+    out = await tg_safety.send_message(
+        bot_client,
+        chat_id,
+        rescue_text,
+        reply_to=msg_id,
+        parse_mode="html",
+        timeout=30.0,
+        op="send_message:clinical_rescue",
+    )
+    if out.ok:
+        sent_msg = out.value
+    elif out.flooded:
+        logger.warning("FloodWait aborted rescue send for msg_id=%s: %s", msg_id, out.error)
+        return False
+    else:
         logger.warning("Reply_to failed for rescue msg_id=%s: %s. Retrying directly without reply_to.",
-                       msg_id, reply_err)
-        try:
-            sent_msg = await asyncio.wait_for(
-                bot_client.send_message(
-                    entity=chat_id,
-                    message=rescue_text,
-                    parse_mode="html"
-                ),
-                timeout=30.0,
-            )
-        except Exception as send_err:
-            logger.error("Failed direct rescue send for msg_id=%s: %s", msg_id, send_err)
+                       msg_id, out.error)
+        out_direct = await tg_safety.send_message(
+            bot_client,
+            chat_id,
+            rescue_text,
+            parse_mode="html",
+            timeout=30.0,
+            op="send_message:clinical_rescue_direct",
+        )
+        if out_direct.ok:
+            sent_msg = out_direct.value
+        else:
+            logger.error("Failed direct rescue send for msg_id=%s: %s", msg_id, out_direct.error)
             return False
 
     # Записываем в базу спасение сообщения и всей связанной серии автора

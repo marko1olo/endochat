@@ -206,7 +206,7 @@ class TestLlmCascadeBudgetAudit(unittest.TestCase):
     def test_05_agentrouter_hang_capped_leaves_headroom_for_gemini_fallback(self):
         """
         При бюджете 635с и наличии резервных моделей в каскаде зависшие вызовы
-        AgentRouter ограничены min(180с, usable * 0.40) суммарно на модель,
+        AgentRouter ограничены min(240с, usable * 0.72) суммарно на модель,
         чтобы Gemini гарантированно получил запас времени и ответил.
         """
         config.AGENTROUTER_KEYS = ["ar-test-1-keypart", "ar-test-2-keypart"]
@@ -226,11 +226,11 @@ class TestLlmCascadeBudgetAudit(unittest.TestCase):
         self.assertIn("Gemini", res.text)
         ar_calls = [(m, k, t) for m, k, t in self.requests_log if m == "deepseek-v4.1-flash"]
         self.assertGreaterEqual(len(ar_calls), 1)
-        self.assertLessEqual(sum(t for _, _, t in ar_calls), 180.05)
+        self.assertLessEqual(sum(t for _, _, t in ar_calls), 240.05)
         called_models = [m for m, _, _ in self.requests_log]
         self.assertIn("gemini-3.6-flash", called_models)
 
-        # Проверка потолка AgentRouter в generate_pm_supplement (<= 60с при наличии резерва)
+        # Проверка потолка AgentRouter в generate_pm_supplement (<= 110с при наличии резерва)
         self.requests_log.clear()
         self.clock.t = 0.0
         self.model_outcomes = {
@@ -240,12 +240,12 @@ class TestLlmCascadeBudgetAudit(unittest.TestCase):
         supp = gc.generate_pm_supplement("вопрос", "ответ", timeout=160.0)
         self.assertIsNotNone(supp)
         ar_supp_calls = [t for m, _, t in self.requests_log if m == "deepseek-v4.1-flash"]
-        self.assertTrue(ar_supp_calls and all(t <= 60.01 for t in ar_supp_calls), f"AR supplement timeouts exceeded 60s: {ar_supp_calls}")
+        self.assertTrue(ar_supp_calls and all(t <= 110.01 for t in ar_supp_calls), f"AR supplement timeouts exceeded 110s: {ar_supp_calls}")
 
     def test_06_expanded_agentrouter_360_and_validator_75_ceilings(self):
         """
-        При бюджете pm_chat=360с AgentRouter получает полный потолок 180с (а не 76.5с),
-        а при response_validator timeout=75с первая модель Gemini получает ~41.25с.
+        При бюджете pm_chat=360с AgentRouter получает min(240с, 306*0.72) ~= 220.32с,
+        а при response_validator timeout=35с первая модель Gemini получает 12-25с.
         """
         config.AGENTROUTER_KEYS = ["ar-test-1-keypart", "ar-test-2-keypart"]
         self.requests_log.clear()
@@ -258,7 +258,7 @@ class TestLlmCascadeBudgetAudit(unittest.TestCase):
         res = gc.generate_text("сложный клинический кейс", {"kind": "pm_chat", "thinking_level": "HIGH"}, timeout=360.0)
         self.assertIsNotNone(res)
         ar_calls = [t for m, _, t in self.requests_log if m == "deepseek-v4.1-flash"]
-        self.assertTrue(ar_calls and 160.0 <= sum(ar_calls) <= 180.05, f"Expected AR cap ~180s at budget=360s, got {ar_calls}")
+        self.assertTrue(ar_calls and 200.0 <= sum(ar_calls) <= 220.37, f"Expected AR cap ~220.32s at budget=360s, got {ar_calls}")
 
         self.requests_log.clear()
         self.clock.t = 0.0

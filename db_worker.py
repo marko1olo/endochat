@@ -88,7 +88,7 @@ def connect_db(db_path: Optional[str] = None, timeout: float = 30.0) -> sqlite3.
         parent_dir.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(path, timeout=timeout)
     try:
-        conn.execute(f"PRAGMA busy_timeout = {int(min(max(timeout, 1.0), 10.0) * 1000)}")
+        conn.execute(f"PRAGMA busy_timeout = {int(min(max(timeout, 1.0), 60.0) * 1000)}")
         conn.execute("PRAGMA synchronous = NORMAL")
         conn.execute("PRAGMA cache_size = -4000")
         with _WAL_READY_LOCK:

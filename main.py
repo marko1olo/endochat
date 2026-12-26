@@ -20,6 +20,7 @@ from telethon.sessions import MemorySession
 import config
 import tg_safety
 import runtime_guard
+import html
 import html_safe
 
 runtime_guard.configure_logging()
@@ -51,24 +52,28 @@ try:
 except Exception:
     psutil = None
 
-PROCESSED_MSG_IDS = []
+PROCESSED_MSG_IDS = deque()
 _PROCESSED_KEYS_SET = set()
 
 
 def _mark_processed(chat_id, msg_id):
+    if not PROCESSED_MSG_IDS and _PROCESSED_KEYS_SET:
+        _PROCESSED_KEYS_SET.clear()
     key = (chat_id, msg_id)
     if key in _PROCESSED_KEYS_SET:
         return False
     _PROCESSED_KEYS_SET.add(key)
     PROCESSED_MSG_IDS.append(key)
     if len(PROCESSED_MSG_IDS) > 1000:
-        old = PROCESSED_MSG_IDS.pop(0)
+        old = PROCESSED_MSG_IDS.popleft()
         _PROCESSED_KEYS_SET.discard(old)
     return True
 
 
 def _is_processed(chat_id, msg_id):
-    return (chat_id, msg_id) in _PROCESSED_KEYS_SET or (chat_id, msg_id) in PROCESSED_MSG_IDS or msg_id in _PROCESSED_KEYS_SET
+    if not PROCESSED_MSG_IDS and _PROCESSED_KEYS_SET:
+        _PROCESSED_KEYS_SET.clear()
+    return (chat_id, msg_id) in _PROCESSED_KEYS_SET
 
 
 def _env_int(name, default):
@@ -361,6 +366,7 @@ MEDIA_UNAVAILABLE_MARK = "[медиа — файл не получен]"
 _media_queue = None
 _media_worker_tasks = []
 _pending_albums = {}
+_pending_album_reply_to_bot = set()
 # [SYS-03 FIX] Tracks already-processed album IDs to prevent late-arriving frames
 # from spawning a second analysis task or being silently erased by the first task's finally block.
 try:
@@ -1630,15 +1636,16 @@ async def scheduler_task(bot_client):
 
                         case_msg_id = None
                         if payload.case_intro:
-                            intro_msg = await asyncio.wait_for(
-                                bot_client.send_message(
-                                    entity=tgt_chat,
-                                    message=payload.case_intro,
-                                    reply_to=tgt_topic,
-                                    parse_mode='html'
-                                ),
+                            intro_out = await tg_safety.send_message(
+                                bot_client,
+                                tgt_chat,
+                                payload.case_intro,
+                                reply_to=tgt_topic,
+                                parse_mode='html',
                                 timeout=TELEGRAM_REQUEST_TIMEOUT_SECONDS,
+                                op="send_message:daily_poll_intro",
                             )
+                            intro_msg = intro_out.value if intro_out.ok else None
                             if intro_msg and hasattr(intro_msg, 'id'):
                                 case_msg_id = intro_msg.id
                             else:
@@ -1757,21 +1764,27 @@ async def scheduler_task(bot_client):
                             )
                             res_reply_to = poll_msg_id if poll_msg_id else tgt_topic
                             import html_safe as _hs
-                            res_chunks = _hs.split_html(res_text, limit=4000) if (isinstance(res_text, str) and len(res_text) > 4000) else [res_text]
+                            res_chunks = _hs.split_html(res_text, limit=4000) if (isinstance(res_text, str) and _hs.tg_utf16_len(res_text) > 4000) else [res_text]
                             if not res_chunks:
                                 res_chunks = [res_text]
                             res_msg = None
                             try:
                                 for r_idx, r_chunk in enumerate(res_chunks):
-                                    cur_msg = await asyncio.wait_for(
-                                        bot_client.send_message(
-                                            entity=tgt_chat,
-                                            message=r_chunk,
-                                            reply_to=(res_reply_to if r_idx == 0 else None),
-                                            parse_mode='html',
-                                        ),
+                                    cur_out = await tg_safety.send_message(
+                                        bot_client,
+                                        tgt_chat,
+                                        r_chunk,
+                                        reply_to=(res_reply_to if r_idx == 0 else None),
+                                        parse_mode='html',
                                         timeout=TELEGRAM_REQUEST_TIMEOUT_SECONDS,
+                                        op="send_message:poll_debrief",
                                     )
+                                    if not cur_out.ok:
+                                        if cur_out.flooded:
+                                            logger.warning("FloodWait aborted poll debrief for %s: %s", tgt_chat, cur_out.error)
+                                            break
+                                        raise cur_out.error or RuntimeError(f"tg_safety send failed: {cur_out.reason}")
+                                    cur_msg = cur_out.value
                                     if r_idx == 0:
                                         res_msg = cur_msg
                             except Exception as send_err:
@@ -1788,15 +1801,20 @@ async def scheduler_task(bot_client):
                                         res_reply_to, send_err, tgt_topic
                                     )
                                     for r_idx, r_chunk in enumerate(res_chunks):
-                                        cur_msg = await asyncio.wait_for(
-                                            bot_client.send_message(
-                                                entity=tgt_chat,
-                                                message=r_chunk,
-                                                reply_to=(tgt_topic if r_idx == 0 else None),
-                                                parse_mode='html',
-                                            ),
+                                        cur_out = await tg_safety.send_message(
+                                            bot_client,
+                                            tgt_chat,
+                                            r_chunk,
+                                            reply_to=(tgt_topic if r_idx == 0 else None),
+                                            parse_mode='html',
                                             timeout=TELEGRAM_REQUEST_TIMEOUT_SECONDS,
+                                            op="send_message:poll_debrief_fallback",
                                         )
+                                        if not cur_out.ok:
+                                            if cur_out.flooded:
+                                                break
+                                            raise cur_out.error or RuntimeError(f"tg_safety send failed: {cur_out.reason}")
+                                        cur_msg = cur_out.value
                                         if r_idx == 0:
                                             res_msg = cur_msg
                                 else:
@@ -1975,15 +1993,15 @@ async def send_db_backup_to_recipients(
                 need_start = [str(u) for u in permanent_failed if u != MY_ID]
                 if need_start:
                     try:
-                        await asyncio.wait_for(
-                            bot_client.send_message(
-                                entity=MY_ID,
-                                message=(
-                                    f"⚠️ Бекап БД доставлен вам, но получатель(и) {', '.join(need_start)} "
-                                    "ещё не нажали /start в ЛС бота — Telegram заблокировал отправку файла."
-                                ),
+                        await tg_safety.send_message(
+                            bot_client,
+                            MY_ID,
+                            (
+                                f"⚠️ Бекап БД доставлен вам, но получатель(и) {', '.join(need_start)} "
+                                "ещё не нажали /start в ЛС бота — Telegram заблокировал отправку файла."
                             ),
                             timeout=15.0,
+                            op="send_message:backup_partial_hint",
                         )
                     except Exception as hint_err:
                         logger.debug("Failed to notify MY_ID about /start for backup: %s", hint_err)
@@ -2950,16 +2968,27 @@ async def _publish_voice_transcription(chat_id, msg_id, text):
         # Регистрировать сообщение в bot_sent_messages здесь не нужно:
         # bot_client.send_message обёрнут patched_send_message, который делает
         # это для КАЖДОЙ отправки бота.
-        outcome = await tg_safety.send_message(
-            bot_client,
-            chat_id,
-            f"🎤 <b>[Транскрипция голосового]:</b> «{text}»",
-            reply_to=msg_id,
-            parse_mode='html',
-            timeout=min(25.0, TELEGRAM_REQUEST_TIMEOUT_SECONDS),
-            op="send_message:voice_transcription",
-        )
-        return bool(outcome.ok)
+        escaped_text = html.escape(str(text or ""))
+        payload = f"🎤 <b>[Транскрипция голосового]:</b> «{escaped_text}»"
+        chunks = (
+            html_safe.split_html(payload, limit=4000)
+            if html_safe.tg_utf16_len(payload) > 4000
+            else [payload]
+        ) or [payload]
+        all_ok = True
+        for idx, chunk in enumerate(chunks):
+            outcome = await tg_safety.send_message(
+                bot_client,
+                chat_id,
+                chunk,
+                reply_to=(msg_id if idx == 0 else None),
+                parse_mode='html',
+                timeout=min(25.0, TELEGRAM_REQUEST_TIMEOUT_SECONDS),
+                op="send_message:voice_transcription",
+            )
+            if not bool(outcome.ok):
+                all_ok = False
+        return all_ok
     except Exception as send_err:
         logger.error("failed to post voice transcription msg_id=%s: %s", msg_id, send_err)
         return False
@@ -3646,22 +3675,25 @@ async def _send_lifeline_to_chat(chat_id: int, reply_to_msg_id: int, text: str):
 
     try:
         import html_safe as _hs
-        lifeline_chunks = _hs.split_html(text, limit=4000) if (isinstance(text, str) and len(text) > 4000) else [text]
+        lifeline_chunks = _hs.split_html(text, limit=4000) if (isinstance(text, str) and _hs.tg_utf16_len(text) > 4000) else [text]
         if not lifeline_chunks:
             lifeline_chunks = [text]
         sent_msg = None
         for l_idx, l_chunk in enumerate(lifeline_chunks):
-            cur_sent = await asyncio.wait_for(
-                bot_client.send_message(
-                    entity=chat_id,
-                    message=l_chunk,
-                    reply_to=(reply_to_msg_id if l_idx == 0 else None),
-                    parse_mode='html'
-                ),
+            l_out = await tg_safety.send_message(
+                bot_client,
+                chat_id,
+                l_chunk,
+                reply_to=(reply_to_msg_id if l_idx == 0 else None),
+                parse_mode='html',
                 timeout=TELEGRAM_REQUEST_TIMEOUT_SECONDS,
+                op="send_message:lifeline",
             )
+            if not l_out.ok:
+                logger.warning("Failed to send lifeline chunk %d to chat %s: %s", l_idx, chat_id, l_out.error)
+                break
             if l_idx == 0:
-                sent_msg = cur_sent
+                sent_msg = l_out.value
         if sent_msg and hasattr(sent_msg, 'id'):
             logger.info("Lifeline response sent to chat %s, msg_id=%s, bot_msg_id=%s", chat_id, reply_to_msg_id, sent_msg.id)
             assistant.REPLIED_MSG_IDS[reply_to_msg_id] = True
@@ -3967,30 +3999,30 @@ async def handle_new_message(event):
                         # Отправляем подтверждение лично доктору в ЛС, чтобы не спамить в общий чат на 800+ врачей
                         pm_delivered = False
                         try:
-                            await asyncio.wait_for(
-                                bot_client.send_message(
-                                    entity=sender_id,
-                                    message=confirm_text,
-                                    buttons=bm_btn,
-                                    parse_mode='html'
-                                ),
+                            pm_out = await tg_safety.send_message(
+                                bot_client,
+                                sender_id,
+                                confirm_text,
+                                buttons=bm_btn,
+                                parse_mode='html',
                                 timeout=TELEGRAM_REQUEST_TIMEOUT_SECONDS,
+                                op="send_message:bookmark_pm_confirm",
                             )
-                            pm_delivered = True
+                            pm_delivered = bool(pm_out.ok)
                         except Exception as pm_err:
                             logger.info("Could not deliver bookmark confirmation in PM: %s", pm_err)
 
                         # Если в ЛС доставить не удалось — отправляем короткий ответ в чат
                         if not pm_delivered:
-                            await asyncio.wait_for(
-                                bot_client.send_message(
-                                    entity=event.chat_id,
-                                    message=confirm_text,
-                                    reply_to=msg_id,
-                                    buttons=bm_btn,
-                                    parse_mode='html'
-                                ),
+                            await tg_safety.send_message(
+                                bot_client,
+                                event.chat_id,
+                                confirm_text,
+                                reply_to=msg_id,
+                                buttons=bm_btn,
+                                parse_mode='html',
                                 timeout=TELEGRAM_REQUEST_TIMEOUT_SECONDS,
+                                op="send_message:bookmark_group_confirm",
                             )
                 except Exception as bookmark_exc:
                     logger.error(f"Failed to save clinical bookmark: {bookmark_exc}")
@@ -4030,7 +4062,84 @@ async def handle_new_message(event):
                         )
                     )
                 )
-                if _summon_only_media and not _caption_has_urgent:
+                if getattr(event, "grouped_id", None):
+                    # [SYS-03 FIX] Guard against late-arriving frames after album was already processed.
+                    # Defer _summon_only_media decision until album buffer flushes so frames 2-4 share
+                    # frame 1's (or any frame's) caption/command/reply-to-bot/emergency check!
+                    g_id = event.grouped_id
+                    if g_id in _processed_album_ids:
+                        logger.info("Late media for already-processed album %s ignored", g_id)
+                        return
+
+                    if _reply_to_bot_media:
+                        _pending_album_reply_to_bot.add(g_id)
+
+                    if g_id not in _pending_albums:
+                        _pending_albums[g_id] = []
+
+                        async def _process_album_after_delay(target_gid, is_bulk=is_offline_catchup):
+                            try:
+                                last_len = 0
+                                # Wait for album to stabilize (up to 10s, 5 intervals of 2s)
+                                for _ in range(5):
+                                    await asyncio.sleep(2.0)
+                                    curr = len(_pending_albums.get(target_gid, []))
+                                    if curr > 0 and curr == last_len:
+                                        break
+                                    last_len = curr
+
+                                msgs = _pending_albums.pop(target_gid, [])
+                                album_reply_to_bot = target_gid in _pending_album_reply_to_bot
+                                _pending_album_reply_to_bot.discard(target_gid)
+                                # Mark as processed BEFORE enqueue so late frames are rejected,
+                                # not silently erased by our own finally block.
+                                _processed_album_ids[target_gid] = True
+                                if msgs:
+                                    combined_text = "\n".join([m.message for m in msgs if m.message]).strip()
+                                    album_has_command = False
+                                    album_has_emergency = False
+                                    for m in msgs:
+                                        m_text = getattr(m, "message", "") or ""
+                                        if m_text:
+                                            m_low = m_text.strip().lower()
+                                            m_m, _ = strip_bot_mention(m_text)
+                                            if (
+                                                m_low.startswith(("/", "итог", "викторина", "опрос", "удалить", "wipe"))
+                                                or m_m
+                                            ):
+                                                album_has_command = True
+                                            if hasattr(assistant, "detect_pm_emergency") and assistant.detect_pm_emergency(m_text):
+                                                album_has_emergency = True
+                                    summon_only_now = bool(getattr(config, "SUMMON_ONLY_GROUP_MODE", False)) and not bool(getattr(config, "ENABLE_PASSIVE_MEDIA", False))
+                                    album_has_urgent = album_reply_to_bot or album_has_command or album_has_emergency
+                                    if summon_only_now and not album_has_urgent:
+                                        _lazy_ids = [m.id for m in msgs]
+                                        for m in msgs:
+                                            try:
+                                                await database.update_media_description(m.id, "[медиа — по запросу]")
+                                            except Exception as _lazy_err:
+                                                logger.warning("Failed to mark lazy group album media msg_id=%s: %s", m.id, _lazy_err)
+                                        logger.info("SUMMON_ONLY_GROUP_MODE: deferred group Vision for album msg_ids=%s (on-demand via /ask or reply).", _lazy_ids)
+                                    else:
+                                        effective_trig_asst = (not album_has_command) and (not is_bulk)
+                                        await enqueue_media_analysis(
+                                            msgs,
+                                            msgs[0].id,
+                                            combined_text,
+                                            bulk=is_bulk,
+                                            trigger_assistant=effective_trig_asst,
+                                        )
+                            except Exception as album_err:
+                                logger.error(f"Error processing album {target_gid}: {album_err}")
+                            finally:
+                                # Only remove our own slot — not a newly arrived frame
+                                _pending_albums.pop(target_gid, None)
+                                _pending_album_reply_to_bot.discard(target_gid)
+
+                        runtime_guard.create_task(_process_album_after_delay(g_id, is_offline_catchup), name=f"album_{g_id}")
+
+                    _pending_albums[g_id].append(event.message)
+                elif _summon_only_media and not _caption_has_urgent:
                     # Ленивый Vision при SUMMON_ONLY_GROUP_MODE=True: не тратим квоту на фоновые мемы/фото в группе.
                     # Пишем непустой маркер, чтобы recover_pending_media_analysis не перекачивал их на рестарте;
                     # при прямом /ask или реплае бот догрузит оригинал по msg_id через extract_multimodal_images_async.
@@ -4042,70 +4151,13 @@ async def handle_new_message(event):
                     logger.info("SUMMON_ONLY_GROUP_MODE: deferred group Vision for msg_ids=%s (on-demand via /ask or reply).", _lazy_ids)
                 else:
                     should_trigger_media = (not is_media_command) and (not is_offline_catchup)
-                    if getattr(event, "grouped_id", None):
-                        # [SYS-03 FIX] Guard against late-arriving frames after album was already processed.
-                        g_id = event.grouped_id
-                        if g_id in _processed_album_ids:
-                            logger.info("Late media for already-processed album %s ignored", g_id)
-                            return
-
-                        if g_id not in _pending_albums:
-                            _pending_albums[g_id] = []
-
-                            async def _process_album_after_delay(target_gid, trig_asst=should_trigger_media, is_bulk=is_offline_catchup):
-                                try:
-                                    last_len = 0
-                                    # Wait for album to stabilize (up to 10s, 5 intervals of 2s)
-                                    for _ in range(5):
-                                        await asyncio.sleep(2.0)
-                                        curr = len(_pending_albums.get(target_gid, []))
-                                        if curr > 0 and curr == last_len:
-                                            break
-                                        last_len = curr
-
-                                    msgs = _pending_albums.pop(target_gid, [])
-                                    # Mark as processed BEFORE enqueue so late frames are rejected,
-                                    # not silently erased by our own finally block.
-                                    _processed_album_ids[target_gid] = True
-                                    if msgs:
-                                        combined_text = "\n".join([m.message for m in msgs if m.message]).strip()
-                                        album_has_command = False
-                                        for m in msgs:
-                                            m_text = getattr(m, "message", "") or ""
-                                            if m_text:
-                                                m_low = m_text.strip().lower()
-                                                m_m, _ = strip_bot_mention(m_text)
-                                                if (
-                                                    m_low.startswith(("/", "итог", "викторина", "опрос", "удалить", "wipe"))
-                                                    or m_m
-                                                ):
-                                                    album_has_command = True
-                                                    break
-                                        effective_trig_asst = trig_asst and not album_has_command
-                                        await enqueue_media_analysis(
-                                            msgs,
-                                            msgs[0].id,
-                                            combined_text,
-                                            bulk=is_bulk,
-                                            trigger_assistant=effective_trig_asst,
-                                        )
-                                except Exception as album_err:
-                                    logger.error(f"Error processing album {target_gid}: {album_err}")
-                                finally:
-                                    # Only remove our own slot — not a newly arrived frame
-                                    _pending_albums.pop(target_gid, None)
-
-                            runtime_guard.create_task(_process_album_after_delay(g_id, should_trigger_media, is_offline_catchup), name=f"album_{g_id}")
-
-                        _pending_albums[g_id].append(event.message)
-                    else:
-                        await enqueue_media_analysis(
-                            [event.message],
-                            msg_id,
-                            text,
-                            bulk=is_offline_catchup,
-                            trigger_assistant=should_trigger_media,
-                        )
+                    await enqueue_media_analysis(
+                        [event.message],
+                        msg_id,
+                        text,
+                        bulk=is_offline_catchup,
+                        trigger_assistant=should_trigger_media,
+                    )
         # Групповые команды и модерация
         async def run_group_features():
             try:
@@ -4238,13 +4290,13 @@ async def handle_new_message(event):
 
                     if not is_admin_user:
                         uname = (getattr(assistant, "BOT_USERNAME", None) or getattr(config, "BOT_USERNAME", None) or FALLBACK_BOT_USERNAME).lstrip("@")
-                        await asyncio.wait_for(
-                            bot_client.send_message(
-                                entity=event.chat_id,
-                                message=f"💡 Интерактивные клинические задачи и симулятор доступны в ЛС бота: @{uname} (команда /quiz).",
-                                reply_to=msg_id
-                            ),
+                        await tg_safety.send_message(
+                            bot_client,
+                            event.chat_id,
+                            f"💡 Интерактивные клинические задачи и симулятор доступны в ЛС бота: @{uname} (команда /quiz).",
+                            reply_to=msg_id,
                             timeout=TELEGRAM_REQUEST_TIMEOUT_SECONDS,
+                            op="send_message:poll_admin_only_hint",
                         )
                         return True
 
@@ -4738,13 +4790,26 @@ async def handle_private_message(event):
                 await database.mark_tg_update_processed(chat_id, pm_msg_id, kind="pm")
             return
 
+        _pm_instant_commands = frozenset({
+            "/start", "/help", "/calc", "/fdi", "/aae", "/support", "/status", "/profile",
+        })
+        _pm_cmd_tok = raw_text.split(None, 1)[0].split("@", 1)[0].lower() if raw_text.startswith("/") else ""
+        if not _pm_cmd_tok:
+            _resolved_menu_cmd = getattr(assistant, "resolve_menu_text_command", lambda _t: None)(raw_text)
+            if _resolved_menu_cmd:
+                _pm_cmd_tok = str(_resolved_menu_cmd).split(None, 1)[0].split("@", 1)[0].lower()
+        _bypass_pm_lock = _pm_cmd_tok in _pm_instant_commands
+
         async def run_pm_cmd():
             pm_cmd_timeout = 60.0
             try:
                 pm_cmd_timeout = float(getattr(assistant, "get_pm_command_timeout", lambda _t: 60.0)(raw_text))
                 async def _exec_pm_cmd():
-                    async with _pm_user_lock(chat_id):
+                    if _bypass_pm_lock:
                         await assistant.handle_private_message(bot_client, event)
+                    else:
+                        async with _pm_user_lock(chat_id):
+                            await assistant.handle_private_message(bot_client, event)
                 await asyncio.wait_for(_exec_pm_cmd(), timeout=pm_cmd_timeout)
                 if _BOT_RUNTIME_ACTIVE and isinstance(pm_msg_id, int) and pm_msg_id > 0:
                     await database.mark_tg_update_processed(chat_id, pm_msg_id, kind="pm")
@@ -4778,10 +4843,10 @@ async def handle_private_message(event):
 
     # Обычные реплики, снимки и голосовые собираем в очередь для склейки быстрых сообщений
     queue = _PM_PENDING_QUEUES.setdefault(chat_id, [])
-    if len(queue) > 10:
-        dropped = len(queue) - 5
+    if len(queue) > 25:
+        dropped = len(queue) - 20
         logger.warning("PM pending queue overflow for chat_id=%s: dropping %d oldest messages", chat_id, dropped)
-        _PM_PENDING_QUEUES[chat_id] = queue[-5:]
+        _PM_PENDING_QUEUES[chat_id] = queue[-20:]
         queue = _PM_PENDING_QUEUES[chat_id]
     queue.append(event)
 
@@ -5161,15 +5226,16 @@ async def handle_poll_update(event):
                         poll_type=poll_data.get("poll_type")
                     )
                     reply_to = poll_data.get("poll_msg_id") or poll_data.get("case_msg_id")
-                    res_msg = await asyncio.wait_for(
-                        bot_client.send_message(
-                            entity=poll_data["chat_id"],
-                            message=debrief_text,
-                            reply_to=reply_to,
-                            parse_mode='html'
-                        ),
+                    res_out = await tg_safety.send_message(
+                        bot_client,
+                        poll_data["chat_id"],
+                        debrief_text,
+                        reply_to=reply_to,
+                        parse_mode='html',
                         timeout=TELEGRAM_REQUEST_TIMEOUT_SECONDS,
+                        op="send_message:poll_manual_close_debrief",
                     )
+                    res_msg = res_out.value if res_out.ok else None
                     if res_msg and hasattr(res_msg, 'id'):
                         await asyncio.wait_for(poll_storage.save_poll_resolution(poll_id, res_msg.id), timeout=30.0)
             except Exception as debrief_err:

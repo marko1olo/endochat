@@ -223,7 +223,7 @@ class TestAssistantIntegrationMemoryCalls(unittest.TestCase):
 
         # 1. generate_response integration
         self.assertIn("priority_user_ids=priority_uids", content)
-        self.assertIn("max_users=4", content)
+        self.assertIn("max_users=6", content)
         # 2. handle_bot_mention integration
         self.assertIn("# Подгружаем накопленную память беседы об участниках диалога с Priority Ranking", content)
 

@@ -394,20 +394,55 @@ def _is_valid_http_url(url: str) -> bool:
     low = u.lower()
     if not low.startswith(("http://", "https://")) or len(low) <= 10:
         return False
+    if "\\" in u or any(ord(c) <= 0x20 or ord(c) == 0x7f for c in u):
+        return False
+    from urllib.parse import urlsplit, unquote
+    try:
+        parsed = urlsplit(u)
+        netloc = parsed.netloc or ""
+        if (
+            not netloc
+            or "@" in netloc
+            or parsed.username is not None
+            or parsed.password is not None
+            or re.search(r"%(?:40|23|2f|5c|00|09|0a|0d|20)", netloc, re.IGNORECASE)
+        ):
+            return False
+        dec = netloc
+        for _ in range(3):
+            nxt = unquote(dec)
+            if nxt == dec:
+                break
+            dec = nxt
+            if any(ch in dec for ch in ("@", "#", "/", "\\")) or any(ord(c) <= 0x20 or ord(c) == 0x7f for c in dec):
+                return False
+    except Exception:
+        return False
     try:
         import web_lookup as _wl
+        if not _wl._is_valid_http_url(u):
+            return False
         host = _wl._host_of(u)
         if not host or _wl._is_ssrf_host(host):
             return False
     except Exception as exc:
         logger.warning("SSRF check import/eval fallback for URL %s: %s", u[:60], _describe_exception(exc))
-        from urllib.parse import urlsplit
         import ipaddress
         host = (urlsplit(u).hostname or "").strip().lower().rstrip(".")
+        if host.startswith("["):
+            end_b = host.find("]")
+            if end_b == -1:
+                return False
+            rest = host[end_b + 1:]
+            if rest and not (rest.startswith(":") and rest[1:].isdigit()):
+                return False
+            host = host[1:end_b]
+        if "%" in host:
+            return False
         if not host or host in ("localhost", "localhost.localdomain") or host.endswith((".local", ".internal")):
             return False
         try:
-            ip = ipaddress.ip_address(host.strip("[]"))
+            ip = ipaddress.ip_address(host)
             if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
                 return False
         except ValueError:
@@ -421,6 +456,7 @@ _WEB_SEARCH_CACHE = {}
 _WEB_STATE_LOCK = threading.Lock()
 _WEB_SEARCH_CACHE_MAX_ENTRIES = 64
 _WEB_SEARCH_CACHE_TTL_SECONDS = 1800.0
+_WEB_PARTIAL_CACHE_TTL_SECONDS = 120.0
 _WEB_SNIPPET_CACHE_TTL_SECONDS = 60.0
 
 
@@ -441,7 +477,7 @@ def _get_keenable_cooldowns_map() -> dict:
                     if isinstance(until_ts, (int, float)) and until_ts > now_wall:
                         out[str(fp)] = float(until_ts)
     except Exception as exc:
-        logger.debug("keenable cooldowns load skipped: %s", _describe_exception(exc))
+        logger.warning("keenable cooldowns load skipped: %s", _describe_exception(exc))
     with _WEB_STATE_LOCK:
         for k, until_ts in list(_KEENABLE_KEY_COOLDOWNS.items()):
             if until_ts > now_wall:
@@ -474,7 +510,7 @@ def _set_keenable_cooldown(api_key: str, seconds: float) -> None:
                 json.dump(cur, fh)
             os.replace(tmp_path, _KEENABLE_COOLDOWNS_FILE)
         except Exception as exc:
-            logger.debug("keenable cooldowns save skipped: %s", _describe_exception(exc))
+            logger.warning("keenable cooldowns save skipped: %s", _describe_exception(exc))
 
 
 def _base_domain(h: str) -> str:
@@ -513,7 +549,7 @@ def _is_keenable_skipped_url(url: str) -> bool:
 _LAST_WEB_SEARCH_TELEMETRY = {}
 
 
-def _web_search_sync(query, max_results, timeout=None):
+def _web_search_sync(query, max_results, timeout=None, _skip_keenable=False):
     """
     Ищет и ОТДЕЛЬНО возвращает список отказов провайдеров.
 
@@ -758,16 +794,26 @@ def _web_search_sync(query, max_results, timeout=None):
 
                     def _parse_keenable_items(payload_data):
                         parsed_items = []
+                        try:
+                            import web_lookup as _wl_ad
+                        except Exception:
+                            _wl_ad = None
                         for item in (payload_data.get("results") or []):
                             if not isinstance(item, dict):
                                 continue
                             url = item.get("url")
                             title = str(item.get("title") or "").strip()
                             snippet = str(item.get("snippet") or item.get("content") or item.get("body") or "").strip()
-                            if not url or not _is_valid_http_url(url) or not (snippet or title):
+                            if not url or not _is_valid_http_url(url) or _is_keenable_skipped_url(url) or not (snippet or title):
                                 continue
                             text = f"{title}\n{snippet}" if (title and snippet and title not in snippet) else (snippet or title)
-                            parsed_items.append({"text": text, "url": url, "title": title})
+                            entry = {"text": text, "url": url, "title": title}
+                            if _wl_ad is not None:
+                                host = _wl_ad._host_of(url)
+                                is_ad, _why = _wl_ad.is_advertising({"url": url, "title": title, "text": text, "host": host})
+                                if is_ad:
+                                    continue
+                            parsed_items.append(entry)
                         return parsed_items
 
                     out.extend(_parse_keenable_items(data))
@@ -885,6 +931,9 @@ def _web_search_sync(query, max_results, timeout=None):
                 errors.append(f"ddgs: {exc_name}: {_redact(exc_msg)[:200]}")
                 logger.warning("web search: провайдер ddgs отказал: %s", _describe_exception(exc))
         return out
+
+    if _skip_keenable:
+        keenable_keys = []
 
     if prefer_keenable and keenable_keys:
         results = _try_keenable(record_error=True)
@@ -1100,6 +1149,8 @@ _MAX_CONCURRENT_SUBPROCESSES = max(1, int(os.getenv("MAX_CONCURRENT_SUBPROCESSES
 _SUBPROCESS_SEMAPHORE = None
 _BG_SUBPROCESS_SEMAPHORE = None
 _BG_SUBPROCESS_SEMAPHORES_BY_LOOP = weakref.WeakKeyDictionary()
+_FAST_LANE_SUBPROCESS_SEMAPHORE = None
+_FAST_LANE_SUBPROCESS_SEMAPHORES_BY_LOOP = weakref.WeakKeyDictionary()
 
 # Live interactive doctor calls reserve at least 1 subprocess slot so background tasks
 # can never occupy all slots simultaneously and starve an active consultation.
@@ -1111,7 +1162,17 @@ _INTERACTIVE_SUBPROCESS_KINDS = frozenset({
     "clinical_rescue",
     "group_web_lookup",
     "pm_web_lookup",
+})
+_FAST_LANE_SUBPROCESS_KINDS = frozenset({
     "response_validator",
+    "llama_triage",
+})
+_FAST_LANE_SUBPROCESS_ACTIONS = frozenset({
+    "web-search",
+    "telegraph-page",
+})
+_BACKGROUND_SUBPROCESS_ACTIONS = frozenset({
+    "pm-supplement",
 })
 _BACKGROUND_SUBPROCESS_KINDS = frozenset({
     "daemon_memory",
@@ -1120,6 +1181,12 @@ _BACKGROUND_SUBPROCESS_KINDS = frozenset({
     "protocol_extraction",
     "pm_personalized_outreach",
     "summarizer",
+    "daily",
+    "weekly",
+    "group_summary",
+    "poll_content_gen",
+    "poll_clinical_review",
+    "pm-supplement",
 })
 
 
@@ -1151,6 +1218,23 @@ def _get_background_subprocess_semaphore():
     return _BG_SUBPROCESS_SEMAPHORE
 
 
+def _get_fast_lane_subprocess_semaphore():
+    global _FAST_LANE_SUBPROCESS_SEMAPHORE
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        loop = None
+    if loop is not None:
+        sem = _FAST_LANE_SUBPROCESS_SEMAPHORES_BY_LOOP.get(loop)
+        if sem is None:
+            sem = asyncio.Semaphore(1)
+            _FAST_LANE_SUBPROCESS_SEMAPHORES_BY_LOOP[loop] = sem
+        return sem
+    if _FAST_LANE_SUBPROCESS_SEMAPHORE is None:
+        _FAST_LANE_SUBPROCESS_SEMAPHORE = asyncio.Semaphore(1)
+    return _FAST_LANE_SUBPROCESS_SEMAPHORE
+
+
 def _check_memory_headroom(action, stage="preflight"):
     try:
         import runtime_guard
@@ -1168,12 +1252,16 @@ def _check_memory_headroom(action, stage="preflight"):
     return True
 
 
-def _is_background_subprocess_kind(kind):
-    if not kind:
+def _is_fast_lane_subprocess(kind, action=None):
+    return (kind in _FAST_LANE_SUBPROCESS_KINDS) or (action in _FAST_LANE_SUBPROCESS_ACTIONS)
+
+
+def _is_background_subprocess_kind(kind, action=None):
+    if _is_fast_lane_subprocess(kind, action=action):
         return False
     if kind in _INTERACTIVE_SUBPROCESS_KINDS:
         return False
-    return kind in _BACKGROUND_SUBPROCESS_KINDS
+    return (kind in _BACKGROUND_SUBPROCESS_KINDS) or (action in _BACKGROUND_SUBPROCESS_ACTIONS)
 
 
 async def _run_json_tool(action, payload, timeout=None):
@@ -1182,9 +1270,26 @@ async def _run_json_tool(action, payload, timeout=None):
 
     ctx = payload.get("context") if isinstance(payload, dict) else None
     kind = ctx.get("kind") if isinstance(ctx, dict) else None
-    is_background = _is_background_subprocess_kind(kind)
+    is_fast_lane = _is_fast_lane_subprocess(kind, action=action)
+    is_background = (not is_fast_lane) and _is_background_subprocess_kind(kind, action=action)
 
     wait_start = time.monotonic()
+    if is_fast_lane:
+        async with _get_fast_lane_subprocess_semaphore():
+            waited = time.monotonic() - wait_start
+            if waited > 1.0:
+                _throttled(
+                    logging.WARNING,
+                    f"sem_wait:{action}:{kind or 'fast'}",
+                    "ожидание fast-lane слота action=%s kind=%s wait=%.2fs",
+                    action,
+                    kind or "-",
+                    waited,
+                )
+            if not _check_memory_headroom(action, stage="post_sem"):
+                return None, f"{action} rejected: critical host memory pressure"
+            return await _run_json_tool_guarded(action, payload, timeout=timeout)
+
     if is_background:
         async with _get_background_subprocess_semaphore():
             async with _get_subprocess_semaphore():
@@ -1423,7 +1528,7 @@ async def create_telegraph_page_async(title, html_content, timeout):
     return payload.get("url"), None
 
 
-def keenable_multi_search_sync(queries, max_results=4, max_fetch=2, timeout=28.0):
+def keenable_multi_search_sync(queries, max_results=4, max_fetch=3, timeout=28.0):
     """
     Прямой параллельный поиск Keenable (/v1/search + /v1/fetch) для нативного tool-calling
     внутри текущего LLM-вызова (БЕЗ спавна отдельных подпроцессов и БЕЗ конкуренции за
@@ -1447,6 +1552,8 @@ def keenable_multi_search_sync(queries, max_results=4, max_fetch=2, timeout=28.0
     if keenable_mode not in ("pro", "realtime"):
         keenable_mode = "pro"
 
+    if isinstance(queries, str):
+        queries = [queries]
     clean_queries = []
     seen_q = set()
     _iso_date_re = re.compile(r"\b(?:19|20)\d{2}[-./](?:0[1-9]|1[0-2])[-./](?:0[1-9]|[12]\d|3[01])\b")
@@ -1499,13 +1606,20 @@ def keenable_multi_search_sync(queries, max_results=4, max_fetch=2, timeout=28.0
             with _WEB_STATE_LOCK:
                 hit = _WEB_SEARCH_CACHE.get(cache_key)
                 if hit:
-                    _ttl = _WEB_SEARCH_CACHE_TTL_SECONDS if (len(hit) >= 3 and hit[2] > 0) else _WEB_SNIPPET_CACHE_TTL_SECONDS
+                    _f_ok_hit = hit[2] if len(hit) >= 3 else 0
+                    _f_req_hit = hit[3] if len(hit) >= 4 else 0
+                    _ttl = (
+                        _WEB_SEARCH_CACHE_TTL_SECONDS
+                        if (_f_req_hit > 0 and _f_ok_hit >= _f_req_hit)
+                        else _WEB_PARTIAL_CACHE_TTL_SECONDS
+                    )
                     if (time.monotonic() - hit[0]) < _ttl:
-                        return q_str, [dict(e) for e in hit[1]], (hit[2] if len(hit) >= 3 else 0), int((time.monotonic() - t0) * 1000), False, 0, 0
+                        return q_str, [dict(e) for e in hit[1]], _f_ok_hit, int((time.monotonic() - t0) * 1000), False, 0, 0
 
         cd_map = _get_keenable_cooldowns_map()
         alive = [k for k in keenable_keys if cd_map.get(_keenable_key_fp(k), 0.0) <= time.time()]
         had_provider_error = False
+        had_ad_filtered_empty = False
         if not alive:
             had_provider_error = True
         random.shuffle(alive)
@@ -1548,7 +1662,8 @@ def keenable_multi_search_sync(queries, max_results=4, max_fetch=2, timeout=28.0
                         import web_lookup as _wl
                     except Exception:
                         _wl = None
-                    for raw in (s_resp.json().get("results") or []):
+                    raw_search_results = s_resp.json().get("results") or []
+                    for raw in raw_search_results:
                         if not isinstance(raw, dict):
                             continue
                         url = str(raw.get("url") or "").strip()
@@ -1571,6 +1686,9 @@ def keenable_multi_search_sync(queries, max_results=4, max_fetch=2, timeout=28.0
                         items.append(entry)
 
                     if not items:
+                        if raw_search_results:
+                            had_ad_filtered_empty = True
+                            break
                         return q_str, [], 0, int((time.monotonic() - t0) * 1000), False, 0, 0
 
                     if _wl is not None:
@@ -1582,7 +1700,7 @@ def keenable_multi_search_sync(queries, max_results=4, max_fetch=2, timeout=28.0
                     q_fetch_req = 0
                     q_fetch_no_info = 0
                     f_rem = deadline - time.monotonic()
-                    f_urls = [it["url"] for it in items[: max(0, int(max_fetch or 2))]]
+                    f_urls = [it["url"] for it in items[: max(0, int(3 if max_fetch is None else max_fetch))]]
                     if f_urls and f_rem < 3.0:
                         logger.info("keenable tool fetch skipped for %r (low remaining=%.2fs, urls=%d)", q_str[:60], f_rem, len(f_urls))
                     if f_urls and f_rem >= 3.0:
@@ -1596,79 +1714,71 @@ def keenable_multi_search_sync(queries, max_results=4, max_fetch=2, timeout=28.0
                             "Reply NO_RELEVANT_INFO only if the page is unrelated to the query."
                         )
                         _fetch_keys = [api_key] + [k for k in alive if k != api_key][:1]
-                        for _f_idx, _f_key in enumerate(_fetch_keys):
-                            _cur_f_rem = deadline - time.monotonic()
-                            if _cur_f_rem < (6.0 if _f_idx > 0 else 3.0):
-                                break
-                            try:
-                                f_resp = client.post(
-                                    "https://api.keenable.ai/v1/fetch",
-                                    headers={"X-API-Key": _f_key, "Content-Type": "application/json"},
-                                    json={"urls": f_urls, "content": {"max_chars": 6000, "prompt": f_prompt}},
-                                    timeout=min(16.0, max(3.0, _cur_f_rem - 0.5)),
-                                )
-                                if f_resp.status_code != 200:
-                                    logger.warning("keenable tool fetch HTTP %s key #%d query=%r", f_resp.status_code, _f_idx + 1, q_str[:60])
-                                    if f_resp.status_code in (401, 402, 403, 429) or f_resp.status_code >= 500:
-                                        _fcd = 3600.0 if f_resp.status_code == 402 else (1800.0 if f_resp.status_code in (401, 403) else (120.0 if f_resp.status_code == 429 else 45.0))
-                                        _set_keenable_cooldown(_f_key, _fcd)
-                                        continue
+
+                        def _fetch_single_url(target_url):
+                            local_no_info = 0
+                            target_norm = _norm_u(target_url)
+                            for _f_idx, _f_key in enumerate(_fetch_keys):
+                                _cur_f_rem = deadline - time.monotonic()
+                                if _cur_f_rem < (6.0 if _f_idx > 0 else 3.0):
                                     break
-                                req_norm = {_norm_u(u) for u in f_urls}
-                                by_norm = {}
-                                no_info = set()
-                                unmatched = []
-                                for fr in (f_resp.json().get("results") or []):
-                                    if not isinstance(fr, dict):
-                                        continue
-                                    fu = str(fr.get("url") or "").strip()
-                                    ft = str(fr.get("content") or "").strip()
-                                    ftitle = str(fr.get("title") or "").strip()
-                                    m_key = None
-                                    for cf in (fr.get("requested_url"), fr.get("original_url"), fr.get("source_url"), fr.get("input_url"), fu):
-                                        nk = _norm_u(cf)
-                                        if nk and nk in req_norm:
-                                            m_key = nk
-                                            break
-                                    if _no_info_re.search(ft[:400]):
-                                        q_fetch_no_info += 1
-                                        if m_key:
-                                            no_info.add(m_key)
-                                        continue
-                                    if not fu or not _is_valid_http_url(fu) or len(ft) < 100:
-                                        continue
-                                    fmt = f"{ftitle}\n{ft[:5800]}" if (ftitle and ftitle not in ft[:200]) else ft[:5900]
-                                    body_only = ft[:5800]
-                                    if m_key and m_key not in by_norm:
-                                        by_norm[m_key] = (fmt, body_only)
-                                    elif _wl is not None:
-                                        unmatched.append((_wl._host_of(fu), (fmt, body_only)))
-                                if unmatched and _wl is not None:
-                                    u_req = [u for u in f_urls if _norm_u(u) not in by_norm and _norm_u(u) not in no_info]
-                                    req_h, res_h = {}, {}
-                                    for ru in u_req:
-                                        req_h.setdefault(_base_domain(_wl._host_of(ru)), []).append(ru)
-                                    for fh, fpair in unmatched:
-                                        res_h.setdefault(_base_domain(fh), []).append(fpair)
-                                    for bd, rlist in req_h.items():
-                                        flist = res_h.get(bd) or []
-                                        if bd and len(rlist) == 1 and len(flist) == 1:
-                                            by_norm[_norm_u(rlist[0])] = flist[0]
-                                for it in items:
-                                    pair = by_norm.get(_norm_u(it["url"]))
-                                    if pair:
-                                        nt, body_only = pair
-                                        cur_txt = it.get("text") or ""
-                                        if len(nt) > len(cur_txt):
-                                            it["text"] = nt
-                                            fetched_ok += 1
-                                        elif body_only[:120].strip().lower() not in cur_txt.lower():
-                                            it["text"] = f"[Extracted key facts]\n{body_only}\n\n[Source excerpt]\n{cur_txt}"
-                                            fetched_ok += 1
-                                break
-                            except Exception as f_exc:
-                                logger.info("keenable tool fetch skipped key #%d for %r: %s", _f_idx + 1, q_str[:60], _describe_exception(f_exc))
-                                continue
+                                per_to = min(10.0, max(2.5, _cur_f_rem - 0.5))
+                                try:
+                                    with httpx.Client(timeout=per_to, trust_env=False) as f_client:
+                                        f_resp = f_client.post(
+                                            "https://api.keenable.ai/v1/fetch",
+                                            headers={"X-API-Key": _f_key, "Content-Type": "application/json"},
+                                            json={"urls": [target_url], "content": {"max_chars": 6000, "prompt": f_prompt}},
+                                            timeout=per_to,
+                                        )
+                                    if f_resp.status_code != 200:
+                                        logger.warning("keenable tool fetch HTTP %s key #%d url=%r", f_resp.status_code, _f_idx + 1, target_url[:60])
+                                        if f_resp.status_code in (401, 402, 403, 429) or f_resp.status_code >= 500:
+                                            _fcd = 3600.0 if f_resp.status_code == 402 else (1800.0 if f_resp.status_code in (401, 403) else (120.0 if f_resp.status_code == 429 else 45.0))
+                                            _set_keenable_cooldown(_f_key, _fcd)
+                                            continue
+                                        break
+                                    for fr in (f_resp.json().get("results") or []):
+                                        if not isinstance(fr, dict):
+                                            continue
+                                        fu = str(fr.get("url") or "").strip()
+                                        ft = str(fr.get("content") or "").strip()
+                                        ftitle = str(fr.get("title") or "").strip()
+                                        if _no_info_re.search(ft[:400]):
+                                            local_no_info += 1
+                                            return target_norm, None, local_no_info
+                                        if not fu or not _is_valid_http_url(fu) or len(ft) < 100:
+                                            continue
+                                        fmt = f"{ftitle}\n{ft[:5800]}" if (ftitle and ftitle not in ft[:200]) else ft[:5900]
+                                        body_only = ft[:5800]
+                                        cands = (fr.get("requested_url"), fr.get("original_url"), fr.get("source_url"), fr.get("input_url"), fu)
+                                        if any(_norm_u(cf) == target_norm for cf in cands):
+                                            return target_norm, (fmt, body_only), local_no_info
+                                        if _wl is not None and _base_domain(_wl._host_of(fu)) == _base_domain(_wl._host_of(target_url)):
+                                            return target_norm, (fmt, body_only), local_no_info
+                                    break
+                                except Exception as f_exc:
+                                    logger.info("keenable tool fetch skipped key #%d for %r: %s", _f_idx + 1, target_url[:60], _describe_exception(f_exc))
+                                    continue
+                            return target_norm, None, local_no_info
+
+                        by_norm = {}
+                        with concurrent.futures.ThreadPoolExecutor(max_workers=len(f_urls)) as fetch_pool:
+                            for t_norm, f_pair, n_info in fetch_pool.map(_fetch_single_url, f_urls):
+                                q_fetch_no_info += n_info
+                                if f_pair:
+                                    by_norm[t_norm] = f_pair
+                        for it in items:
+                            pair = by_norm.get(_norm_u(it["url"]))
+                            if pair:
+                                nt, body_only = pair
+                                cur_txt = it.get("text") or ""
+                                if len(nt) > len(cur_txt):
+                                    it["text"] = nt
+                                    fetched_ok += 1
+                                elif body_only[:120].strip().lower() not in cur_txt.lower():
+                                    it["text"] = f"[Extracted key facts]\n{body_only}\n\n[Source excerpt]\n{cur_txt}"
+                                    fetched_ok += 1
 
                     out_items = [
                         {"url": it["url"], "title": it.get("title") or "", "text": it["text"][:5900]}
@@ -1679,23 +1789,41 @@ def keenable_multi_search_sync(queries, max_results=4, max_fetch=2, timeout=28.0
                             if len(_WEB_SEARCH_CACHE) >= _WEB_SEARCH_CACHE_MAX_ENTRIES:
                                 oldest_k = min(_WEB_SEARCH_CACHE, key=lambda k: _WEB_SEARCH_CACHE[k][0])
                                 _WEB_SEARCH_CACHE.pop(oldest_k, None)
-                            _WEB_SEARCH_CACHE[cache_key] = (time.monotonic(), [dict(e) for e in out_items], fetched_ok)
+                            _WEB_SEARCH_CACHE[cache_key] = (time.monotonic(), [dict(e) for e in out_items], fetched_ok, q_fetch_req)
                     return q_str, out_items, fetched_ok, int((time.monotonic() - t0) * 1000), False, q_fetch_req, q_fetch_no_info
             except Exception as exc:
                 had_provider_error = True
                 logger.warning("keenable tool search failed key #%d query=%r: %s", idx + 1, q_str[:60], _describe_exception(exc))
                 continue
 
-        # Если все ключи Keenable упали/на кулдауне и осталось время — резервный _web_search_sync (Tavily/DDGS)
+        # Если все ключи Keenable упали/на кулдауне ИЛИ фильтрация рекламы опустошила выдачу — резервный _web_search_sync (Tavily/DDGS)
         fb_rem = deadline - time.monotonic()
-        if had_provider_error and fb_rem >= 3.0:
+        if (had_provider_error or had_ad_filtered_empty) and fb_rem >= 3.0:
             try:
-                fb_res, fb_errs = _web_search_sync(q_str, max_results=max(1, min(int(max_results or 4), 6)), timeout=min(8.0, fb_rem - 0.5))
+                fb_res, fb_errs = _web_search_sync(
+                    q_str,
+                    max_results=max(1, min(int(max_results or 4), 6)),
+                    timeout=min(8.0, fb_rem - 0.5),
+                    _skip_keenable=True,
+                )
                 if fb_res:
                     fb_items = []
-                    for r in fb_res[:3]:
+                    try:
+                        import web_lookup as _wl_fb
+                    except Exception:
+                        _wl_fb = None
+                    for r in fb_res[:4]:
                         if isinstance(r, dict) and r.get("url") and r.get("text"):
-                            fb_items.append({"url": str(r["url"]), "title": str(r.get("title") or ""), "text": str(r["text"])[:2350]})
+                            ru = str(r["url"])
+                            if not _is_valid_http_url(ru) or _is_keenable_skipped_url(ru):
+                                continue
+                            rt = str(r["text"])[:4000]
+                            rtitle = str(r.get("title") or "")
+                            if _wl_fb is not None:
+                                is_ad, _ = _wl_fb.is_advertising({"url": ru, "title": rtitle, "text": rt, "host": _wl_fb._host_of(ru)})
+                                if is_ad:
+                                    continue
+                            fb_items.append({"url": ru, "title": rtitle, "text": rt})
                     if fb_items:
                         return q_str, fb_items, 0, int((time.monotonic() - t0) * 1000), False, 0, 0
                 if not fb_errs:
@@ -1752,7 +1880,7 @@ def keenable_multi_search_sync(queries, max_results=4, max_fetch=2, timeout=28.0
             txt = (_wl_san.sanitize_excerpt(it["text"]) if _wl_san is not None else it["text"]).strip()
             txt = _xml_break_re.sub(" ", txt)
             safe_url = _xml_break_re.sub("", raw_url).replace("<", "%3C").replace(">", "%3E").replace("\r", "").replace("\n", "")
-            lines.append(f"• URL: {safe_url}\n{txt[:5000]}")
+            lines.append(f"• URL: {safe_url}\n{txt[:5900]}")
             if nu not in seen_all_urls:
                 seen_all_urls.add(nu)
                 all_urls.append(safe_url)
@@ -2293,10 +2421,12 @@ async def web_search_async(query, max_results, timeout):
     # идёт: иначе поиск отчитается «нашлось 3», а показать будет нечего.
     cleaned = [entry for entry in entries if entry["text"] or entry["url"]]
     _tel = payload.get("telemetry") if isinstance(payload, dict) else None
+    _tel_req = int(_tel.get("fetch_req") or 0) if isinstance(_tel, dict) else 0
+    _tel_ok = int(_tel.get("fetch_ok") or 0) if isinstance(_tel, dict) else 0
     _has_full_fetch = bool(
         not isinstance(_tel, dict)
         or _tel.get("provider") != "keenable"
-        or int(_tel.get("fetch_ok") or 0) > 0
+        or (_tel_req > 0 and _tel_ok >= _tel_req)
     )
     if cleaned and not bypass_cache:
         if len(_WEB_SEARCH_CACHE) >= _WEB_SEARCH_CACHE_MAX_ENTRIES:

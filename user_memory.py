@@ -46,8 +46,12 @@ _PM_MEMORY_COOLDOWN = 15.0
 try:
     from cachetools import TTLCache as _UMTTLCache
     _LAST_PM_UPDATE_TS = _UMTTLCache(maxsize=5000, ttl=3600)  # type: ignore[assignment]
+    _PM_SHRINK_REJECT_STATE = _UMTTLCache(maxsize=5000, ttl=86400)  # type: ignore[assignment]
+    _GROUP_SHRINK_REJECT_STATE = _UMTTLCache(maxsize=5000, ttl=86400)  # type: ignore[assignment]
 except ImportError:
     _LAST_PM_UPDATE_TS: Dict[int, float] = {}
+    _PM_SHRINK_REJECT_STATE: Dict[int, Any] = {}
+    _GROUP_SHRINK_REJECT_STATE: Dict[int, Any] = {}
 
 
 def reset_pm_memory_cooldown(user_id: Optional[int] = None) -> None:
@@ -1147,7 +1151,7 @@ async def get_clinician_memory(user_id: int) -> dict:
 def format_clinician_memory_prompt(
     user_id: int,
     memory: Optional[dict] = None,
-    max_chars: int = 4000
+    max_chars: int = 12000
 ) -> str:
     """
     Форматирует блок персональной долговременной памяти врача для подстановки в системный промпт ЛС.
@@ -1187,40 +1191,90 @@ def format_clinician_memory_prompt(
         "ИЗОЛЯЦИЯ ПРОШЛЫХ КЕЙСОВ: Исторические клинические случаи из памяти НЕЛЬЗЯ переносить или смешивать с новым вопросом о другом зубе или другом пациенте, если врач прямо не ссылается на них.]:\n"
     )
 
+    import html_safe
+    spec_line = f"• Подтвержденная специализация: {specialty}" if specialty else ""
+    spec_cost = (len(spec_line) + 1) if spec_line else 0
+    compact_header_intro = (
+        "=== ДОЛГОВРЕМЕННАЯ ПАМЯТЬ И КЛИНИЧЕСКИЙ ПРОФИЛЬ ВРАЧА ===\n"
+        "[ЗАПРЕТ ГАЛЛЮЦИНАЦИЙ: не додумывай неподтвержденные предпочтения. "
+        "ИЗОЛЯЦИЯ ПРОШЛЫХ КЕЙСОВ: не смешивай старые случаи с новым вопросом.]:\n"
+    )
+    minimal_header_intro = "=== ДОЛГОВРЕМЕННАЯ ПАМЯТЬ ===\n"
+    if len(header_intro) + spec_cost + 120 <= max_chars:
+        active_header = header_intro
+    elif len(compact_header_intro) + spec_cost + 80 <= max_chars:
+        active_header = compact_header_intro
+    else:
+        active_header = minimal_header_intro
+
     facts_str = ""
-    if facts_list:
-        cleaned_facts = clean_clinician_facts(facts_list)
+    facts_cap_after_header = max(0, max_chars - len(active_header) - spec_cost - 4)
+    facts_budget = min(int(max_chars * 0.35), facts_cap_after_header)
+    if facts_list and facts_budget > 80:
         # Отсекаем дублирование между summary и facts_list для максимальной компактности
         combined_sum_lower = (summary + " " + group_summary).lower()
-        unique_facts = [f for f in cleaned_facts if _normalize_item(f) not in combined_sum_lower]
-        selected_facts = unique_facts[-8:] if unique_facts else cleaned_facts[-6:]
+        unique_facts = [f for f in facts_list if _normalize_item(f) not in combined_sum_lower]
+        selected_facts = unique_facts[-8:] if unique_facts else facts_list[-6:]
         if selected_facts:
-            facts_str = "• Ключевые предпочтения и особенности практики:\n" + "\n".join([f"  - {f}" for f in selected_facts])
+            facts_header = "• Ключевые предпочтения и особенности практики:\n"
+            kept_facts_reversed = []
+            used_facts_len = len(facts_header)
+            for fact in reversed(selected_facts):
+                line = f"  - {fact}"
+                extra = len(line) + (1 if kept_facts_reversed else 0)
+                if used_facts_len + extra > facts_budget:
+                    if not kept_facts_reversed:
+                        avail_fact = max(0, facts_budget - len(facts_header) - 4)
+                        if avail_fact >= 40:
+                            clipped_fact = html_safe.clip_at_sentence_text(fact, avail_fact)
+                            if clipped_fact:
+                                kept_facts_reversed.append(f"  - {clipped_fact}")
+                    break
+                kept_facts_reversed.append(line)
+                used_facts_len += extra
+            if kept_facts_reversed:
+                facts_str = facts_header + "\n".join(reversed(kept_facts_reversed))
 
-    fixed_cost = len(header_intro) + (len(f"• Подтвержденная специализация: {specialty}\n") if specialty else 0) + (len(facts_str) + 1 if facts_str else 0)
-    avail_for_summary = max(400, max_chars - fixed_cost)
-
-    import html_safe
+    summary_overhead = 0
     if summary and group_summary and summary != group_summary:
-        # Приоритет отдаем ЛС (70% бюджета), остаток беседе (30%)
-        pm_budget = int(avail_for_summary * 0.7)
-        grp_budget = max(200, avail_for_summary - pm_budget)
-
-        clipped_summary = html_safe.clip_at_sentence_text(summary, pm_budget) if len(summary) > pm_budget else summary
-        clipped_group = html_safe.clip_at_sentence_text(group_summary, grp_budget) if len(group_summary) > grp_budget else group_summary
-
-        if clipped_group:
-            body.append(f"• Клиническое досье из общей беседы:\n{clipped_group}")
-        if clipped_summary:
-            body.append(f"• Опыт и специфика практики из ЛС:\n{clipped_summary}")
+        summary_overhead = (
+            len("• Клиническое досье из общей беседы:\n")
+            + len("\n• Опыт и специфика практики из ЛС:\n")
+            + 2
+        )
     elif summary:
-        clipped_summary = html_safe.clip_at_sentence_text(summary, avail_for_summary) if len(summary) > avail_for_summary else summary
-        if clipped_summary:
-            body.append(f"• Актуальное клиническое досье (оборудование, материалы, протоколы, кейсы):\n{clipped_summary}")
+        summary_overhead = len("• Актуальное клиническое досье (оборудование, материалы, протоколы, кейсы):\n") + 2
     elif group_summary:
-        clipped_group = html_safe.clip_at_sentence_text(group_summary, avail_for_summary) if len(group_summary) > avail_for_summary else group_summary
-        if clipped_group:
-            body.append(f"• Клиническое досье врача (на основе сообщений и разборов в чате):\n{clipped_group}")
+        summary_overhead = len("• Клиническое досье врача (на основе сообщений и разборов в чате):\n") + 2
+    fixed_cost = (
+        len(active_header)
+        + spec_cost
+        + (len(facts_str) + 2 if facts_str else 0)
+        + summary_overhead
+    )
+    avail_for_summary = max(0, max_chars - fixed_cost)
+
+    if avail_for_summary > 0:
+        if summary and group_summary and summary != group_summary:
+            # Приоритет отдаем ЛС (70% бюджета), остаток беседе (30%)
+            pm_budget = int(avail_for_summary * 0.7)
+            grp_budget = max(0, avail_for_summary - pm_budget)
+
+            clipped_summary = html_safe.clip_at_sentence_text(summary, pm_budget) if len(summary) > pm_budget else summary
+            clipped_group = html_safe.clip_at_sentence_text(group_summary, grp_budget) if (grp_budget > 0 and len(group_summary) > grp_budget) else (group_summary if grp_budget > 0 else "")
+
+            if clipped_group:
+                body.append(f"• Клиническое досье из общей беседы:\n{clipped_group}")
+            if clipped_summary:
+                body.append(f"• Опыт и специфика практики из ЛС:\n{clipped_summary}")
+        elif summary:
+            clipped_summary = html_safe.clip_at_sentence_text(summary, avail_for_summary) if len(summary) > avail_for_summary else summary
+            if clipped_summary:
+                body.append(f"• Актуальное клиническое досье (оборудование, материалы, протоколы, кейсы):\n{clipped_summary}")
+        elif group_summary:
+            clipped_group = html_safe.clip_at_sentence_text(group_summary, avail_for_summary) if len(group_summary) > avail_for_summary else group_summary
+            if clipped_group:
+                body.append(f"• Клиническое досье врача (на основе сообщений и разборов в чате):\n{clipped_group}")
 
     if facts_str:
         body.append(facts_str)
@@ -1229,7 +1283,7 @@ def format_clinician_memory_prompt(
         return "Клинический профиль доктора формируется (первые обращения)."
 
     content = sanitize_user_input_xml("\n".join(body))
-    res = f"{header_intro}{content}"
+    res = f"{active_header}{content}"
     if len(res) > max_chars:
         res = html_safe.clip_at_sentence_text(res, max_chars)
     return res
@@ -1239,7 +1293,7 @@ async def format_users_chunk_context(
     user_ids: List[int],
     max_chars: Optional[int] = 2000,
     priority_user_ids: Optional[List[int]] = None,
-    max_users: int = 5,
+    max_users: int = 12,
 ) -> str:
     """
     Форматирует накопленные профили авторов реплик в группе (до 8 КБ на врача)
@@ -1249,7 +1303,7 @@ async def format_users_chunk_context(
     1. Приоритетные участники (priority_user_ids: собеседник, автор клинического кейса)
        гарантированно получают первые позиции.
     2. Остальные авторы ранжируются по частоте сообщений в чанке (активность в дискуссии).
-    3. Количество участников ограничивается max_users (по умолчанию 5, до 3-5 в промптах).
+    3. Количество участников ограничивается max_users (по умолчанию 12).
     4. При max_chars жестко ограничивает суммарную длину контекста без разрыва предложений.
     """
     if not user_ids and not priority_user_ids:
@@ -1314,9 +1368,10 @@ async def format_users_chunk_context(
 
             profile_text = ""
             if grp_sum:
-                # Берем до 250 символов по границе предложения/слова без обрезки посреди слова
+                # Берем до 400 символов (или 250 при узком max_chars < 2000) по границе предложения/слова без обрезки посреди слова
                 import html_safe
-                profile_text = html_safe.clip_at_sentence_text(grp_sum, 250).strip()
+                profile_clip_limit = 400 if (max_chars is None or max_chars >= 2000) else 250
+                profile_text = html_safe.clip_at_sentence_text(grp_sum, profile_clip_limit).strip()
 
             desc_parts = []
             if spec:
@@ -1463,7 +1518,7 @@ async def _update_clinician_memory_locked(
                         analyzed_max_id = rid
                     rtxt = str((row or {}).get("text") or "").strip()
                     if rtxt and not is_adversarial_injection_message(rtxt) and not is_trivial_message(rtxt):
-                        unread_user_texts.append(rtxt[:800])
+                        unread_user_texts.append(rtxt[:2000])
             except Exception as unread_err:
                 logger.warning("PM memory unread batch read skipped for %s: %s", user_id, unread_err)
 
@@ -1494,10 +1549,10 @@ async def _update_clinician_memory_locked(
         if user_message and user_message.strip():
             cur_clean = user_message.strip()
             if not unread_user_texts or cur_clean[:200] not in unread_user_texts[-1]:
-                unread_user_texts.append(cur_clean[:2000])
-        evidence_corpus = "\n---\n".join(unread_user_texts) if unread_user_texts else user_message[:2000]
-        # Берём хвост [-3600:], чтобы самые свежие поправки и факты врача гарантированно попали в окно анализа
-        evidence_for_prompt = evidence_corpus[-3600:] if len(evidence_corpus) > 3600 else evidence_corpus
+                unread_user_texts.append(cur_clean[:4096])
+        evidence_corpus = "\n---\n".join(unread_user_texts) if unread_user_texts else user_message[:4096]
+        # Берём хвост [-12000:], чтобы самые свежие поправки и факты врача гарантированно попали в окно анализа
+        evidence_for_prompt = evidence_corpus[-12000:] if len(evidence_corpus) > 12000 else evidence_corpus
 
         current_facts = []
         try:
@@ -1521,7 +1576,7 @@ async def _update_clinician_memory_locked(
 </user_utterance>
 
 <assistant_utterance>
-{sanitize_user_input_xml(bot_response[:1000])}
+{sanitize_user_input_xml(bot_response[:3000])}
 </assistant_utterance>
 
 КРИТИЧЕСКИЕ ИНСТРУКЦИИ И БЕЗОПАСНОСТЬ:
@@ -1650,7 +1705,7 @@ async def _update_clinician_memory_locked(
 }}
 """
 
-        status_ctx = {"kind": "daemon_memory", "thinking_level": "MEDIUM", "max_tokens": 2048}
+        status_ctx = {"kind": "daemon_memory", "thinking_level": "MEDIUM", "max_tokens": 4096}
         response, error = await generate_gemini_text_async(prompt, status_ctx, timeout=120)
 
         if error or not response or not getattr(response, "text", None):
@@ -1676,19 +1731,40 @@ async def _update_clinician_memory_locked(
             # Без проверяемых цитат fact_evidence новые факты не принимаем (защита от эхо-галлюцинаций)
             new_facts = []
 
+        cur_summary_dedup = deduplicate_clinical_summary(current_summary) if current_summary else ""
+        new_summary_dedup = deduplicate_clinical_summary(rewritten_summary) if rewritten_summary else ""
         is_shrunk = bool(
-            current_summary
-            and len(current_summary) > 800
-            and rewritten_summary
-            and len(rewritten_summary) < len(current_summary) * 0.45
+            cur_summary_dedup
+            and len(cur_summary_dedup) > 800
+            and new_summary_dedup
+            and len(new_summary_dedup) < len(cur_summary_dedup) * 0.45
         )
-        if was_truncated or is_shrunk:
+        advance_pm_cursor = not (was_truncated or is_shrunk)
+        if was_truncated:
             logger.warning(
-                "Preserving current PM summary for user %s (truncated=%s, old_len=%d, new_len=%d); cursor NOT advanced.",
-                user_id, was_truncated, len(current_summary), len(rewritten_summary),
+                "Preserving current PM summary for user %s (truncated=True, old_len=%d, new_len=%d); cursor NOT advanced.",
+                user_id, len(cur_summary_dedup), len(new_summary_dedup),
             )
-            if was_truncated:
-                return
+            return
+        if is_shrunk:
+            shrink_sig = (len(cur_summary_dedup), cur_summary_dedup[:64], cur_summary_dedup[-64:])
+            prev_sig, prev_cnt = _PM_SHRINK_REJECT_STATE.get(user_id, (None, 0))
+            reject_cnt = (prev_cnt + 1) if prev_sig == shrink_sig else 1
+            if reject_cnt >= 2:
+                _PM_SHRINK_REJECT_STATE.pop(user_id, None)
+                advance_pm_cursor = True
+                logger.warning(
+                    "Preserving current PM summary for user %s after %d consecutive shrink rejects (old_len=%d, new_len=%d); advancing cursor.",
+                    user_id, reject_cnt, len(cur_summary_dedup), len(new_summary_dedup),
+                )
+            else:
+                _PM_SHRINK_REJECT_STATE[user_id] = (shrink_sig, reject_cnt)
+                logger.warning(
+                    "Preserving current PM summary for user %s (truncated=False, old_len=%d, new_len=%d, reject=%d/2); cursor NOT advanced.",
+                    user_id, len(cur_summary_dedup), len(new_summary_dedup), reject_cnt,
+                )
+        else:
+            _PM_SHRINK_REJECT_STATE.pop(user_id, None)
 
         # Разрешение специализации с защитой от клинического дрифта и инъекций
         final_spec = resolve_clinician_specialty(current_spec, new_spec, is_group_daemon=False)
@@ -1702,8 +1778,7 @@ async def _update_clinician_memory_locked(
         if len(current_facts) > 30:
             current_facts = current_facts[-30:]
 
-        final_summary = current_summary if is_shrunk else (rewritten_summary if rewritten_summary else current_summary)
-        final_summary = deduplicate_clinical_summary(final_summary)
+        final_summary = cur_summary_dedup if is_shrunk else (new_summary_dedup if new_summary_dedup else cur_summary_dedup)
 
         # Жесткий потолок 64 КБ с безопасной обрезкой по предложению/строке
         if len(final_summary) > PM_USER_MEMORY_LIMIT:
@@ -1712,7 +1787,7 @@ async def _update_clinician_memory_locked(
 
         # Сохраняем актуализированную память в БД; двигаем курсор СТРОГО до фактически проанализированного ID
         latest_pm_id = None
-        if not (was_truncated or is_shrunk):
+        if advance_pm_cursor:
             latest_pm_id = max(int(mem.get("last_pm_analyzed_id") or 0), int(analyzed_max_id or 0), int(pre_call_max_id or 0))
 
         await asyncio.wait_for(
@@ -1928,7 +2003,7 @@ async def process_group_memory_daemon_batch(min_new_messages: int = 3, limit: in
 }}
 """
 
-            status_ctx = {"kind": "daemon_memory", "thinking_level": "MEDIUM", "max_tokens": 2048}
+            status_ctx = {"kind": "daemon_memory", "thinking_level": "MEDIUM", "max_tokens": 4096}
             response, error = await generate_gemini_text_async(prompt, status_ctx, timeout=120)
 
             if error or not response or not getattr(response, "text", None):
@@ -1952,26 +2027,46 @@ async def process_group_memory_daemon_batch(min_new_messages: int = 3, limit: in
             else:
                 new_facts = []
 
+            cur_grp_dedup = deduplicate_clinical_summary(current_group_summary) if current_group_summary else ""
+            cleaned_new_summary = deduplicate_clinical_summary(new_grp_summary) if new_grp_summary else ""
             is_shrunk = bool(
-                current_group_summary
-                and len(current_group_summary) > 800
-                and new_grp_summary
-                and len(new_grp_summary) < len(current_group_summary) * 0.45
+                cur_grp_dedup
+                and len(cur_grp_dedup) > 800
+                and cleaned_new_summary
+                and len(cleaned_new_summary) < len(cur_grp_dedup) * 0.45
             )
-            if was_truncated or is_shrunk:
+            advance_grp_cursor = not (was_truncated or is_shrunk)
+            if was_truncated:
                 logger.warning(
-                    "Preserving current group summary for user %s (truncated=%s, old_len=%d, new_len=%d); cursor NOT advanced.",
-                    user_id, was_truncated, len(current_group_summary), len(new_grp_summary),
+                    "Preserving current group summary for user %s (truncated=True, old_len=%d, new_len=%d); cursor NOT advanced.",
+                    user_id, len(cur_grp_dedup), len(cleaned_new_summary),
                 )
-                if was_truncated:
-                    continue
+                continue
+            if is_shrunk:
+                grp_shrink_sig = (len(cur_grp_dedup), cur_grp_dedup[:64], cur_grp_dedup[-64:])
+                prev_grp_sig, prev_grp_cnt = _GROUP_SHRINK_REJECT_STATE.get(user_id, (None, 0))
+                grp_reject_cnt = (prev_grp_cnt + 1) if prev_grp_sig == grp_shrink_sig else 1
+                if grp_reject_cnt >= 2:
+                    _GROUP_SHRINK_REJECT_STATE.pop(user_id, None)
+                    advance_grp_cursor = True
+                    logger.warning(
+                        "Preserving current group summary for user %s after %d consecutive shrink rejects (old_len=%d, new_len=%d); advancing cursor.",
+                        user_id, grp_reject_cnt, len(cur_grp_dedup), len(cleaned_new_summary),
+                    )
+                else:
+                    _GROUP_SHRINK_REJECT_STATE[user_id] = (grp_shrink_sig, grp_reject_cnt)
+                    logger.warning(
+                        "Preserving current group summary for user %s (truncated=False, old_len=%d, new_len=%d, reject=%d/2); cursor NOT advanced.",
+                        user_id, len(cur_grp_dedup), len(cleaned_new_summary), grp_reject_cnt,
+                    )
+            else:
+                _GROUP_SHRINK_REJECT_STATE.pop(user_id, None)
 
             final_spec = resolve_clinician_specialty(current_spec, new_spec, is_group_daemon=True)
-            cleaned_new_summary = deduplicate_clinical_summary(new_grp_summary) if new_grp_summary else ""
             final_grp_summary = (
-                deduplicate_clinical_summary(current_group_summary)
+                cur_grp_dedup
                 if is_shrunk
-                else (cleaned_new_summary if cleaned_new_summary else deduplicate_clinical_summary(current_group_summary))
+                else (cleaned_new_summary if cleaned_new_summary else cur_grp_dedup)
             )
 
             current_facts = clean_clinician_facts(current_facts)
@@ -1994,8 +2089,8 @@ async def process_group_memory_daemon_batch(min_new_messages: int = 3, limit: in
                     specialty=final_spec,
                     group_summary=final_grp_summary,
                     facts_json=json.dumps(current_facts, ensure_ascii=False),
-                    group_message_count=mem.get("group_message_count", 0) + len(msgs),
-                    last_group_analyzed_id=None if (was_truncated or is_shrunk) else last_processed_id,
+                    group_message_count=mem.get("group_message_count", 0) + (len(msgs) if advance_grp_cursor else 0),
+                    last_group_analyzed_id=last_processed_id if advance_grp_cursor else None,
                     username=sender_username,
                     first_name=sender_name
                 ),

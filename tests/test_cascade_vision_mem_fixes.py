@@ -268,7 +268,7 @@ def test_gc_dummy_response_model_and_daemon_memory_skips_qwen(isolated_env, monk
     assert resp is not None and resp.model == "openai/gpt-oss-120b"
     assert len(captured_kwargs) == 1
     assert captured_kwargs[0]["model"] == "openai/gpt-oss-120b"
-    assert captured_kwargs[0]["max_tokens"] == 2048
+    assert captured_kwargs[0]["max_tokens"] == 4096
 
 
 def test_gc_compact_prompt_for_groq_rules_and_trim(isolated_env):
@@ -587,7 +587,10 @@ async def test_user_memory_json_strict_false_truncation_shrink_clip_and_bleed_gu
     # 5. PM update preserves >800 char summary and does NOT advance cursor on truncation or shrink
     saved_calls = []
     captured_prompts = []
-    orig_summary = "Доктор работает universal адгезивом и силером BioRoot RCS. " * 20  # >1100 chars
+    orig_summary = " ".join(
+        f"Кейс {i}: доктор работает universal адгезивом и силером BioRoot RCS на зубе 3.6 (протокол этапа {i})."
+        for i in range(1, 16)
+    )  # >1100 chars unique sentences
 
     async def fake_save(**kwargs):
         saved_calls.append(kwargs)
@@ -634,7 +637,7 @@ async def test_user_memory_json_strict_false_truncation_shrink_clip_and_bleed_gu
     )
     await um.update_clinician_memory_async(777, "Уточнение по зубу 36", "Ок", "doc", "Олег")
     assert len(saved_calls) == 1
-    assert saved_calls[0]["clinical_summary"].startswith("Доктор работает universal адгезивом")
+    assert saved_calls[0]["clinical_summary"].startswith("Кейс 1: доктор работает universal адгезивом")
     assert saved_calls[0]["last_pm_analyzed_id"] is None
 
     # 6. Group memory daemon preserves >800 char group_summary and does NOT advance cursor on shrink/truncation
@@ -657,7 +660,7 @@ async def test_user_memory_json_strict_false_truncation_shrink_clip_and_bleed_gu
     )
     await um.process_group_memory_daemon_batch(min_new_messages=1, limit=5)
     assert len(saved_calls) == 1
-    assert saved_calls[0]["group_summary"].startswith("Доктор работает universal адгезивом")
+    assert saved_calls[0]["group_summary"].startswith("Кейс 1: доктор работает universal адгезивом")
     assert saved_calls[0]["last_group_analyzed_id"] is None
 
 

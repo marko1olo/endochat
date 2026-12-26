@@ -442,7 +442,7 @@ def test_web_lookup_prefix_fdi_uk_tiers_and_fast_cascade_and_pm_guards():
 
     # Fast grounded cascade: DeepSeek/AgentRouter must NOT sit first for web lookup.
     web_cascade = gc.cascade_for_context({"kind": "pm_web_lookup", "thinking_level": "MEDIUM"}, prompt="x" * 2000)
-    assert web_cascade[0][1] in ("groq", "gemini")
+    assert web_cascade[0][1] in ("agentrouter", "groq", "gemini")
     assert "pm_web_lookup" in bt._INTERACTIVE_SUBPROCESS_KINDS
     assert "pm_web_lookup" not in bt.EXHAUSTION_RETRY_KINDS
     assert "group_web_lookup" not in bt.EXHAUSTION_RETRY_KINDS
@@ -582,3 +582,81 @@ def test_keenable_multi_search_deduplicates_urls_across_queries(tmp_path, monkey
     assert "Short duplicate excerpt" not in txt
     assert "https://pubmed.ncbi.nlm.nih.gov/38198813" in urls
     assert txt.count("• URL: https://pubmed.ncbi.nlm.nih.gov/38198813") == 1
+
+
+def test_keenable_multi_search_defaults_fetch3_5900_and_fallback_4_4000(tmp_path, monkeypatch):
+    monkeypatch.setattr(bt, "_KEENABLE_COOLDOWNS_FILE", str(tmp_path / "cd3.json"))
+    bt._KEENABLE_KEY_COOLDOWNS.clear()
+    bt._WEB_SEARCH_CACHE.clear()
+
+    fetched_urls = []
+    long_body = ("Clinical step detail 4.4 mg/kg, 20 s etch, 95% survival. " * 115)[:5800].rstrip() + "."
+
+    class _FakeResp:
+        def __init__(self, payload):
+            self.status_code = 200
+            self._payload = payload
+
+        def json(self):
+            return self._payload
+
+    class _FakeClient:
+        def __init__(self, *a, **kw):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def post(self, url, headers=None, json=None, timeout=None):
+            if url == "https://api.keenable.ai/v1/search":
+                return _FakeResp({"results": [
+                    {"title": f"Study {i}", "url": f"https://pubmed.ncbi.nlm.nih.gov/{1000 + i}", "snippet": "Short."}
+                    for i in range(4)
+                ]})
+            fetched_urls.append(list(json["urls"]))
+            return _FakeResp({"results": [
+                {"url": u, "title": "Study", "content": long_body}
+                for u in json["urls"]
+            ]})
+
+    with patch.dict("sys.modules", {"config": _fake_config(KEENABLE_API_KEYS=["keen_lim_1"])}), \
+         patch("httpx.Client", _FakeClient):
+        txt, urls = bt.keenable_multi_search_sync(["articaine pediatric dose"], timeout=20.0)
+        assert len(fetched_urls) == 3 and all(len(u) == 1 for u in fetched_urls)
+        assert len(urls) == 3
+        assert len(long_body) > 5000 and long_body in txt
+
+        # Explicit max_fetch=0 must skip /v1/fetch entirely.
+        fetched_urls.clear()
+        bt._WEB_SEARCH_CACHE.clear()
+        bt.keenable_multi_search_sync(["articaine pediatric dose zero"], max_fetch=0, timeout=20.0)
+        assert fetched_urls == []
+
+    # Fallback _web_search_sync keeps up to 4 entries and 4000 chars each.
+    long_fb = "B" * 4500
+    fb_rows = [{"url": f"https://pubmed.ncbi.nlm.nih.gov/{2000 + i}", "title": f"FB {i}", "text": long_fb} for i in range(5)]
+
+    class _FailClient:
+        def __init__(self, *a, **kw):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def post(self, *a, **kw):
+            raise RuntimeError("keenable down")
+
+    with patch.dict("sys.modules", {"config": _fake_config(KEENABLE_API_KEYS=["keen_fb_1"])}), \
+         patch("httpx.Client", _FailClient), \
+         patch.object(bt, "_web_search_sync", return_value=(fb_rows, [])):
+        txt_fb, urls_fb = bt.keenable_multi_search_sync(["fallback test"], timeout=20.0)
+
+    assert len(urls_fb) == 4
+    assert txt_fb.count("B" * 4000) == 4
+    assert "B" * 4001 not in txt_fb

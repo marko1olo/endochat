@@ -12,6 +12,7 @@ clinical_insurance_protocol.py — Экспертный протокол кли�
 
 from __future__ import annotations
 
+import html
 import re
 from typing import Dict, List, Optional, Union, Any
 
@@ -235,6 +236,24 @@ INSTRUMENTAL_JUSTIFICATIONS: Dict[str, Dict[str, Any]] = {
 # ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ ВАЛИДАЦИИ И РАЗБОРА ВХОДНЫХ ДАННЫХ
 # ==============================================================================
 
+_TOOTH_UNIT_TAIL = r"(?![\d.,]|\s*(?:мм|mm|лет|год\w*|дн\w*|час\w*|мг|мл|%|см|cm|мкм|нед\w*|мес\w*|міс\w*|тиж\w*|рок\w*)\b)"
+
+
+def extract_fdi_match_str(raw: str) -> Optional[str]:
+    """Приоритетно извлекает FDI-номер по маркеру 'зуб/fdi' и игнорирует числа с единицами измерения (1.5 мм, 12 лет)."""
+    s = str(raw or "")
+    for pat in (
+        r"(?i)(?:зуб[а-яёіїєґ]*|fdi|tooth)\s*#?\s*([1-4]\s*[.\-_/]?\s*[1-8])" + _TOOTH_UNIT_TAIL,
+        r"(?i)(?:зуб[а-яёіїєґ]*|fdi|tooth)\s*#?\s*([5-8]\s*[.\-_/]?\s*[1-5])" + _TOOTH_UNIT_TAIL,
+        r"(?<![\d.,])([1-4]\s*[.\-_/]?\s*[1-8])" + _TOOTH_UNIT_TAIL,
+        r"(?<![\d.,])([5-8]\s*[.\-_/]?\s*[1-5])" + _TOOTH_UNIT_TAIL,
+    ):
+        m = re.search(pat, s)
+        if m:
+            return m.group(1)
+    return None
+
+
 def normalize_tooth_fdi(tooth_raw: Union[int, str]) -> Dict[str, str]:
     """
     Нормализует обозначение зуба по формуле FDI (ISO 3950).
@@ -242,10 +261,11 @@ def normalize_tooth_fdi(tooth_raw: Union[int, str]) -> Dict[str, str]:
     Возвращает словарь с нормализованным номером, квадрантом, челюстью и названием.
     """
     s = str(tooth_raw).strip().lower()
-    match = re.search(r"([1-4])\s*[.\-_/]?\s*([1-8])", s)
+    extracted = extract_fdi_match_str(s)
+    match = re.fullmatch(r"([1-4])\s*[.\-_/]?\s*([1-8])", extracted or "")
     if not match:
         # Проверяем временный прикус (51-85)
-        match_ped = re.search(r"([5-8])\s*[.\-_/]?\s*([1-5])", s)
+        match_ped = re.fullmatch(r"([5-8])\s*[.\-_/]?\s*([1-5])", extracted or "")
         if match_ped:
             q, t = match_ped.group(1), match_ped.group(2)
             fdi_dot = f"{q}.{t}"
@@ -420,8 +440,9 @@ def format_insurance_justification_report(
     # Если были нераспознанные кастомные процедуры, добавляем их
     for custom_p in procedures_set:
         if custom_p not in ("cbct", "microscope", "ultrasound_chelator", "bioceramics_calcium"):
+            safe_custom_p = html.escape(str(custom_p), quote=False)
             justifications_blocks.append(
-                f"<b>4.{num}. {custom_p}</b>\n"
+                f"<b>4.{num}. {safe_custom_p}</b>\n"
                 f"• <b>Клиническое обоснование:</b> Необходимый этап комплексного зубосохраняющего лечения "
                 f"в соответствии с Клиническими рекомендациями Стоматологической Ассоциации России (СтАР)."
             )
@@ -439,20 +460,27 @@ def format_insurance_justification_report(
     elif "разрежение" in clinical_findings.lower() or "деструкция" in clinical_findings.lower() or "очаг" in clinical_findings.lower():
         pai_mention = "PAI 3-4 (очаг периапикальной костной резорбции)"
 
+    safe_tooth_dot = html.escape(str(tooth_info['fdi_dot']), quote=False)
+    safe_tooth_name = html.escape(str(tooth_info['name']), quote=False)
+    safe_diag_code = html.escape(str(diag_info['code']), quote=False)
+    safe_diag_name = html.escape(str(diag_info['name']), quote=False)
+    safe_diag_cat = html.escape(str(diag_info['category']), quote=False)
+    safe_findings = html.escape(str(clinical_findings).strip(), quote=False)
+
     report = (
         f"🏥 <b>ЭКСПЕРТНОЕ КЛИНИЧЕСКОЕ ЗАКЛЮЧЕНИЕ И ОБОСНОВАНИЕ ДЛЯ СТРАХОВОЙ КОМПАНИИ (ДМС / ФОРМА 043/У)</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
         f"<b>1. ЛОКАЛИЗАЦИЯ И АНАТОМИЧЕСКИЙ СТАТУС (FDI ISO 3950):</b>\n"
-        f"• <b>Зуб:</b> {tooth_info['fdi_dot']} ({tooth_info['name']}).\n"
+        f"• <b>Зуб:</b> {safe_tooth_dot} ({safe_tooth_name}).\n"
         f"• <b>Анатомические особенности:</b> Высокая вариабельность корневой системы, выраженная кривизна каналов, "
         f"высокий риск вторичной склеротической облитерации устьев и просвета каналов.\n\n"
         f"<b>2. ДИАГНОЗ ПО МКБ-10:</b>\n"
-        f"• <b>Основной диагноз:</b> <code>{diag_info['code']}</code> — {diag_info['name']}.\n"
-        f"• <b>Категория нозологии:</b> {diag_info['category']}.\n"
+        f"• <b>Основной диагноз:</b> <code>{safe_diag_code}</code> — {safe_diag_name}.\n"
+        f"• <b>Категория нозологии:</b> {safe_diag_cat}.\n"
         f"• <b>Дифференциальный ряд:</b> Исключены необратимый пульпит (K04.03) и острый периодонтит (K04.4) "
         f"на основании данных инструментальной пальпации, термометрии и рентгенологической картины.\n\n"
         f"<b>3. ОБЪЕКТИВНЫЙ КЛИНИЧЕСКИЙ СТАТУС И ДАННЫЕ ОБСЛЕДОВАНИЯ:</b>\n"
-        f"• <b>Клинические данные:</b> {clinical_findings.strip()}.\n"
+        f"• <b>Клинические данные:</b> {safe_findings}.\n"
         f"• <b>Периапикальный статус:</b> {pai_mention} (Orstavik et al., 1986).\n"
         f"• <b>Эндодонтический статус:</b> Облитерация пульповой камеры и устьев каналов склерозированным дентином, "
         f"угроза перфорации дна и стенок при препарировании без микроскопа.\n\n"
@@ -462,12 +490,12 @@ def format_insurance_justification_report(
         f"• <b>СтАР:</b> {CLINICAL_STANDARDS_CITATIONS['star']['title']} (согласованы Минздравом РФ).\n"
         f"• <b>Законодательство РФ:</b> {CLINICAL_STANDARDS_CITATIONS['fz_323']['title']} (ст. 37 — соблюдение стандартов медицинской помощи).\n"
         f"• <b>Форма 043/у:</b> {CLINICAL_STANDARDS_CITATIONS['mz_rf_834n']['title']}.\n"
-        f"• <b>Международный консенсус:</b> {CLINICAL_STANDARDS_CITATIONS['ese_cbct']['title']} & {CLINICAL_STANDARDS_CITATIONS['aae_aaomr']['title']}.\n"
+        f"• <b>Международный консенсус:</b> {CLINICAL_STANDARDS_CITATIONS['ese_cbct']['title']} &amp; {CLINICAL_STANDARDS_CITATIONS['aae_aaomr']['title']}.\n"
         f"• <b>Индекс Orstavik PAI:</b> {CLINICAL_STANDARDS_CITATIONS['orstavik_pai']['title']}.\n\n"
         f"<b>6. ЭКСПЕРТНОЕ ЗАКЛЮЧЕНИЕ О ЦЕЛЕСООБРАЗНОСТИ ЗУБОСОХРАНЯЮЩЕГО ЛЕЧЕНИЯ:</b>\n"
-        f"Зуб {tooth_info['fdi_dot']} является стратегически важной функциональной единицей жевательного отдела зубного ряда. "
+        f"Зуб {safe_tooth_dot} является стратегически важной функциональной единицей жевательного отдела зубного ряда. "
         f"Успешное ортоградное эндодонтическое лечение с применением микроскопа, КЛКТ и биокерамики позволяет сохранить зуб с долгосрочной "
-        f"выживаемостью >92% (по EBM-стандартам) и исключить необходимость удаления зуба с последующей дентальной имплантацией, "
+        f"выживаемостью &gt;92% (по EBM-стандартам) и исключить необходимость удаления зуба с последующей дентальной имплантацией, "
         f"костной пластикой и протезированием, стоимость которых превышает эндодонтический этап в 3.5–5 раз.\n"
         f"<b>Рекомендовано:</b> Полное согласование запрашиваемого эндодонтического протокола страховой компанией (ДМС)."
     )
@@ -499,9 +527,10 @@ def build_043_insurance_entry(
         f"Клинический протокол соответствует стандартам СтАР (МЗ РФ) и ESE Quality Guidelines. Прогноз зубосохраняющего лечения благоприятный."
     )
 
+    safe_code_text = html.escape(code_text, quote=False)
     card_text = (
         f"📋 <b>Шаблон 043/у: Обоснование для страховой компании (ДМС) и ВК</b>\n\n"
         f"💡 <i>Нажмите на текст ниже, чтобы скопировать протокол для МИС (в 1 тап):</i>\n\n"
-        f"<code>{code_text}</code>"
+        f"<code>{safe_code_text}</code>"
     )
     return card_text
