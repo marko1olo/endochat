@@ -417,10 +417,18 @@ async def test_pm_prompt_framing_vision_uncertainty_memory_and_short_query_anti_
 
 
 def test_pm_prompt_caps_and_history_budget():
-    assert assistant._PM_HISTORY_MAX_CHARS == 12000
-    assert assistant._PM_HISTORY_ENTRY_MAX_CHARS == 2400
-    lines = [f"Врач: старая запись {i} " + ("x" * 600) for i in range(40)]
+    assert assistant._PM_HISTORY_MAX_CHARS == 25000
+    assert assistant._PM_HISTORY_ENTRY_MAX_CHARS == 4000
+    lines = [f"Врач: старая запись {i} " + ("x" * 600) for i in range(60)]
     newest = "Врач: " + ("Подробный свежий клинический случай. " * 100)
     fitted = assistant._fit_pm_history(lines + [newest])
-    assert len("\n".join(fitted)) <= 12000
+    assert len("\n".join(fitted)) <= 25000
     assert fitted[-1] == newest
+
+
+def test_restored_critical_rules_present_in_prompts():
+    src_text = open(assistant.__file__, "r", encoding="utf-8").read()
+    assert "прижигание спиртом/перекисью/марганцовкой" in src_text
+    assert "«расшифровка», «транскрибация», STT, LLM" in src_text
+    assert "Запрещено оборачивать в <b> всё предложение целиком" in src_text
+    assert "свяжи с врачебными буднями" in src_text
