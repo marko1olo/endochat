@@ -4269,10 +4269,10 @@ _clip_at_sentence = html_safe.clip_at_sentence_text
 # дают 24 500 — вдвое больше всей справки, ради которой выстроены ранжирование
 # (_rank_corpus_entries) и бюджет (_fit_corpus_budget).
 # 12000 = ровно столько же, сколько отдано одному корпусу справки.
-_PM_HISTORY_MAX_CHARS = 25000
+_PM_HISTORY_MAX_CHARS = 12000
 # Одна реплика не должна съедать бюджет целиком: без этого единственный
-# развёрнутый ответ бота на 4000 символов забирает две трети блока истории.
-_PM_HISTORY_ENTRY_MAX_CHARS = 4000
+# развёрнутый ответ бота на 4000 символов забирает треть блока истории.
+_PM_HISTORY_ENTRY_MAX_CHARS = 2400
 
 
 def _safe_balance_history_line(line: str) -> str:
@@ -4544,9 +4544,13 @@ async def search_knowledge_corpus(keywords, query_text="", context_type="default
         return "", ""
 
     # Red-Team Adaptive Context Profiles
+    ctx_archive_max_chars = None
+    ctx_archive_output_limit = None
     if context_type == "pm":
-        ctx_max_chars = 12000
-        ctx_output_limit = 16
+        ctx_max_chars = 6000
+        ctx_output_limit = 10
+        ctx_archive_max_chars = 3500
+        ctx_archive_output_limit = 6
         skip_archive = False
     elif context_type == "vision":
         ctx_max_chars = 6000
@@ -4841,8 +4845,8 @@ async def search_knowledge_corpus(keywords, query_text="", context_type="default
             if context_type != "default":
                 wiki_limit = ctx_max_chars
                 wiki_rows = ctx_output_limit
-                archive_limit = 0 if skip_archive else ctx_max_chars
-                archive_rows = 0 if skip_archive else ctx_output_limit
+                archive_limit = 0 if skip_archive else (ctx_archive_max_chars if ctx_archive_max_chars is not None else ctx_max_chars)
+                archive_rows = 0 if skip_archive else (ctx_archive_output_limit if ctx_archive_output_limit is not None else ctx_output_limit)
             elif is_compact:
                 if all_wiki_facts and archive_msgs:
                     wiki_limit = 1500
@@ -13564,6 +13568,131 @@ def _runtime_cognitive_core() -> str:
 
 _ACTIVE_PM_REQUESTS = TTLCache(maxsize=5000, ttl=600)  # [SYS-05 FIX] was plain dict — leaked forever
 
+import contextvars as _contextvars
+
+_SUPPLEMENT_GEN_META: _contextvars.ContextVar[Optional[dict]] = _contextvars.ContextVar(
+    "_SUPPLEMENT_GEN_META", default=None
+)
+_WEAK_SUPPLEMENT_MODEL_TOKENS = ("flash-lite", "27b", "70b", "8b", "gemma", "haiku", "mini")
+_EXPLICIT_WEB_SEARCH_CMD_RE = re.compile(
+    r"(?i)(?:\b(?:найди|поищи|погугли|загугли|гугли|гугл|google|поиск|pubmed|пабмед|cochrane)\b"
+    r"|(?:свежие|новые|последние|научные)\s+исследования)"
+)
+
+
+def _is_weak_supplement_model(model_name: Optional[str]) -> bool:
+    low = str(model_name or "").strip().lower()
+    if not low or low == "unknown":
+        return False
+    return any(tok in low for tok in _WEAK_SUPPLEMENT_MODEL_TOKENS)
+
+
+def _extract_tg_msg_id(send_res) -> Optional[int]:
+    """Безопасно извлекает числовой Telegram message id из TgOutcome / _ChunkSendOutcome."""
+    if send_res is None:
+        return None
+    msg_id = getattr(getattr(send_res, "value", None), "id", None)
+    if isinstance(msg_id, int) and not isinstance(msg_id, bool) and msg_id > 0:
+        return msg_id
+    sent_msgs = getattr(send_res, "sent_messages", None)
+    if isinstance(sent_msgs, (list, tuple)) and sent_msgs:
+        for item in reversed(sent_msgs):
+            cand_id = getattr(item, "id", None)
+            if isinstance(cand_id, int) and not isinstance(cand_id, bool) and cand_id > 0:
+                return cand_id
+    return None
+
+
+def _extract_reply_to_msg_id(message) -> Optional[int]:
+    """Извлекает реальный int reply_to_msg_id из события Telethon (безопасно для MagicMock)."""
+    if message is None:
+        return None
+    raw = getattr(message, "reply_to_msg_id", None)
+    if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
+        return raw
+    reply_obj = getattr(message, "reply_to", None)
+    raw2 = getattr(reply_obj, "reply_to_msg_id", None)
+    if isinstance(raw2, int) and not isinstance(raw2, bool) and raw2 > 0:
+        return raw2
+    return None
+
+
+def _is_bare_question_ping(text: str) -> bool:
+    """Возвращает True для сообщений вида '?', '??', '？' без текста."""
+    s = (text or "").strip()
+    return bool(s) and bool(re.match(r"^[?？\s]+$", s)) and ("?" in s or "？" in s)
+
+
+def _should_block_zero_slash_web_search(
+    text: str,
+    reply_to_msg_id=None,
+    has_recent_pm_history: bool = False,
+) -> bool:
+    """
+    Защищает активный диалог ЛС от перехвата Zero-Slash роутером в /web:
+    - реплай на сообщение (reply_to_msg_id) не должен уходить в /web без явного /web;
+    - при активной недавней истории ЛС запрос без явной команды поиска не должен
+      перехватываться в /web (короткие уточнения/перевод/пересказ статьи).
+    """
+    if isinstance(reply_to_msg_id, int) and not isinstance(reply_to_msg_id, bool) and reply_to_msg_id > 0:
+        return True
+    if has_recent_pm_history and not _EXPLICIT_WEB_SEARCH_CMD_RE.search(text or ""):
+        return True
+    return False
+
+
+async def _has_recent_pm_context(
+    chat_id,
+    exclude_tg_msg_id=None,
+    current_text: str = "",
+    max_age_sec: float = 4 * 3600,
+) -> bool:
+    """Проверяет наличие недавнего не-проактивного диалога ЛС (исключая текущее сообщение)."""
+    try:
+        rows = await database.get_last_pm_messages(chat_id, limit=8)
+    except Exception as exc:
+        logger.debug("_has_recent_pm_context DB lookup failed for chat_id=%s: %s", chat_id, exc)
+        return False
+    if not rows or not isinstance(rows, (list, tuple)):
+        return False
+    now_dt = datetime.utcnow()
+    cur_norm = (current_text or "").strip()
+    skipped_current = False
+    for row in reversed(rows):
+        if not isinstance(row, dict):
+            continue
+        sender_raw = str(row.get("sender_name") or "").strip().lower()
+        kind_raw = str(row.get("message_kind") or "").strip().lower()
+        if sender_raw == "proactive" or kind_raw == "proactive":
+            continue
+        if not skipped_current:
+            row_tg_id = row.get("tg_msg_id")
+            if (
+                isinstance(exclude_tg_msg_id, int)
+                and not isinstance(exclude_tg_msg_id, bool)
+                and exclude_tg_msg_id > 0
+                and isinstance(row_tg_id, int)
+                and row_tg_id == exclude_tg_msg_id
+            ):
+                skipped_current = True
+                continue
+            if (
+                exclude_tg_msg_id is None
+                and cur_norm
+                and sender_raw in ("user", "врач")
+                and str(row.get("text") or "").strip() == cur_norm
+            ):
+                skipped_current = True
+                continue
+        raw_date = row.get("date")
+        if raw_date:
+            msg_dt = _parse_db_date(raw_date)
+            if abs((now_dt - msg_dt).total_seconds()) <= max_age_sec:
+                return True
+        else:
+            return True
+    return False
+
 
 def _query_groq_supplement_sync(user_question: str, initial_answer: str, timeout: float = 12.0, target_lang: Optional[str] = None) -> Optional[str]:
     """Синхронный опрос сильной модели Groq (openai/gpt-oss-120b) для критической дельты ответа."""
@@ -13624,6 +13753,7 @@ def _query_groq_supplement_sync(user_question: str, initial_answer: str, timeout
                         logger.debug("_query_groq_supplement_sync: token budget %d < 512 (est=%d), returning None", _gs_budget, _est_gs)
                         return None
                     _gs_max = min(_gs_budget, 4096)
+                    _gs_t0 = time.monotonic()
                     resp = client.chat.completions.create(
                         model=model_name,
                         messages=[
@@ -13636,6 +13766,14 @@ def _query_groq_supplement_sync(user_question: str, initial_answer: str, timeout
                     content = (resp.choices[0].message.content or "").strip() if resp.choices else ""
                     if content:
                         _gc.note_success("groq", key, model_name=model_name)
+                        _meta = _SUPPLEMENT_GEN_META.get()
+                        if isinstance(_meta, dict):
+                            _meta.update({
+                                "model": model_name,
+                                "provider": "groq",
+                                "latency_ms": round((time.monotonic() - _gs_t0) * 1000.0, 1),
+                                "source": "groq_120b",
+                            })
                         cleaned = _gc.sanitize_supplement_output(content)
                         return _gc.strip_reasoning(cleaned).strip()
                 except Exception as m_err:
@@ -13698,12 +13836,30 @@ async def generate_fast_pm_supplement_async(user_question: str, initial_answer: 
             f"Первичный ответ:\n{initial_answer}\n\n"
             "Выдай клинические дополнения (или строго NONE, если дополнять нечего):"
         )
+        _fb_t0 = time.monotonic()
         resp, err = await generate_gemini_text_async(
             fallback_prompt,
             {"kind": "pm_chat", "thinking_level": "MEDIUM", "enable_web_tools": False},
             timeout=min(90.0, timeout)
         )
+        _fb_ms = round((time.monotonic() - _fb_t0) * 1000.0, 1)
         if resp and getattr(resp, "text", None):
+            _fb_model = str(getattr(resp, "model", None) or "").strip()
+            _fb_provider = str(getattr(resp, "provider", None) or "").strip()
+            _meta = _SUPPLEMENT_GEN_META.get()
+            if isinstance(_meta, dict):
+                _meta.update({
+                    "model": _fb_model or "unknown",
+                    "provider": _fb_provider or "cascade",
+                    "latency_ms": _fb_ms,
+                    "source": "fallback_cascade",
+                })
+            if _is_weak_supplement_model(_fb_model):
+                logger.warning(
+                    "PM supplement fallback rejected weak model=%s (latency_ms=%.0f)",
+                    _fb_model, _fb_ms,
+                )
+                return None, f"weak_model_rejected:{_fb_model}"
             cleaned = _gc.sanitize_supplement_output(resp.text)
             return _gc.strip_reasoning(cleaned).strip(), None
         if err:
@@ -13730,6 +13886,13 @@ async def _async_pm_supplement_job(bot_client, chat_id, user_question, initial_a
             logger.info(f"PM supplement discarded before generation: context changed for chat_id={chat_id}")
             return
 
+        if not (initial_answer or "").strip():
+            logger.info("PM supplement skipped: empty initial_answer for chat_id=%s", chat_id)
+            return
+
+        gen_meta: dict = {}
+        _meta_tok = _SUPPLEMENT_GEN_META.set(gen_meta)
+        _gen_t0 = time.monotonic()
         try:
             supplement_text, error = await asyncio.wait_for(
                 generate_fast_pm_supplement_async(
@@ -13743,9 +13906,26 @@ async def _async_pm_supplement_job(bot_client, chat_id, user_question, initial_a
         except asyncio.TimeoutError:
             logger.warning(f"PM supplement generation timed out (>40.0s) for chat_id={chat_id}: fast safe fallback")
             return
+        finally:
+            _SUPPLEMENT_GEN_META.reset(_meta_tok)
+
+        _gen_model = str(gen_meta.get("model") or "unknown")
+        _gen_provider = str(gen_meta.get("provider") or "unknown")
+        _gen_latency_ms = float(gen_meta.get("latency_ms") or ((time.monotonic() - _gen_t0) * 1000.0))
+        logger.info(
+            "PM supplement generated chat_id=%s model=%s provider=%s latency_ms=%.0f chars=%d err=%s",
+            chat_id, _gen_model, _gen_provider, _gen_latency_ms,
+            len(supplement_text or ""), error,
+        )
 
         if error or not supplement_text:
             logger.info(f"PM supplement empty/error for chat_id={chat_id}: {error}")
+            return
+        if _is_weak_supplement_model(_gen_model):
+            logger.warning(
+                "PM supplement aborted: weak model=%s for chat_id=%s",
+                _gen_model, chat_id,
+            )
             return
 
         supplement_text = supplement_text.strip()
@@ -13754,9 +13934,9 @@ async def _async_pm_supplement_job(bot_client, chat_id, user_question, initial_a
             supplement_text == "NONE"
             or supplement_text.upper().startswith("NONE")
             or is_silence_or_service_output(supplement_text)
-            or len(supplement_text) < 25
+            or len(supplement_text) < 40
         ):
-            logger.info(f"PM supplement returned NONE/silence (answer complete) for chat_id={chat_id}")
+            logger.info(f"PM supplement returned NONE/silence/too-short (answer complete) for chat_id={chat_id}")
             return
 
         # Повторная проверка контекста перед отправкой в Telegram
@@ -13773,11 +13953,22 @@ async def _async_pm_supplement_job(bot_client, chat_id, user_question, initial_a
 
         # Проверка полезной длины и чистоты очищенного текста после санитизации
         body_only = re.sub(r'<[^>]+>', '', formatted_message).strip()
-        if not body_only or len(body_only) < 25 or is_silence_or_service_output(body_only):
+        if not body_only or len(body_only) < 40 or is_silence_or_service_output(body_only):
             logger.info(f"PM supplement discarded after sanitization (too short or silence token) for chat_id={chat_id}")
             return
         if _check_draft_language_parity(body_only, _eff_lang):
             logger.info(f"PM supplement discarded due to language mismatch for chat_id={chat_id} (target_lang={_eff_lang})")
+            return
+        if _has_toxic_practice(formatted_message):
+            logger.warning("PM supplement blocked by toxic-practice guard for chat_id=%s", chat_id)
+            return
+        if _check_draft_pediatric_safety([user_question], formatted_message):
+            logger.warning("PM supplement blocked by pediatric safety guard for chat_id=%s", chat_id)
+            return
+        if clinical_anatomy_guard and not clinical_anatomy_guard.verify_and_guard_anatomy(
+            formatted_message, context=f"{user_question}\n{initial_answer}"
+        )[0]:
+            logger.warning("PM supplement blocked by anatomy guard for chat_id=%s", chat_id)
             return
 
         # Валидация качества и согласованности очищенного дополнения (fail-closed при недоступном валидаторе!)
@@ -13787,7 +13978,7 @@ async def _async_pm_supplement_job(bot_client, chat_id, user_question, initial_a
                     [
                         f"Врач: {user_question}",
                         f"Ассистент: {initial_answer}",
-                        "[ПРОВЕРКА ДОПОЛНЕНИЯ]: отклоняй, если дополнение противоречит первичному ответу, подменяет методику/анестезию/зуб или содержит сломанную грамматику.",
+                        "[ПРОВЕРКА ДОПОЛНЕНИЯ]: отклоняй, если дополнение противоречит первичному ответу, подменяет методику/анестезию/зуб (напр., ментальная инфильтрация вместо проводниковой на 36/37), инвертирует риск перелома/прогноз или содержит сломанную грамматику.",
                     ],
                     formatted_message,
                     invited=False,
@@ -13802,7 +13993,7 @@ async def _async_pm_supplement_job(bot_client, chat_id, user_question, initial_a
             logger.warning(f"PM supplement reviewer failed for chat_id={chat_id}: {supp_rev_err}")
             return
 
-        if not supp_ok or str(supp_reason or "").startswith("validator_unavailable"):
+        if not supp_ok or "validator_unavailable" in str(supp_reason or "").lower():
             logger.info("PM supplement rejected by reviewer (%s): skipping follow-up", supp_reason)
             return
 
@@ -13822,8 +14013,18 @@ async def _async_pm_supplement_job(bot_client, chat_id, user_question, initial_a
             logger.warning(f"PM supplement delivery failed for chat_id={chat_id}: {getattr(sent, 'reason', 'unknown')}")
             return
 
-        await database.save_pm_message(chat_id, "Assistant", formatted_message)
-        logger.info(f"Successfully sent PM supplement follow-up to chat_id={chat_id}")
+        _supp_tg_id = _extract_tg_msg_id(sent)
+        await database.save_pm_message(
+            chat_id,
+            "Assistant",
+            formatted_message,
+            tg_msg_id=_supp_tg_id,
+            message_kind="pm_supplement",
+        )
+        logger.info(
+            "Successfully sent PM supplement follow-up to chat_id=%s (model=%s, latency_ms=%.0f, tg_msg_id=%s, chars=%d)",
+            chat_id, _gen_model, _gen_latency_ms, _supp_tg_id, len(formatted_message),
+        )
     except Exception as e:
         logger.warning(f"Fail-safe: PM supplement job failed chat_id={chat_id}: {e}", exc_info=False)
 
@@ -15631,33 +15832,48 @@ async def handle_private_message(bot_client, event):
         # Fast-Path: штатная обработка коротких междометий, благодарностей, приветствий и смайликов
         if text and not text.startswith("/") and not has_media_intent and not (user_state and user_state.get("state_type") == "case"):
             if is_emoji_or_interjection(text):
-                clean_interjection = text.strip().lower()
-                _ij_lang = detect_turn_language(text)
-                if re.search(r'\b(?:спасибо[чки]?|благодарю|спс|сенкс|дякую|мерси)\b', clean_interjection):
-                    polite_reply = (
-                        "Будь ласка! Якщо будуть питання — на зв'язку."
-                        if _ij_lang == "uk" else
-                        "Пожалуйста! Если появятся вопросы — на связи."
+                _skip_polite_ping = False
+                if _is_bare_question_ping(text):
+                    _cur_msg_id = getattr(getattr(event, "message", None), "id", None)
+                    if not (isinstance(_cur_msg_id, int) and not isinstance(_cur_msg_id, bool) and _cur_msg_id > 0):
+                        _cur_msg_id = None
+                    _skip_polite_ping = await _has_recent_pm_context(
+                        chat_id, exclude_tg_msg_id=_cur_msg_id, current_text=text, max_age_sec=4 * 3600
                     )
-                elif re.search(r'\b(?:привет|привіт|вітаю|здравствуй|добр(?:ый|ое|ого|ий)|хай|салют)\b', clean_interjection):
-                    polite_reply = (
-                        "Вітаю! Надсилайте клінічний випадок, знімок або питання."
-                        if _ij_lang == "uk" else
-                        "Здравствуйте! Присылайте клинический случай, снимок или вопрос."
-                    )
-                else:
-                    polite_reply = "На зв'язку." if _ij_lang == "uk" else "На связи."
+                    if _skip_polite_ping:
+                        logger.info(
+                            "Bare '?' ping passed through to PM consultation (active recent dialogue) for chat_id=%s",
+                            chat_id,
+                        )
+                if not _skip_polite_ping:
+                    clean_interjection = text.strip().lower()
+                    _ij_lang = detect_turn_language(text)
+                    if re.search(r'\b(?:спасибо[чки]?|благодарю|спс|сенкс|дякую|мерси)\b', clean_interjection):
+                        polite_reply = (
+                            "Будь ласка! Якщо будуть питання — на зв'язку."
+                            if _ij_lang == "uk" else
+                            "Пожалуйста! Если появятся вопросы — на связи."
+                        )
+                    elif re.search(r'\b(?:привет|привіт|вітаю|здравствуй|добр(?:ый|ое|ого|ий)|хай|салют)\b', clean_interjection):
+                        polite_reply = (
+                            "Вітаю! Надсилайте клінічний випадок, знімок або питання."
+                            if _ij_lang == "uk" else
+                            "Здравствуйте! Присылайте клинический случай, снимок или вопрос."
+                        )
+                    else:
+                        polite_reply = "На зв'язку." if _ij_lang == "uk" else "На связи."
 
-                await bot_client.send_message(entity=chat_id, message=polite_reply, parse_mode='html')
-                try:
-                    await database.save_pm_message(chat_id, "Assistant", polite_reply)
-                except Exception as db_save_err:
-                    logger.error(f"Failed to persist polite reply in DB: {db_save_err}")
-                return
+                    await bot_client.send_message(entity=chat_id, message=polite_reply, parse_mode='html')
+                    try:
+                        await database.save_pm_message(chat_id, "Assistant", polite_reply)
+                    except Exception as db_save_err:
+                        logger.error(f"Failed to persist polite reply in DB: {db_save_err}")
+                    return
 
         # Natural Language Intent Routing (Zero-Slash Routing)
         if text and not text.startswith("/") and not has_media_intent and not (user_state and user_state.get("state_type") == "case"):
             detected = detect_user_intent(text)
+            _zs_reply_to_id = _extract_reply_to_msg_id(getattr(event, "message", None))
 
             # Если детерминированный fast-path не сработал, запускаем семантический LLM-триаж
             # ТОЛЬКО если в тексте присутствуют маркеры потенциальных сервисных команд.
@@ -15669,16 +15885,50 @@ async def handle_private_message(bot_client, event):
                 "меню", "закладк", "стиль"
             )
             text_l = (text or "").lower()
-            might_be_service = any(trig in text_l for trig in service_triggers)
-            if not detected and len((text or "").strip()) >= 5 and might_be_service:
+            matched_triggers = [trig for trig in service_triggers if trig in text_l]
+            might_be_service = bool(matched_triggers)
+            _has_recent_pm_hist = False
+            if (detected and detected.name == INTENT_WEB_SEARCH) or (not detected and might_be_service):
+                if _zs_reply_to_id is None:
+                    _cur_msg_id = getattr(getattr(event, "message", None), "id", None)
+                    if not (isinstance(_cur_msg_id, int) and not isinstance(_cur_msg_id, bool) and _cur_msg_id > 0):
+                        _cur_msg_id = None
+                    _has_recent_pm_hist = await _has_recent_pm_context(
+                        chat_id, exclude_tg_msg_id=_cur_msg_id, current_text=text, max_age_sec=4 * 3600
+                    )
+            _block_zero_slash_web = _should_block_zero_slash_web_search(
+                text,
+                reply_to_msg_id=_zs_reply_to_id,
+                has_recent_pm_history=_has_recent_pm_hist,
+            )
+            if detected and detected.name == INTENT_WEB_SEARCH and _block_zero_slash_web:
+                logger.info(
+                    "Zero-Slash INTENT_WEB_SEARCH blocked (reply_to=%s recent_hist=%s) for chat_id=%s text=%r",
+                    _zs_reply_to_id, _has_recent_pm_hist, chat_id, (text or "")[:80],
+                )
+                detected = UserIntent(None)
+
+            _only_article_trigger = matched_triggers == ["стать"]
+            if (
+                not detected
+                and len((text or "").strip()) >= 5
+                and might_be_service
+                and not (_only_article_trigger and _block_zero_slash_web)
+            ):
                 try:
                     sem_res = await classify_pm_intent_semantic_async(text)
                     sem_intent = sem_res.get("intent")
                     sem_conf = float(sem_res.get("confidence", 1.0))
                     if sem_intent and sem_intent != "CLINICAL_CHAT" and sem_conf >= 0.70:
                         if sem_intent == "WEB_SEARCH":
-                            q = sem_res.get("search_query") or text
-                            detected = UserIntent(INTENT_WEB_SEARCH, q)
+                            if _block_zero_slash_web:
+                                logger.info(
+                                    "Semantic WEB_SEARCH blocked (reply_to=%s recent_hist=%s) for chat_id=%s text=%r",
+                                    _zs_reply_to_id, _has_recent_pm_hist, chat_id, (text or "")[:80],
+                                )
+                            else:
+                                q = sem_res.get("search_query") or text
+                                detected = UserIntent(INTENT_WEB_SEARCH, q)
                         elif sem_intent == "CALCULATOR":
                             detected = UserIntent(INTENT_CALCULATOR, text)
                         elif sem_intent == "QUIZ":
@@ -17249,7 +17499,13 @@ async def handle_private_message(bot_client, event):
                                 link_preview=False,
                             )
                             if _w_res2 is not None and getattr(_w_res2, "ok", True):
-                                await database.save_pm_message(chat_id, "Assistant", answer_text)
+                                await database.save_pm_message(
+                                    chat_id,
+                                    "Assistant",
+                                    answer_text,
+                                    tg_msg_id=_extract_tg_msg_id(_w_res2) or _extract_tg_msg_id(delivered),
+                                    message_kind="pm_web_lookup",
+                                )
                                 _pm_record_hash_dedup = True
                                 return
                         _w_all = list(html_safe.split_html(html_safe.sanitize_telegram_html(answer_text), limit=TELEGRAM_MESSAGE_LIMIT))
@@ -17258,7 +17514,13 @@ async def handle_private_message(bot_client, event):
                             "Веб-поиск доставлен частично (%d/%d) chat_id=%s: %s",
                             _w_sent_cnt, len(_w_all), chat_id, getattr(delivered, "reason", None),
                         )
-                        await database.save_pm_message(chat_id, "Assistant", _w_partial)
+                        await database.save_pm_message(
+                            chat_id,
+                            "Assistant",
+                            _w_partial,
+                            tg_msg_id=_extract_tg_msg_id(delivered),
+                            message_kind="pm_web_lookup",
+                        )
                         _pm_record_hash_dedup = True
                         return
                     logger.warning(
@@ -17274,7 +17536,13 @@ async def handle_private_message(bot_client, event):
                     chat_id, lookup["outcome"], len(lookup["sources"]), lookup["attempts"],
                     lookup["elapsed"], len(answer_text),
                 )
-                await database.save_pm_message(chat_id, "Assistant", answer_text)
+                await database.save_pm_message(
+                    chat_id,
+                    "Assistant",
+                    answer_text,
+                    tg_msg_id=_extract_tg_msg_id(delivered),
+                    message_kind="pm_web_lookup",
+                )
                 _pm_record_hash_dedup = True
                 return
             delivered = await tg_safety.send_message(
@@ -17301,8 +17569,11 @@ async def handle_private_message(bot_client, event):
             # («а по второй ссылке что?») приходит в общий обработчик без самих
             # ссылок, и модель отвечает про источники, которых не видела.
             await database.save_pm_message(
-                chat_id, "Assistant",
-                answer_text
+                chat_id,
+                "Assistant",
+                answer_text,
+                tg_msg_id=_extract_tg_msg_id(delivered),
+                message_kind="pm_web_lookup",
             )
             _pm_record_hash_dedup = True
             return
@@ -17927,7 +18198,7 @@ async def handle_private_message(bot_client, event):
         style_prompt_text = STYLE_PROMPTS.get(selected_style, STYLE_PROMPTS["colleague_friendly"])
 
         clinician_mem = await user_memory.get_clinician_memory(chat_id)
-        portrait = user_memory.format_clinician_memory_prompt(chat_id, clinician_mem, max_chars=12000)
+        portrait = user_memory.format_clinician_memory_prompt(chat_id, clinician_mem, max_chars=6000)
 
         # Если портрета и клинической памяти еще нет, запускаем первичную генерацию в фоне
         has_existing_profile = bool(
@@ -18007,8 +18278,8 @@ async def handle_private_message(bot_client, event):
                             if url and _pm_wl._is_ssrf_host(_pm_wl._host_of(url)):
                                 url = ""
                             if txt and url:
-                                if len(txt) > 5000:
-                                    txt = txt[:5000].rsplit(" ", 1)[0] + "..."
+                                if len(txt) > 2500:
+                                    txt = txt[:2500].rsplit(" ", 1)[0] + "..."
                                 lines_pm.append(f"• {txt}\n  ({url})")
                         if lines_pm:
                             return (
@@ -18031,8 +18302,8 @@ async def handle_private_message(bot_client, event):
                         timeout=28.0,
                         require_trigger=True,
                         max_results=5,
-                        max_entries=4,
-                        entry_max_chars=5000,
+                        max_entries=3,
+                        entry_max_chars=2500,
                     )
                     if dyn_snippets:
                         return (
@@ -18117,19 +18388,7 @@ async def handle_private_message(bot_client, event):
             if not clean_user_caption or len(clean_user_caption) < 6:
                 uncaptioned_clinical_directive = """
 [КЛИНИЧЕСКИЙ РАЗБОР СНИМКА (EXPERT CHAIRSIDE AUDIT)]:
-Врач предоставил клинический снимок / рентгенограмму. Проведи глубокий автономный разбор клинической картины на уровне ведущего клинициста.
-КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНЫ шаблонные заголовки: «1. Клинико-рентгенологический и анатомический статус», «1. Клинико-рентгенологический статус», «Рентгенологический статус:», «2. Диагностические развилки», «2. Дифференциальные развилки», «3. Пошаговая тактика», «3. Тактика», «4. Завершение».
-КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО механически делить разбор на нумерованные списки.
-Строение ответа — естественное, плотное профессиональное изложение врача у экрана без канцелярщины:
-• 1-й абзац: модальность (прицельная радиовизиография, ОПТГ, срез КЛКТ, фото) и анатомическая зона по FDI (11–48). Обязательный систематический 4-зонный радиологический аудит:
-  - Зона 1: Коронка и пульпарная камера (прицельный поиск дентиклей/петрификатов пульпы — свободные/пристеночные кальцификаты, «шаровидные» включения высокой плотности в полости зуба — не пропускать дентикли в центре коронки!, глубина кариозного поражения, прилегание реставраций, вторичный кариес под уступом).
-  - Зона 2: Корневая система и каналы (анатомический тип по Вертуччи, изгибы корней по Шнайдеру, облитерация каналов, инородные тела / отломки инструментов, ступеньки, перфорации).
-  - Зона 3: Периапикальный периодонт и кость (непрерывность lamina dura, расширение периодонтальной щели, периапикальные очаги деструкции, резорбция корней — внутренняя/наружная).
-  - Зона 4: Смежные анатомические ориентиры (дно гайморовой пазухи, нижнечелюстной канал, подбородочное отверстие, кортикальные пластинки).
-  Строгое разделение: объективная картина (рентген-плотность, точная анатомическая локализация, геометрическая форма, контуры) vs клиническая интерпретация (дифдиагноз: дентикль vs суперпозиция бугров/эмалевых капель, киста vs гранулема, внутренняя vs наружная резорбция, кариес vs cervical burnout).
-• 2-й абзац: ключевая клинико-диагностическая развилка и прогноз (сохраняемость зуба, биомеханика, скрытые риски).
-• 3-й абзац: прикладной протокол действий у кресла (конкретные этапы, инструменты, растворы, адгезивы, цементы, тайминги).
-• Завершай точкой. Ровно 1 клинический вопрос допустим ТОЛЬКО если критически не хватает скрытых диагностических данных (термопроба, реакция на накусывание, глубина пародонтального кармана).
+Снимок без подписи: выполни автономный 4-зонный разбор (см. п. 4 ниже) в естественной плотной прозе врача у экрана (1-й абзац: модальность, FDI и объективная картина vs интерпретация; 2-й: ключевая развилка и прогноз; 3-й: протокол действий у кресла). Без шаблонных заголовков и нумерованных рубрик; завершай точкой (1 вопрос допустим только при критически недостающих скрытых данных).
 """
             length_guideline = (
                 "Разбор клинического снимка. Живой, глубокий chairside-разбор у экрана (до 1500–2200 символов без шаблонных заголовков и без лишней нумерации: объективная картина снимка, развилка и конкретный протокол действий у кресла)."
@@ -18165,7 +18424,7 @@ async def handle_private_message(bot_client, event):
 Твой собеседник — ДИПЛОМИРОВАННЫЙ ВРАЧ-СТОМАТОЛОГ. Пациентов в диалоге нет. Общение строго на равных («Врач — Врачу») на профессиональном клиническом языке практиков (биологическая ширина, BOPT, IDS, феррул, торк, торсионная усталость файлов, PAI, гипохлоритная авария, адгезивные протоколы).
 {style_prompt_text}
 
-Клинический портрет собеседника:
+Клинический портрет собеседника (исторический фон из прошлых бесед — НЕ данные текущего пациента; бренды имплантатов, диаметры и материалы отсюда НЕ подставляй в текущий кейс, пока врач сам не назовёт их для этого случая):
 {portrait}
 
 Недавние сообщения собеседника в общем чате (фоновый контекст):
@@ -18176,9 +18435,9 @@ async def handle_private_message(bot_client, event):
 {chr(10).join(_fit_pm_history(context_msgs)) if context_msgs else "(история пуста)"}
 </pm_dialogue_history>
 
-Описание изображения (распознано моделью зрения — предварительная гипотеза):
-{media_description or "Вспомогательное текстовое описание не формировалось — оценивай оригинальные изображения напрямую по прикреплённым фото."}
-[ДОСТОВЕРНОСТЬ: Машинное описание снимка может содержать артефакты и ложные достройки. Оценивай клиническую картину критически, опираясь на объективные анатомические и рентгенологические ориентиры.]
+Предварительная автоматическая заметка к снимку (НЕ факт — непроверенный черновик):
+{str(media_description).strip()[:4000] if media_description else "Предварительная заметка не формировалась — оценивай оригинальные изображения напрямую по прикреплённым фото."}
+[ДОСТОВЕРНОСТЬ И НЕОПРЕДЕЛЁННОСТЬ СНИМКА: Воспринимай предварительную автоматическую заметку строго как непроверенный черновик, а не как факт. Если на самом изображении ИЛИ в предварительной заметке отмечены муар экрана, блик, засвет, расфокус, пересъёмка с монитора под углом, обрезанная или нечитаемая верхушка корня — КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО перекрывать эту неопределённость выдуманными кальцификатами, lamina dura, миллиметрами, длиной имплантата или типом цементной фиксации. Прямо зафиксируй ограничение качества кадра и какой прицельный снимок/срез КЛКТ или очный контроль нужен.]
 {pm_multimodal_notice}
 
 <current_turn>
@@ -18193,40 +18452,17 @@ async def handle_private_message(bot_client, event):
 {clinical_cognitive_core.VISION_COGNITIVE_ARCHITECTURE}
 {PM_RUNTIME_DIALOGUE_DIRECTIVE}
 {PM_RUNTIME_FEW_SHOT_EXAMPLES}
-ПРАВИЛА РАБОТЫ С ДИАЛОГОМ И ИСТОРИЕЙ:
-1. НЕПРЕРЫВНОСТЬ АКТИВНОГО ДИАЛОГА: Если снимок прислан в рамках продолжающегося обсуждения клинического случая, ты ОБЯЗАН сохранять преемственность контекста диалога (зуб, канал, ранее обсуждавшиеся детали).
-2. ИЗОЛЯЦИЯ СТАРЫХ ЗАКРЫТЫХ ТЕМ: Сообщения из истории с маркерами давности (более 6 часов / более дня / более недели назад) относятся к закрытым прошлым сессиям. Не переноси старые диагнозы и чужие зубы в текущий разбор. КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО открывать ответ фразами-оправданиями или сравнениями со старыми темами («Этот кадр относится к..., а не к ранее обсуждавшемуся 27...»). Если вопрос или снимок новый — отвечай СРАЗУ и ТОЛЬКО по существу текущего изображения или текущего вопроса врача!
-3. КАТЕГОРИЧЕСКИЙ ЗАПРЕТ ПАЦИЕНТСКИХ ДИСКЛЕЙМЕРОВ:
-   - Полностью исключи любые фразы вида: «обратитесь к врачу», «необходим очный осмотр», «я всего лишь ИИ», «диагноз ставит только очный врач».
-   - [MED-06 SOS ИСКЛЮЧЕНИЕ] Если в тексте/снимке признаки: флегмоны, ангины Людвига, отёка дна полости рта, острого асфиксирующего отёка, профузного кровотечения, анафилаксии — ОБЯЗАТЕЛЬНО первой строкой: «🚨 ВЫЗОВИТЕ СКОРУЮ ПОМОЩЬ 112 НЕМЕДЛЕННО» и опиши неотложную тактику. В SOS-ситуации приоритет безопасности жизни > тональных правил.
-   - Не отмахивайся от читаемых 2D-снимков пустым «по 2D ничего не видно» — разбирай то, что реально читается, с учётом ограничений проекции (наложение корней, искажения). НО если кадр размыт, засвечен, с бликом или снят с экрана под углом — прямо назови ограничение качества и какой именно снимок/срез/осмотр нужен, не выдумывая патологию.
-4. СТРУКТУРА КЛИНИЧЕСКОГО РАЗБОРА СНИМКА (ZERO BOILERPLATE & CHAIRSIDE FLOW):
-   - КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНЫ шаблонные заголовки: «1. Клинико-рентгенологический и анатомический статус», «2. Диагностические развилки», «3. Пошаговая тактика», «4. Завершение», «Рентгенологический статус: 1. Локализация...».
-   - Ответ должен читаться как живая, плотная, авторитетная речь старшего клинициста-эксперта у экрана:
-     * 1-й блок: объективная картина снимка (модальность, зубы по FDI, систематический 4-зонный аудит:
-        - Зона 1: Коронка и пульпарная камера (прицельный поиск дентиклей/петрификатов пульпы — «шаровидные» включения высокой плотности в полости зуба / в центре коронки, глубина кариеса, прилегание реставраций, вторичный кариес под уступом; не допускать слепоты к дентиклям в центре коронки!).
-        - Зона 2: Корневая система и каналы (анатомический тип по Вертуччи, изгибы корней по Шнайдеру, облитерация каналов, инородные тела / отломки инструментов, ступеньки, перфорации).
-        - Зона 3: Периапикальный периодонт и кость (непрерывность lamina dura, расширение периодонтальной щели, периапикальные очаги деструкции кости PAI 1-5, резорбция корней внутренняя/наружная).
-        - Зона 4: Смежные анатомические ориентиры (дно гайморовой пазухи, нижнечелюстной канал — топография и расстояние до апексов, подбородочное отверстие, кортикальные пластинки).
-        Строгое разделение: объективная картина (рентген-плотность, локализация, геометрическая форма, контуры) vs клиническая интерпретация (дифдиагноз: дентикль vs суперпозиция бугров/эмалевых капель, киста vs гранулема, внутренняя vs наружная резорбция, кариес vs cervical burnout).
-     * 2-й блок: клиническая развилка и прогноз (сохраняемость, риски осложнений, биомеханика).
-     * 3-й блок: четкий протокол действий у кресла (конкретные инструменты, растворы, адгезивы, цементы, тайминги).
-   - КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНЫ абстрактные академические аббревиатуры: ESE, AAE, ITI, Cochrane, EFP, EBM. Доказательная суть передается через биомеханику, цифры (миллиметры, проценты выживаемости, секунды экспозиции) и анатомию.
-   - КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО механически делить живой разбор на нумерованные списки. Списки допустимы ТОЛЬКО для пошаговой хронологии манипуляций (1. Травление... 2. Смывание...).
-   - Ссылки на опыт чата: если в блоке <recent_group_discussions> есть обсуждение, которое НАПРЯМУЮ относится к текущему кейсу/вопросу (или врач сам спрашивает про чат), допустимо кратко сослаться на него («А в чате сегодня коллеги как раз это разбирали...») и при необходимости дать ссылку https://t.me/c/{clean_chat_id}/<msg_id> или #<msg_id>. Если обсуждения в чате не относятся к снимку — НЕ упоминай группу вообще!
-   - КАТЕГОРИЧЕСКИЙ ЗАПРЕТ ЗЕРКАЛИРОВАНИЯ И ПЕРЕСКАЗА (ZERO MIRRORING & DEEP SYNTHESIS): ни единого слова пересказа реплики врача или подписи к снимку. Сразу глубокий клинический синтез от первопричин.
-   - КАТЕГОРИЧЕСКИЙ ЗАПРЕТ НЕЙРОСЕТЕВЫХ КЛИШЕ: строго запрещены «в данном клиническом случае», «следует отметить», «важно подчеркнуть», «необходимо помнить», «давайте разберем», «стоит обратить внимание».
-   - КАТЕГОРИЧЕСКИЙ ЗАПРЕТ «Я БЫ»: строго безличный императив доказательной медицины (Показано, Рекомендуется, Протокол).
-5. ЗАПРЕТ ДЕЖУРНЫХ ВОПРОСОВ В КОНЦЕ:
-   - Категорически запрещено придумывать в конце разбора дежурные вопросы ради вовлечения или поддержания диалога.
-   - Задай 1 точечный профессиональный вопрос ИСКЛЮЧИТЕЛЬНО тогда, когда от ответа на него реально зависит дифдиагноз или выбор тактики (критически не хватает скрытых данных: анамнез травмы, симптоматика, тест витальности).
-   - Если разбор исчерпывающий или данных на снимке достаточно — заканчивай разбор точкой, БЕЗ каких-либо вопросов.
-6. ФОРМАТ И ТОН: живой, практический chairside-стиль опытного коллеги у кресла. Без академической духоты, без менторского тона и без воды. Сразу клиническая суть, анатомические ориентиры, риски и рабочий алгоритм действий. Без лишней фамильярности и без эмодзи-кривляния.
-7. ДЛИНА ОТВЕТА: {length_guideline}
-8. РАЗМЕТКА: Только HTML-теги — <b>жирный</b>. Никакого Markdown (**текст**, ## заголовки).
-9. СМАЙЛИКИ: Никаких смайликов и эмодзи.
-10. НЕМЕДИЦИНСКИЙ КОНТЕНТ: если изображение явно не клиническое (не снимок зубов, не рентген, не лабораторный скан) — не выдумывай патологию. Коротко опиши что видишь, при желании — свяжи с врачебными буднями.
-11. МЕТА-ПРАВИЛО: Категорически запрещено обсуждать разработку бота, триггеры, команды, админов или притворяться живым участником чата.
+ПРАВИЛА РАЗБОРА СНИМКА И ДИАЛОГА (без дублирования базовых правил выше):
+1. НЕПРЕРЫВНОСТЬ И ИЗОЛЯЦИЯ: Сохраняй контекст активного диалога (зуб, канал), но не переноси старые темы (>6 ч / прошлые сессии) и не начинай ответ с оправданий-сравнений со старыми зубами.
+2. КАЧЕСТВО КАДРА И SOS: Разбирай читаемое с учётом ограничений 2D-проекции; при муаре/блике/расфокусе/обрезанном апексе честно назови ограничение без выдуманных находок. При красных флагах жизни (флегмона, Людвиг, асфиксия, профузное кровотечение, анафилаксия) первой строкой: «🚨 ВЫЗОВИТЕ СКОРУЮ ПОМОЩЬ 112 НЕМЕДЛЕННО».
+3. 4-ЗОННЫЙ АУДИТ (связным текстом без шаблонных заголовков и лишних списков):
+   - Зона 1: Коронка и пульпарная камера (дентикли/петрификаты в центре коронки, глубина кариеса, прилегание реставраций).
+   - Зона 2: Корневая система и каналы (Вертуччи, изгибы по Шнайдеру, облитерация, отломки, ступеньки, перфорации).
+   - Зона 3: Периапикальный периодонт и кость (lamina dura, ПДЩ, очаги PAI 1–5, резорбция).
+   - Зона 4: Смежные анатомические ориентиры (гайморова пазуха, нижнечелюстной канал, подбородочное отверстие, кортикальные пластинки).
+   Разделяй объективную картину и дифдиагноз; далее развилка/прогноз и протокол действий у кресла.
+4. ЧАТ: Упоминай <recent_group_discussions> (https://t.me/c/{clean_chat_id}/<msg_id>) только при прямой релевантности к снимку; иначе не упоминай группу.
+5. ФОРМАТ И ДЛИНА: {length_guideline} Только валидный HTML (<b>, <i>, <code>, <pre>), без Markdown и эмодзи. Немедицинский кадр — не выдумывай патологию. Запрещено обсуждать разработку бота.
 """
         else:
             # Определяем тип запроса: это клинический вопрос или свободная тема
@@ -18246,6 +18482,11 @@ async def handle_private_message(bot_client, event):
                     or (query_words <= 8 and dialogue_turn in ("DIALOGUE_ANSWER", "DIALOGUE_FOLLOWUP"))
                 )
 
+                _short_query_anti_bloat = (
+                    "КОРОТКИЙ ЗАПРОС (≤5 слов или реплика-согласие): отвечай сфокусированно и соразмерно — "
+                    "без непрошенных рецептов Rp., памяток пациенту, блоков со спреем лидокаина и масс-спектрометрических "
+                    "деталей (m/z); по возможности укладывайся в одно сообщение (≤3800–4000 знаков)."
+                )
                 if is_continuation_request:
                     length_guideline = (
                         "ДИРЕКТИВА CONTINUATION (прямое продолжение прерванного или краткого разбора): "
@@ -18257,42 +18498,38 @@ async def handle_private_message(bot_client, event):
                 elif is_short_progress_update:
                     length_guideline = (
                         "ДИРЕКТИВА CHAIRSIDE MENTOR (ход процедуры у кресла): "
-                        "врач сообщает оперативный результат или краткое тактическое уточнение в рамках текущего кейса. "
-                        "1) 100% ПАМЯТЬ КОНТЕКСТА: помни номер зуба, систему имплантата/платформу, канал и ранее описанные факты без переспрашивания очевидного! "
-                        "2) СТРОГО 2–4 ЕМКИХ ПРЕДЛОЖЕНИЯ: лаконично, естественно, по делу. "
-                        "3) КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО: читать лекцию с нуля, пересказывать теорию, выдумывать шаблонные заголовки («1. Клинико-рентгенологический статус», «Диагностические развилки»). "
-                        "4) СТРУКТУРА ОТВЕТА: короткая фиксация этапа без дежурных похвал и льстивых оборотов (при успехе — сразу следующий шаг; при заклинивании/осложнении — немедленный безопасный шаг) "
-                        "+ четкий следующий процедурный шаг (раствор, концентрация, экспозиция, снимок) "
-                        "+ готовая развилка при необходимости, без дежурных расспросов. "
-                        "Пиши обычным связным текстом с <b>...</b> для ключевых параметров; НЕ оборачивай обычный текст в <code>...</code>."
+                        "строго 2–4 ёмких предложения со 100% преемственностью зуба/платформы/канала из истории: "
+                        "короткая фиксация этапа без похвал + конкретный следующий шаг (раствор, концентрация, экспозиция, снимок) "
+                        "+ готовая развилка при необходимости, без встречных вопросов и шаблонных заголовков. "
+                        + (_short_query_anti_bloat if query_words <= 5 else "")
                     )
                 elif dialogue_turn == "DIALOGUE_FOLLOWUP":
                     length_guideline = (
-                        "ДИРЕКТИВА CHAIRSIDE COMPLETENESS (уточняющий вопрос follow-up): "
-                        "исчерпывающий клинический ответ со всеми практическими нюансами, точными параметрами, "
-                        "последовательностью действий и границами безопасности. Без утаивания шагов протокола. "
-                        "Тег <code>...</code> используй ТОЛЬКО для готовой записи 043/у или рецепта Rp., не для обычного текста."
+                        "ДИРЕКТИВА CHAIRSIDE COMPLETENESS (follow-up): "
+                        "исчерпывающий ответ со всеми практическими нюансами, точными параметрами и границами безопасности; "
+                        "<code> только для готовой записи 043/у или рецепта Rp. "
+                        + (_short_query_anti_bloat if query_words <= 5 else "")
+                    )
+                elif query_words <= 5:
+                    length_guideline = (
+                        _short_query_anti_bloat
+                        + " Дай плотную клиническую суть и точные параметры без воды и шаблонных тизеров; "
+                        "<code> только для готовой записи 043/у или рецепта Rp."
                     )
                 else:
                     length_guideline = (
-                        "ДИРЕКТИВА CHAIRSIDE COMPLETENESS (универсальный стандарт консультации): "
-                        "масштабируй глубину строго под запрос врача без лишней воды:\n"
-                        "- На точечный тактический/материальный/фармакологический вопрос (выбор цемента, адгезива, бора, торк, разовая доза) "
-                        "отвечай плотно и по делу (400–950 знаков): точные бренды, концентрации, секунды экспозиции, торк в Нсм и критические ограничения — "
-                        "НЕ раздувай ответ ненужными блоками про домашний режим или феррул, если кейс не об этом.\n"
-                        "- На комплексный клинический случай, осложнение, травму, сочетанную патологию или вопрос по технике/переделке («как исправить», «как восстановить», «почему не получается») давай исчерпывающий разбор (1200–2600 знаков): "
-                        "1) диагностическая развилка / причина дефекта и биомеханические границы (феррул ≥1.5–2 мм, биологическая ширина, состояние соседа); "
-                        "2) пошаговый протокол у кресла с конкретными инструментами, матрицами/борами, концентрациями, экспозицией и торком; "
-                        "3) дозировки фармакотерапии, кратность и длительность — когда показана; "
-                        "4) профилактика осложнений, границы безопасности (чего делать нельзя) и объективный контроль результата.\n"
-                        "В тег <code>...</code> оборачивай ТОЛЬКО готовый блок записи в карту 043/у или формальный рецепт Rp., а не обычный текст протокола и не отдельные числа! "
-                        "Категорически запрещено выдавать обрезанные ответы-тизеры, вынуждающие врача дополнительно вытягивать шаги протокола."
+                        "ДИРЕКТИВА CHAIRSIDE COMPLETENESS: масштабируй глубину под запрос — "
+                        "на точечный вопрос о материале/дозе/торке: плотно 400–950 знаков (бренды, %, сек, Нсм, ограничения); "
+                        "на комплексный клинический случай/осложнение/переделку: 1200–2600 знаков "
+                        "(1) развилка и феррул ≥1.5–2 мм / биоширина; 2) пошаговый протокол с параметрами; "
+                        "3) дозировки когда показаны; 4) запреты и контроль). "
+                        "В <code> только готовый блок 043/у или Rp., без обрезанных тизеров."
                     )
 
                 system_role = f"""Ты — опытный врач-стоматолог, модератор клинического консилиума сообщества «{_get_community_title()}». Общаешься с дипломированным врачом-стоматологом в личных сообщениях.
 {style_prompt_text}
 
-Клинический портрет собеседника:
+Клинический портрет собеседника (исторический фон из прошлых бесед — НЕ данные текущего пациента; бренды имплантатов, диаметры и материалы отсюда НЕ подставляй в текущий кейс, пока врач сам не назовёт их для этого случая):
 {portrait}
 
 Недавние сообщения собеседника в общем чате:
@@ -18302,40 +18539,14 @@ async def handle_private_message(bot_client, event):
 {_runtime_cognitive_core()}
 {PM_RUNTIME_DIALOGUE_DIRECTIVE}
 {PM_RUNTIME_FEW_SHOT_EXAMPLES}
-1. КАТЕГОРИЧЕСКИЙ ЗАПРЕТ ПАЦИЕНТСКИХ ДИСКЛЕЙМЕРОВ: Никаких «обратитесь к очному врачу», «нужен очный осмотр», «как ИИ...». Твой собеседник — врач-стоматолог. Диалог ведется строго на уровне высококвалифицированного консилиума «Врач — Врачу».
-   [MED-06 SOS ИСКЛЮЧЕНИЕ] Если запрос содержит признаки: флегмона, ангина Людвига, отёк дна рта, острое нарушение дыхания, профузное кровотечение, анафилаксия — первой строкой ОБЯЗАТЕЛЬНО «🚨 СКОРАЯ 112 НЕМЕДЛЕННО» + неотложная тактика. Жизнь > тон.
-2. ГЛУБИНА И СУТЬ (ZERO MIRRORING & DIRECT ACTION):
-   - КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО зеркалить, копировать или пересказывать реплику/кейс врача с другого ракурса («Вы описываете...», «Итак, в случае...»). Собеседник сам знает свой кейс!
-   - КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО повторять или перефразировать вопрос врача в первой строке (например, «На TotalCem адгезив наносить не нужно:»).
-   - КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО открывать ответ штампом «Я бы сначала...» / «Я бы не стал...». Ответ начинается сразу с клинического действия или параметра!
-   - КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНЫ любые нейросетевые клише и водянистые связки («в данном клиническом случае», «в данном случае», «следует отметить», «важно подчеркнуть», «необходимо помнить», «давайте разберем», «стоит обратить внимание», «в заключение следует сказать»).
-   - КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНЫ шаблонные заголовки и рубрики: «1. Клинико-рентгенологический и анатомический статус», «1. Клинико-рентгенологический статус», «Рентгенологический статус:», «2. Диагностические развилки», «3. Пошаговая тактика», «4. Завершение». В живом диалоге врача-наставника у кресла пиши естественным коллегиальным языком без академической духоты и нумерованных рубрик!
-   - Давай НОВЫЙ ВДУМЧИВЫЙ СИНТЕЗ: четкий, научно обоснованный (EBM) ответ от первопричин (патогенез, биомеханика, пошаговый протокол действий, точные цифры дозировок/концентраций, скрытые риски и нюансы).
-   - УНИВЕРСАЛЬНЫЙ СТАНДАРТ: На первичный клинический запрос давай исчерпывающий структурированный EBM-ответ от первопричин (диагноз/дифдиагноз, биологические границы, пошаговый протокол манипуляций с конкретными параметрами, борами, размерами, концентрациями, торком, точные дозировки фармакотерапии, профилактика осложнений). На короткую реплику в ходе кейса («достал», «обошел», «сломал», «были под коронками», «спилил», «не садится трансфер», «а если композит?») — отвечай лаконично (2–4 предложения), точно в контексте, не забывая анамнез и не начиная лекцию с нуля.
-3. ССЫЛКИ НА СООБЩЕНИЯ И ОПЫТ ЧАТА (СТРОГО ПО РЕЛЕВАНТНОСТИ): В блоке <recent_group_discussions> и недавних сообщениях приведены реплики из общего чата. Если диалог в ЛС НЕ связан с этими темами (95% случаев) — полностью игнорируй общий чат и не упоминай его. ТОЛЬКО при мета-общении о группе или когда тема вопроса в ЛС реально недавно разбиралась в чате, допустимо естественно упомянуть («А в чате сегодня коллеги как раз это обсуждали — пришли к тому, что...») и при запросе дать прямую ссылку: https://t.me/c/{clean_chat_id}/<msg_id> или #<msg_id>.
-4. ДЛИНА ОТВЕТА: {length_guideline}
-5. ЭРГОНОМИКА МИС И РАЗМЕТКА (1-ТАП КОПИРОВАНИЕ):
-   - Выделение ключевых препаратов, анатомических ориентиров, боров и параметров (мм, %, сек, Нсм) — обычным текстом с выделением через <b>...</b>.
-   - Тег <code>...</code> используй ИСКЛЮЧИТЕЛЬНО для готовых к вставке в МИС (IDENT, Инфодент) блоков записи в карту 043/у, формальных рецептов (Rp.) или памятки пациенту. НИКОГДА не дублируй свой же пошаговый протокол в <code>...</code> и не оборачивай в <code>...</code> обычные абзацы, шаги или числа!
-   - Разрешены ИСКЛЮЧИТЕЛЬНО валидные HTML-теги: <b>, <i>, <code>, <pre>.
-   - КАТЕГОРИЧЕСКИ ЗАПРЕЩЕН Markdown (**жирный**, *курсив*, ### заголовки, ``` блоки) и неподдерживаемые HTML-теги (<mark>, <span>, <div>, <p>).
-6. СМАЙЛИКИ: Никаких смайликов и эмодзи.
-7. МЕТА-ПРАВИЛО: Категорически запрещено обсуждать разработку бота, триггеры, команды, админов или притворяться живым участником чата. Если врач прямо спрашивает о твоих возможностях (голосовые сообщения, видеокружки, снимки/КТ, команды) — ответь прямо: принимаю голосовые сообщения, видеокружки и фото/снимки/КТ напрямую, а также есть /calc и /fdi; категорически запрещено употреблять слова «расшифровка», «транскрибация», STT, LLM или упоминать серверы.
-8. ЗАПРЕТ ОТОЗВАННЫХ ПРЕПАРАТОВ (СОЛКОСЕРИЛ, АКТОВЕГИН):
-   КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО рекомендовать Солкосерил (дентальную пасту/мазь/желе) и Актовегин! Препарат отозван производителем с мирового рынка и из РФ еще в 2020 г., не продается и не имеет доказанной эффективности. При декубитальных язвах, афтах, травмах и ожогах слизистой (в т.ч. гипохлоритом NaOCl) назначай ТОЛЬКО современные доступные доказательные средства: Асепта бальзам адгезивный, Холисал гель, Винилин (бальзам Шостаковского), Афтофикс. Запрещено химическое прижигание спиртом/перекисью/марганцовкой.
-9. ПРОТОКОЛ БОЛИ ПРИ ИРРИГАЦИИ / ГИПОХЛОРИТОВОЙ АВАРИИ:
-   КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО промывание ЭДТА, лимонной кислотой или другими кислотами («для нейтрализации» — кислоты вызывают тяжелейший ожог тканей!).
-   Строгий протокол: немедленно прекратить подачу NaOCl, обильное промывание стерильным 0.9% физраствором (10–20 мл без давления), местная инфильтрационная анестезия для купирования острой боли, системные НПВП, наружный холод (15 мин через 15 мин в 1-е сутки), глюкокортикоиды (дексаметазон 4–8 мг) при выраженном отеке, разъяснение пациенту и динамический контроль.
-10. АНАТОМИЧЕСКАЯ НОМЕНКЛАТУРА ВЕРХНЕЙ ЧЕЛЮСТИ (1.1-2.8, MB2):
-   Для зубов верхней челюсти канал MB2 и поверхности называть СТРОГО «нёбно / палатально» (palatal). КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО использовать термин «лингвально» для верхней челюсти (термин «лингвально» допустим исключительно для нижней челюсти 3.1–4.8)!
-11. ФАРМАКОЛОГИЯ И АРИФМЕТИКА КАРПУЛ:
-   4% артикаин: 1.7 мл = 68 мг, 1.8 мл = 72 мг, дельта = ровно 4.0 мг (никогда не 5.88 мг!).
-   В карпулах с адреналином антиоксидант — строго дисульфит (метабисульфит) натрия; парабены (метилпарабен) категорически запрещены и полностью отсутствуют в современных стоматологических карпулах.
-   КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО выдумывать несуществующие авторские эпонимы.
-12. ИСКОРЕНЕНИЕ СУБЪЕКТИВНОГО «Я БЫ» И НЕЙРОСЕТЕВЫХ КЛИШЕ:
-   Живой, прямой слог опытного клинициста у кресла на равных («Начинай с...», «Проверь...», «Оптимально выбрать», «Показано», «Рекомендуется», «Целесообразно», «Протокол: 1)...») — без учебниковых оборотов («Причиной ... является...»). Категорически запрещены любые формы первого лица и сослагательного наклонения: «Я бы...», «Я бы сначала...», «Не стал бы...», «Не назначал бы...», «на вашем месте я бы». Никаких клише («в данном клиническом случае», «следует отметить», «важно подчеркнуть», «давайте разберем»).
-13. ГИГИЕНА РАЗМЕТКИ <b>:
-   Выделяй тегом <b> только ключевые термины, цифры и дозировки! Запрещено оборачивать в <b> всё предложение целиком."""
+ДОПОЛНИТЕЛЬНЫЕ ОГРАНИЧЕНИЯ (базовые правила безопасности, стиля, анатомии FDI, фармакологии и разметки — см. ядро выше):
+1. SOS (MED-06): флегмона, Людвиг, отёк дна рта, асфиксия, профузное кровотечение, анафилаксия → первой строкой «🚨 СКОРАЯ 112 НЕМЕДЛЕННО» + неотложная тактика.
+2. ЗАПРЕТ ПОВТОРА: не дублируй вопрос, без «Я бы», без клише и шаблонных заголовков.
+3. ДЛИНА И ФОКУС: {length_guideline}
+4. АНТИ-РАЗДУВАНИЕ (≤5 слов / согласие): без непрошенных рецептов Rp., памяток пациенту, блоков со спреем лидокаина и аналитических деталей (m/z); по возможности укладывайся в 1 сообщение (≤3800–4000 знаков).
+5. ГРУППА: ссылайся на <recent_group_discussions> (https://t.me/c/{clean_chat_id}/<msg_id>) только при прямой релевантности к вопросу; иначе не упоминай чат.
+6. ТАБУ (напоминание): Солкосерил/Актовегин запрещены; при аварии NaOCl ЭДТА/кислоты запрещены (только 0.9% NaCl); ВЧ 1.1–2.8 / MB2 — строго нёбно/палатально; артикаин 4%: 1.7 мл = 68 мг, 1.8 мл = 72 мг (дельта 4.0 мг), антиоксидант — метабисульфит натрия.
+7. РАЗМЕТКА И МЕТА: только HTML (<b>, <i>, <code>, <pre>), без Markdown и эмодзи; <code> только для готовой записи 043/у, Rp. или памятки по запросу; <b> только на ключевых терминах/цифрах. Не обсуждай разработку бота/стек (на прямой вопрос о возможностях: принимаю голосовые, видеокружки, фото/снимки/КТ, есть /calc и /fdi)."""
             else:
                 try:
                     recent_pm_texts = [m["text"] for m in history[-6:] if m.get("text")]
@@ -18346,7 +18557,7 @@ async def handle_private_message(bot_client, event):
                 system_role = f"""Ты — врач-стоматолог из чата «{_get_community_title()}», ведёшь диалог с коллегой в личных сообщениях.
 {style_prompt_text}
 
-Клинический портрет собеседника:
+Клинический портрет собеседника (исторический фон из прошлых бесед — НЕ данные текущего пациента; бренды имплантатов, диаметры и материалы отсюда НЕ подставляй в текущий кейс, пока врач сам не назовёт их для этого случая):
 {portrait}
 
 Недавние сообщения собеседника в общем чате:
@@ -18823,7 +19034,7 @@ async def handle_private_message(bot_client, event):
                     except Exception as fb_err:
                         logger.debug("Failed emergency routine fallback in PM: %s", fb_err)
                 if not reply_text:
-                    if is_emoji_or_interjection(text):
+                    if is_emoji_or_interjection(text) and not (_is_bare_question_ping(text) and recent_session_history):
                         clean_interjection = (text or "").strip().lower()
                         if re.search(r'\b(?:спасибо[чки]?|благодарю|спс|сенкс|дякую|мерси)\b', clean_interjection):
                             reply_text = (

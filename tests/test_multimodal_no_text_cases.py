@@ -8,16 +8,40 @@ Tests for:
 
 import os
 import sys
+import tempfile
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import assistant
+import config
+import runtime_guard
 from vision import VisionDescription
 
 
 class TestMultimodalNoTextCases(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self._tmpdir = tempfile.TemporaryDirectory(prefix="stomchat_mm_notext_")
+        self._orig_db_path = config.DB_PATH
+        self._orig_state_path = assistant.STATE_PATH
+        self._orig_state_tmp = assistant.STATE_TMP_PATH
+        self._orig_state_bak = assistant.STATE_BAK_PATH
+        self._orig_summary_status = runtime_guard.SUMMARY_STATUS_PATH
+        config.DB_PATH = os.path.join(self._tmpdir.name, "test_mm_notext.db")
+        assistant.STATE_PATH = os.path.join(self._tmpdir.name, "assistant_state.json")
+        assistant.STATE_TMP_PATH = assistant.STATE_PATH + ".tmp"
+        assistant.STATE_BAK_PATH = assistant.STATE_PATH + ".bak"
+        runtime_guard.SUMMARY_STATUS_PATH = os.path.join(self._tmpdir.name, "bot_summary_status_test.json")
+
+    def tearDown(self):
+        config.DB_PATH = self._orig_db_path
+        assistant.STATE_PATH = self._orig_state_path
+        assistant.STATE_TMP_PATH = self._orig_state_tmp
+        assistant.STATE_BAK_PATH = self._orig_state_bak
+        runtime_guard.SUMMARY_STATUS_PATH = self._orig_summary_status
+        self._tmpdir.cleanup()
+
     async def test_assistant_media_without_caption_instructs_autonomous_analysis(self):
         desc = VisionDescription("На рентгенограмме зуб 36, обтурация каналов", image_urls=["data:image/jpeg;base64,TEST999"])
         captured_prompt = []

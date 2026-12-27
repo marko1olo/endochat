@@ -135,9 +135,29 @@ async def test_passive_emergency():
         check("Отправлен реанимационный протокол", "АНАФИЛАКТИЧЕСКИЙ ШОК" in sent_args["message"])
 
 if __name__ == "__main__":
-    asyncio.run(test_direct_ask())
-    asyncio.run(test_bot_mention())
-    asyncio.run(test_passive_emergency())
+    import shutil
+    import tempfile
+    import config as _egf_cfg
+    _egf_tmp = tempfile.mkdtemp(prefix="stomchat_egf_")
+    _orig_db = getattr(_egf_cfg, "DB_PATH", None)
+    _orig_state = A.STATE_PATH
+    _orig_tmp = A.STATE_TMP_PATH
+    _orig_bak = A.STATE_BAK_PATH
+    _egf_cfg.DB_PATH = os.path.join(_egf_tmp, "test_egf.db")
+    A.STATE_PATH = os.path.join(_egf_tmp, "assistant_state.json")
+    A.STATE_TMP_PATH = A.STATE_PATH + ".tmp"
+    A.STATE_BAK_PATH = A.STATE_PATH + ".bak"
+    try:
+        asyncio.run(test_direct_ask())
+        asyncio.run(test_bot_mention())
+        asyncio.run(test_passive_emergency())
+    finally:
+        if _orig_db is not None:
+            _egf_cfg.DB_PATH = _orig_db
+        A.STATE_PATH = _orig_state
+        A.STATE_TMP_PATH = _orig_tmp
+        A.STATE_BAK_PATH = _orig_bak
+        shutil.rmtree(_egf_tmp, ignore_errors=True)
     print(f"\nTOTAL CHECKS: PASSED: {len(PASS)}   FAILED: {len(FAIL)}")
     if FAIL:
         print(f"FAILED TESTS: {FAIL}")

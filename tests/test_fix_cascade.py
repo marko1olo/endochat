@@ -259,7 +259,7 @@ check("виды работ найдены в вызывающих файлах",
 # Сводки — единственные, кому тяжёлый каскад положен: их ждут не в диалоге.
 HEAVY_ALLOWED = {"daily", "weekly", "group_summary"}
 TRIAGE_FIRST = "gemini-3.1-flash-lite"
-VALIDATOR_FIRST = "gemini-3.6-flash"
+VALIDATOR_FIRST = "gemini-3-flash-preview"
 CHAT_FIRST = "openai/gpt-oss-120b"
 MEDIA_FIRST = "gemini-helium"
 WEB_LOOKUP_FIRST = "openai/gpt-oss-120b"
@@ -481,8 +481,8 @@ ar_model = getattr(config, "AGENTROUTER_MODEL", "deepseek-v4.1-flash") or "deeps
 # 1. Валидатор ответов и триаж: ТОЛЬКО быстрые модели, AgentRouter и тяжёлые модели строго запрещены
 val_cascade = gc.cascade_for_context({"kind": "response_validator"})
 check("«response_validator» содержит 7 моделей с быстрой головой и умным хвостом", len(val_cascade) == 7, f"got {val_cascade}")
-check("«response_validator» 1-я модель gemini-3.6-flash", val_cascade[0] == ("gemini-3.6-flash", "gemini"))
-check("«response_validator» 2-я модель gemini-3-flash-preview", val_cascade[1] == ("gemini-3-flash-preview", "gemini"))
+check("«response_validator» 1-я модель gemini-3-flash-preview", val_cascade[0] == ("gemini-3-flash-preview", "gemini"))
+check("«response_validator» 2-я модель gemini-3.6-flash", val_cascade[1] == ("gemini-3.6-flash", "gemini"))
 check("«response_validator» 3-я модель gemini-3.5-flash-lite", val_cascade[2] == ("gemini-3.5-flash-lite", "gemini"))
 check("«response_validator» 4-я модель openai/gpt-oss-120b", val_cascade[3] == ("openai/gpt-oss-120b", "groq"))
 check("«response_validator» хвост: helium -> 4-hydrogen -> 3.8-flash",

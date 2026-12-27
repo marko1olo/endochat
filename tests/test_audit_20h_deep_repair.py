@@ -75,49 +75,43 @@ class TestAudit20hDeepRepair(unittest.IsolatedAsyncioTestCase):
 
     async def test_database_get_active_pm_users_filters_phantom_ids(self):
         """Verify get_active_pm_users excludes test/phantom user IDs."""
-        db_dir = os.path.dirname(os.path.abspath(config.DB_PATH))
-        test_db = os.path.join(db_dir, "test_phantom_filter.db")
-        if os.path.exists(test_db):
-            os.remove(test_db)
+        import contextlib
 
         orig_db = config.DB_PATH
-        config.DB_PATH = test_db
-        try:
-            await database.init_db()
-            with sqlite3.connect(test_db) as conn:
-                cursor = conn.cursor()
-                # Insert valid clinical user
-                cursor.execute(
-                    "INSERT INTO pm_messages (user_id, sender_name, text) VALUES (?, ?, ?)",
-                    (12345678, "User", "Вопрос по протоколу")
-                )
-                # Insert phantom test users
-                cursor.execute(
-                    "INSERT INTO pm_messages (user_id, sender_name, text) VALUES (?, ?, ?)",
-                    (99990001, "TestBot", "Тест 1")
-                )
-                cursor.execute(
-                    "INSERT INTO pm_messages (user_id, sender_name, text) VALUES (?, ?, ?)",
-                    (777, "TestBot", "Тест 2")
-                )
-                cursor.execute(
-                    "INSERT INTO pm_messages (user_id, sender_name, text) VALUES (?, ?, ?)",
-                    (555111, "TestBot", "Тест 3")
-                )
-                conn.commit()
+        with tempfile.TemporaryDirectory(prefix="stomchat_phantom_") as db_dir:
+            test_db = os.path.join(db_dir, "test_phantom_filter.db")
+            config.DB_PATH = test_db
+            try:
+                await database.init_db()
+                with contextlib.closing(sqlite3.connect(test_db)) as conn:
+                    cursor = conn.cursor()
+                    # Insert valid clinical user
+                    cursor.execute(
+                        "INSERT INTO pm_messages (user_id, sender_name, text) VALUES (?, ?, ?)",
+                        (12345678, "User", "Вопрос по протоколу")
+                    )
+                    # Insert phantom test users
+                    cursor.execute(
+                        "INSERT INTO pm_messages (user_id, sender_name, text) VALUES (?, ?, ?)",
+                        (99990001, "TestBot", "Тест 1")
+                    )
+                    cursor.execute(
+                        "INSERT INTO pm_messages (user_id, sender_name, text) VALUES (?, ?, ?)",
+                        (777, "TestBot", "Тест 2")
+                    )
+                    cursor.execute(
+                        "INSERT INTO pm_messages (user_id, sender_name, text) VALUES (?, ?, ?)",
+                        (555111, "TestBot", "Тест 3")
+                    )
+                    conn.commit()
 
-            active_users = await database.get_active_pm_users(days_limit=30)
-            self.assertIn(12345678, active_users)
-            self.assertNotIn(99990001, active_users)
-            self.assertNotIn(777, active_users)
-            self.assertNotIn(555111, active_users)
-        finally:
-            config.DB_PATH = orig_db
-            if os.path.exists(test_db):
-                try:
-                    os.remove(test_db)
-                except OSError:
-                    pass
+                active_users = await database.get_active_pm_users(days_limit=30)
+                self.assertIn(12345678, active_users)
+                self.assertNotIn(99990001, active_users)
+                self.assertNotIn(777, active_users)
+                self.assertNotIn(555111, active_users)
+            finally:
+                config.DB_PATH = orig_db
 
     def test_reaction_engine_excludes_brain_and_detects_complications(self):
         """Verify '🧠' is excluded from allowed reactions and complication stems trigger safety."""

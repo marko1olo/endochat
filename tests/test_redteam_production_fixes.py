@@ -8,11 +8,12 @@ import pytest
 import re
 from unittest.mock import AsyncMock, patch, MagicMock
 
+import tempfile
 import assistant
 import runtime_guard
 
 # Изоляция файла статуса для test_isolation
-runtime_guard.SUMMARY_STATUS_PATH = "bot_summary_status_test.json"
+runtime_guard.SUMMARY_STATUS_PATH = os.path.join(tempfile.mkdtemp(prefix="stomchat_rt_pf_"), "bot_summary_status_test.json")
 
 @pytest.mark.asyncio
 async def test_dialogue_resilience_emoji_sanitization():
@@ -41,7 +42,6 @@ async def test_dialogue_fallback_on_hallucinated_article():
     """Тест: в активном диалоге при отклонении черновика генерируется безопасный фоллбек, а не немой уход."""
     mock_event = MagicMock()
     mock_event.chat_id = -1001820467444
-    mock_bot = AsyncMock()
 
     # Моделируем отказ валидатора из-за выдуманного артикула
     with patch("assistant.check_response_quality", new_callable=AsyncMock) as mock_val, \

@@ -70,7 +70,7 @@ check(f"В triage {ar_model} КАТЕГОРИЧЕСКИ отсутствует (
 
 cascade_validator = gc.cascade_for_context({"kind": "response_validator"})
 check(f"В response_validator {ar_model} КАТЕГОРИЧЕСКИ отсутствует", (ar_model, "agentrouter") not in cascade_validator)
-check("В response_validator быстрый пул впереди (без 3.1-flash-lite, sol и agentrouter)", all(p in ("gemini", "groq") and "3.1-flash-lite" not in m and "sol" not in m for m, p in cascade_validator) and cascade_validator[0] == ("gemini-3.6-flash", "gemini"))
+check("В response_validator быстрый пул впереди (без 3.1-flash-lite, sol и agentrouter)", all(p in ("gemini", "groq") and "3.1-flash-lite" not in m and "sol" not in m for m, p in cascade_validator) and cascade_validator[0] == ("gemini-3-flash-preview", "gemini"))
 
 # При отсутствии ключей каскад откатывается на Gemini
 config.AGENTROUTER_KEYS = []

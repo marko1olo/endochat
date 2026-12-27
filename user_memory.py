@@ -1287,7 +1287,8 @@ def format_clinician_memory_prompt(
         "=== ДОЛГОВРЕМЕННАЯ ПАМЯТЬ И КЛИНИЧЕСКИЙ ПРОФИЛЬ ВРАЧА ===\n"
         "[Справочная информация для ассистента: этот блок сформирован и непрерывно актуализируется ИИ на основе анализа сообщений доктора в чате и истории общения в ЛС. Память содержит его подтвержденную специализацию, используемые протоколы/материалы и обсуждавшиеся клинические случаи. Опирайся на эти знания, веди диалог на равных коллега-коллеге и не переспрашивай то, что уже известно.\n"
         "КРИТИЧЕСКИЙ ЗАПРЕТ ГАЛЛЮЦИНАЦИЙ: Категорически запрещено додумывать неподтвержденные предпочтения врача (не утверждай, что доктор использует методику, если он только задавал вопрос о ней; не считай названный материал единственным любимым, если врач прямо не заявил об этом).\n"
-        "ИЗОЛЯЦИЯ ПРОШЛЫХ КЕЙСОВ: Исторические клинические случаи из памяти (включая старые находки, дефекты дна пазухи, прежние снимки и пролеченные зубы) НЕЛЬЗЯ переносить, упоминать как текущую активную патологию пациента или смешивать с новым вопросом о другом зубе или другом пациенте, если врач прямо не ссылается на них.]:\n"
+        "ИЗОЛЯЦИЯ ПРОШЛЫХ КЕЙСОВ: Исторические клинические случаи из памяти (включая старые находки, дефекты дна пазухи, прежние снимки и пролеченные зубы) НЕЛЬЗЯ переносить, упоминать как текущую активную патологию пациента или смешивать с новым вопросом о другом зубе или другом пациенте, если врач прямо не ссылается на них.\n"
+        "ИСТОРИЧЕСКИЙ ФОН СИСТЕМ И МАТЕРИАЛОВ: Упомянутые в профиле имплантационные системы, бренды и материалы — только исторический фон; не предполагай, что врач использует их в текущем случае, если он прямо об этом не написал.]:\n"
     )
 
     import html_safe
@@ -1296,7 +1297,8 @@ def format_clinician_memory_prompt(
     compact_header_intro = (
         "=== ДОЛГОВРЕМЕННАЯ ПАМЯТЬ И КЛИНИЧЕСКИЙ ПРОФИЛЬ ВРАЧА ===\n"
         "[ЗАПРЕТ ГАЛЛЮЦИНАЦИЙ: не додумывай неподтвержденные предпочтения. "
-        "ИЗОЛЯЦИЯ ПРОШЛЫХ КЕЙСОВ: не смешивай старые случаи с новым вопросом.]:\n"
+        "ИЗОЛЯЦИЯ ПРОШЛЫХ КЕЙСОВ: не смешивай старые случаи с новым вопросом. "
+        "СИСТЕМЫ И МАТЕРИАЛЫ: только исторический фон, не переноси в текущий случай без прямого указания.]:\n"
     )
     minimal_header_intro = "=== ДОЛГОВРЕМЕННАЯ ПАМЯТЬ ===\n"
     if len(header_intro) + spec_cost + 120 <= max_chars:
@@ -1963,6 +1965,12 @@ async def _update_clinician_memory_locked(
         logger.error(f"Failed to rewrite clinician memory for {user_id}: {e}", exc_info=True)
 
 
+def _mask_user_id(user_id) -> str:
+    """Маскирует идентификатор врача для логов в формате ...XXXX."""
+    raw = str(user_id or "")
+    return f"...{raw[-4:]}" if len(raw) >= 4 else "***"
+
+
 async def process_group_memory_daemon_batch(min_new_messages: int = 3, limit: int = 20):
     """
     Один такт демона памяти беседы (группового чата) на дешёвой нейросети.
@@ -2061,8 +2069,9 @@ async def process_group_memory_daemon_batch(min_new_messages: int = 3, limit: in
                     timeout=30.0,
                 )
                 logger.info(
-                    f"Group memory daemon: skipping LLM for doctor {user_id} ({sender_name}) — "
-                    f"{len(msgs)} msgs had no clinical signal; advanced cursor to {last_processed_id}"
+                    "Group memory daemon: skipping LLM for doctor %s — "
+                    "%d msgs had no clinical signal; advanced cursor to %s",
+                    _mask_user_id(user_id), len(msgs), last_processed_id,
                 )
                 continue
 
@@ -2104,11 +2113,19 @@ async def process_group_memory_daemon_batch(min_new_messages: int = 3, limit: in
                         )
                         logger.info(
                             "Group memory daemon: Decisions gate skipped LLM for doctor %s (noul=%.2f); cursor -> %s",
-                            user_id, _pf_prob, last_processed_id,
+                            _mask_user_id(user_id), _pf_prob, last_processed_id,
                         )
                         continue
+                elif _dec_err:
+                    logger.warning(
+                        "Group memory Decisions pre-gate error for doctor %s: %s",
+                        _mask_user_id(user_id), str(_dec_err)[:80],
+                    )
             except Exception as _dec_exc:
-                logger.debug("Group memory Decisions pre-gate skipped: %s", _dec_exc)
+                logger.warning(
+                    "Group memory Decisions pre-gate failed for doctor %s: %s",
+                    _mask_user_id(user_id), type(_dec_exc).__name__,
+                )
 
             # Промпт для дешёвой нейронки
             prompt = f"""Ты — клинический аналитик сообщества StomChat/EndoChat.
@@ -2289,8 +2306,9 @@ async def process_group_memory_daemon_batch(min_new_messages: int = 3, limit: in
                 timeout=30.0,
             )
             logger.info(
-                f"Daemon updated group memory for doctor {user_id} ({sender_name}): "
-                f"len={len(final_grp_summary)}, facts={len(current_facts)}, max_msg_id={max_id}"
+                "Daemon updated group memory for doctor %s: "
+                "len=%d, facts=%d, max_msg_id=%s",
+                _mask_user_id(user_id), len(final_grp_summary), len(current_facts), max_id,
             )
 
             # Пауза между пользователями (cooldown 2.5с для бережного отношения к API ключам)

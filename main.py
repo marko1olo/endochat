@@ -364,6 +364,7 @@ MEDIA_RECOVERY_INTERVAL_SECONDS = max(60, _env_int("STOMCHAT_MEDIA_RECOVERY_INTE
 # (а не общее "-") нужен, чтобы отказ скачивания отличался в базе от отказа
 # самого разбора.
 MEDIA_UNAVAILABLE_MARK = "[медиа — файл не получен]"
+MEDIA_BOT_SKIP_MARK = "[медиа — сообщение бота]"
 _media_queue = None
 _media_worker_tasks = []
 _pending_albums = {}
@@ -2630,6 +2631,23 @@ def _resolve_group_fetch_client():
     return client
 
 
+def _is_bot_authored_media_message(message, bot_id: int | None, *, fetch_client=None) -> bool:
+    """True для исходящих/ботских сообщений (например, собственных PDF-дайджестов бота)."""
+    if message is None:
+        return False
+    if fetch_client is not None and fetch_client is bot_client and getattr(message, "out", False) is True:
+        return True
+    if _is_bot_authored_hc_msg(message, bot_id):
+        return True
+    sender = getattr(message, "sender", None)
+    sender_uname = getattr(sender, "username", None)
+    if isinstance(sender_uname, str):
+        norm_uname = sender_uname.lstrip("@").lower()
+        if norm_uname and norm_uname in set(bot_mention_names()):
+            return True
+    return False
+
+
 async def recover_pending_media_analysis():
     if MEDIA_RECOVERY_LIMIT <= 0:
         return
@@ -2683,6 +2701,7 @@ async def recover_pending_media_analysis():
     if not isinstance(messages, list):
         messages = [messages]
 
+    rec_bot_id = _resolve_health_check_bot_id()
     queued = 0
     for idx, message in enumerate(messages):
         target_id = ids[idx] if idx < len(ids) else None
@@ -2692,6 +2711,24 @@ async def recover_pending_media_analysis():
                 await database.update_media_description(target_id, MEDIA_UNAVAILABLE_MARK)
             continue
         msg_id = message.id
+        is_bot_msg = _is_bot_authored_media_message(message, rec_bot_id, fetch_client=fetch_client)
+        if not is_bot_msg:
+            try:
+                is_bot_msg = bool(
+                    await asyncio.wait_for(
+                        database.is_bot_message_or_sender(msg_id, rec_bot_id, config.SOURCE_CHAT_ID),
+                        timeout=10,
+                    )
+                )
+            except Exception as bot_chk_err:
+                logger.debug("pending media recovery bot check skipped msg_id=%s: %s", msg_id, bot_chk_err)
+        if is_bot_msg:
+            logger.info(
+                "pending media recovery skipped msg_id=%s: bot-authored outgoing message, marking skipped",
+                msg_id,
+            )
+            await database.update_media_description(msg_id, MEDIA_BOT_SKIP_MARK)
+            continue
         media_type_hint = id_to_media_type.get(msg_id)
         # Подсказка из базы (media_type строкой) остаётся в силе: строка попала в
         # выборку именно потому, что медиа у неё было. Но если Telegram отдал

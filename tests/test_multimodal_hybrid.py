@@ -23,12 +23,15 @@ repo_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if repo_dir not in sys.path:
     sys.path.insert(0, repo_dir)
 
+import tempfile
 from vision import VisionDescription
+import config
 import gemini_client
 import assistant
 import runtime_guard
 
-runtime_guard.SUMMARY_STATUS_PATH = "bot_summary_status_test.json"
+_MM_TMPDIR = tempfile.mkdtemp(prefix="stomchat_mm_hybrid_")
+runtime_guard.SUMMARY_STATUS_PATH = os.path.join(_MM_TMPDIR, "bot_summary_status_test.json")
 
 
 class TestVisionDescription(unittest.TestCase):
@@ -146,6 +149,24 @@ class TestGeminiClientMultimodal(unittest.TestCase):
 
 
 class TestAssistantMediaGrounding(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self._tmpdir = tempfile.TemporaryDirectory(prefix="stomchat_mm_ground_")
+        self._orig_db_path = config.DB_PATH
+        self._orig_state_path = assistant.STATE_PATH
+        self._orig_state_tmp = assistant.STATE_TMP_PATH
+        self._orig_state_bak = assistant.STATE_BAK_PATH
+        config.DB_PATH = os.path.join(self._tmpdir.name, "test_mm.db")
+        assistant.STATE_PATH = os.path.join(self._tmpdir.name, "assistant_state.json")
+        assistant.STATE_TMP_PATH = assistant.STATE_PATH + ".tmp"
+        assistant.STATE_BAK_PATH = assistant.STATE_PATH + ".bak"
+
+    def tearDown(self):
+        config.DB_PATH = self._orig_db_path
+        assistant.STATE_PATH = self._orig_state_path
+        assistant.STATE_TMP_PATH = self._orig_state_tmp
+        assistant.STATE_BAK_PATH = self._orig_state_bak
+        self._tmpdir.cleanup()
+
     async def test_assistant_media_passes_image_urls(self):
         desc = VisionDescription("На снимке КЛКТ эндодонтический доступ", image_urls=["data:image/jpeg;base64,TEST1234"])
 

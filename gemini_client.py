@@ -612,8 +612,42 @@ def _update_expiry_map(path: str, updater_fn):
         return updated
 
 
+def _prune_stale_banned_model_reasons(active_models: dict) -> None:
+    """Удаляет из памяти и banned_model_reasons.json причины истёкших/снятых банов."""
+    active_keys = set(active_models.keys()) if isinstance(active_models, dict) else set()
+    for stale in [k for k in list(_BANNED_MODEL_REASONS.keys()) if k not in active_keys]:
+        _BANNED_MODEL_REASONS.pop(stale, None)
+    if not os.path.exists(BANNED_MODEL_REASONS_FILE):
+        return
+    disk_reasons = _load_banned_model_reasons()
+    if not disk_reasons or all(k in active_keys for k in disk_reasons):
+        return
+    with _expiry_file_lock(BANNED_MODEL_REASONS_FILE):
+        reasons = _load_banned_model_reasons()
+        if not reasons:
+            return
+        # Перечитываем banned_models.json под блокировкой, чтобы не удалить причину
+        # свежезабаненной конкурентным процессом модели (и не трогаем при битом JSON).
+        fresh_active: dict = {}
+        if os.path.exists(BANNED_MODELS_FILE):
+            try:
+                with open(BANNED_MODELS_FILE, "r", encoding="utf-8") as handle:
+                    raw = json.load(handle)
+                if not isinstance(raw, dict):
+                    return
+                now = time.time()
+                fresh_active = {k: v for k, v in raw.items() if isinstance(v, (int, float)) and v > now}
+            except Exception:
+                return
+        kept = {k: v for k, v in reasons.items() if k in fresh_active}
+        if len(kept) != len(reasons):
+            _save_expiry_map(BANNED_MODEL_REASONS_FILE, kept)
+
+
 def get_banned_models():
-    return _load_expiry_map(BANNED_MODELS_FILE)
+    active = _load_expiry_map(BANNED_MODELS_FILE)
+    _prune_stale_banned_model_reasons(active)
+    return active
 
 
 _BANNED_MODEL_REASONS: dict[str, str] = {}
@@ -655,12 +689,13 @@ def _clear_banned_model_reason(model_name: str) -> None:
 
 
 def ban_model(model_name, duration_seconds, reason=None):
-    if reason:
-        _set_banned_model_reason(model_name, reason)
     def _upd(models, now):
         models[model_name] = now + duration_seconds
         return models
-    _update_expiry_map(BANNED_MODELS_FILE, _upd)
+    updated = _update_expiry_map(BANNED_MODELS_FILE, _upd)
+    if reason and model_name in updated and updated[model_name] > time.time():
+        _set_banned_model_reason(model_name, reason)
+    _prune_stale_banned_model_reasons(updated)
 
 
 def _key_fingerprint(provider, api_key):
@@ -1856,11 +1891,11 @@ def cascade_for_context(status_context=None, prompt=None):
     # 1a. response_validator (клинический рецензент ответов врачам):
     # НЕ ставим слабейшую gemini-3.1-flash-lite первой (пропускает галлюцинации/обрезки/смесь языков).
     # Быстрый 3–10с пул БЕЗ deepseek-v4.1-flash, БЕЗ heavy 3.8/helium/hydrogen и БЕЗ слабейшей 3.1-flash-lite:
-    # 3.6-flash -> 3-flash-preview (живой 200 OK) -> 3.5-flash-lite (500 RPD/ключ) -> gpt-oss-120b (groq).
+    # 3-flash-preview (11/11 живых 200 OK в проде) -> 3.6-flash (частые таймауты 22–30с и 503) -> 3.5-flash-lite (500 RPD/ключ) -> gpt-oss-120b (groq).
     if kind == "response_validator":
         return [
-            ("gemini-3.6-flash", "gemini"),
             ("gemini-3-flash-preview", "gemini"),
+            ("gemini-3.6-flash", "gemini"),
             ("gemini-3.5-flash-lite", "gemini"),
             ("openai/gpt-oss-120b", "groq"),
             ("gemini-helium", "gemini"),
@@ -2453,6 +2488,22 @@ def generate_text(prompt, status_context=None, timeout=None):
                 if (chat_ceiling is not None and usable is not None and fast_tail_reserve > 0.0 and _tail_has_live_fast)
                 else chat_ceiling
             )
+            if (
+                provider == "agentrouter"
+                and is_chatbot
+                and _ar_cap is not None
+                and len(active_cascade) > 1
+                and (
+                    _tail_has_live_fast
+                    or any(
+                        bool(available_keys(sp, provider_pool(sp), model_name=sm)[0])
+                        for sm, sp in _tail_after
+                    )
+                )
+            ):
+                # Живой инцидент: одиночный сокет deepseek-v4.1-flash висел 221.5с при штатных
+                # ответах 24–101с; потолок 125с сохраняет глубокие рассуждения и защищает врача от 4-мин простоя.
+                _ar_cap = min(_ar_cap, 125.0)
             ar_model_deadline = (
                 time.monotonic() + _ar_cap
                 if (
@@ -4838,6 +4889,45 @@ def _prune_decision_cooldowns_locked(now_d: float) -> None:
             _DECISION_KEY_COOLDOWNS.pop(_ck, None)
 
 
+def _mask_key_tail(api_key: str) -> str:
+    """Маскирует API-ключ для журналов без утечки коротких секретов."""
+    if not api_key:
+        return "none"
+    return f"...{api_key[-4:]}" if len(api_key) > 6 else "***"
+
+
+def _summarize_decision_answers(answers: dict, max_items: int = 6) -> str:
+    """Компактная сводка исходов Decisions API без текста промпта и PII."""
+    parts = []
+    items = list(answers.items())
+    for qid, val in items[:max_items]:
+        q_label = str(qid)[:24]
+        if isinstance(val, dict):
+            if "noul" in val:
+                try:
+                    parts.append(f"{q_label}=noul:{float(val['noul']):.2f}")
+                except (TypeError, ValueError):
+                    parts.append(f"{q_label}=noul:?")
+            elif "choice" in val:
+                ch = str(val.get("choice"))[:24]
+                if "confidence" in val:
+                    try:
+                        parts.append(f"{q_label}=choice:{ch}({float(val['confidence']):.2f})")
+                    except (TypeError, ValueError):
+                        parts.append(f"{q_label}=choice:{ch}")
+                else:
+                    parts.append(f"{q_label}=choice:{ch}")
+            elif "score" in val:
+                parts.append(f"{q_label}=score:{val.get('score')}")
+            else:
+                parts.append(f"{q_label}={val.get('type', 'ok')}")
+        else:
+            parts.append(f"{q_label}=ok")
+    if len(items) > max_items:
+        parts.append(f"+{len(items) - max_items}")
+    return " ".join(parts)
+
+
 def create_decision(
     input_text: str,
     questions: dict,
@@ -4859,6 +4949,7 @@ def create_decision(
         return None, "invalid_decision_input"
     keys = list(provider_pool("gemini"))
     if not keys:
+        logger.warning("Decisions API skipped: no_google_keys n_questions=%d", len(questions))
         return None, "no_google_keys"
 
     text_val = str(input_text)
@@ -4866,7 +4957,8 @@ def create_decision(
         text_val = text_val[-_DECISION_MAX_INPUT_CHARS:]
 
     random.shuffle(keys)
-    deadline = time.monotonic() + max(0.5, float(timeout or 10.0))
+    _dec_t0 = time.monotonic()
+    deadline = _dec_t0 + max(0.5, float(timeout or 10.0))
     proxy_url = os.getenv("PROXY_URL") or os.getenv("HTTPS_PROXY") or os.getenv("HTTP_PROXY") or None
     proxies_to_try = [None, proxy_url] if proxy_url else [None]
     tls_verify = os.getenv("STOMCHAT_VISION_TLS_VERIFY", "1").strip().lower() not in ("0", "false", "no", "off")
@@ -4904,6 +4996,7 @@ def create_decision(
                 rem = model_deadline - time.monotonic()
                 if rem <= 0.5:
                     break
+                key_tail = _mask_key_tail(api_key)
                 url = f"https://generativelanguage.googleapis.com/v1beta/decisions?key={api_key}"
                 per_req = min(5.0, rem)
                 model_skip = False
@@ -4912,6 +5005,7 @@ def create_decision(
                     if rem_p <= 0.5:
                         break
                     req_to = min(per_req, rem_p)
+                    _req_t0 = time.monotonic()
                     try:
                         hc = clients_by_proxy.get(proxy)
                         if hc is None:
@@ -4924,6 +5018,7 @@ def create_decision(
                             if "timeout" not in str(te).lower():
                                 raise
                             resp = hc.post(url, json=payload)
+                        req_ms = int((time.monotonic() - _req_t0) * 1000)
                         if resp.status_code == 200:
                             try:
                                 data = resp.json()
@@ -4932,17 +5027,34 @@ def create_decision(
                                     f"{model_name}: invalid JSON ({json_err})",
                                     extra_key=api_key,
                                 )[:200]
+                                logger.warning(
+                                    "Decisions API failure model=%s key=%s status=200 err=invalid_json elapsed_ms=%d",
+                                    model_name, key_tail, req_ms,
+                                )
                                 break
                             answers = data.get("answers") if isinstance(data, dict) else None
                             if isinstance(answers, dict) and answers:
+                                total_ms = int((time.monotonic() - _dec_t0) * 1000)
+                                logger.info(
+                                    "Decisions API ok model=%s elapsed_ms=%d n_questions=%d %s",
+                                    model_name, total_ms, len(questions), _summarize_decision_answers(answers),
+                                )
                                 return answers, None
                             last_err = f"{model_name}: empty answers"
+                            logger.warning(
+                                "Decisions API failure model=%s key=%s status=200 err=empty_answers elapsed_ms=%d",
+                                model_name, key_tail, req_ms,
+                            )
                             break
                         err_body = getattr(resp, "text", "") or ""
                         last_err = _sanitize_error_detail(
                             f"{model_name}: HTTP {resp.status_code} {err_body}",
                             extra_key=api_key,
                         )[:200]
+                        logger.warning(
+                            "Decisions API failure model=%s key=%s status=%d elapsed_ms=%d",
+                            model_name, key_tail, resp.status_code, req_ms,
+                        )
                         if resp.status_code in (400, 422):
                             # Невалидная схема вопросов — нет смысла повторять ту же схему на второй модели.
                             return None, last_err
@@ -4983,10 +5095,16 @@ def create_decision(
                             break
                         break
                     except Exception as exc:
+                        req_ms = int((time.monotonic() - _req_t0) * 1000)
+                        err_tag = "timeout" if _is_timeout_error(str(exc).lower(), exc) else type(exc).__name__
                         last_err = _sanitize_error_detail(
                             f"{model_name}: {type(exc).__name__}: {exc}",
                             extra_key=api_key,
                         )[:180]
+                        logger.warning(
+                            "Decisions API failure model=%s key=%s elapsed_ms=%d err=%s",
+                            model_name, key_tail, req_ms, err_tag,
+                        )
                         continue
                 if model_skip:
                     break
@@ -4997,6 +5115,11 @@ def create_decision(
             except Exception as close_err:
                 logger.debug("create_decision client close error: %s", close_err)
 
+    total_ms = int((time.monotonic() - _dec_t0) * 1000)
+    logger.warning(
+        "Decisions API exhausted elapsed_ms=%d n_questions=%d err=%s",
+        total_ms, len(questions), last_err[:120],
+    )
     return None, last_err
 
 

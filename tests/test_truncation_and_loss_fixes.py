@@ -381,7 +381,8 @@ def test_doc_extractor_limits_and_docx_xml_truncation_flag(tmp_path, monkeypatch
 
 
 @pytest.mark.asyncio
-async def test_main_voice_utf16_chunking_lifeline_and_pm_queue_cap(monkeypatch):
+async def test_main_voice_utf16_chunking_lifeline_and_pm_queue_cap(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "DB_PATH", str(tmp_path / "lifeline_utf16.db"))
     # 1. _publish_voice_transcription chunks emoji text where len < 4000 but tg_utf16_len > 4000
     long_emoji_text = "😀" * 2100
     assert len(long_emoji_text) < 4000

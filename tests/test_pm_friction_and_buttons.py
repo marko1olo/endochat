@@ -23,6 +23,15 @@ import intent_router  # noqa: E402
 import user_memory  # noqa: E402
 
 
+@pytest.fixture(autouse=True)
+def _isolate_pm_friction_paths(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "DB_PATH", str(tmp_path / "pm_friction_isolated.db"))
+    state_path = tmp_path / "assistant_state.json"
+    monkeypatch.setattr(assistant, "STATE_PATH", str(state_path))
+    monkeypatch.setattr(assistant, "STATE_TMP_PATH", str(state_path) + ".tmp")
+    monkeypatch.setattr(assistant, "STATE_BAK_PATH", str(state_path) + ".bak")
+
+
 class _NoopTyping:
     async def __aenter__(self):
         return self
@@ -333,6 +342,7 @@ async def test_pm_cloud_link_unsupported_doc_and_tight_missing_photo():
          patch.object(assistant.database, "get_user_profile", AsyncMock(return_value={})), \
          patch.object(assistant.database, "get_user_interactive_state", AsyncMock(return_value=None)), \
          patch.object(assistant.user_memory, "get_clinician_memory", AsyncMock(return_value={})), \
+         patch.object(assistant.user_memory, "update_clinician_memory_async", AsyncMock()), \
          patch.object(assistant, "generate_gemini_text_async", AsyncMock(return_value=(SimpleNamespace(text="Берите C-Pilot #10."), None))) as gen_mock, \
          patch.object(assistant, "check_response_quality", AsyncMock(return_value=(True, "ok"))), \
          patch.object(assistant, "send_message_chunks_async", AsyncMock()):

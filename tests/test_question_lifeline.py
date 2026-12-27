@@ -15,6 +15,7 @@ import asyncio
 import datetime
 import os
 import sys
+import tempfile
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -22,6 +23,7 @@ REPO_ROOT = os.path.dirname(HERE)
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
+import config
 from question_lifeline import (
     is_clinical_question_candidate,
     QuestionLifelineManager
@@ -29,6 +31,15 @@ from question_lifeline import (
 
 
 class TestQuestionLifeline(unittest.IsolatedAsyncioTestCase):
+
+    def setUp(self):
+        self._tmpdir = tempfile.TemporaryDirectory(prefix="endochat_lifeline_")
+        self._orig_db_path = config.DB_PATH
+        config.DB_PATH = os.path.join(self._tmpdir.name, "test_lifeline.db")
+
+    def tearDown(self):
+        config.DB_PATH = self._orig_db_path
+        self._tmpdir.cleanup()
 
     def test_candidate_detection(self):
         # 1. Четкий клинический вопрос с вопросительным знаком
@@ -174,7 +185,7 @@ class TestQuestionLifeline(unittest.IsolatedAsyncioTestCase):
             llm_caller=fake_llm
         )
 
-        pq = mgr.track_question(
+        mgr.track_question(
             msg_id=7001,
             chat_id=555,
             sender_id=10,
@@ -293,7 +304,7 @@ class TestQuestionLifeline(unittest.IsolatedAsyncioTestCase):
     async def test_non_dental_media_and_escape_hatch(self):
         """Проверяет отсечение не-клинических изображений и escape hatch."""
         from question_lifeline import PendingQuestion, generate_lifeline_response
-        from unittest.mock import AsyncMock, MagicMock
+        from unittest.mock import MagicMock
 
         triggered = []
         async def fake_send(chat_id, reply_to_msg_id, text):

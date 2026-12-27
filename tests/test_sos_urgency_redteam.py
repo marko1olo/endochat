@@ -50,6 +50,8 @@ import tempfile
 import assistant as A
 _SOS_TMPDIR = tempfile.mkdtemp(prefix="stomchat_sos_ux_")
 A.STATE_PATH = os.path.join(_SOS_TMPDIR, "assistant_state.json")
+A.STATE_TMP_PATH = A.STATE_PATH + ".tmp"
+A.STATE_BAK_PATH = A.STATE_PATH + ".bak"
 
 # Restore modules in sys.modules so other tests are not poisoned
 for name, orig in _saved_modules.items():
@@ -57,6 +59,10 @@ for name, orig in _saved_modules.items():
         sys.modules.pop(name, None)
     else:
         sys.modules[name] = orig
+
+import config as _sos_cfg
+_ORIG_SOS_DB_PATH = getattr(_sos_cfg, "DB_PATH", None)
+_sos_cfg.DB_PATH = os.path.join(_SOS_TMPDIR, "test_sos.db")
 
 PASS, FAIL = [], []
 
@@ -257,11 +263,11 @@ async def test_mention_flow():
         # Ретроспективное состояние
         bot.send_message.reset_mock()
         try:
-            ret_retro = await A.check_bot_mention_trigger(
+            await A.check_bot_mention_trigger(
                 bot, event, 8882, "@stomchat_bot Так что с ней могло произойти анафилактический шок?"
             )
         except Exception:
-            ret_retro = False
+            pass
         sos_called = False
         if bot.send_message.called:
             sent_text = bot.send_message.call_args[1].get("message", "")
@@ -303,10 +309,16 @@ async def test_passive_group_flow():
 
 
 if __name__ == "__main__":
-    asyncio.run(test_pm_flow())
-    asyncio.run(test_direct_ask_flow())
-    asyncio.run(test_mention_flow())
-    asyncio.run(test_passive_group_flow())
+    try:
+        asyncio.run(test_pm_flow())
+        asyncio.run(test_direct_ask_flow())
+        asyncio.run(test_mention_flow())
+        asyncio.run(test_passive_group_flow())
+    finally:
+        if _ORIG_SOS_DB_PATH is not None:
+            _sos_cfg.DB_PATH = _ORIG_SOS_DB_PATH
+        import shutil
+        shutil.rmtree(_SOS_TMPDIR, ignore_errors=True)
     print(f"\n{'='*62}\nTOTAL CHECKS: PASSED: {len(PASS)}   FAILED: {len(FAIL)}")
     if FAIL:
         print(f"FAILED TESTS ({len(FAIL)}): {FAIL}")

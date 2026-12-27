@@ -256,8 +256,9 @@ class TestLlmCascadeBudgetAudit(unittest.TestCase):
 
     def test_06_expanded_agentrouter_360_and_validator_75_ceilings(self):
         """
-        При бюджете pm_chat=360с AgentRouter получает min(240с, 306*0.72) ~= 220.32с,
-        а при response_validator timeout=35с первая модель Gemini получает 12-25с.
+        При наличии живых резервов в каскаде pm_chat=360с AgentRouter ограничен
+        потолком 125с (защита от 4-минутного зависания одного сокета),
+        а при response_validator timeout=35с первая модель gemini-3-flash-preview получает 12-25с.
         """
         config.AGENTROUTER_KEYS = ["ar-test-1-keypart", "ar-test-2-keypart"]
         self.requests_log.clear()
@@ -275,15 +276,15 @@ class TestLlmCascadeBudgetAudit(unittest.TestCase):
         res = gc.generate_text("сложный клинический кейс", {"kind": "pm_chat", "thinking_level": "HIGH"}, timeout=360.0)
         self.assertIsNotNone(res)
         ar_calls = [t for m, _, t in self.requests_log if m == "deepseek-v4.1-flash"]
-        self.assertTrue(ar_calls and 200.0 <= sum(ar_calls) <= 220.37, f"Expected AR cap ~220.32s at budget=360s, got {ar_calls}")
+        self.assertTrue(ar_calls and 100.0 <= sum(ar_calls) <= 125.1, f"Expected AR hang cap <=125s at budget=360s with live fallbacks, got {ar_calls}")
 
         self.requests_log.clear()
         self.clock.t = 0.0
         self.spend_full_timeout = False
-        self.model_outcomes = {"gemini-3.6-flash": '{"ok": true, "reason": "ok"}'}
+        self.model_outcomes = {"gemini-3-flash-preview": '{"ok": true, "reason": "ok"}'}
         val = gc.generate_text("проверка", {"kind": "response_validator", "thinking_level": "MEDIUM"}, timeout=35.0)
         self.assertIsNotNone(val)
-        val_calls = [t for m, _, t in self.requests_log if m == "gemini-3.6-flash"]
+        val_calls = [t for m, _, t in self.requests_log if m == "gemini-3-flash-preview"]
         self.assertTrue(val_calls and 12.0 <= val_calls[0] <= 25.0, f"Expected validator call timeout 12-25s, got {val_calls}")
 
 

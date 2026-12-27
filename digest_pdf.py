@@ -120,7 +120,7 @@ def _get_branding_info() -> Dict[str, str]:
                 "Коллеги, бот сообщества — это ваш персональный клинический эндодонтический ассистент прямо в Telegram. "
                 "Напишите ему в личные сообщения для мгновенного разбора кейса:"
             ),
-            "promo_vision_title": "🔬 Мульти-анализ снимков и КЛКТ (Vision)",
+            "promo_vision_title": "🔬 Мульти-анализ снимков и КЛКТ",
             "promo_vision_desc": (
                 "Присылайте в ЛС прицельные радиовизиограммы, срезы КЛКТ и фото эндодоступа. "
                 "Бот оценивает анатомию каналов (MB2, C-shape), кривизну корней, апикальный периодонтит (PAI), "
@@ -161,7 +161,7 @@ def _get_branding_info() -> Dict[str, str]:
                 "Коллеги, бот сообщества — это ваш персональный клинический ассистент врача-стоматолога прямо в Telegram. "
                 "Напишите ему в личные сообщения для мгновенного разбора кейса:"
             ),
-            "promo_vision_title": "🔬 Мульти-анализ снимков и КЛКТ (Vision)",
+            "promo_vision_title": "🔬 Мульти-анализ снимков и КЛКТ",
             "promo_vision_desc": (
                 "Присылайте в ЛС прицельные рентгенограммы, ОПТГ, срезы КЛКТ и клинические фото. "
                 "Бот анализирует краевое прилегание, периапикальные изменения, дефекты реставраций и костные карманы."
@@ -262,11 +262,29 @@ def _get_logo_base64() -> str:
     return ""
 
 
+_PDF_CHAR_TRANSLATION = str.maketrans({
+    "\u2011": "-",   # non-breaking hyphen (unsupported by Arial / fallback fonts)
+    "\u2010": "-",   # Unicode hyphen (unsupported by Arial / fallback fonts)
+    "\u2012": "-",   # figure dash
+    "\u00ad": "-",   # soft hyphen
+    "\ufffd": "-",   # replacement character
+    "\u202f": " ",   # narrow no-break space
+    "\u00a0": " ",   # no-break space
+    "\u2060": "",    # word joiner (unsupported by Segoe UI / Arial)
+    "\u200b": "",    # zero-width space
+})
+
+
+_LONE_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
+
+
 def _sanitize_utf8_text(val: str) -> str:
-    """Убирает битые UTF-16 суррогаты, способные уронить сериализацию в Playwright."""
+    """Убирает битые UTF-16 суррогаты и нормализует неподдерживаемые PDF-шрифтами символы."""
     if not val:
         return ""
-    return str(val).encode("utf-8", errors="replace").decode("utf-8")
+    cleaned = _LONE_SURROGATE_RE.sub("", str(val))
+    cleaned = cleaned.encode("utf-8", errors="replace").decode("utf-8")
+    return cleaned.translate(_PDF_CHAR_TRANSLATION)
 
 
 def _build_journal_html(
@@ -1136,7 +1154,7 @@ def _build_journal_html(
             </div>
         </div>
         <div class="journal-meta">
-            <div>Выпуск от <strong>{html.escape(str(now_date))}</strong></div>
+            <div>Выпуск от <strong>{html.escape(_sanitize_utf8_text(str(now_date)))}</strong></div>
             {f'<div style="margin-top: 4px;"><span class="meta-pill">Сообщений: {msg_count}</span></div>' if msg_count else ''}
         </div>
     </div>

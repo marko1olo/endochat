@@ -36,7 +36,9 @@ _repo_dir = os.path.dirname(os.path.abspath(__file__))
 if _repo_dir not in sys.path:
     sys.path.insert(0, _repo_dir)
 
+import tempfile
 import assistant
+import config
 import gemini_client
 
 
@@ -348,6 +350,15 @@ class TestClass1EndToEndConcurrentPipelineSimulation(unittest.IsolatedAsyncioTes
     """
 
     def setUp(self):
+        self._tmpdir = tempfile.TemporaryDirectory(prefix="stomchat_emp_conc_")
+        self._orig_db_path = config.DB_PATH
+        self._orig_state_path = assistant.STATE_PATH
+        self._orig_state_tmp = assistant.STATE_TMP_PATH
+        self._orig_state_bak = assistant.STATE_BAK_PATH
+        config.DB_PATH = os.path.join(self._tmpdir.name, "test_conc.db")
+        assistant.STATE_PATH = os.path.join(self._tmpdir.name, "assistant_state.json")
+        assistant.STATE_TMP_PATH = assistant.STATE_PATH + ".tmp"
+        assistant.STATE_BAK_PATH = assistant.STATE_PATH + ".bak"
         self._saved_cooldowns = dict(assistant.USER_COOLDOWNS)
         self._saved_active_threads = set(assistant._ACTIVE_DIALOGUE_THREADS)
         self._saved_replied_msgs = dict(assistant.REPLIED_MSG_IDS)
@@ -368,6 +379,11 @@ class TestClass1EndToEndConcurrentPipelineSimulation(unittest.IsolatedAsyncioTes
         assistant.REPLIED_MSG_IDS.clear()
         assistant.REPLIED_MSG_IDS.update(self._saved_replied_msgs)
         assistant._ACTIVE_DIALOGUE_THREADS = self._saved_active_threads
+        config.DB_PATH = self._orig_db_path
+        assistant.STATE_PATH = self._orig_state_path
+        assistant.STATE_TMP_PATH = self._orig_state_tmp
+        assistant.STATE_BAK_PATH = self._orig_state_bak
+        self._tmpdir.cleanup()
 
     async def test_concurrent_tasks_same_dialogue_thread_only_one_proceeds(self):
         """
@@ -532,6 +548,19 @@ class TestClass5Progressive503CooldownLadder(unittest.TestCase):
     """
 
     def setUp(self):
+        self._tmpdir = tempfile.TemporaryDirectory(prefix="stomchat_emp_503_")
+        self._orig_files = (
+            gemini_client.BANNED_MODELS_FILE,
+            gemini_client.BANNED_MODEL_REASONS_FILE,
+            gemini_client.MODEL_FAILURES_FILE,
+            gemini_client.KEY_COOLDOWN_FILE,
+            gemini_client.MODEL_KEY_COOLDOWN_FILE,
+        )
+        gemini_client.BANNED_MODELS_FILE = os.path.join(self._tmpdir.name, "banned_models.json")
+        gemini_client.BANNED_MODEL_REASONS_FILE = os.path.join(self._tmpdir.name, "banned_model_reasons.json")
+        gemini_client.MODEL_FAILURES_FILE = os.path.join(self._tmpdir.name, "model_failures.json")
+        gemini_client.KEY_COOLDOWN_FILE = os.path.join(self._tmpdir.name, "key_cooldowns.json")
+        gemini_client.MODEL_KEY_COOLDOWN_FILE = os.path.join(self._tmpdir.name, "model_key_cooldowns.json")
         self.test_model = "gemini-2.5-flash-test"
         self.test_model_b = "gemini-2.5-pro-test"
         self.test_provider = "gemini"
@@ -542,14 +571,14 @@ class TestClass5Progressive503CooldownLadder(unittest.TestCase):
         gemini_client._clear_expiry_entry(gemini_client.BANNED_MODELS_FILE, self.test_model_b)
 
     def tearDown(self):
-        gemini_client._clear_failure_history(self.test_model)
-        gemini_client._clear_failure_history(self.test_model_b)
-        gemini_client._clear_expiry_entry(gemini_client.BANNED_MODELS_FILE, self.test_model)
-        gemini_client._clear_expiry_entry(gemini_client.BANNED_MODELS_FILE, self.test_model_b)
-        gemini_client._clear_expiry_entry(
+        (
+            gemini_client.BANNED_MODELS_FILE,
+            gemini_client.BANNED_MODEL_REASONS_FILE,
+            gemini_client.MODEL_FAILURES_FILE,
             gemini_client.KEY_COOLDOWN_FILE,
-            gemini_client._key_fingerprint(self.test_provider, self.test_key),
-        )
+            gemini_client.MODEL_KEY_COOLDOWN_FILE,
+        ) = self._orig_files
+        self._tmpdir.cleanup()
 
     def test_progressive_ladder_exact_durations_60s_300s_1200s(self):
         """
