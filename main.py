@@ -2756,13 +2756,17 @@ async def recover_pending_media_analysis():
             except Exception:
                 pass
 
+        _summon_only_rec = (
+            bool(getattr(config, "SUMMON_ONLY_GROUP_MODE", False))
+            and not bool(getattr(config, "ENABLE_PASSIVE_MEDIA", False))
+        )
         if await enqueue_media_analysis(
             [message],
             msg_id,
             id_to_text.get(msg_id) or message.message or "",
             media_type_hint=media_type_hint,
             bulk=True,
-            trigger_assistant=is_fresh,
+            trigger_assistant=(is_fresh and not _summon_only_rec),
         ):
             queued += 1
 
@@ -4245,23 +4249,20 @@ async def handle_new_message(event):
                                                 album_has_emergency = True
                                     summon_only_now = bool(getattr(config, "SUMMON_ONLY_GROUP_MODE", False)) and not bool(getattr(config, "ENABLE_PASSIVE_MEDIA", False))
                                     album_has_urgent = album_reply_to_bot or album_has_command or album_has_emergency
-                                    if summon_only_now and not album_has_urgent:
-                                        _lazy_ids = [m.id for m in msgs]
-                                        for m in msgs:
-                                            try:
-                                                await database.update_media_description(m.id, "[медиа — по запросу]")
-                                            except Exception as _lazy_err:
-                                                logger.warning("Failed to mark lazy group album media msg_id=%s: %s", m.id, _lazy_err)
-                                        logger.info("SUMMON_ONLY_GROUP_MODE: deferred group Vision for album msg_ids=%s (on-demand via /ask or reply).", _lazy_ids)
-                                    else:
-                                        effective_trig_asst = (not album_has_command) and (not is_bulk)
-                                        await enqueue_media_analysis(
-                                            msgs,
-                                            msgs[0].id,
-                                            combined_text,
-                                            bulk=is_bulk,
-                                            trigger_assistant=effective_trig_asst,
-                                        )
+                                    # Фоновый Vision + загрузка на CDN для Daily/Weekly дайджестов идут всегда;
+                                    # SUMMON_ONLY_GROUP_MODE глушит только автоответ в чат (trigger_assistant=False).
+                                    effective_trig_asst = (
+                                        (not album_has_command)
+                                        and (not is_bulk)
+                                        and ((not summon_only_now) or album_has_urgent)
+                                    )
+                                    await enqueue_media_analysis(
+                                        msgs,
+                                        msgs[0].id,
+                                        combined_text,
+                                        bulk=is_bulk,
+                                        trigger_assistant=effective_trig_asst,
+                                    )
                             except Exception as album_err:
                                 logger.error(f"Error processing album {target_gid}: {album_err}")
                             finally:
@@ -4272,18 +4273,14 @@ async def handle_new_message(event):
                         runtime_guard.create_task(_process_album_after_delay(g_id, is_offline_catchup), name=f"album_{g_id}")
 
                     _pending_albums[g_id].append(event.message)
-                elif _summon_only_media and not _caption_has_urgent:
-                    # Ленивый Vision при SUMMON_ONLY_GROUP_MODE=True: не тратим квоту на фоновые мемы/фото в группе.
-                    # Пишем непустой маркер, чтобы recover_pending_media_analysis не перекачивал их на рестарте;
-                    # при прямом /ask или реплае бот догрузит оригинал по msg_id через extract_multimodal_images_async.
-                    _lazy_ids = [msg_id]
-                    try:
-                        await database.update_media_description(msg_id, "[медиа — по запросу]")
-                    except Exception as _lazy_err:
-                        logger.warning("Failed to mark lazy group media msg_id=%s: %s", msg_id, _lazy_err)
-                    logger.info("SUMMON_ONLY_GROUP_MODE: deferred group Vision for msg_ids=%s (on-demand via /ask or reply).", _lazy_ids)
                 else:
-                    should_trigger_media = (not is_media_command) and (not is_offline_catchup)
+                    # Фоновый Vision + загрузка на CDN для Daily/Weekly дайджестов идут всегда;
+                    # SUMMON_ONLY_GROUP_MODE глушит только автоответ в чат (trigger_assistant=False).
+                    should_trigger_media = (
+                        (not is_media_command)
+                        and (not is_offline_catchup)
+                        and ((not _summon_only_media) or _caption_has_urgent)
+                    )
                     await enqueue_media_analysis(
                         [event.message],
                         msg_id,

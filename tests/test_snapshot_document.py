@@ -236,7 +236,7 @@ async def run():
     snapshot = media_tools.image_document(synced)
     check("sync-путь опознаёт тот же документ", snapshot is not None)
 
-    print("\n[9] В SUMMON_ONLY_GROUP_MODE фото не жжёт квоту Vision без запроса")
+    print("\n[9] В SUMMON_ONLY_GROUP_MODE фоновый Vision + CDN работают для дайджестов, но без автоответа в чат")
     saved_summon = config.SUMMON_ONLY_GROUP_MODE
     saved_passive = getattr(config, "ENABLE_PASSIVE_MEDIA", False)
     try:
@@ -245,9 +245,10 @@ async def run():
         main.PROCESSED_MSG_IDS.clear()
         ENQUEUED.clear()
         await main.handle_new_message(Event(doc_message(7107, "image/jpeg", caption="пассивный снимок"), Sender()))
-        check("при SUMMON_ONLY фото НЕ уходит в очередь Vision", ENQUEUED == [], f"got {ENQUEUED}")
+        check("при SUMMON_ONLY фото ставится в фоновый Vision", len(ENQUEUED) == 1 and ENQUEUED[0]["msg_id"] == 7107, f"got {ENQUEUED}")
+        check("при SUMMON_ONLY автоответ в чат отключён (trigger_assistant=False)", len(ENQUEUED) == 1 and ENQUEUED[0]["trigger_assistant"] is False, f"got {ENQUEUED}")
         pending_lazy = {m[0] for m in await database.get_pending_media_message_ids(limit=20)}
-        check("при SUMMON_ONLY фото НЕ остаётся вечно pending", 7107 not in pending_lazy, f"got {sorted(pending_lazy)}")
+        check("при SUMMON_ONLY неразобранное фото не подменяется заглушкой и доступно для анализа", 7107 in pending_lazy, f"got {sorted(pending_lazy)}")
     finally:
         config.SUMMON_ONLY_GROUP_MODE = saved_summon
         config.ENABLE_PASSIVE_MEDIA = saved_passive
