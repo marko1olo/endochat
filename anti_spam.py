@@ -60,7 +60,9 @@ logger = logging.getLogger(__name__)
 
 # Невидимые символы (отделяем от нормальных эмодзи ZWJ U+200D!)
 _BOM_PREFIX_RE = re.compile(r"^\ufeff+")
+_MID_ZERO_WIDTH_RE = re.compile(r"[\u200b\u200c\u200e\u200f\u2060\u00ad\u034f]")
 _STRIP_INVISIBLES_RE = re.compile(r"[\ufeff\u200b\u200c\u200e\u200f\u2060\u00ad\u034f\ufe0e\ufe0f]")
+_SPACED_LETTERS_RUN_RE = re.compile(r"(?<!\w)(?:[a-zA-Zа-яёА-ЯЁіїєґІЇЄҐ]\s+){3,}[a-zA-Zа-яёА-ЯЁіїєґІЇЄҐ](?!\w)")
 
 # Карта латинских и греческих омоглифов -> кириллица для нормализации и детекта смешения алфавитов
 _CONFUSABLE_TO_CYR: Dict[str, str] = {
@@ -173,7 +175,8 @@ _SCAM_JOB_MONEY_RE = re.compile(
     r"предоплат\w*\s+дам|на\s+карту|в\s+день\s+без|в\s+сутки|"
     r"(?:доллар\w*|usd|\$|€|₽)\s*(?:/|в\s+)?(?:день|сутк|час|day)|"
     r"\$\s*\d{2,}|\d{2,}\s*\$|"
-    r"(?:пиши|напиши\w*|отпиши\w*|обращайтесь|подробности|условия)\s+[^\n]{0,25}(?:в\s+лс|в\s+личк|личн\w*\s+сообщ)|"
+    r"(?:пиши|напиши\w*|отпиши\w*|обращайтесь|подробности|условия|связь)\s+[^\n]{0,25}(?:в\s+лс|в\s+личк|личн\w*\s+сообщ|ватсап|whatsapp|в\s+тг|телеграм|tg)|"
+    r"\b(?:ватсап|whatsapp|wa\.me/)\b|\+\s*7[\s\-()]*9\d{2}[\s\-()]*\d{3}[\s\-]*\d{2}[\s\-]*\d{2}|"
     r"\bв\s+лс\b|\bв\s+личк[уе]\b|"
     r"\b\d{1,3}(?:[ .]\d{3}|\s*[кk]|\s*тыс|\s*[$€₽]|\s*р(?:уб)?\b)"
     r")"
@@ -224,6 +227,8 @@ class MessageSignals:
     raw_text: str
     normalized_text: str
     had_bom_prefix: bool = False
+    has_mid_zero_width: bool = False
+    has_spaced_evasion: bool = False
     has_mixed_script_word: bool = False
     mixed_script_words: List[str] = field(default_factory=list)
     raw_urls: List[str] = field(default_factory=list)
@@ -493,6 +498,13 @@ def _extract_urls_from_text(text_stripped: str) -> List[str]:
     return urls
 
 
+def _collapse_spaced_letters(text: str) -> str:
+    """Склеивает разрядку букв ('п л а ч у 5 0 0 0' -> 'плачу 5 0 0 0') для пре-фильтра."""
+    if not text:
+        return ""
+    return _SPACED_LETTERS_RUN_RE.sub(lambda m: re.sub(r"\s+", "", m.group(0)), text)
+
+
 def extract_message_signals(
     text: str,
     message_obj: Any = None,
@@ -502,9 +514,12 @@ def extract_message_signals(
 ) -> MessageSignals:
     raw = str(text or "")
     had_bom = bool(_BOM_PREFIX_RE.search(raw))
+    has_mid_zw = bool(_MID_ZERO_WIDTH_RE.search(raw))
     norm = normalize_for_matching(raw)
+    collapsed_spaced = _collapse_spaced_letters(norm)
+    has_spaced = bool(collapsed_spaced != norm and _SPACED_LETTERS_RUN_RE.search(norm))
     raw_stripped = _STRIP_INVISIBLES_RE.sub("", raw).replace("\u200d", "")
-    combined_for_match = f"{norm}\n{raw_stripped}".strip()
+    combined_for_match = f"{norm}\n{collapsed_spaced}\n{raw_stripped}".strip() if has_spaced else f"{norm}\n{raw_stripped}".strip()
 
     mixed_words = _detect_mixed_script_words(raw)
     raw_urls = _extract_urls_from_text(raw_stripped)
@@ -564,6 +579,10 @@ def extract_message_signals(
     clue_tags: List[str] = []
     if had_bom:
         clue_tags.append("BOM_prefix")
+    if has_mid_zw:
+        clue_tags.append("zero_width_evasion")
+    if has_spaced:
+        clue_tags.append("разрядка_букв")
     if mixed_words:
         clue_tags.append(f"омоглифы({','.join(mixed_words[:3])})")
     if hidden_urls:
@@ -595,6 +614,8 @@ def extract_message_signals(
         raw_text=raw,
         normalized_text=norm,
         had_bom_prefix=had_bom,
+        has_mid_zero_width=has_mid_zw,
+        has_spaced_evasion=has_spaced,
         has_mixed_script_word=bool(mixed_words),
         mixed_script_words=mixed_words,
         raw_urls=raw_urls,
@@ -677,6 +698,7 @@ def should_evaluate_candidate(
         or signals.is_job_money_clue
         or signals.is_drug_crypto_clue
         or signals.had_bom_prefix
+        or signals.has_mid_zero_width
         or signals.has_mixed_script_word
         or signals.hidden_text_urls
         or signals.inline_button_urls
@@ -919,6 +941,8 @@ def decide_action(
 
     job_has_corroboration = bool(
         signals.had_bom_prefix
+        or signals.has_mid_zero_width
+        or signals.has_spaced_evasion
         or signals.has_mixed_script_word
         or signals.all_urls
         or signals.is_duplicate_burst

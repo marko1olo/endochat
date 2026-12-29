@@ -518,6 +518,7 @@ def _evaluate_batch_via_decisions(
         return None
 
     candidates: List[Tuple[float, Dict[str, Any]]] = []
+    valid_pairs = 0
     for i, m in enumerate(batch):
         w_ans = d_answers.get(f"w_{i}")
         e_ans = d_answers.get(f"e_{i}")
@@ -528,11 +529,14 @@ def _evaluate_batch_via_decisions(
         except (TypeError, ValueError):
             continue
         e_key = str(e_ans.get("choice", "")).strip()
+        if not (math.isfinite(w_score) and 0.0 <= w_score <= 1.0) or (e_key != "none" and e_key not in emoji_key_map):
+            continue
+        valid_pairs += 1
         try:
             e_conf = float(e_ans.get("confidence", 0.0))
         except (TypeError, ValueError):
             e_conf = 0.0
-        if not (math.isfinite(w_score) and 0.65 <= w_score <= 1.0) or e_key == "none" or e_key not in emoji_key_map:
+        if w_score < 0.65 or e_key == "none":
             continue
         if not (math.isfinite(e_conf) and 0.0 <= e_conf <= 1.0):
             e_conf = 0.0
@@ -545,6 +549,10 @@ def _evaluate_batch_via_decisions(
                 "reason": f"Decisions API batch (w={w_score:.2f}, conf={e_conf:.2f})",
             },
         ))
+
+    if valid_pairs == 0:
+        logger.debug("[BatchReactions] Decisions API returned partial/malformed w_i/e_i pairs, falling back to LLM")
+        return None
 
     candidates.sort(key=lambda pair: pair[0], reverse=True)
     parsed = [item for _, item in candidates]

@@ -330,3 +330,46 @@ def test_pm_quality_fixes_specialty_order_and_cognitive_core_text():
     assert "профиль прорезывания (emergence profile)" in clinical_cognitive_core.VISION_COGNITIVE_ARCHITECTURE
     assert "не воспроизводи" in clinical_cognitive_core.VISION_COGNITIVE_ARCHITECTURE.lower()
     assert "не приписывай непрошеные шаблоны" in clinical_cognitive_core.RUNTIME_COGNITIVE_CORE.lower()
+
+
+def test_evasion_spaced_letters_mid_zw_whatsapp_and_reaction_partial_fallback():
+    # Spaced-letter evasion & mid-word zero-width char
+    sig_sp = anti_spam.extract_message_signals("п л а ч у  5 0 0 0 за простую задачу")
+    assert sig_sp.has_spaced_evasion is True
+    assert sig_sp.is_job_money_clue is True
+
+    sig_zw = anti_spam.extract_message_signals("Чат пере\u200bносится в новый канал")
+    assert sig_zw.has_mid_zero_width is True
+    assert "zero_width_evasion" in sig_zw.clue_tags
+
+    sig_wa = anti_spam.extract_message_signals("Требуются помощники, связь в ватсап +7 999 123-45-67")
+    assert sig_wa.is_job_money_clue is True
+
+    # reaction_engine partial w_0 without e_0 must return None (LLM fallback), not []
+    import reaction_engine
+
+    msg = reaction_engine.BufferedMessage(
+        chat_id=-1001234567890, msg_id=1, sender_id=12345, sender_name="Doc",
+        text="интересный клинический случай", has_media=False, timestamp=0.0, event=None,
+    )
+    fake_gc = SimpleNamespace(create_decision=lambda *a, **kw: ({"w_0": {"noul": 0.9}}, None))
+    assert reaction_engine._evaluate_batch_via_decisions(fake_gc, [msg], ["👍"], {"👍"}, timeout=5.0) is None
+
+    # clinical_anatomy_guard must NOT invent tooth 36 for opposing-arch occlusion phrases on upper incisors!
+    import clinical_anatomy_guard as cag
+
+    for ok_case in (
+        "При контакте с нижней челюстью проверьте нёбную поверхность резца 12.",
+        "Отпрепарируйте верхний резец. При смыкании с нижней челюстью небная поверхность не должна завышать прикус.",
+        "Оцените окклюзию с нижней челюстью; на нёбной поверхности коронки видна ступенька.",
+    ):
+        is_ok, viols = cag.verify_and_guard_anatomy(ok_case)
+        assert is_ok, f"False positive on {ok_case!r}: {viols}"
+
+    for bad_case in (
+        "У зуба 36 нёбная поверхность.",
+        "На нижней челюсти нёбный корень.",
+        "Зуб 11: язычная поверхность.",
+    ):
+        is_ok, _ = cag.verify_and_guard_anatomy(bad_case)
+        assert not is_ok, f"Missed real violation on {bad_case!r}"

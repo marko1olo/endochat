@@ -402,9 +402,22 @@ def verify_and_guard_anatomy(
             if ctx_teeth:
                 target_teeth.extend(ctx_teeth)
                 
+    _opposing_arch_ctx_re = re.compile(
+        r'(?i)(?:контакт\w*|смыкан\w*|окклюзи\w*|оклюзі\w*|антагонист\w*|антагоніст\w*|прикус\w*|'
+        r'змикан\w*|в\s+отношении|с\s+зубами|противоположн\w*)\s+(?:с|со|к|з|із)?\s*$'
+    )
+
+    def _has_non_occlusal_jaw(seg_text: str, jaw_rx: re.Pattern) -> bool:
+        for jm in jaw_rx.finditer(seg_text):
+            prefix = seg_text[max(0, jm.start() - 35):jm.start()]
+            if _opposing_arch_ctx_re.search(prefix):
+                continue
+            return True
+        return False
+
     # 2. Проверяем общие упоминания челюстей в тексте, если точный номер не найден
-    mentions_lower_jaw = bool(_LOWER_JAW_MENTION_RE.search(text))
-    mentions_upper_jaw = bool(_UPPER_JAW_MENTION_RE.search(text))
+    mentions_lower_jaw = _has_non_occlusal_jaw(text, _LOWER_JAW_MENTION_RE)
+    mentions_upper_jaw = _has_non_occlusal_jaw(text, _UPPER_JAW_MENTION_RE)
 
     if not target_teeth:
         if mentions_lower_jaw and not mentions_upper_jaw:
@@ -418,14 +431,22 @@ def verify_and_guard_anatomy(
         re.IGNORECASE,
     )
 
-    def _has_opposing_tooth_near(seg_text: str, pos: int, expected_jaw: str) -> bool:
-        win = seg_text[max(0, pos - 22):pos]
-        for _tm in re.finditer(r'(?<![\d.,])([1-4][1-8]|[5-8][1-5])\b(?![\d.,])', win):
-            if _opposing_unit_tail_re.search(win[_tm.end():]):
+    def _has_opposing_tooth_near(seg_text: str, pos: int, expected_jaw: str, end_pos: Optional[int] = None) -> bool:
+        win_before = seg_text[max(0, pos - 22):pos]
+        win_after = seg_text[end_pos:min(len(seg_text), end_pos + 24)] if end_pos is not None else ""
+        # Пост-окно: «нёбная поверхность резца 12» / «язычная стенка зуба 36»
+        for _tm in re.finditer(r'(?<![\d.,])([1-4][1-8]|[5-8][1-5])\b(?![\d.,])', win_before):
+            if _opposing_unit_tail_re.search(win_before[_tm.end():]):
                 continue
             _inv = FDI_ANATOMY_INVARIANTS.get(int(_tm.group(1)))
             if _inv and _inv.jaw != expected_jaw:
                 return True
+        if win_after:
+            _am = re.match(r'(?i)^\s*(?:зуб[а-яёіїєґ]*|резц[а-яё]*|клык[а-яё]*|премоляр[а-яё]*|моляр[а-яё]*|коронк[а-яё]*|имплант[а-яё]*|опор[а-яё]*)\s*([1-4][1-8]|[5-8][1-5])\b(?![\d.,])', win_after)
+            if _am:
+                _inv = FDI_ANATOMY_INVARIANTS.get(int(_am.group(1)))
+                if _inv and _inv.jaw != expected_jaw:
+                    return True
         return False
 
     def _has_opposing_jaw_rule_near(seg_text: str, end_pos: int, expected_jaw: str) -> bool:
@@ -445,7 +466,7 @@ def verify_and_guard_anatomy(
 
             if inv.jaw == "mandible":
                 for m in _MANDIBLE_FORBIDDEN_ROOT_RE.finditer(seg_text):
-                    if _has_opposing_tooth_near(seg_text, m.start(), "mandible"):
+                    if _has_opposing_tooth_near(seg_text, m.start(), "mandible", m.end()):
                         continue
                     if _has_opposing_jaw_rule_near(seg_text, m.end(), "mandible"):
                         continue
@@ -458,7 +479,7 @@ def verify_and_guard_anatomy(
                             f"Корни нижних моляров: медиальный (MB, ML), дистальный (D, DB, DL), либо Radix Entomolaris/Paramolaris."
                         )
                 for m in _MANDIBLE_FORBIDDEN_SURFACE_RE.finditer(seg_text):
-                    if _has_opposing_tooth_near(seg_text, m.start(), "mandible"):
+                    if _has_opposing_tooth_near(seg_text, m.start(), "mandible", m.end()):
                         continue
                     if _has_opposing_jaw_rule_near(seg_text, m.end(), "mandible"):
                         continue
@@ -473,7 +494,7 @@ def verify_and_guard_anatomy(
 
             elif inv.jaw == "maxilla":
                 for m in _MAXILLA_FORBIDDEN_ROOT_RE.finditer(seg_text):
-                    if _has_opposing_tooth_near(seg_text, m.start(), "maxilla"):
+                    if _has_opposing_tooth_near(seg_text, m.start(), "maxilla", m.end()):
                         continue
                     if _has_opposing_jaw_rule_near(seg_text, m.end(), "maxilla"):
                         continue
@@ -485,7 +506,7 @@ def verify_and_guard_anatomy(
                             f"У зубов верхней челюсти (11-28, 51-65) корень/канал НЕБНЫЙ (palatal), язычного корня/канала не существует."
                         )
                 for m in _MAXILLA_FORBIDDEN_SURFACE_RE.finditer(seg_text):
-                    if _has_opposing_tooth_near(seg_text, m.start(), "maxilla"):
+                    if _has_opposing_tooth_near(seg_text, m.start(), "maxilla", m.end()):
                         continue
                     if _has_opposing_jaw_rule_near(seg_text, m.end(), "maxilla"):
                         continue
@@ -522,8 +543,8 @@ def verify_and_guard_anatomy(
         clauses = [c.strip() for c in re.split(r"(?<=[.!?;])\s+|\n+|,\s*(?=(?:а|но|однако|зато|але|проте|зате)\b)", text, flags=re.IGNORECASE) if c.strip()]
         for clause in clauses:
             c_teeth = extract_fdi_teeth_from_text(clause)
-            c_low = bool(_LOWER_JAW_MENTION_RE.search(clause))
-            c_up = bool(_UPPER_JAW_MENTION_RE.search(clause))
+            c_low = _has_non_occlusal_jaw(clause, _LOWER_JAW_MENTION_RE)
+            c_up = _has_non_occlusal_jaw(clause, _UPPER_JAW_MENTION_RE)
             if not c_teeth:
                 if c_low and not c_up:
                     c_teeth = [36]

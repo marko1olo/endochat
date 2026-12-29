@@ -4747,9 +4747,30 @@ async def handle_edited_message(event):
         msg_id = event.message.id
         new_text = event.message.message or ""
 
-        # Дедуп двойного прилёта правки на @client и @bot_client
+        # Дедуп двойного прилёта правки на @client и @bot_client.
+        # Хешируем не только text, но и entities/inline-кнопки/превью (закрывает обход
+        # «правка добавила только TextUrl/кнопку без изменения самого текста»).
         import hashlib as _hl_ed
-        _ed_sig = (int(event.chat_id), int(msg_id), _hl_ed.sha256(new_text.encode("utf-8", errors="ignore")).hexdigest()[:12])
+        _ed_h = _hl_ed.sha256()
+        _ed_h.update(new_text.encode("utf-8", errors="ignore"))
+        _ed_h.update(b"\x00")
+        for _ent in (getattr(event.message, "entities", None) or ()):
+            _eu = getattr(_ent, "url", None)
+            if _eu:
+                _ed_h.update(str(_eu).encode("utf-8", errors="ignore"))
+                _ed_h.update(b"|")
+        _ed_rm = getattr(event.message, "reply_markup", None)
+        for _row in (getattr(_ed_rm, "rows", None) or ()):
+            for _btn in (getattr(_row, "buttons", None) or ()):
+                _bu = getattr(_btn, "url", None)
+                if _bu:
+                    _ed_h.update(str(_bu).encode("utf-8", errors="ignore"))
+                    _ed_h.update(b"|")
+        _ed_wp = getattr(getattr(event.message, "media", None), "webpage", None)
+        _ed_wpu = getattr(_ed_wp, "url", None) if _ed_wp is not None else None
+        if _ed_wpu:
+            _ed_h.update(str(_ed_wpu).encode("utf-8", errors="ignore"))
+        _ed_sig = (int(event.chat_id), int(msg_id), _ed_h.hexdigest()[:12])
         _ed_now = time.monotonic()
         _ed_cache = globals().setdefault("_RECENT_EDITS_DEDUP", {})
         if len(_ed_cache) > 1000:

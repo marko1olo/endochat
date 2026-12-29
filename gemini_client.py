@@ -4936,7 +4936,7 @@ def create_decision(
 ) -> tuple:
     """
     Быстрые калиброванные бинарные/choice/score решения через Google Decisions API
-    (POST /v1beta/decisions, 0 output tokens, ~0.23с, 200 RPM / 10K RPD на ключ для каждой модели).
+    (POST /v1beta/decisions, 0 output tokens, обычно ~0.8–1.2с в проде, 200 RPM / 10K RPD на ключ для каждой модели).
 
     Использует изолированную таблицу _DECISION_KEY_COOLDOWNS: сбои/429 Decisions API
     никогда не отравляют здоровые текстовые/vision/summary ключи Gemini.
