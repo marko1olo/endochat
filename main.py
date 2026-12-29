@@ -6486,6 +6486,100 @@ async def _catchup_missed_mentions(bot_client, window_minutes: int = 30):
     return await sync_recent_messages(bot_client)
 
 
+def _wrap_pm_message_event(bot_client, chat_id: int, msg_obj, existing_pm_row_id=None):
+    """Оборачивает Telethon Message в event-подобный объект для handle_private_message."""
+    from types import SimpleNamespace
+
+    async def _get_sender():
+        if hasattr(msg_obj, "get_sender"):
+            return await msg_obj.get_sender()
+        return getattr(msg_obj, "sender", None)
+
+    async def _reply(*args, **kwargs):
+        return await tg_safety.send_message(bot_client, chat_id, args[0] if args else kwargs.get("message", ""), **kwargs)
+
+    async def _respond(*args, **kwargs):
+        return await tg_safety.send_message(bot_client, chat_id, args[0] if args else kwargs.get("message", ""), **kwargs)
+
+    return SimpleNamespace(
+        chat_id=int(chat_id),
+        sender_id=getattr(msg_obj, "sender_id", None) or int(chat_id),
+        id=getattr(msg_obj, "id", None),
+        message=msg_obj,
+        client=bot_client,
+        get_sender=_get_sender,
+        reply=_reply,
+        respond=_respond,
+        is_private=True,
+        _existing_pm_row_id=existing_pm_row_id,
+    )
+
+
+async def recover_interrupted_pms(bot_client, max_age_minutes: int = 120, min_age_seconds: int = 15, limit: int = 10) -> int:
+    """
+    Догоняет личные сообщения врачей, сохранённые в pm_messages прямо перед
+    рестартом/крашем/убийством сторожем, но не получившие pm_reply.
+    """
+    try:
+        candidates = await asyncio.wait_for(
+            database.get_interrupted_pm_messages(
+                max_age_minutes=max_age_minutes,
+                min_age_seconds=min_age_seconds,
+                limit=limit,
+            ),
+            timeout=20.0,
+        )
+    except Exception as exc:
+        logger.warning("recover_interrupted_pms: query failed: %s", exc)
+        return 0
+
+    if not candidates:
+        return 0
+
+    logger.info("📬 recover_interrupted_pms: найдено %d прерванных ЛС за последние %d мин", len(candidates), max_age_minutes)
+    recovered = 0
+    pm_timeout = int(os.getenv("PM_BURST_ITEM_TIMEOUT_SECONDS", "650"))
+
+    for row in candidates:
+        uid = int(row.get("user_id") or 0)
+        tg_mid = int(row.get("tg_msg_id") or 0)
+        row_id = int(row.get("id") or 0)
+        if uid <= 0 or tg_mid <= 0:
+            continue
+
+        lock = _pm_user_lock(uid)
+        async with lock:
+            try:
+                if await asyncio.wait_for(database.is_tg_update_processed(uid, tg_mid, kind="pm"), timeout=10.0):
+                    continue
+                if await asyncio.wait_for(database.has_pm_reply_after(uid, row_id), timeout=10.0):
+                    await database.mark_tg_update_processed(uid, tg_mid, kind="pm")
+                    continue
+
+                msg_out = await tg_safety.get_messages(
+                    bot_client, uid, ids=tg_mid, timeout=15.0, op="recover_pm:get_message"
+                )
+                msg_obj = getattr(msg_out, "value", None) if getattr(msg_out, "ok", False) else None
+                if msg_obj is None or not getattr(msg_obj, "id", None):
+                    logger.info("recover_interrupted_pms: msg deleted/unavailable uid=%s tg_msg_id=%s", uid, tg_mid)
+                    await database.mark_tg_update_processed(uid, tg_mid, kind="pm")
+                    continue
+
+                wrapped_ev = _wrap_pm_message_event(bot_client, uid, msg_obj, existing_pm_row_id=row_id)
+                logger.info("📬 recover_interrupted_pms: доотвечаю на прерванное ЛС row_id=%s tg_msg_id=%s uid=%s", row_id, tg_mid, uid)
+                await asyncio.wait_for(assistant.handle_private_message(bot_client, wrapped_ev), timeout=pm_timeout)
+                await database.mark_tg_update_processed(uid, tg_mid, kind="pm")
+                recovered += 1
+            except asyncio.CancelledError:
+                raise
+            except Exception as rec_err:
+                logger.warning("recover_interrupted_pms: failed row_id=%s tg_msg_id=%s uid=%s: %s", row_id, tg_mid, uid, rec_err)
+
+    if recovered:
+        logger.info("📬 recover_interrupted_pms: успешно доотвечено=%d из %d", recovered, len(candidates))
+    return recovered
+
+
 # --- ОБНОВЛЕННЫЙ START_BOT ---
 async def start_bot():
     """Запуск бота и инициализация всех систем."""
@@ -6691,6 +6785,7 @@ async def start_bot():
         runtime_guard.create_task(pm_ping_scheduler_task(bot_client), "pm_ping_scheduler")
         runtime_guard.create_task(outbox_worker_task(bot_client), "outbox_worker")
         runtime_guard.create_task(deferred_pm_worker_task(bot_client), "deferred_pm_worker")
+        runtime_guard.create_task(recover_interrupted_pms(bot_client), "recover_interrupted_pms")
         runtime_guard.create_task(runtime_telemetry_task(), "runtime_telemetry")
         runtime_guard.create_task(summary_watchdog_task(), "summary_watchdog")
         runtime_guard.create_task(health_watchdog_task(), "health_watchdog")

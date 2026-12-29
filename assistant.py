@@ -15754,19 +15754,23 @@ async def handle_private_message(bot_client, event):
                 pm_user_entry = text
 
             if pm_user_entry:
-                try:
-                    _in_tg_id = getattr(getattr(event, "message", None), "id", None)
-                    _in_reply_id = getattr(getattr(event, "message", None), "reply_to_msg_id", None)
-                    user_pm_msg_id = await database.save_pm_message(
-                        chat_id,
-                        "User",
-                        pm_user_entry,
-                        tg_msg_id=_in_tg_id if isinstance(_in_tg_id, int) else None,
-                        reply_to_msg_id=_in_reply_id if isinstance(_in_reply_id, int) else None,
-                        message_kind="pm_user",
-                    )
-                except Exception as save_err:
-                    logger.error(f"Failed to persist PM message in primary entrypoint for chat_id={chat_id}: {save_err}")
+                _replayed_row_id = getattr(event, "_existing_pm_row_id", None)
+                if isinstance(_replayed_row_id, int) and _replayed_row_id > 0:
+                    user_pm_msg_id = _replayed_row_id
+                else:
+                    try:
+                        _in_tg_id = getattr(getattr(event, "message", None), "id", None)
+                        _in_reply_id = getattr(getattr(event, "message", None), "reply_to_msg_id", None)
+                        user_pm_msg_id = await database.save_pm_message(
+                            chat_id,
+                            "User",
+                            pm_user_entry,
+                            tg_msg_id=_in_tg_id if isinstance(_in_tg_id, int) else None,
+                            reply_to_msg_id=_in_reply_id if isinstance(_in_reply_id, int) else None,
+                            message_kind="pm_user",
+                        )
+                    except Exception as save_err:
+                        logger.error(f"Failed to persist PM message in primary entrypoint for chat_id={chat_id}: {save_err}")
 
         # 0.5. Interactive Simulator State Routing & Abort Check
         _auto_exp_var = getattr(database, "_AUTO_EXPIRE_CASE", None)

@@ -4122,3 +4122,101 @@ async def claim_moderation_event_action(
 
     return await _run_db(operation)
 
+
+# ==============================================================================
+# ВОССТАНОВЛЕНИЕ ПРЕРВАННЫХ ЛС ПОСЛЕ РЕСТАРТА / КРАША
+# ==============================================================================
+
+
+async def has_pm_reply_after(user_id: int, pm_row_id: int) -> bool:
+    """Проверяет, есть ли уже ответ бота в pm_messages после указанного id сообщения врача."""
+    uid = int(user_id or 0)
+    rid = int(pm_row_id or 0)
+    if uid <= 0 or rid <= 0:
+        return False
+
+    def operation():
+        with _connection() as db:
+            row = db.execute(
+                """
+                SELECT 1 FROM pm_messages
+                WHERE user_id = ?
+                  AND id > ?
+                  AND (
+                      sender_name IN ('Assistant', 'Proactive')
+                      OR message_kind IN ('pm_reply', 'pm_reply_correction', 'pm_deferred_expired', 'pm_deferred_failed')
+                  )
+                LIMIT 1
+                """,
+                (uid, rid),
+            ).fetchone()
+            return bool(row)
+
+    return await _run_db(operation)
+
+
+async def get_interrupted_pm_messages(
+    max_age_minutes: int = 120,
+    min_age_seconds: int = 15,
+    limit: int = 10,
+) -> List[Dict[str, Any]]:
+    """
+    Возвращает последние неотвеченные входящие ЛС (не более 1 на врача),
+    которые были сохранены в pm_messages, но прервались рестартом/крашем до ответа.
+    Исключает: slash-команды, уже отмеченные в processed_tg_updates(kind='pm'),
+    сообщения с активным заданием в deferred_pm_jobs и слишком старые (> max_age_minutes).
+    """
+    safe_max_min = max(1, int(max_age_minutes))
+    safe_min_sec = max(0, int(min_age_seconds))
+    safe_limit = max(1, min(int(limit), 50))
+
+    def operation():
+        oldest_ts = _utc_ts(-safe_max_min * 60)
+        newest_ts = _utc_ts(-safe_min_sec)
+        with _connection() as db:
+            db.row_factory = sqlite3.Row
+            rows = db.execute(
+                """
+                SELECT u.id, u.user_id, u.sender_name, u.text, u.date, u.tg_msg_id
+                FROM pm_messages u
+                WHERE u.id IN (
+                    SELECT MAX(id) FROM pm_messages
+                    WHERE message_kind = 'pm_user'
+                      AND user_id > 0
+                      AND tg_msg_id IS NOT NULL
+                      AND tg_msg_id > 0
+                      AND date >= ?
+                      AND date <= ?
+                    GROUP BY user_id
+                )
+                  AND substr(ltrim(coalesce(u.text, '')), 1, 1) != '/'
+                  AND NOT EXISTS (
+                      SELECT 1 FROM pm_messages r
+                      WHERE r.user_id = u.user_id
+                        AND r.id > u.id
+                        AND (
+                            r.sender_name IN ('Assistant', 'Proactive')
+                            OR r.message_kind IN ('pm_reply', 'pm_reply_correction', 'pm_deferred_expired', 'pm_deferred_failed')
+                        )
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1 FROM processed_tg_updates p
+                      WHERE p.chat_id = u.user_id
+                        AND p.msg_id = u.tg_msg_id
+                        AND p.kind = 'pm'
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1 FROM deferred_pm_jobs d
+                      WHERE d.chat_id = u.user_id
+                        AND d.reply_to_msg_id = u.tg_msg_id
+                        AND d.status IN ('pending', 'processing')
+                  )
+                ORDER BY u.id ASC
+                LIMIT ?
+                """,
+                (oldest_ts, newest_ts, safe_limit),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    return await _run_db(operation)
+
