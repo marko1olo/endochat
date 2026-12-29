@@ -41,6 +41,7 @@ import user_memory
 import reaction_engine
 import chairside_tools
 import inflight_triage
+import anti_spam
 from datetime import datetime
 from datetime import timedelta
 from datetime import timezone
@@ -99,6 +100,33 @@ def get_admin_user_ids() -> set:
     if not admins:
         admins.update({7716348189, 1890028643})
     return admins
+
+
+def get_moderation_alert_ids() -> list:
+    """Возвращает упорядоченный список ID получателей карточек антиспама в ЛС."""
+    seen = set()
+    out = []
+
+    def _add(raw_val):
+        try:
+            uid = int(raw_val)
+        except (TypeError, ValueError):
+            return
+        if uid > 0 and uid not in seen:
+            seen.add(uid)
+            out.append(uid)
+
+    cfg_alerts = getattr(config, "MODERATION_ALERT_IDS", None) or []
+    for item in cfg_alerts:
+        _add(item)
+    env_alerts = os.getenv("MODERATION_ALERT_IDS", "")
+    if env_alerts:
+        for part in re.split(r"[,;\s]+", env_alerts.split("#", 1)[0].strip()):
+            _add(part)
+    if not out:
+        for uid in sorted(get_admin_user_ids()):
+            _add(uid)
+    return out
 
 MY_ID = getattr(config, "ADMIN_ID", _env_int("TG_MY_ID", _env_int("ADMIN_USER_ID", 7716348189)))
 
@@ -3531,8 +3559,45 @@ async def process_media_message(messages, msg_id, text, media_type_hint=None, tr
                 logger.info(f"📝 Описание готово: {media_description}")
                 logger.info("message_media_preview msg_id=%s text=%s", msg_id, media_description)
 
+                # Пост-OCR проверка изображений (ловит спам-баннеры вроде «250$ в день» от новых аккаунтов)
+                _first_media_msg = messages[0] if messages else None
+                _album_msg_ids = [m.id for m in (messages or []) if getattr(m, "id", None)]
+                _album_text = " ".join(
+                    str(getattr(m, "message", "") or "").strip() for m in (messages or []) if getattr(m, "message", None)
+                ).strip() or (text or "")
+                _first_media_age = _message_age_seconds(getattr(_first_media_msg, "date", None))
+                _is_live_media_ocr = bool(
+                    _first_media_msg is not None
+                    and (trigger_assistant or (_first_media_age is not None and _first_media_age <= 3600))
+                )
+                _skip_cdn_upload = False
+                if _is_live_media_ocr and str(media_description or "").strip():
+                    try:
+                        _ocr_mod = await anti_spam.check_media_ocr_spam(
+                            bot_client,
+                            _first_media_msg,
+                            text=_album_text,
+                            media_description=str(media_description),
+                            album_msg_ids=_album_msg_ids,
+                            admin_ids=get_admin_user_ids(),
+                            alert_ids=get_moderation_alert_ids(),
+                        )
+                        if _ocr_mod.action != "allow":
+                            _skip_cdn_upload = True
+                        if _ocr_mod.blocked:
+                            await asyncio.wait_for(
+                                database.delete_messages_by_ids(_album_msg_ids, chat_id=config.SOURCE_CHAT_ID),
+                                timeout=15.0,
+                            )
+                            logger.warning("media_worker: spam banner deleted msg_id=%s album=%s action=%s", msg_id, _album_msg_ids, _ocr_mod.action)
+                            return
+                    except Exception as _ocr_err:
+                        logger.warning("media_worker: anti_spam OCR check failed msg_id=%s: %s", msg_id, _ocr_err)
+
                 # Сохранение снимков на постоянный CDN для отображения в Telegraph-дайджестах
-                for analyzed_id, fpath in msg_file_map.items():
+                if _skip_cdn_upload:
+                    logger.info("media_cdn_skipped msg_id=%s: flagged by anti_spam", msg_id)
+                for analyzed_id, fpath in ({} if _skip_cdn_upload else msg_file_map).items():
                     try:
                         cdn_url = await upload_clinical_image_async(fpath)
                         if cdn_url:
@@ -3888,10 +3953,6 @@ async def handle_new_message(event):
             and msg_age_sec > OFFLINE_LIVE_GRACE_SECONDS
         )
 
-        # Пересылка в зеркало в реальном времени (не блокирует основной поток; офлайн-догон не спамит зеркало)
-        if MIRROR_CHAT_ID and chat_id == config.SOURCE_CHAT_ID and not is_offline_catchup:
-            runtime_guard.create_task(forward_to_mirror(event.message, MIRROR_CHAT_ID), name=f"mirror_{event.message.id}")  # [SYS-06 FIX]
-
         sender_id = event.sender_id
 
         # Флаг, является ли отправителем сам бот
@@ -3961,6 +4022,35 @@ async def handle_new_message(event):
         media_type = clinical_media_kind(event.message)
         has_media = media_type is not None
         media_description = None
+
+        # Тихий пре-фильтр антиспама/антифишинга (ДО зеркала, save_message, Vision и LLM-триажа).
+        # Проверяем свежие сообщения и недавний догон (<= 15 мин после короткого рестарта),
+        # чтобы спам не пролетал при рестарте. На сбое API всегда fail-open.
+        _antispam_age_ok = (not is_offline_catchup) or (msg_age_sec is not None and msg_age_sec <= 900)
+        if event.chat_id == config.SOURCE_CHAT_ID and not is_any_bot and _antispam_age_ok:
+            try:
+                _mod_res = await anti_spam.check_and_handle_group_message(
+                    bot_client,
+                    event,
+                    text=text,
+                    sender_id=sender_id,
+                    sender_name=sender_name,
+                    sender_username=sender_username,
+                    is_edit=False,
+                    admin_ids=get_admin_user_ids(),
+                    alert_ids=get_moderation_alert_ids(),
+                    is_offline_catchup=False,
+                )
+                if _mod_res.blocked:
+                    if _BOT_RUNTIME_ACTIVE:
+                        await database.mark_tg_update_processed(chat_id, msg_id, kind="group_ingest")
+                    return
+            except Exception as _as_err:
+                logger.warning("anti_spam hook failed msg_id=%s (fail-open): %s", msg_id, _as_err)
+
+        # Пересылка в зеркало в реальном времени (после антиспама; офлайн-догон не спамит зеркало)
+        if MIRROR_CHAT_ID and chat_id == config.SOURCE_CHAT_ID and not is_offline_catchup:
+            runtime_guard.create_task(forward_to_mirror(event.message, MIRROR_CHAT_ID), name=f"mirror_{event.message.id}")  # [SYS-06 FIX]
 
         # Строка в базе появляется НЕМЕДЛЕННО, до любой тяжёлой обработки.
         if event.chat_id == config.SOURCE_CHAT_ID:
@@ -4657,6 +4747,61 @@ async def handle_edited_message(event):
         msg_id = event.message.id
         new_text = event.message.message or ""
 
+        # Дедуп двойного прилёта правки на @client и @bot_client
+        import hashlib as _hl_ed
+        _ed_sig = (int(event.chat_id), int(msg_id), _hl_ed.sha256(new_text.encode("utf-8", errors="ignore")).hexdigest()[:12])
+        _ed_now = time.monotonic()
+        _ed_cache = globals().setdefault("_RECENT_EDITS_DEDUP", {})
+        if len(_ed_cache) > 1000:
+            for _k in [k for k, v in _ed_cache.items() if (_ed_now - v) > 120.0]:
+                _ed_cache.pop(_k, None)
+        _ed_prev = _ed_cache.get(_ed_sig)
+        if _ed_prev is not None and (_ed_now - _ed_prev) < 30.0:
+            return
+        _ed_cache[_ed_sig] = _ed_now
+
+        # Проверка редактирования на спам/фишинг (закрывает обход «сначала нейтральный текст, потом фишинг-ссылка»)
+        _ed_sender_id = getattr(event, "sender_id", None)
+        _ed_sender_name = ""
+        _ed_sender_username = None
+        if isinstance(_ed_sender_id, int) and _ed_sender_id > 0:
+            _ed_is_bot = False
+            try:
+                _ed_sender = getattr(event, "sender", None)
+                if _ed_sender is None and hasattr(event, "get_sender"):
+                    _ed_sender = await asyncio.wait_for(event.get_sender(), timeout=5.0)
+                if _ed_sender is not None:
+                    if tg_safety.is_bot_sender(_ed_sender_id, sender=_ed_sender, event=event):
+                        _ed_is_bot = True
+                    _fn = getattr(_ed_sender, "first_name", "") or ""
+                    _ln = getattr(_ed_sender, "last_name", "") or ""
+                    _ed_sender_name = f"{_fn} {_ln}".strip()
+                    _ed_sender_username = getattr(_ed_sender, "username", None)
+            except Exception as _ed_s_err:
+                logger.debug("edited sender lookup skipped msg_id=%s: %s", msg_id, _ed_s_err)
+
+            if not _ed_is_bot:
+                try:
+                    _ed_mod = await anti_spam.check_and_handle_group_message(
+                        bot_client,
+                        event,
+                        text=new_text,
+                        sender_id=_ed_sender_id,
+                        sender_name=_ed_sender_name,
+                        sender_username=_ed_sender_username,
+                        is_edit=True,
+                        admin_ids=get_admin_user_ids(),
+                        alert_ids=get_moderation_alert_ids(),
+                    )
+                    if _ed_mod.blocked:
+                        await asyncio.wait_for(
+                            database.delete_messages_by_ids([msg_id], chat_id=config.SOURCE_CHAT_ID),
+                            timeout=15.0,
+                        )
+                        return
+                except Exception as _ed_as_err:
+                    logger.warning("anti_spam edit hook failed msg_id=%s (fail-open): %s", msg_id, _ed_as_err)
+
         updated = await asyncio.wait_for(
             database.update_message_text(msg_id, new_text), timeout=30
         )
@@ -5013,15 +5158,20 @@ async def handle_private_message(event):
                 # Верхняя граница окна — 7.0 секунд от начала ожидания.
                 start_wait = time.time()
                 max_debounce = 7.0
-                while (time.time() - start_wait) < max_debounce:
+                while True:
                     current_queue = _PM_PENDING_QUEUES.get(chat_id, [])
                     if not current_queue:
                         break
 
                     has_media_without_text = any(getattr(assistant, "has_pm_media_no_text", lambda e: False)(ev) for ev in current_queue)
                     has_media_anticipating = any(getattr(assistant, "is_pm_media_anticipating_event", lambda e: False)(ev) for ev in current_queue)
+                    eff_max_debounce = 15.0 if has_media_without_text else max_debounce
+                    if (time.time() - start_wait) >= eff_max_debounce:
+                        break
 
-                    if has_media_anticipating or has_media_without_text:
+                    if has_media_without_text:
+                        quiet_target = 8.0
+                    elif has_media_anticipating:
                         quiet_target = 3.5
                     elif len(current_queue) > 1:
                         quiet_target = 2.5
@@ -5148,6 +5298,7 @@ DEFERRED_ALERT_PREFIXES = (
     "case:opt:",         # Тост о выборе варианта в симуляторе
     "case:stale",        # Alert о завершённом/устаревшем кейсе
     "bm:save:",          # Тост о сохранении в закладки
+    "mod:",              # Инлайн-кнопки антиспама/модерации с alert
 )
 
 
@@ -5228,6 +5379,14 @@ async def handle_callback_query(event):
                     )
                 except Exception as edit_err:
                     logger.debug("Failed to edit ping message on opt_out: %s", edit_err)
+            return
+        if await anti_spam.handle_moderation_callback(
+            bot_client,
+            event,
+            data_str,
+            admin_ids=get_admin_user_ids(),
+            alert_ids=get_moderation_alert_ids(),
+        ):
             return
         if await chairside_tools.dispatch_chairside_callback(bot_client, event, data_str):
             pass

@@ -187,3 +187,17 @@ DIALOGUE_THREAD_DEBOUNCE_SECONDS = 35
 GROQ_WHISPER_MODEL = get_env("GROQ_WHISPER_MODEL", "whisper-large-v3-turbo")
 WHISPER_PROMPT = get_env("WHISPER_PROMPT", "стоматология, зуб, препарирование, пульпит, кариес")
 ENABLE_AUDIO_VOLUMEDETECT = True
+
+# --- АНТИСПАМ / АНТИФИШИНГ (GOOGLE DECISIONS API) ---
+# Режим: "enforce" (мут+удаление при высокой уверенности, отчёт при средней),
+# "shadow" (только отчёт в ЛС админам), "off" (выключено).
+ANTISPAM_ENABLED = True
+ANTISPAM_MODE = get_env("ANTISPAM_MODE", "enforce")
+ANTISPAM_MUTE_DAYS = 30
+ANTISPAM_QUARANTINE_HOURS = 24
+ANTISPAM_TRUSTED_MSG_COUNT = 10
+ANTISPAM_ENFORCE_THRESHOLD = 0.90
+ANTISPAM_REPORT_THRESHOLD = 0.60
+ANTISPAM_HIJACK_THRESHOLD = 0.95
+# Кому слать карточки антиспама в ЛС (если пусто — используется ADMIN_USER_IDS)
+MODERATION_ALERT_IDS = []

@@ -500,6 +500,42 @@ async def init_db():
                 "CREATE INDEX IF NOT EXISTS idx_deferred_pm_jobs_pending "
                 "ON deferred_pm_jobs (status, next_retry_at)"
             )
+            db.execute(
+                """
+                CREATE TABLE IF NOT EXISTS moderation_whitelist (
+                    user_id INTEGER PRIMARY KEY,
+                    added_by INTEGER DEFAULT 0,
+                    reason TEXT DEFAULT '',
+                    source TEXT DEFAULT 'manual',
+                    created_at TEXT DEFAULT CURRENT_TIMESTAMP
+                )
+                """
+            )
+            db.execute(
+                """
+                CREATE TABLE IF NOT EXISTS moderation_log (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    chat_id INTEGER NOT NULL,
+                    msg_id INTEGER NOT NULL,
+                    sender_id INTEGER,
+                    sender_name TEXT DEFAULT '',
+                    sender_username TEXT DEFAULT '',
+                    action TEXT NOT NULL,
+                    reason TEXT DEFAULT '',
+                    scores_json TEXT DEFAULT '{}',
+                    text_snapshot TEXT DEFAULT '',
+                    entities_json TEXT DEFAULT '[]',
+                    is_edit INTEGER DEFAULT 0,
+                    is_media_ocr INTEGER DEFAULT 0,
+                    sender_msg_count INTEGER DEFAULT 0,
+                    whitelisted INTEGER DEFAULT 0,
+                    mute_until TEXT,
+                    created_at TEXT DEFAULT CURRENT_TIMESTAMP
+                )
+                """
+            )
+            db.execute("CREATE INDEX IF NOT EXISTS idx_mod_log_sender ON moderation_log(sender_id, id)")
+            db.execute("CREATE INDEX IF NOT EXISTS idx_mod_log_chat_msg ON moderation_log(chat_id, msg_id)")
             db.execute("DROP INDEX IF EXISTS idx_pm_date")
             db.execute("CREATE INDEX IF NOT EXISTS idx_pm_date_user ON pm_messages(date, user_id)")
             pm_tg_id_ok = True
@@ -3800,6 +3836,289 @@ async def cleanup_old_deferred_pm_jobs(days: int = 14) -> int:
                 (cutoff_ts,),
             )
             return int(cur.rowcount or 0)
+
+    return await _run_db(operation)
+
+
+# ==============================================================================
+# АНТИСПАМ / МОДЕРАЦИЯ: БЕЛЫЙ СПИСОК И ЖУРНАЛ СОБЫТИЙ
+# ==============================================================================
+
+
+async def is_user_whitelisted(user_id: int) -> bool:
+    if not user_id or int(user_id) <= 0:
+        return False
+    uid = int(user_id)
+
+    def operation():
+        with _connection() as db:
+            row = db.execute(
+                "SELECT 1 FROM moderation_whitelist WHERE user_id = ?",
+                (uid,),
+            ).fetchone()
+            return bool(row)
+
+    return await _run_db(operation)
+
+
+async def add_user_to_whitelist(
+    user_id: int,
+    added_by: int = 0,
+    reason: str = "",
+    source: str = "manual",
+) -> bool:
+    if not user_id or int(user_id) <= 0:
+        return False
+    uid = int(user_id)
+
+    def operation():
+        with _connection() as db:
+            db.execute(
+                """
+                INSERT OR REPLACE INTO moderation_whitelist (user_id, added_by, reason, source, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (uid, int(added_by or 0), str(reason or "")[:300], str(source or "manual")[:64], _utc_ts(0)),
+            )
+        return True
+
+    return await _run_db(operation)
+
+
+async def remove_user_from_whitelist(user_id: int) -> bool:
+    if not user_id or int(user_id) <= 0:
+        return False
+    uid = int(user_id)
+
+    def operation():
+        with _connection() as db:
+            cur = db.execute("DELETE FROM moderation_whitelist WHERE user_id = ?", (uid,))
+            return bool(cur.rowcount)
+
+    return await _run_db(operation)
+
+
+def bulk_add_whitelist_sync(entries: List[Any]) -> int:
+    """Синхронное массовое заполнение белого списка (используется скриптом инициализации)."""
+    if not entries:
+        return 0
+    now_ts = _utc_ts(0)
+    rows = []
+    for item in entries:
+        if isinstance(item, dict):
+            uid = int(item["user_id"])
+            added_by = int(item.get("added_by", 0) or 0)
+            reason = str(item.get("reason", "") or "")[:300]
+            source = str(item.get("source", "seed") or "seed")[:64]
+        else:
+            uid = int(item)
+            added_by, reason, source = 0, "initial_seed", "seed"
+        if uid > 0:
+            rows.append((uid, added_by, reason, source, now_ts))
+    with _connection() as db:
+        cur = db.executemany(
+            """
+            INSERT OR IGNORE INTO moderation_whitelist (user_id, added_by, reason, source, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            rows,
+        )
+        return int(cur.rowcount or 0)
+
+
+async def bulk_add_whitelist(entries: List[Any]) -> int:
+    return await _run_db(lambda: bulk_add_whitelist_sync(entries))
+
+
+async def get_sender_trust_stats(user_id: int) -> Dict[str, Any]:
+    """Возвращает агрегат доверия отправителя для пре-фильтра антиспама."""
+    uid = int(user_id or 0)
+    if uid <= 0:
+        return {
+            "msg_count": 0,
+            "pm_count": 0,
+            "has_clinical_summary": False,
+            "has_specialty": False,
+            "whitelisted": False,
+        }
+
+    def operation():
+        with _connection() as db:
+            wl = bool(
+                db.execute(
+                    "SELECT 1 FROM moderation_whitelist WHERE user_id = ?",
+                    (uid,),
+                ).fetchone()
+            )
+            msg_row = db.execute(
+                "SELECT COUNT(*) FROM messages WHERE sender_id = ?",
+                (uid,),
+            ).fetchone()
+            msg_cnt = int(msg_row[0] or 0) if msg_row else 0
+            pm_row = db.execute(
+                "SELECT COUNT(*) FROM pm_messages WHERE user_id = ? AND sender_name NOT IN ('Assistant', 'Proactive')",
+                (uid,),
+            ).fetchone()
+            pm_cnt = int(pm_row[0] or 0) if pm_row else 0
+            has_clin = False
+            has_spec = False
+            um_cnt = 0
+            try:
+                um = db.execute(
+                    "SELECT specialty, length(coalesce(clinical_summary, '')), group_message_count, pm_message_count "
+                    "FROM user_memories WHERE user_id = ?",
+                    (uid,),
+                ).fetchone()
+                if um:
+                    has_spec = bool(str(um[0] or "").strip())
+                    has_clin = int(um[1] or 0) >= 60
+                    um_cnt = int(um[2] or 0)
+                    pm_cnt = max(pm_cnt, int(um[3] or 0))
+            except sqlite3.OperationalError:
+                pass
+            return {
+                "msg_count": max(msg_cnt, um_cnt),
+                "pm_count": pm_cnt,
+                "has_clinical_summary": has_clin,
+                "has_specialty": has_spec,
+                "whitelisted": wl,
+            }
+
+    return await _run_db(operation)
+
+
+async def get_recent_sender_texts(sender_id: int, hours: int = 24, limit: int = 5) -> List[str]:
+    """Возвращает недавние тексты отправителя в группе (для детекта дубликат-спама)."""
+    uid = int(sender_id or 0)
+    if uid <= 0:
+        return []
+    safe_limit = max(1, min(int(limit), 20))
+
+    def operation():
+        cutoff_ts = _utc_ts(-max(1, int(hours)) * 3600)
+        with _connection() as db:
+            rows = db.execute(
+                """
+                SELECT text FROM messages
+                WHERE sender_id = ? AND date >= ? AND text IS NOT NULL AND length(trim(text)) > 0
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (uid, cutoff_ts, safe_limit),
+            ).fetchall()
+            return [str(r[0]) for r in rows if r and r[0]]
+
+    return await _run_db(operation)
+
+
+async def record_moderation_event(
+    *,
+    chat_id: int,
+    msg_id: int,
+    sender_id: int,
+    sender_name: str,
+    sender_username: str,
+    action: str,
+    reason: str,
+    scores: Dict[str, float],
+    text_snapshot: str,
+    entities: List[str],
+    is_edit: bool = False,
+    is_media_ocr: bool = False,
+    sender_msg_count: int = 0,
+    whitelisted: bool = False,
+    mute_until: Optional[str] = None,
+) -> int:
+    def operation():
+        with _connection() as db:
+            cur = db.execute(
+                """
+                INSERT INTO moderation_log (
+                    chat_id, msg_id, sender_id, sender_name, sender_username,
+                    action, reason, scores_json, text_snapshot, entities_json,
+                    is_edit, is_media_ocr, sender_msg_count, whitelisted, mute_until, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    int(chat_id),
+                    int(msg_id),
+                    int(sender_id or 0),
+                    str(sender_name or "")[:150],
+                    str(sender_username or "")[:100],
+                    str(action or "report_only")[:64],
+                    str(reason or "")[:300],
+                    json.dumps(scores or {}, ensure_ascii=False),
+                    str(text_snapshot or "")[:3000],
+                    json.dumps(entities or [], ensure_ascii=False),
+                    1 if is_edit else 0,
+                    1 if is_media_ocr else 0,
+                    int(sender_msg_count or 0),
+                    1 if whitelisted else 0,
+                    mute_until,
+                    _utc_ts(0),
+                ),
+            )
+            return int(cur.lastrowid or 0)
+
+    return await _run_db(operation)
+
+
+async def get_moderation_event(event_id: int) -> Optional[Dict[str, Any]]:
+    eid = int(event_id or 0)
+    if eid <= 0:
+        return None
+
+    def operation():
+        with _connection() as db:
+            db.row_factory = sqlite3.Row
+            row = db.execute("SELECT * FROM moderation_log WHERE id = ?", (eid,)).fetchone()
+            return dict(row) if row else None
+
+    return await _run_db(operation)
+
+
+async def update_moderation_event_action(event_id: int, action: str, reason: str = "") -> bool:
+    eid = int(event_id or 0)
+    if eid <= 0:
+        return False
+
+    def operation():
+        with _connection() as db:
+            if reason:
+                cur = db.execute(
+                    "UPDATE moderation_log SET action = ?, reason = ? WHERE id = ?",
+                    (str(action)[:64], str(reason)[:300], eid),
+                )
+            else:
+                cur = db.execute(
+                    "UPDATE moderation_log SET action = ? WHERE id = ?",
+                    (str(action)[:64], eid),
+                )
+            return bool(cur.rowcount)
+
+    return await _run_db(operation)
+
+
+async def claim_moderation_event_action(
+    event_id: int,
+    expected_actions: List[str],
+    new_action: str,
+    reason: str = "",
+) -> bool:
+    """Атомарный переход статуса события модерации (защита от гонки двух админов)."""
+    eid = int(event_id or 0)
+    if eid <= 0 or not expected_actions:
+        return False
+    allowed = [str(a)[:64] for a in expected_actions]
+    placeholders = ",".join("?" for _ in allowed)
+
+    def operation():
+        with _connection() as db:
+            cur = db.execute(
+                f"UPDATE moderation_log SET action = ?, reason = ? WHERE id = ? AND action IN ({placeholders})",
+                (str(new_action)[:64], str(reason or "")[:300], eid, *allowed),
+            )
+            return bool(cur.rowcount)
 
     return await _run_db(operation)
 

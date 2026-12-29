@@ -474,20 +474,24 @@ def _detect_open_clinical_case(
 
 
 def _classify_specialty_from_text(text: str) -> Optional[Tuple[str, str]]:
-    """Определяет категорию специализации по тексту."""
+    """Определяет категорию специализации по тексту (уважая порядок перечисления в профиле)."""
     if not text:
         return None
-    if _SPECIALTY_PEDIA_RE.search(text):
-        return "детская стоматология", "детская стоматология"
-    if _SPECIALTY_ORTHODONT_RE.search(text):
-        return "ортодонтия", "ортодонтия"
-    if _SPECIALTY_SURGERY_RE.search(text):
-        return "имплантология", "хирургия и имплантология"
-    if _SPECIALTY_ORTHO_RE.search(text):
-        return "ортопедия", "ортопедия"
-    if _SPECIALTY_ENDO_RE.search(text):
-        return "эндодонтия", "эндодонтия"
-    return None
+    checks = (
+        (_SPECIALTY_PEDIA_RE, "детская стоматология", "детская стоматология"),
+        (_SPECIALTY_ORTHODONT_RE, "ортодонтия", "ортодонтия"),
+        (_SPECIALTY_ORTHO_RE, "ортопедия", "ортопедия"),
+        (_SPECIALTY_SURGERY_RE, "имплантология", "хирургия и имплантология"),
+        (_SPECIALTY_ENDO_RE, "эндодонтия", "эндодонтия"),
+    )
+    best_pos: Optional[int] = None
+    best_pair: Optional[Tuple[str, str]] = None
+    for rx, cat, disp in checks:
+        m = rx.search(text)
+        if m is not None and (best_pos is None or m.start() < best_pos):
+            best_pos = m.start()
+            best_pair = (cat, disp)
+    return best_pair
 
 
 def classify_specialty_tags(text: str) -> List[str]:
@@ -1248,6 +1252,14 @@ async def _generate_outreach_with_reason(
                 "не возвращайся к темам или ошибкам, которые врач уже исправил):\n"
                 f"{pm_lines}\n"
             )
+        already_replied_b = (
+            f"\nПоследний уже данный ответ консилиума этому врачу (КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО повторять, "
+            f"резюмировать или заново советовать те же материалы/шаги, что уже разобраны ниже! "
+            f"Если нет принципиально новой темы из свежего обсуждения в общем чате — верни ровно: NO_PING):\n"
+            f"{profile.last_assistant_reply[:1600]}\n"
+            if getattr(profile, "last_assistant_reply", "")
+            else ""
+        )
 
         prompt = f"""Ты — оперирующий врач-стоматолог, коллега в консилиуме «{community_title}».
 Напиши короткое (1–3 предложения), честное и полезное сообщение коллеге в ЛС — ТОЛЬКО если есть реальный повод.
@@ -1260,13 +1272,13 @@ async def _generate_outreach_with_reason(
 - Материалы и протоколы врача: {mat_str}
 - Клиническое досье: {summary_str}
 - Подтверждённые факты: {facts_str}
-{recent_pm_block}
+{recent_pm_block}{already_replied_b}
 Реальные недавние дискуссии врачей в общем чате (за последние 3–7 дней):
 {group_lines}
 
 ПРАВИЛА:
 1. Если в общем чате на этой неделе реально обсуждали тему по профилю/материалам врача — честно сошлись на это реальное обсуждение коллег и предложи кратко обсудить практический нюанс/находку.
-2. Иначе опирайся только на конкретную прошлую тему, зуб или материал из реального профиля врача выше.
+2. Иначе опирайся только на конкретную прошлую тему, зуб или материал из реального профиля врача выше — но НЕ дублируй то, что уже полностью отвечено в «Последнем уже данном ответе консилиума»! Если нечего добавить нового — верни ровно: NO_PING.
 3. СТРОГО ЗАПРЕЩЕНО приписывать любой кейс, зуб или реплику из блока «Реальные недавние дискуссии врачей в общем чате» как «твой кейс», «ты писал», «у тебя был случай», если автор реплики явно не совпадает с получателем ({recipient_label})! О чужих сообщениях пиши только безлично («в общем чате разбирали», «коллега описывал случай»).
 4. Уважай последние поправки и уточнения врача из его ЛС-реплик выше: не повторяй темы, формулировки или клинические предположения, которые врач уже поправил или отверг.
 5. СТРОГО ЗАПРЕЩЕНО выдумывать фейковые повода вроде «есть интересное клиническое наблюдение», «появились свежие выводы консилиума», которых нет в данных выше!
@@ -1499,6 +1511,25 @@ async def check_and_send_personalized_outreach(bot_client: Any) -> int:
                 except Exception as commit_err:
                     logger.debug("Failed to commit last_triage_evaluated for %s: %s", chat_id, commit_err)
                 continue
+
+            # Анти-дубль с последним полным ответом бота в ЛС (ловит кейс вида id=2313,
+            # когда Режим Б пересказывал пескоструй/MDP через сутки после подробного ответа).
+            _last_rep = str(getattr(outreach_prof, "last_assistant_reply", "") or "")
+            if not outreach_prof.has_open_case and not relevant_group and _last_rep:
+                _out_stems = set(_extract_outreach_stems(msg_text))
+                _rep_stems = set(_extract_outreach_stems(_last_rep))
+                if len(_out_stems) >= 4:
+                    _ov = _out_stems & _rep_stems
+                    if len(_ov) >= 3 and (len(_ov) / len(_out_stems)) >= 0.45:
+                        logger.info(
+                            "Outreach skipped for chat_id=%s (repeats_last_reply overlap=%d/%d).",
+                            chat_id, len(_ov), len(_out_stems),
+                        )
+                        try:
+                            assistant.commit_pm_ping(chat_id_str, last_triage_evaluated=now.isoformat())
+                        except Exception as commit_err:
+                            logger.debug("Failed to commit last_triage_evaluated for %s: %s", chat_id, commit_err)
+                        continue
 
             # 6. Отправка в Telegram через tg_safety (с уважением FloodWait без штрафа ping_failures)
             send_outcome = await tg_safety.send_message(

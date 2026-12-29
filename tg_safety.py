@@ -293,6 +293,8 @@ _TERMINAL_NAMES = frozenset({
     "UserIsBotError", "InputUserDeactivatedError", "UserPrivacyRestrictedError",
     "UserDeactivatedError", "UserDeactivatedBanError", "UserBannedInChannelError",
     "UserKickedError", "EntityTypeError",
+    "UserAdminInvalidError", "RightForbiddenError", "UserNotParticipantError",
+    "ParticipantIdInvalidError", "ChatNotModifiedError",
 })
 
 # Подмножество терминального, где отказ на стороне ВРАЧА: заблокировал бота,
@@ -907,3 +909,50 @@ async def get_messages(client, chat_id, timeout=DEFAULT_TIMEOUT_SECONDS,
         lambda: client.get_messages(chat_id, **kwargs),
         op=op, chat_id=chat_id, timeout=timeout, logger=logger,
     )
+
+
+async def get_permissions(client, chat_id, user_id, timeout=15.0,
+                          op="get_permissions", logger=None):
+    return await guard(
+        lambda: client.get_permissions(chat_id, user_id),
+        op=op, chat_id=chat_id, timeout=timeout, logger=logger,
+    )
+
+
+async def edit_permissions(client, chat_id, user_id, timeout=20.0,
+                           op="edit_permissions", logger=None, **kwargs):
+    return await guard(
+        lambda: client.edit_permissions(chat_id, user_id, **kwargs),
+        op=op, chat_id=chat_id, timeout=timeout, logger=logger,
+    )
+
+
+async def notify_admins(client, recipient_ids, text, *, buttons=None,
+                        parse_mode="html", timeout=20.0,
+                        op="notify_admins", logger=None):
+    """
+    Отправляет служебное уведомление каждому получателю независимо:
+    FloodWait или закрытая личка у одного админа не мешают доставке остальным.
+    """
+    log = logger or _LOG
+    results = {}
+    seen = set()
+    for raw_id in (recipient_ids or ()):
+        try:
+            uid = int(raw_id)
+        except (TypeError, ValueError):
+            continue
+        if uid <= 0 or uid in seen:
+            continue
+        seen.add(uid)
+        kwargs = {"parse_mode": parse_mode}
+        if buttons is not None:
+            kwargs["buttons"] = buttons
+        out = await send_message(client, uid, text, timeout=timeout, op=op, logger=log, **kwargs)
+        results[uid] = bool(getattr(out, "ok", False))
+        if not results[uid]:
+            log.warning(
+                "tg_safety.notify_admins: failed for recipient=%s op=%s reason=%s",
+                uid, op, getattr(out, "reason", "unknown"),
+            )
+    return results
