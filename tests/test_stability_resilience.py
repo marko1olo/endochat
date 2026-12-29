@@ -214,7 +214,12 @@ def test_backup_database_atomic_and_verified(isolated_env):
 
 
 def test_acquire_single_instance_lock_exits_75_and_start_bat_handles_75(tmp_path, monkeypatch):
-    bat_text = Path(os.path.join(_REPO_ROOT, "start.bat")).read_text(encoding="utf-8")
+    bat_path = Path(os.path.join(_REPO_ROOT, "start.bat"))
+    bat_raw = bat_path.read_bytes()
+    assert not bat_raw.startswith(b"\xef\xbb\xbf")
+    assert bat_raw.count(b"\r\n") == bat_raw.count(b"\n")
+    assert all(b < 128 for b in bat_raw)
+    bat_text = bat_raw.decode("ascii")
     assert 'if "%BOT_EXIT%"=="75"' in bat_text
 
     if sys.platform == "win32":
@@ -240,13 +245,60 @@ def test_acquire_single_instance_lock_exits_75_and_start_bat_handles_75(tmp_path
             assert exc_pid.value.code == 75
 
         proc = subprocess.run(
-            ["cmd", "/c", os.path.join(_REPO_ROOT, "start.bat")],
+            ["cmd", "/c", str(bat_path)],
             env={**os.environ, "STOMCHAT_DRY_RUN": "1"},
             capture_output=True,
             text=True,
             timeout=10,
         )
         assert proc.returncode == 0
+
+        # Real end-to-end cmd.exe supervisor loop test (path with spaces and parens).
+        # Covers exit 0 (health_check restart), 78 (watchdog), and 75 (single-instance stop),
+        # plus non-interactive stdin fallback sleep (prevents 0s hot-loop on redirected stdin).
+        import shutil
+        import time
+
+        sim_dir = tmp_path / "bot (x) supervisor"
+        sim_dir.mkdir()
+        shutil.copy2(bat_path, sim_dir / "start.bat")
+        (sim_dir / "config.py").write_text("", encoding="utf-8")
+        (sim_dir / "runtime_guard.py").write_text(
+            "def disable_console_quick_edit(): return False\n", encoding="utf-8"
+        )
+        (sim_dir / "main.py").write_text(
+            "import pathlib, sys\n"
+            "codes = [0, 78, 75]\n"
+            "log = pathlib.Path('runs.txt')\n"
+            "idx = len(log.read_text(encoding='utf-8').splitlines()) if log.exists() else 0\n"
+            "code = codes[idx] if idx < len(codes) else 75\n"
+            "with log.open('a', encoding='utf-8') as fh:\n"
+            "    fh.write(f'{code}\\n')\n"
+            "sys.exit(code)\n",
+            encoding="utf-8",
+        )
+        t0 = time.monotonic()
+        loop_env = {k: v for k, v in os.environ.items() if k.upper() != "STOMCHAT_DRY_RUN"}
+        loop_proc = subprocess.run(
+            ["cmd", "/c", str(sim_dir / "start.bat")],
+            cwd=str(sim_dir),
+            env=loop_env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=45,
+        )
+        elapsed = time.monotonic() - t0
+        assert loop_proc.returncode == 0, f"stderr={loop_proc.stderr!r} stdout={loop_proc.stdout!r}"
+        assert "was unexpected" not in (loop_proc.stderr or "").lower()
+        assert elapsed >= 9.0, f"expected >=9s sleep across 2 restarts, got {elapsed:.2f}s"
+        runs = (sim_dir / "runs.txt").read_text(encoding="utf-8").splitlines()
+        assert runs == ["0", "78", "75"]
+        sup_log = (sim_dir / "bot_supervisor.log").read_text(encoding="utf-8", errors="replace")
+        assert "Bot stopped with code 0. Restart in 5 seconds..." in sup_log
+        assert "Bot stopped with code 78. Restart in 5 seconds..." in sup_log
+        assert "Another bot instance is already running (code 75). Supervisor exiting cleanly." in sup_log
 
 
 def test_runtime_guard_utf8_and_loop_scoped_semaphore(isolated_env, tmp_path):
