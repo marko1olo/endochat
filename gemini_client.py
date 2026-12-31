@@ -2396,6 +2396,7 @@ def generate_text(prompt, status_context=None, timeout=None):
     _tried_fb_keenable = False
     while media_round < max_media_rounds and not out_of_budget:
         min_cooldown_seen = float('inf')
+        heavy_timeouts_seen = 0
         for model_index, (model_name, provider) in enumerate(active_cascade):
             # Для медиа-задач Gemini пробуются первыми (в начале active_cascade).
             # Если все Gemini в раунде исчерпаны/на кулдауне, каскад переключается на
@@ -2502,8 +2503,8 @@ def generate_text(prompt, status_context=None, timeout=None):
                 )
             ):
                 # Живой инцидент: одиночный сокет deepseek-v4.1-flash висел 221.5с при штатных
-                # ответах 24–101с; потолок 125с сохраняет глубокие рассуждения и защищает врача от 4-мин простоя.
-                _ar_cap = min(_ar_cap, 125.0)
+                # ответах 24–101с; потолок 110с сохраняет глубокие рассуждения и защищает врача от 4-мин простоя.
+                _ar_cap = min(_ar_cap, 110.0)
             ar_model_deadline = (
                 time.monotonic() + _ar_cap
                 if (
@@ -2711,6 +2712,21 @@ def generate_text(prompt, status_context=None, timeout=None):
                         call_timeout = round(min(call_timeout, _heavy_spare, _heavy_slice), 2)
                     else:
                         call_timeout = round(min(call_timeout, _heavy_spare), 2)
+                if (
+                    is_chatbot
+                    and not is_triage
+                    and not is_validator
+                    and not is_last_model
+                    and provider != "agentrouter"
+                    and _is_heavy_cur
+                    and heavy_timeouts_seen >= 1
+                ):
+                    # После медленного таймаута предыдущей тяжёлой модели (напр. deepseek ~110s)
+                    # ограничиваем тяжёлые Gemini-фоллбэки даже если все fast-tail Gemini временно на бане,
+                    # чтобы не копить 258s ожидания подряд.
+                    _post_to_cap = 35.0 if heavy_timeouts_seen == 1 else 25.0
+                    _post_min = model_min_budget_seconds(model_name, provider, is_triage=False)
+                    call_timeout = round(min(call_timeout, max(_post_min, _post_to_cap)), 2)
 
                 client = None
                 adapted_prompt = None
@@ -3658,9 +3674,10 @@ def generate_text(prompt, status_context=None, timeout=None):
                         and _is_timeout_error(err_msg, exc)
                         and _attempt_elapsed >= 10.0
                     ):
+                        heavy_timeouts_seen += 1
                         logger.warning(
-                            "Heavy model %s/%s hit slow timeout (%.1fs >= 10.0s); moving to next model instead of retrying second key.",
-                            provider, model_name, _attempt_elapsed,
+                            "Heavy model %s/%s hit slow timeout (%.1fs >= 10.0s, count=%d); moving to next model instead of retrying second key.",
+                            provider, model_name, _attempt_elapsed, heavy_timeouts_seen,
                         )
                         break
 

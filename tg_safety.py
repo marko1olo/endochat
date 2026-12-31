@@ -950,7 +950,12 @@ async def notify_admins(client, recipient_ids, text, *, buttons=None,
             kwargs["buttons"] = buttons
         out = await send_message(client, uid, text, timeout=timeout, op=op, logger=log, **kwargs)
         results[uid] = bool(getattr(out, "ok", False))
-        if not results[uid]:
+        if results[uid]:
+            log.info(
+                "tg_safety.notify_admins: delivered ok for recipient=%s op=%s",
+                uid, op,
+            )
+        else:
             log.warning(
                 "tg_safety.notify_admins: failed for recipient=%s op=%s reason=%s",
                 uid, op, getattr(out, "reason", "unknown"),

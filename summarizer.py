@@ -1620,10 +1620,46 @@ def _extract_digest_topics(html_doc: str, max_t: int = 3, include_dynamic_sectio
                 return True
         return False
 
+    _CLINICAL_TAIL_KEEP = frozenset({
+        "mta", "prp", "prf", "bopt", "cbct", "клкт", "оптг", "эод", "эдта", "edta",
+        "сиц", "cad", "cam", "fdi", "dmg", "gc", "naocl", "fuji", "biodentine",
+        "panavia", "variolink", "relyx", "straumann", "osstem", "nobel", "dentium",
+        "neodent", "ankylos", "megagen", "zirconia", "emax", "e.max", "ids", "dme",
+        "pui", "xp", "mb2", "мв2", "мта", "свш", "внчс", "москва", "спб", "минск",
+    })
+
+    def _is_clinical_tail_token(tok: str) -> bool:
+        low = tok.strip(" .").lower()
+        return low in _CLINICAL_TAIL_KEEP or "." in tok or any(ch.isdigit() for ch in tok)
+
+    def _strip_case_author_tail(title: str) -> str:
+        """Убирает хвост «— Имя» в тизере кейса (не трогая клинические формулировки, бренды и аббревиатуры)."""
+        if not case_prefix_re.match(title):
+            return title
+        # Явная атрибуция: «— разбор кейса Доктора Сергеева» / «— доктор Иванов» (имя с заглавной буквы, не «— доктор прав»)
+        t = re.sub(
+            r'\s*[–—-]\s*(?:разбор\s+кейса\s+)?(?:доктор[а-яё]*|др\.?|dr\.?)\s+[A-ZА-ЯЁ][a-zа-яёA-Za-z0-9._-]{1,28}(?:\s+[A-ZА-ЯЁ][a-zа-яёA-Za-z0-9._-]{1,24})?\s*$',
+            '',
+            title,
+        )
+        # Одиночное имя/ник (или «Имя Фамилия») после ?/!/…/) и тире: «... — виноват ли протез? — Yarik»
+        if t == title:
+            m_q = re.search(
+                r'(?<=[?!…)])\s*[–—]\s*([A-ZА-ЯЁ][A-Za-zА-Яа-яЁё0-9._-]{1,22})(?:\s+[A-ZА-ЯЁ][a-zа-яёA-Za-z0-9._-]{1,22})?\s*$',
+                title,
+            )
+            if m_q and not _is_clinical_tail_token(m_q.group(1)):
+                t = title[:m_q.start()]
+        if t == title and (title.count("—") + title.count("–")) >= 2:
+            m_tail = re.search(r'\s*[–—]\s*([A-ZА-ЯЁ][a-zа-яёA-Za-z0-9._-]{1,22})\s*$', title)
+            if m_tail and not _is_clinical_tail_token(m_tail.group(1)):
+                t = title[:m_tail.start()]
+        return t.strip(' :–—-.')
+
     def _try_add(raw: str, *, allow_bare_section: bool = False) -> None:
         if len(candidates) >= max_t:
             return
-        norm = _format_topic_label(raw)
+        norm = _format_topic_label(_strip_case_author_tail(html.unescape(re.sub(r'<[^>]+>', '', raw or '')).strip()))
         if not norm:
             return
         norm_upper = norm.upper()
@@ -1668,6 +1704,19 @@ def _extract_digest_topics(html_doc: str, max_t: int = 3, include_dynamic_sectio
             _try_add(m.group(1) or m.group(2))
             if len(candidates) >= max_t:
                 break
+
+    # Если из-за дедупликации выпал промежуточный номер («Кейс 1» -> «Кейс 3»),
+    # убираем цифру в тизере («Кейс: ...»), не искажая ссылку на нумерацию в полной статье.
+    case_nums = []
+    for c in candidates:
+        m_num = re.match(r'^(Кейс|Клинический случай|Случай)\s*(\d+)([:\s\-–—.]+)(.+)$', c, re.IGNORECASE)
+        if m_num:
+            case_nums.append(int(m_num.group(2)))
+    if len(case_nums) >= 2 and case_nums != list(range(case_nums[0], case_nums[0] + len(case_nums))):
+        candidates = [
+            re.sub(r'^(Кейс|Клинический случай|Случай)\s*\d+([:\s\-–—.]+)', r'\1: ', c, flags=re.IGNORECASE)
+            for c in candidates
+        ]
 
     return candidates[:max_t]
 

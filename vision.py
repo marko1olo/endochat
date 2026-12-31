@@ -334,8 +334,10 @@ def extract_vision_metadata(raw_text: str) -> dict:
             parsed["modality"] = "PANORAMIC_OPG"
         elif any(w in sec_lower for w in ["клиническ", "фото", "внутриротов", "clinical"]):
             parsed["modality"] = "CLINICAL_PHOTO"
-        elif any(w in sec_lower for w in ["немедицинск", "скриншот", "мем", "non_dental"]):
+        elif any(w in sec_lower for w in ["немедицинск", "мем", "non_dental"]):
             parsed["modality"] = "NON_DENTAL"
+        elif "скриншот" in sec_lower:
+            parsed["modality"] = "CLINICAL_PHOTO" if _is_dental_cad_screenshot(sec_lower) else "NON_DENTAL"
         else:
             parsed["modality"] = classify_modality_fallback(sec_text)
 
@@ -366,25 +368,43 @@ def extract_vision_metadata(raw_text: str) -> dict:
     return {}
 
 
+_CAD_SCREENSHOT_SOFTWARE_RE = re.compile(
+    r'(?i)\b(?:exocad|cad\s*/\s*cam|cad[-\s]программ\w*|3shape|itero|medit|hyperdent|bluecam|cerec|inlab|blender\s+for\s+dental)\b'
+)
+_NON_DENTAL_SCREENSHOT_NOISE_RE = re.compile(
+    r'(?i)(?:не\s+является\s+скриншот|прайс[-\s]?лист|переписк\w*\s+в\s+telegram|реклам\w*\s+работ|заработ\w*|'
+    r'₽|руб\.?\s*/|[$€]\s*\d+\s*в\s*день|\d+\s*[$€]\s*в\s*день|афиш\w*|выступлени\w*)'
+)
+_MEME_WORD_RE = re.compile(r'(?i)\bмем(?:а|ы|ов|у|ом|е|ами|ах)?\b')
+
+
+def _is_dental_cad_screenshot(text: str) -> bool:
+    """True только для реальных скриншотов стоматологических CAD/CAM-интерфейсов (не прайсов/спама/отрицаний)."""
+    if not text or _NON_DENTAL_SCREENSHOT_NOISE_RE.search(text):
+        return False
+    return bool(_CAD_SCREENSHOT_SOFTWARE_RE.search(text))
+
+
 def classify_modality_fallback(text: str) -> str:
     """Безопасный фоллбек определения модальности по тексту, если JSON отсутствовал."""
     if not text:
         return "UNKNOWN"
     t = text.lower()
-    if any(s in t for s in ["скриншот", "мем", "бутылк", "немедицинск", "документ"]):
+    if _MEME_WORD_RE.search(t) or any(s in t for s in ["бутылк", "немедицинск", "документ"]):
         return "NON_DENTAL"
     if any(s in t for s in ["срез кт", "компьютерная томография", "клкт", "томограмм", "cbct", "аксиальн", "корональн", "сагиттальн"]):
         return "CBCT"
     if any(s in t for s in ["оптг", "панорамный снимок", "ортопантомограмм"]):
         return "PANORAMIC_OPG"
+    if any(x in t for x in ["прицельн", "визиограф", "радиовизиогр", "периапикальн"]):
+        return "PERIAPICAL_XRAY"
+    if "скриншот" in t:
+        return "CLINICAL_PHOTO" if _is_dental_cad_screenshot(t) else "NON_DENTAL"
     if any(s in t for s in [
         "клиническая фотография", "клиническое фото", "фотопротокол", "внутриротовое фото",
         "фотография полости рта", "фото полости рта", "зубной протез", "слепочн", "оттиск", "препарирован"
     ]):
-        if not any(x in t for x in ["прицельный", "визиограф", "радиовизиогр"]):
-            return "CLINICAL_PHOTO"
-    if any(x in t for x in ["прицельн", "визиограф", "радиовизиогр", "периапикальн"]):
-        return "PERIAPICAL_XRAY"
+        return "CLINICAL_PHOTO"
     return "UNKNOWN"
 
 
@@ -483,12 +503,22 @@ def clean_vision_artifacts(text: str) -> str:
     text = re.sub(r'</?(?:разбор|до\s*\d+\s*симв|\d+\s*симв|мета[лд]анные|metadata|clinical_protocol)[^>]*>', '', text, flags=re.IGNORECASE)
     # 2. Удаляем любые сырые JSON блоки с метаданными modality (balanced-brace, без осиротевших })
     text = _strip_modality_json_blocks(text)
-    # 3. Удаляем служебные заголовки секций
+    # 3. Удаляем служебные заголовки секций и утёкшие плейсхолдеры промпта "(разбор)", "(без кавычек)"
     text = re.sub(r'\[(?:ПОДРОБНОЕ\s+ОПИСАНИЕ|КРАТКАЯ\s+ПОДПИСЬ|МЕТАДАННЫЕ|METADATA)\]', '', text, flags=re.IGNORECASE)
+    text = re.sub(r'(?im)^[ \t]*\((?:подробный\s+разбор|клинический\s+разбор|разбор|без\s+кавычек|краткая\s+подпись|подпись)\)[ \t]*$', '', text)
     # 4. Удаляем каркасные рубрикаторы строго с начала строки (### Разбор снимков, ### Структурированный синтез)
     text = re.sub(r'(?m)^[ \t]*#{1,6}[ \t]*(?:Разбор\s+снимков|Структурированный\s+синтез|Клиническое\s+описание)[ \t]*:?', '', text, flags=re.IGNORECASE)
     # 5. Очищаем возможную примесь CJK-иероглифов (например от Qwen/DeepSeek thinking leaks)
     text = re.sub(r'[\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff]+', '', text)
+    # 6. Убираем дублирующуюся финальную строку-подпись (когда модель повторяет заголовок до и после "(разбор)")
+    lines = text.splitlines()
+    non_empty = [i for i, ln in enumerate(lines) if ln.strip()]
+    if len(non_empty) >= 2:
+        i_last, i_prev = non_empty[-1], non_empty[-2]
+        if lines[i_last].strip().lower() == lines[i_prev].strip().lower():
+            del lines[i_last]
+            text = "\n".join(lines)
+    text = re.sub(r'\n{3,}', '\n\n', text)
     text = re.sub(r'[ \t]{2,}', ' ', text)
     return text.strip()
 
@@ -1571,7 +1601,11 @@ async def describe_image(file_paths, caption: str = None, is_passive: bool = Fal
                     image_bytes_list = fitted_bytes
                     image_urls = _build_image_data_urls(image_bytes_list)
 
-            context = f" Контекст от автора: '{caption}'." if caption else ""
+            context = (
+                f" Контекст от автора: '{caption}'. "
+                "Если автор явно указал соответствие цветов/зон/чисел на кадре или схеме, сохраняй это соответствие точно — не меняй цвета и значения местами."
+                if caption else ""
+            )
             # Описание снимка уходит в отвечающий промпт и становится основанием
             # клинического комментария. Прежняя формулировка прямо приглашала
             # называть патологию, не ограничивая домысливание: модель зрения
@@ -1609,7 +1643,7 @@ async def describe_image(file_paths, caption: str = None, is_passive: bool = Fal
                 f"«не видно» — полноценный ответ; без выдуманных чисел (миллиметры, длина, дефект), если не читаются на снимке. "
                 f"Фото: 3-6 фраз. "
                 f"{clinical_cognitive_core.VISION_COGNITIVE_ARCHITECTURE} "
-                f"{language_directive}\n"f"[ПОДРОБНОЕ ОПИСАНИЕ]\n(разбор)\n"f"[КРАТКАЯ ПОДПИСЬ]\n(без кавычек)\n"f"[МЕТАДАННЫЕ]\n"
+                f"{language_directive}\n"f"[ПОДРОБНОЕ ОПИСАНИЕ]\n"f"[КРАТКАЯ ПОДПИСЬ]\n"f"[МЕТАДАННЫЕ]\n"
                 f'{{"modality":"PERIAPICAL_XRAY|CBCT|PANORAMIC_OPG|CLINICAL_PHOTO|NON_DENTAL","has_clinical_doubt":bool,"target_tooth":11-48 or 51-85|null,"doubt_subject":str|null,"recommended_quadrant":2|3|4|null}}'
             )
 

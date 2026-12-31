@@ -1893,6 +1893,14 @@ async def scheduler_task(bot_client):
                         _clear_summary_failure("backup", now)
                     elif backup_outcome.get("transient_failed"):
                         _handle_summary_failure("backup", now)
+                    elif backup_outcome.get("permanent_failed"):
+                        # Все получатели постоянно недоступны (PeerIdInvalidError / deactivated):
+                        # ставим тихий 12ч backoff без ложного CRITICAL про RPD и без пометки last_backup_date.
+                        summary_retry_after[("backup", backup_date)] = now + timedelta(hours=12)
+                        logger.warning(
+                            "Daily DB backup postponed 12h: all recipients permanently unreachable (permanent_failed=%s).",
+                            backup_outcome.get("permanent_failed"),
+                        )
                 except Exception as backup_err:
                     logger.exception("Daily DB backup cycle failed: %s", backup_err)
                     _handle_summary_failure("backup", now)
@@ -1940,13 +1948,23 @@ async def send_db_backup_to_recipients(
             pending.append(uid)
 
         if not pending:
+            delivered_any = bool(sent_targets)
+            all_done = delivered_any or not permanent_failed
             if not force:
-                save_backup_scheduler_date(target_date)
+                if all_done:
+                    save_backup_scheduler_date(target_date)
+                else:
+                    logger.error(
+                        "DB backup for %s was NOT delivered to ANY recipient (permanent_failed=%s) — "
+                        "refusing to mark last_backup_date.",
+                        target_date,
+                        permanent_failed,
+                    )
             return {
                 "sent": [],
                 "permanent_failed": permanent_failed,
                 "transient_failed": [],
-                "all_done": True,
+                "all_done": all_done,
             }
 
         sent_ok = []
@@ -2016,8 +2034,18 @@ async def send_db_backup_to_recipients(
                         transient_failed.append(uid)
                         logger.exception("Transient error sending DB backup to user_id=%s: %s", uid, exc)
 
-            if not force and not transient_failed:
-                save_backup_scheduler_date(target_date)
+            delivered_any = bool(sent_targets) or bool(sent_ok)
+            all_done = (not transient_failed) and (delivered_any or not permanent_failed)
+            if not force:
+                if all_done:
+                    save_backup_scheduler_date(target_date)
+                elif not transient_failed and permanent_failed:
+                    logger.error(
+                        "DB backup for %s was NOT delivered to ANY recipient (permanent_failed=%s) — "
+                        "refusing to mark last_backup_date.",
+                        target_date,
+                        permanent_failed,
+                    )
 
             if permanent_failed and isinstance(MY_ID, int) and MY_ID > 0 and MY_ID in sent_ok:
                 need_start = [str(u) for u in permanent_failed if u != MY_ID]
@@ -2040,7 +2068,7 @@ async def send_db_backup_to_recipients(
                 "sent": sent_ok,
                 "permanent_failed": permanent_failed,
                 "transient_failed": transient_failed,
-                "all_done": len(transient_failed) == 0,
+                "all_done": all_done,
             }
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)

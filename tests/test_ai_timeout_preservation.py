@@ -184,3 +184,75 @@ def test_agentrouter_compute_call_timeout_budget_650():
     )
     assert t >= 600.0, f"Expected >= 600.0s for 650s budget, got {t}s"
     assert t <= 650.0
+
+
+def test_outreach_stays_on_fast_low_cascade_and_heavy_timeout_caps_fallbacks():
+    """pm_personalized_outreach (LOW) не падает в deepseek HIGH, а таймаут heavy режет следующие Gemini до 35/25с."""
+    import tempfile
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    cas = gemini_client.cascade_for_context({"kind": "pm_personalized_outreach", "thinking_level": "LOW"})
+    assert cas[0] == ("gemini-3.1-flash-lite", "gemini")
+    assert cas[0][1] != "agentrouter"
+
+    seen = []
+    ticks = [0.0]
+
+    def _fake_mono():
+        val = ticks[0]
+        ticks[0] += 0.01
+        return val
+
+    # Simulate each timeout call taking >10s so heavy_timeouts_seen increments
+    def _timeout_client(provider, api_key, timeout=650.0):
+        class _Comp:
+            def create(self, **kwargs):
+                model = kwargs["model"]
+                seen.append((provider, model, timeout))
+                ticks[0] += 15.0
+                if model != "gemini-3.6-flash":
+                    raise TimeoutError("Request timed out.")
+                return SimpleNamespace(
+                    choices=[SimpleNamespace(message=SimpleNamespace(content="Коллегиальный ответ по эндодонтии зуба 36 с изоляцией."), finish_reason="stop")]
+                )
+
+        return SimpleNamespace(chat=SimpleNamespace(completions=_Comp()))
+
+    fake_cascade = [
+        ("deepseek-v4.1-flash", "agentrouter"),
+        ("gemini-helium", "gemini"),
+        ("gemini-4-hydrogen", "gemini"),
+        ("gemini-3.6-flash", "gemini"),
+    ]
+    with (
+        tempfile.TemporaryDirectory() as tmpdir,
+        patch.multiple(
+            gemini_client,
+            BANNED_MODELS_FILE=os.path.join(tmpdir, "banned_models.json"),
+            BANNED_MODEL_REASONS_FILE=os.path.join(tmpdir, "banned_model_reasons.json"),
+            KEY_COOLDOWN_FILE=os.path.join(tmpdir, "key_cooldowns.json"),
+            MODEL_KEY_COOLDOWN_FILE=os.path.join(tmpdir, "model_key_cooldowns.json"),
+            MODEL_FAILURES_FILE=os.path.join(tmpdir, "model_failures.json"),
+            GROUNDING_COOLDOWN_FILE=os.path.join(tmpdir, "grounding_cooldowns.json"),
+        ),
+        patch.object(gemini_client, "cascade_for_context", return_value=fake_cascade),
+        patch.object(gemini_client, "provider_pool", return_value=["fake-key"]),
+        patch.object(gemini_client, "available_keys", return_value=(["fake-key"], [], 0)),
+        patch.object(gemini_client, "get_banned_models", return_value={}),
+        patch.object(gemini_client, "get_provider_client", side_effect=_timeout_client),
+        patch.object(gemini_client, "_sleep_with_status"),
+        patch.object(gemini_client.time, "monotonic", side_effect=_fake_mono),
+    ):
+        res = gemini_client.generate_text(
+            "Клинический вопрос по эндодонтии зуба 36.",
+            status_context={"kind": "pm_chat", "thinking_level": "HIGH"},
+            timeout=360.0,
+        )
+
+    assert res is not None and "36" in res.text
+    by_model = {m: t for _p, m, t in seen}
+    assert by_model["deepseek-v4.1-flash"] <= 110.0
+    assert by_model["gemini-helium"] <= 35.0
+    assert by_model["gemini-4-hydrogen"] <= 25.0
+    assert by_model["gemini-3.6-flash"] > 0

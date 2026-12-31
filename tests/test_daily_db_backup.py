@@ -215,3 +215,49 @@ async def test_assistant_routes_pm_backup_command_to_registered_handler(monkeypa
     assert called[0][2] == "/backup all"
     assert assistant.get_pm_command_timeout("/backup") == 240.0
     assert assistant.get_pm_command_timeout("/help") == 60.0
+
+
+@pytest.mark.asyncio
+async def test_send_db_backup_refuses_to_mark_date_when_all_recipients_permanently_fail(tmp_path, monkeypatch):
+    import backup_db
+    import main
+
+    class PeerIdInvalidError(Exception):
+        pass
+
+    src_db = tmp_path / "perm_fail.db"
+    _make_sample_wal_db(src_db)
+    state_file = tmp_path / "bot_state.json"
+    monkeypatch.setattr(main, "SCHEDULER_STATE_PATH", str(state_file))
+    monkeypatch.setattr(main, "SCHEDULER_STATE_BAK_PATH", str(tmp_path / "bot_state.json.bak"))
+    main._UNREACHABLE_REPORT_TARGETS.clear()
+    main._DEAD_BACKUP_TARGETS.clear()
+    main.save_scheduler_state(date(2026, 12, 29), date(2026, 12, 28), last_backup_date=date(2026, 12, 29))
+
+    real_create = backup_db.create_compressed_db_backup
+    bot = MagicMock()
+    bot.get_input_entity = AsyncMock(return_value=MagicMock())
+    bot.send_file = AsyncMock(side_effect=PeerIdInvalidError("bots cannot start conversations"))
+
+    target_day = date(2026, 12, 30)
+    with patch.object(backup_db, "create_compressed_db_backup", side_effect=lambda _s=None, output_dir=None, **_k: real_create(src_path=src_db, output_dir=output_dir)):
+        # Day 1: pending=[3003], fails permanently -> must NOT mark last_backup_date
+        r1 = await main.send_db_backup_to_recipients(
+            bot, recipient_ids=[3003], report_date=target_day, source_label="daily_backup", force=False,
+        )
+        assert r1["sent"] == []
+        assert r1["permanent_failed"] == [3003]
+        assert r1["all_done"] is False
+        assert main.load_backup_scheduler_date() == date(2026, 12, 29)
+
+        # Day 2: 3003 already in _DEAD_BACKUP_TARGETS, pending=[] -> still must NOT mark last_backup_date
+        next_day = date(2026, 12, 31)
+        r2 = await main.send_db_backup_to_recipients(
+            bot, recipient_ids=[3003], report_date=next_day, source_label="daily_backup", force=False,
+        )
+        assert r2["sent"] == []
+        assert r2["permanent_failed"] == [3003]
+        assert r2["all_done"] is False
+        assert main.load_backup_scheduler_date() == date(2026, 12, 29)
+    main._DEAD_BACKUP_TARGETS.clear()
+    main._UNREACHABLE_REPORT_TARGETS.clear()

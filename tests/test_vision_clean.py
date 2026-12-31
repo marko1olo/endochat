@@ -512,6 +512,24 @@ def test_vision_resolution_budget_groq_compression_max_tokens_and_short_endings(
     assert tr and seen_tr_tokens == [None]
 
 
+def test_vision_artifact_cleanup_and_cad_screenshot_modality_safety():
+    cleaned = vision.clean_vision_artifacts(
+        "На скриншоте CAD/CAM Exocad: зазор 20 мкм.\n\nНастройка зазора\n\n(разбор)\n\n(без кавычек)\n\nНастройка зазора"
+    )
+    assert "(разбор)" not in cleaned.lower()
+    assert "(без кавычек)" not in cleaned.lower()
+    assert cleaned.count("Настройка зазора") == 1
+
+    assert vision.classify_modality_fallback("Скриншот CAD/CAM интерфейса Exocad: цементный зазор") == "CLINICAL_PHOTO"
+    assert vision.classify_modality_fallback("Скриншот панорамного снимка ОПТГ: имплант и коронка 3.6") == "PANORAMIC_OPG"
+    assert vision.classify_modality_fallback("Скриншот прицельного снимка: коронка на зубе 2.6") == "PERIAPICAL_XRAY"
+    assert vision.classify_modality_fallback("Скриншот поста про выступление министра культуры") == "NON_DENTAL"
+    assert vision.classify_modality_fallback("Скриншот прайс-листа клиники, коронка 25000 руб") == "NON_DENTAL"
+    assert vision.classify_modality_fallback("Скриншот рекламы работы с имплантами 250$ в день") == "NON_DENTAL"
+    assert vision.classify_modality_fallback("Не является скриншотом Exocad, обычное фото") == "NON_DENTAL"
+    assert vision.classify_modality_fallback("Клиническая фотография резорбируемой мембраны при костной пластике") == "CLINICAL_PHOTO"
+
+
 if __name__ == "__main__":
     test_vision_dual_parsing_clean()
     test_note_key_failure_request_id_402_404_sensitive_words_not_banned()
