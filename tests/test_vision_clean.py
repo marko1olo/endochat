@@ -512,7 +512,7 @@ def test_vision_resolution_budget_groq_compression_max_tokens_and_short_endings(
     assert tr and seen_tr_tokens == [None]
 
 
-def test_vision_artifact_cleanup_and_cad_screenshot_modality_safety():
+def test_vision_artifact_cleanup_and_cad_prompt_contract():
     cleaned = vision.clean_vision_artifacts(
         "На скриншоте CAD/CAM Exocad: зазор 20 мкм.\n\nНастройка зазора\n\n(разбор)\n\n(без кавычек)\n\nНастройка зазора"
     )
@@ -520,14 +520,35 @@ def test_vision_artifact_cleanup_and_cad_screenshot_modality_safety():
     assert "(без кавычек)" not in cleaned.lower()
     assert cleaned.count("Настройка зазора") == 1
 
-    assert vision.classify_modality_fallback("Скриншот CAD/CAM интерфейса Exocad: цементный зазор") == "CLINICAL_PHOTO"
+    # Fallback keeps clean modality priority and word-bounded meme check (no currency/poster regex soup)
     assert vision.classify_modality_fallback("Скриншот панорамного снимка ОПТГ: имплант и коронка 3.6") == "PANORAMIC_OPG"
     assert vision.classify_modality_fallback("Скриншот прицельного снимка: коронка на зубе 2.6") == "PERIAPICAL_XRAY"
     assert vision.classify_modality_fallback("Скриншот поста про выступление министра культуры") == "NON_DENTAL"
-    assert vision.classify_modality_fallback("Скриншот прайс-листа клиники, коронка 25000 руб") == "NON_DENTAL"
-    assert vision.classify_modality_fallback("Скриншот рекламы работы с имплантами 250$ в день") == "NON_DENTAL"
-    assert vision.classify_modality_fallback("Не является скриншотом Exocad, обычное фото") == "NON_DENTAL"
     assert vision.classify_modality_fallback("Клиническая фотография резорбируемой мембраны при костной пластике") == "CLINICAL_PHOTO"
+    assert vision.classify_modality_fallback("Смешной мем про понедельник") == "NON_DENTAL"
+
+    # CAD/CAM screenshot classification lives in the Vision LLM prompt, not substring blacklists
+    captured_prompts = []
+
+    async def _fake_cascade(img_bytes, img_urls, sys_prompt, **_kw):
+        captured_prompts.append(sys_prompt)
+        return vision.VisionDescription(
+            "CAD/CAM моделирование в Exocad.", image_urls=img_urls, short_caption="Exocad", metadata={"modality": "CLINICAL_PHOTO"}
+        )
+
+    with (
+        tempfile.TemporaryDirectory() as tmpdir,
+        patch.object(vision, "VISION_CACHE_FILE", os.path.join(tmpdir, "vc.json")),
+        patch.object(vision, "_describe_bytes_cascade", side_effect=_fake_cascade),
+    ):
+        from PIL import Image
+        img_file = Path(tmpdir) / "cad.jpg"
+        Image.new("RGB", (4, 4), color=(120, 180, 120)).save(img_file, format="JPEG")
+        res = asyncio.run(vision.describe_image([str(img_file)], caption="Зеленая зона 0, желтая 0,045", use_cache=False))
+    assert res is not None and captured_prompts
+    assert "CAD/CAM" in captured_prompts[0] and "НЕ NON_DENTAL" in captured_prompts[0]
+    assert "(разбор)" not in captured_prompts[0] and "(без кавычек)" not in captured_prompts[0]
+    assert "не меняй цвета и значения местами" in captured_prompts[0]
 
 
 if __name__ == "__main__":

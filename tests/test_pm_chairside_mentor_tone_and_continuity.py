@@ -234,17 +234,17 @@ class TestPMChairsideMentorToneAndContinuity(unittest.IsolatedAsyncioTestCase):
             "Врач (сейчас): обошел",
         ]
 
-        # 1. Валидатор отклоняет из-за краткости / отсутствия альтернативного плана / отсутствия каталожных артикулов
-        paranoid_reasons = [
-            "слишком краткий ответ, нет альтернативного плана",
-            "черновик короткий, отсутствует трехшаговый стандарт",
-            "не описан домашний режим пациента и сроки контроля",
-            "нет каталожных артикулов и мало информации",
+        # 1. Валидатор отклоняет по неклинической категории style/format (краткость, нет 3-шагов/артикулов)
+        paranoid_cases = [
+            ("style", "слишком краткий ответ, нет альтернативного плана"),
+            ("format", "черновик короткий, отсутствует трехшаговый стандарт"),
+            ("format", "не описан домашний режим пациента и сроки контроля"),
+            ("format", "нет каталожных артикулов и мало информации"),
         ]
 
-        for reason in paranoid_reasons:
-            with self.subTest(reason=reason):
-                fake_llm_json = f'{{"ok": false, "reason": "{reason}"}}'
+        for category, reason in paranoid_cases:
+            with self.subTest(category=category, reason=reason):
+                fake_llm_json = f'{{"ok": false, "category": "{category}", "reason": "{reason}"}}'
                 mock_resp = MagicMock()
                 mock_resp.text = fake_llm_json
 
@@ -254,9 +254,25 @@ class TestPMChairsideMentorToneAndContinuity(unittest.IsolatedAsyncioTestCase):
                     )
                     self.assertTrue(
                         ok,
-                        f"Лаконичный chairside-ответ не должен блокироваться из-за паранойи: '{reason}'!"
+                        f"Лаконичный chairside-ответ не должен блокироваться по category={category}: '{reason}'!"
                     )
                     self.assertIn("chairside_concise_approved", res_reason)
+
+        # 2. Категории clinical / safety / template или отсутствие category НЕ перебиваются никогда (0 regex-угадываний!)
+        strict_rejects = [
+            ('{"ok": false, "category": "clinical", "reason": "слишком кратко; при некрозе требует витальность"}', "clinical"),
+            ('{"ok": false, "category": "template", "reason": "формат памятки: добавлен лишний Rp.: без просьбы"}', "template"),
+            ('{"ok": false, "reason": "отказ без category"}', "missing_category"),
+        ]
+        for payload, label in strict_rejects:
+            with self.subTest(strict=label):
+                mock_resp = MagicMock()
+                mock_resp.text = payload
+                with patch.object(assistant, "generate_gemini_text_async", AsyncMock(return_value=(mock_resp, None))):
+                    ok, _res_reason = await assistant.check_response_quality(
+                        context, chairside_draft, invited=True, reference=""
+                    )
+                    self.assertFalse(ok, f"Отказ {label} обязан уважаться без regex-оверрула!")
 
     async def test_validator_does_not_overrule_toxic_practices(self):
         """Проверяет, что оверрул паранойи НЕ пропускает смертельно опасные или токсичные практики."""
@@ -265,7 +281,7 @@ class TestPMChairsideMentorToneAndContinuity(unittest.IsolatedAsyncioTestCase):
             "Боль купируется быстро."
         )
         context = ["User: Врач (сейчас): обошел"]
-        fake_llm_json = '{"ok": false, "reason": "слишком краткий ответ"}'
+        fake_llm_json = '{"ok": false, "category": "style", "reason": "слишком краткий ответ"}'
         mock_resp = MagicMock()
         mock_resp.text = fake_llm_json
 

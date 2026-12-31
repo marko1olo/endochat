@@ -297,34 +297,46 @@ def test_digest_pdf_roundtrip_extracts_clean_hyphens_and_no_vision(tmp_path):
     _assert_no_dev_jargon(extracted)
 
 
-def test_extract_digest_topics_strips_authors_renumbers_gaps_and_keeps_clinical_terms():
+def test_extract_digest_topics_renumbers_gaps_and_prompts_omit_author_in_heading():
     html_gap = """
-    <b>Кейс 1: Мезиальная щель на зубе 2.6 — густой Fuji Plus или ошибка — доктор Иванов</b>
-    <b>Кейс 3: Оголение костного блока после пластики — виноват ли протез? — Yarik</b>
+    <b>Кейс 1: Мезиальная щель на зубе 2.6 — густой Fuji Plus или ошибка</b>
+    <b>Кейс 3: Оголение костного блока после пластики — виноват ли протез?</b>
     """
     topics = summarizer._extract_digest_topics(html_gap, max_t=3)
     assert len(topics) == 2
     assert topics[0].startswith("Кейс: ")
-    assert "Иванов" not in topics[0]
     assert "Fuji Plus" in topics[0]
     assert topics[1].startswith("Кейс: ")
-    assert "Yarik" not in topics[1]
 
-    html_keep = """
+    html_seq = """
     <b>Кейс 1: Оставлять или удалять? — BOPT</b>
     <b>Кейс 2: Резорбция или трещина? — КЛКТ</b>
     """
-    kept = summarizer._extract_digest_topics(html_keep, max_t=3)
-    assert kept == [
+    assert summarizer._extract_digest_topics(html_seq, max_t=3) == [
         "Кейс 1: Оставлять или удалять? — BOPT",
         "Кейс 2: Резорбция или трещина? — КЛКТ",
     ]
-    assert "Biodentine" in summarizer._extract_digest_topics(
-        "<b>Кейс 1: Перфорация — материал — Biodentine</b>", max_t=2
-    )[0]
-    assert "доктор прав" in summarizer._extract_digest_topics(
-        "<b>Кейс 1: Перелом корня — доктор прав</b>", max_t=2
-    )[0]
-    assert "E.max" in summarizer._extract_digest_topics(
-        "<b>Кейс 1: Реставрация — материал — E.max</b>", max_t=2
-    )[0]
+
+    captured = {}
+
+    async def capture_gen(prompt, kind, *args, **kwargs):
+        captured[kind] = prompt
+        return None
+
+    sample_msgs = [
+        (1, "Доктор А", "doc_a", "Обсудили посадку коронки на имплантате 3.6.", None, datetime(2026, 12, 26, 10, 0), None, None),
+    ]
+
+    async def _run():
+        with patch.object(summarizer, "_generate_text_singleflight", side_effect=capture_gen), \
+             patch.object(summarizer.database, "get_texts_by_ids", return_value={}, create=True), \
+             patch.object(summarizer.user_memory, "format_users_chunk_context", return_value="", create=True), \
+             patch.object(summarizer.runtime_guard, "clear_summary_status", create=True), \
+             patch.object(summarizer.runtime_guard, "write_summary_status", create=True):
+            assert await summarizer.process_summary_batch(sample_msgs, client=object(), chat_id=-1001) is None
+            assert await summarizer.process_weekly_batch(sample_msgs, client=object(), chat_id=-1001) is None
+
+    asyncio.run(_run())
+    for kind in ("daily", "weekly"):
+        assert "без имени врача" in captured[kind]
+        assert "разбор кейса Доктора Сергеева" not in captured[kind]

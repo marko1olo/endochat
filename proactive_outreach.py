@@ -1512,19 +1512,15 @@ async def check_and_send_personalized_outreach(bot_client: Any) -> int:
                     logger.debug("Failed to commit last_triage_evaluated for %s: %s", chat_id, commit_err)
                 continue
 
-            # Анти-дубль с последним полным ответом бота в ЛС:
-            # без свежей групповой темы строгий порог 0.45 (>=3 основ);
-            # при наличии свежей групповой дискуссии — более мягкий порог 0.65 (>=4 основ),
-            # чтобы не дублировать старый ответ (кейс id=3550), но не глушить новую тему в той же специальности.
+            # Анти-дубль с последним полным ответом бота в ЛС (ловит пересказ уже отвеченного вопроса,
+            # когда свежей групповой темы нет; содержательность групповой темы контролируется промптом).
             _last_rep = str(getattr(outreach_prof, "last_assistant_reply", "") or "")
-            if not outreach_prof.has_open_case and _last_rep:
+            if not outreach_prof.has_open_case and not relevant_group and _last_rep:
                 _out_stems = set(_extract_outreach_stems(msg_text))
                 _rep_stems = set(_extract_outreach_stems(_last_rep))
-                _min_ov_count = 4 if relevant_group else 3
-                _min_ov_ratio = 0.65 if relevant_group else 0.45
-                if len(_out_stems) >= _min_ov_count:
+                if len(_out_stems) >= 4:
                     _ov = _out_stems & _rep_stems
-                    if len(_ov) >= _min_ov_count and (len(_ov) / len(_out_stems)) >= _min_ov_ratio:
+                    if len(_ov) >= 3 and (len(_ov) / len(_out_stems)) >= 0.45:
                         logger.info(
                             "Outreach skipped for chat_id=%s (repeats_last_reply overlap=%d/%d).",
                             chat_id, len(_ov), len(_out_stems),

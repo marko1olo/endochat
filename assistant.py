@@ -5895,7 +5895,12 @@ async def check_response_quality(context_msgs: list, draft_reply: str, invited: 
 — Добавляет реальную практическую ценность у кресла
 
 Отвечай СТРОГО в формате JSON без дополнительного текста:
-{{"ok": true/false, "reason": "одна фраза на русском — конкретно ПОЧЕМУ одобрил или ЧТО именно отклонил"}}
+{{"ok": true/false, "category": "clinical"|"safety"|"template"|"style"|"format", "reason": "одна фраза на русском — конкретно ПОЧЕМУ одобрил или ЧТО именно отклонил"}}
+Поле category (при ok=false выбирай строго одну категорию):
+- "clinical" — клиническая, диагностическая, фармакологическая, анатомическая ошибка, противоречие, расхождение со снимком или подмена темы;
+- "safety" — токсическая/ятрогенная практика, педиатрическая передозировка или опасный совет;
+- "template" — незапрошенный рецепт Rp., шаблон медкарты 043/у, отписка, утечка системных деталей или неверный язык;
+- "style" / "format" — замечания исключительно к краткости, длине, отсутствию вопроса в реплике врача, отсутствию 3-шагового шаблона/артикулов/КТ на материаловедческом вопросе или формату памятки (при отсутствии клинических ошибок).
 """
         ctx = {"kind": "response_validator", "thinking_level": "MEDIUM"}
         _val_timeout = 75.0 if (reference and len(reference) > 15000) else 60.0
@@ -5919,42 +5924,17 @@ async def check_response_quality(context_msgs: list, draft_reply: str, invited: 
         if is_ok:
             return True, reason or "approved"
 
-        # Устранение излишней паранойи валидатора на коротких репликах врача у кресла
-        if invited:
-            reason_low = reason.lower()
-            paranoid_false_positives = (
-                "кратк", "коротк", "лаконич", "нет альтернативн", "альтернативный план",
-                "3-шагов", "трехшагов", "нет вопроса", "отсутствует вопрос", "отсутствие вопроса",
-                "не содержит вопроса", "не задал вопрос", "не является вопросом",
-                "реплика врача", "реплика не содержит", "нет вопроса в реплике",
-                "нет новизны", "мало информации", "недостаточно подробно",
-                "сроки контроля", "каталожн", "нет артикул", "не указан артикул", "слишком подробно", "формат памятки", "памятк", "урок гигиены", "нет кт", "не указан зуб", "не указан номер зуба"
-            )
-            _veto_reason_low = re.sub(
-                r"(?i)(?:без\s+устаревш\w*|нет\s+расхожден\w*|отсутству\w*\s+расхожден\w*|"
-                r"по\s+тцанк\w*[^.;,]{0,25}(?:корректн\w*|уместн\w*|верн\w*)|"
-                r"тцанк\w*[^.;,]{0,25}(?:корректн\w*|уместн\w*|верн\w*))",
-                " ",
-                reason_low,
-            )
-            _clinical_safety_veto = (
-                "неправильн", "ошибк", "опасн", "доз", "токсич", "передоз",
-                "противопоказ", "анатом", "противореч", "подменя",
-                "незапрошен", "не просил", "без просьб", "лишний рецепт",
-                "043/у", "рецепт", "шаблон карт", "серолог", "тцанк",
-                "пемфигоид", "сифилис", "сифилом", "шанкр", "вассерман",
-                "витальн", "устаревш", "расхожден",
-            )
-            _clinical_safety_veto_re = re.compile(r"(?i)\b(?:rp\.?:?|rw)\b")
-            is_paranoid_reject = (
-                any(p in reason_low for p in paranoid_false_positives)
-                and not any(v in _veto_reason_low for v in _clinical_safety_veto)
-                and not _clinical_safety_veto_re.search(_veto_reason_low)
-            )
-            if is_paranoid_reject:
-                if not _has_toxic_practice(draft_reply) and not _META_DROP_RE.search(draft_reply):
-                    logger.info("VALIDATOR PARANOIA OVERRULED: approved concise chairside draft despite validator reason: %s", reason)
-                    return True, f"chairside_concise_approved (overruled: {reason})"
+        # Структурированная обработка отказа по полю category из JSON-вердикта валидатора:
+        # никаких регулярок и эвристического парсинга русского текста reason!
+        # Отклонения clinical/safety/template (или без category) уважаем безусловно.
+        category = str(data.get("category") or "").strip().lower()
+        if invited and category in ("style", "format"):
+            if not _has_toxic_practice(draft_reply) and not _META_DROP_RE.search(draft_reply):
+                logger.info(
+                    "VALIDATOR NON-CLINICAL REJECT OVERRULED (category=%s): %s",
+                    category, reason,
+                )
+                return True, f"chairside_concise_approved (overruled:{category}: {reason})"
 
         return False, reason or "rejected by validator"
     except asyncio.CancelledError:

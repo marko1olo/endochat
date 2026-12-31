@@ -334,10 +334,8 @@ def extract_vision_metadata(raw_text: str) -> dict:
             parsed["modality"] = "PANORAMIC_OPG"
         elif any(w in sec_lower for w in ["клиническ", "фото", "внутриротов", "clinical"]):
             parsed["modality"] = "CLINICAL_PHOTO"
-        elif any(w in sec_lower for w in ["немедицинск", "мем", "non_dental"]):
+        elif any(w in sec_lower for w in ["немедицинск", "скриншот", "мем", "non_dental"]):
             parsed["modality"] = "NON_DENTAL"
-        elif "скриншот" in sec_lower:
-            parsed["modality"] = "CLINICAL_PHOTO" if _is_dental_cad_screenshot(sec_lower) else "NON_DENTAL"
         else:
             parsed["modality"] = classify_modality_fallback(sec_text)
 
@@ -368,38 +366,22 @@ def extract_vision_metadata(raw_text: str) -> dict:
     return {}
 
 
-_CAD_SCREENSHOT_SOFTWARE_RE = re.compile(
-    r'(?i)\b(?:exocad|cad\s*/\s*cam|cad[-\s]программ\w*|3shape|itero|medit|hyperdent|bluecam|cerec|inlab|blender\s+for\s+dental)\b'
-)
-_NON_DENTAL_SCREENSHOT_NOISE_RE = re.compile(
-    r'(?i)(?:не\s+является\s+скриншот|прайс[-\s]?лист|переписк\w*\s+в\s+telegram|реклам\w*\s+работ|заработ\w*|'
-    r'₽|руб\.?\s*/|[$€]\s*\d+\s*в\s*день|\d+\s*[$€]\s*в\s*день|афиш\w*|выступлени\w*)'
-)
 _MEME_WORD_RE = re.compile(r'(?i)\bмем(?:а|ы|ов|у|ом|е|ами|ах)?\b')
 
 
-def _is_dental_cad_screenshot(text: str) -> bool:
-    """True только для реальных скриншотов стоматологических CAD/CAM-интерфейсов (не прайсов/спама/отрицаний)."""
-    if not text or _NON_DENTAL_SCREENSHOT_NOISE_RE.search(text):
-        return False
-    return bool(_CAD_SCREENSHOT_SOFTWARE_RE.search(text))
-
-
 def classify_modality_fallback(text: str) -> str:
-    """Безопасный фоллбек определения модальности по тексту, если JSON отсутствовал."""
+    """Минимальный фоллбек определения модальности по тексту, если JSON отсутствовал."""
     if not text:
         return "UNKNOWN"
     t = text.lower()
-    if _MEME_WORD_RE.search(t) or any(s in t for s in ["бутылк", "немедицинск", "документ"]):
-        return "NON_DENTAL"
     if any(s in t for s in ["срез кт", "компьютерная томография", "клкт", "томограмм", "cbct", "аксиальн", "корональн", "сагиттальн"]):
         return "CBCT"
     if any(s in t for s in ["оптг", "панорамный снимок", "ортопантомограмм"]):
         return "PANORAMIC_OPG"
     if any(x in t for x in ["прицельн", "визиограф", "радиовизиогр", "периапикальн"]):
         return "PERIAPICAL_XRAY"
-    if "скриншот" in t:
-        return "CLINICAL_PHOTO" if _is_dental_cad_screenshot(t) else "NON_DENTAL"
+    if _MEME_WORD_RE.search(t) or any(s in t for s in ["скриншот", "бутылк", "немедицинск", "документ"]):
+        return "NON_DENTAL"
     if any(s in t for s in [
         "клиническая фотография", "клиническое фото", "фотопротокол", "внутриротовое фото",
         "фотография полости рта", "фото полости рта", "зубной протез", "слепочн", "оттиск", "препарирован"
@@ -1627,7 +1609,8 @@ async def describe_image(file_paths, caption: str = None, is_passive: bool = Fal
             system_prompt = (
                 f"Стоматологическое фото.{context}{album_notice}{video_collage_guidance} "
                 f"Оцени любой кадр (фото, RG, ОПТГ, КЛКТ, скан). "
-                f"НЕМЕДИЦИНСКИЕ (мем, котик, еда, скриншот): разбери их смысл, не выдумывай зубы. "
+                f"НЕМЕДИЦИНСКИЕ (мем, котик, еда, чат, прайс, реклама, бытовой скриншот): разбери их смысл, не выдумывай зубы. "
+                f"Скриншоты стоматологических CAD/CAM-программ (Exocad, 3Shape, iTero, Medit, hyperDENT, CEREC, просмотрщики КЛКТ/РВГ) — это стоматологический кадр: ставь modality CLINICAL_PHOTO (или CBCT/PANORAMIC_OPG/PERIAPICAL_XRAY для снимков), НЕ NON_DENTAL. "
                 f"КАТЕГОРИЧЕСКИЙ ЗАПРЕТ ЗЕРКАЛИРОВАНИЯ И ПЕРЕСКАЗА (ZERO MIRRORING & DEEP SYNTHESIS): не повторяй подпись. "
                 f"клинико-рентгенологический статус (Macro+Micro): прикус, материалы, этап лечения, фасад/орально. "
                 f"4 ЗОНЫ (RG/КТ/ОПТГ; 4.8 не отменяет дентикль 4.7): "

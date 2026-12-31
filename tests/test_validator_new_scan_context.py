@@ -281,8 +281,8 @@ class TestValidatorNewScanContext(unittest.IsolatedAsyncioTestCase):
 
         async def fake_gemini(prompt, ctx, timeout=None):
             resp = MagicMock()
-            # Валидатор ложно отклоняет из-за отсутствия вопроса
-            resp.text = '{"ok": false, "reason": "Реплика врача не содержит вопроса"}'
+            # Валидатор ложно отклоняет по неклинической категории format из-за отсутствия вопроса
+            resp.text = '{"ok": false, "category": "format", "reason": "Реплика врача не содержит вопроса"}'
             return resp, None
 
         with patch.object(assistant, "generate_gemini_text_async", side_effect=fake_gemini):
@@ -384,7 +384,7 @@ class TestValidatorNewScanContext(unittest.IsolatedAsyncioTestCase):
 
         async def fake_gemini(prompt, ctx, timeout=None):
             resp = MagicMock()
-            resp.text = '{"ok": false, "reason": "Слишком подробно, формат памятки, не указан зуб"}'
+            resp.text = '{"ok": false, "category": "format", "reason": "Слишком подробно, формат памятки, не указан зуб"}'
             return resp, None
 
         with patch.object(assistant, "generate_gemini_text_async", side_effect=fake_gemini):
