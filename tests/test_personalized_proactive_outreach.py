@@ -65,18 +65,21 @@ class TestPersonalizedProactiveOutreach(unittest.IsolatedAsyncioTestCase):
         with open(assistant.STATE_PATH, "w", encoding="utf-8") as f:
             json.dump({"pm_pings": {}}, f)
 
-        # По умолчанию отключаем реальные сетевые вызовы к Gemini
+        # По умолчанию отключаем реальные сетевые вызовы к Gemini и Decisions API
         self.patch_llm1 = patch("proactive_outreach.generate_gemini_text_async", None)
         self.patch_llm2 = patch("assistant.generate_gemini_text_async", None)
         self.patch_llm3 = patch("blocking_tools.generate_gemini_text_async", None)
+        self.patch_dec = patch("proactive_outreach.create_decision_async", None)
         self.patch_llm1.start()
         self.patch_llm2.start()
         self.patch_llm3.start()
+        self.patch_dec.start()
 
     def tearDown(self):
         self.patch_llm1.stop()
         self.patch_llm2.stop()
         self.patch_llm3.stop()
+        self.patch_dec.stop()
         assistant.STATE_PATH = self.orig_state_path
         assistant.STATE_TMP_PATH = self.orig_state_tmp
         assistant.STATE_BAK_PATH = self.orig_state_bak
@@ -963,6 +966,73 @@ class TestPersonalizedProactiveOutreach(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(proactive_outreach._validate_outreach_text("По КЛКТ объём дефекта около 12 мм³ — контроль через 6 месяцев."))
         self.assertIsNone(proactive_outreach._validate_outreach_text("Смотрю, ты обсуждал перфорацию 3.6 — как сейчас динамика?"))
         self.assertIsNone(proactive_outreach._validate_outreach_text("Уточни профиль прорезинения мягких тканей перед коронкой."))
+
+    async def test_decisions_api_grounding_gate_blocks_hallucination_and_repeats(self):
+        """Проверка Decisions API гейта: режет галлюцинации/повтор/низкую пользу, пускает заземлённый пинг и fail-open."""
+        prof = extract_clinician_outreach_profile(
+            777001,
+            memory={"specialty": "эндодонтия", "clinical_summary": "Работает с каналами моляров."},
+            recent_messages=[
+                {"sender_name": "Assistant", "date": "2026-12-20 12:00:00", "text": "По 17% ЭДТА и OptiBond FL: протокол фиксации."}
+            ],
+        )
+        grp = [{"date": "2026-12-30", "sender": "Коллега", "text": "Вчера доставал СВШ из мезиоязычного канала"}]
+
+        async def _dec_ungrounded(*_a, **_kw):
+            return {
+                "is_grounded_in_evidence": {"noul": 0.12},
+                "is_redundant_with_last_reply": {"noul": 0.15},
+                "is_worth_sending": {"noul": 0.80},
+            }, None
+
+        async def _dec_repeat(*_a, **_kw):
+            return {
+                "is_grounded_in_evidence": {"noul": 0.92},
+                "is_redundant_with_last_reply": {"noul": 0.88},
+                "is_worth_sending": {"noul": 0.70},
+            }, None
+
+        async def _dec_low_val(*_a, **_kw):
+            return {
+                "is_grounded_in_evidence": {"noul": 0.90},
+                "is_redundant_with_last_reply": {"noul": 0.10},
+                "is_worth_sending": {"noul": 0.30},
+            }, None
+
+        async def _dec_good(*_a, **_kw):
+            return {
+                "is_grounded_in_evidence": {"noul": 0.94},
+                "is_redundant_with_last_reply": {"noul": 0.12},
+                "is_worth_sending": {"noul": 0.88},
+            }, None
+
+        async def _dec_err(*_a, **_kw):
+            return None, "timeout"
+
+        with patch("proactive_outreach.create_decision_async", _dec_ungrounded):
+            ok, reason = await proactive_outreach._verify_outreach_grounding_decisions("ОРТОФОСФОРНАЯ кислота закупоривает трубочки", prof, grp)
+            self.assertFalse(ok)
+            self.assertIn("decisions_ungrounded", reason)
+
+        with patch("proactive_outreach.create_decision_async", _dec_repeat):
+            ok, reason = await proactive_outreach._verify_outreach_grounding_decisions("Повтор про OptiBond FL", prof, grp)
+            self.assertFalse(ok)
+            self.assertIn("decisions_repeats_last_reply", reason)
+
+        with patch("proactive_outreach.create_decision_async", _dec_low_val):
+            ok, reason = await proactive_outreach._verify_outreach_grounding_decisions("Короткая реплика", prof, grp)
+            self.assertFalse(ok)
+            self.assertIn("decisions_low_value", reason)
+
+        with patch("proactive_outreach.create_decision_async", _dec_good):
+            ok, reason = await proactive_outreach._verify_outreach_grounding_decisions("В чате обсуждали извлечение СВШ из мезиоязычного канала.", prof, grp)
+            self.assertTrue(ok)
+            self.assertIn("decisions_ok", reason)
+
+        with patch("proactive_outreach.create_decision_async", _dec_err):
+            ok, reason = await proactive_outreach._verify_outreach_grounding_decisions("Любой текст", prof, grp)
+            self.assertTrue(ok)
+            self.assertEqual(reason, "decisions_unavailable")
 
 
 if __name__ == "__main__":
