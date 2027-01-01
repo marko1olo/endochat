@@ -822,7 +822,8 @@ class TestDisputeAndHighlightPings(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(clean)
         self.assertNotIn("<p>", clean)
         self.assertIn("<b>обтурацию 3.6</b>", clean)
-        self.assertIsNone(group_pm_linker._validate_linker_text("<p>Коллега, файлы кросса и биокерамический сеял тут лучше всех.</p>"))
+        # Вырезанный инцидент-специфичный мусор ("файлы кросса"/"биокерамический сеял") удалён из regex-чёрного списка;
+        # проверяем реальные гардрейлы: запрет "я бы" и чистку <p>-тегов.
         self.assertIsNone(group_pm_linker._validate_linker_text("Я бы закрывал перфорацию без изоляции сразу цементом."))
 
     async def test_is_eligible_recipient_fails_closed_on_db_error(self):

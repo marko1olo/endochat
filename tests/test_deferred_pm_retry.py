@@ -503,3 +503,136 @@ async def test_deferred_pm_worker_respects_user_lock_and_notifies_expired(tmp_pa
     exp_pm_rows = _get_pm_messages(exp_chat_id)
     assert len(exp_pm_rows) == 1
     assert exp_pm_rows[0][3] == "pm_deferred_expired"
+
+
+@pytest.mark.asyncio
+async def test_enqueue_captionless_photos_no_dedup_collision_and_migration(tmp_path, monkeypatch):
+    import sqlite3
+
+    db_path = tmp_path / "deferred_legacy.db"
+    monkeypatch.setattr(config, "DB_PATH", str(db_path))
+
+    # Simulate legacy table without media_fingerprint column
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            """
+            CREATE TABLE deferred_pm_jobs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                chat_id INTEGER NOT NULL,
+                reply_to_msg_id INTEGER,
+                user_text TEXT NOT NULL,
+                prompt_text TEXT NOT NULL,
+                context_msgs_json TEXT,
+                reference_text TEXT,
+                target_lang TEXT NOT NULL DEFAULT 'ru',
+                has_media INTEGER NOT NULL DEFAULT 0,
+                media_description TEXT,
+                tool_grounding_ref TEXT,
+                retry_count INTEGER NOT NULL DEFAULT 0,
+                max_retries INTEGER NOT NULL DEFAULT 3,
+                next_retry_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                last_error TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.commit()
+    await database.init_db()
+
+    # Two distinct captionless photos without fingerprint MUST NOT collide onto the same job_id
+    photo_job_1 = await database.enqueue_deferred_pm_job(
+        chat_id=404,
+        user_text="[прикреплены медиа/снимки]",
+        prompt_text="prompt_photo_1",
+        reply_to_msg_id=1001,
+        has_media=True,
+    )
+    photo_job_2 = await database.enqueue_deferred_pm_job(
+        chat_id=404,
+        user_text="[прикреплены медиа/снимки]",
+        prompt_text="prompt_photo_2",
+        reply_to_msg_id=1002,
+        has_media=True,
+    )
+    assert photo_job_2 != photo_job_1
+
+    # Different media_fingerprint creates separate jobs; identical media_fingerprint deduplicates
+    fp_job_1 = await database.enqueue_deferred_pm_job(
+        chat_id=405,
+        user_text="[прикреплены медиа/снимки]",
+        prompt_text="p_fp_1",
+        has_media=True,
+        media_fingerprint="sha256:aaa111",
+    )
+    fp_job_dup = await database.enqueue_deferred_pm_job(
+        chat_id=405,
+        user_text="[прикреплены медиа/снимки]",
+        prompt_text="p_fp_1_dup",
+        has_media=True,
+        media_fingerprint="sha256:aaa111",
+    )
+    fp_job_other = await database.enqueue_deferred_pm_job(
+        chat_id=405,
+        user_text="[прикреплены медиа/снимки]",
+        prompt_text="p_fp_2",
+        has_media=True,
+        media_fingerprint="sha256:bbb222",
+    )
+    assert fp_job_dup == fp_job_1
+    assert fp_job_other != fp_job_1
+    assert _get_job_row(fp_job_1)["media_fingerprint"] == "sha256:aaa111"
+
+
+@pytest.mark.asyncio
+async def test_deferred_pm_worker_staleness_guard_ignores_unrelated_deferred_reply(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "DB_PATH", str(tmp_path / "deferred_stale.db"))
+    await database.init_db()
+
+    # Scenario 1: Another job (job2) wrote pm_reply_deferred and crashed before mark_deferred_pm_done.
+    # Without per-job_id link, has_pm_reply_since MUST NOT falsely drop unrelated job1!
+    job1_id = await database.enqueue_deferred_pm_job(
+        chat_id=5001, user_text="Первый вопрос (job1)", prompt_text="p_job1", delay_seconds=1, has_media=True
+    )
+    _set_job_fields(job1_id, created_at="2027-01-01 10:00:00", next_retry_at=_utc_offset(-5))
+    with database._connection() as db:
+        db.execute(
+            "INSERT INTO pm_messages (user_id, sender_name, text, date, message_kind) VALUES (?, 'Assistant', 'Ответ на job2', ?, 'pm_reply_deferred')",
+            (5001, "2027-01-01 10:03:05"),
+        )
+    assert await database.has_pm_reply_since(5001, "2027-01-01 10:00:00") is False
+
+    mock_process = AsyncMock()
+    with (
+        patch.object(assistant, "process_deferred_pm_job", new=mock_process),
+        patch.object(bot_main.asyncio, "sleep", new=AsyncMock(side_effect=asyncio.CancelledError)),
+        pytest.raises(asyncio.CancelledError),
+    ):
+        await bot_main.deferred_pm_worker_task(object())
+    assert mock_process.await_count == 1
+    assert mock_process.await_args.args[1]["id"] == job1_id
+
+    # Scenario 2: Newer direct pm_reply strictly after created_at skips stale job; earlier pm_reply does not.
+    stale_job_id = await database.enqueue_deferred_pm_job(
+        chat_id=5002, user_text="Устаревший вопрос", prompt_text="p_stale", delay_seconds=1
+    )
+    _set_job_fields(stale_job_id, created_at="2027-01-01 11:00:00", next_retry_at=_utc_offset(-5))
+    with database._connection() as db:
+        db.execute(
+            "INSERT INTO pm_messages (user_id, sender_name, text, date, message_kind) VALUES (?, 'Assistant', 'Свежий ответ', ?, 'pm_reply')",
+            (5002, "2027-01-01 11:01:00"),
+        )
+    assert await database.has_pm_reply_since(5002, "2027-01-01 11:00:00") is True
+    assert await database.has_pm_reply_since(5002, "2027-01-01 11:02:00") is False
+
+    mock_process_stale = AsyncMock()
+    with (
+        patch.object(assistant, "process_deferred_pm_job", new=mock_process_stale),
+        patch.object(bot_main.asyncio, "sleep", new=AsyncMock(side_effect=asyncio.CancelledError)),
+        pytest.raises(asyncio.CancelledError),
+    ):
+        await bot_main.deferred_pm_worker_task(object())
+    assert mock_process_stale.await_count == 0
+    assert _get_job_row(stale_job_id)["status"] == "done"

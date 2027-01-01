@@ -715,7 +715,7 @@ async def runtime_telemetry_task():
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            logger.warning("runtime_memory_error %s", exc)
+            logger.warning("runtime_memory_error %s: %r", type(exc).__name__, exc)
         try:
             await asyncio.wait_for(database.cleanup_stale_interactive_states(), timeout=30.0)
         except asyncio.CancelledError:
@@ -1285,12 +1285,25 @@ async def scheduler_task(bot_client):
                     try:
                         messages = await asyncio.wait_for(
                             database.get_messages_for_daily_summary(
-                                start_time, end_time, min_count=100, allow_backfill=allow_backfill
+                                start_time,
+                                end_time,
+                                min_count=100,
+                                allow_backfill=allow_backfill,
+                                exclude_bot_sent=True,
+                                exclude_summarized=True,
                             ),
                             timeout=30,
                         )
                     except TypeError as te:
-                        if "allow_backfill" in str(te):
+                        err_msg = str(te)
+                        if "exclude_bot_sent" in err_msg or "exclude_summarized" in err_msg:
+                            messages = await asyncio.wait_for(
+                                database.get_messages_for_daily_summary(
+                                    start_time, end_time, min_count=100, allow_backfill=allow_backfill
+                                ),
+                                timeout=30,
+                            )
+                        elif "allow_backfill" in err_msg:
                             messages = await asyncio.wait_for(
                                 database.get_messages_for_daily_summary(
                                     start_time, end_time, min_count=100
@@ -2320,7 +2333,29 @@ async def deferred_pm_worker_task(bot_client):
                     )
                 else:
                     async with lock:
-                        await assistant.process_deferred_pm_job(bot_client, job)
+                        job_created_at = str(job.get("created_at") or "").strip()
+                        already_answered = False
+                        if job_created_at and hasattr(database, "has_pm_reply_since"):
+                            try:
+                                already_answered = await asyncio.wait_for(
+                                    database.has_pm_reply_since(job_chat_id, job_created_at),
+                                    timeout=15.0,
+                                )
+                            except Exception as stale_err:
+                                logger.warning(
+                                    "Failed to check staleness for deferred_pm_job #%s chat_id=%s: %s",
+                                    job.get("id"), job_chat_id, stale_err,
+                                )
+                        if already_answered:
+                            logger.info(
+                                "Skipping deferred_pm_job #%s for chat_id=%s: newer pm_reply or unclosed pm_reply_deferred exists since %s.",
+                                job.get("id"), job_chat_id, job_created_at,
+                            )
+                            await asyncio.wait_for(database.mark_deferred_pm_done(job["id"]), timeout=30.0)
+                            if hasattr(assistant, "_cleanup_deferred_media") and job.get("id") is not None:
+                                assistant._cleanup_deferred_media(int(job["id"]))
+                        else:
+                            await assistant.process_deferred_pm_job(bot_client, job)
         except asyncio.CancelledError:
             break
         except Exception as e:
@@ -2594,7 +2629,7 @@ async def patched_send_message(*args, **kwargs):
                                         or FALLBACK_BOT_USERNAME
                                     ).lstrip("@"),
                                     text=bot_text,
-                                    date=getattr(sent_msg, 'date', None) or datetime.utcnow(),
+                                    date=getattr(sent_msg, 'date', None) or datetime.now(timezone.utc),
                                     reply_to_msg_id=reply_to_id,
                                 ),
                                 timeout=30,
@@ -3712,20 +3747,21 @@ async def process_media_message(messages, msg_id, text, media_type_hint=None, tr
                         c_id = getattr(first_m, "chat_id", None) if first_m else None
                         s_id = getattr(first_m, "sender_id", None) if first_m else None
                         dt = getattr(first_m, "date", None) if first_m else None
-                        if c_id:
+                        rescue_enabled = bool(getattr(config, "ENABLE_CLINICAL_RESCUE", False))
+                        if c_id and rescue_enabled:
                             clinical_rescue.mark_case_and_album_rescued(
-                                config.DB_PATH, msg_id, c_id, sender_id=s_id, timestamp=dt
+                                config.DB_PATH, msg_id, c_id, sender_id=s_id, timestamp=dt, status="suppressed"
                             )
-                            for m in (messages or []):
-                                m_id = getattr(m, "id", None)
-                                if m_id:
-                                    lifeline_manager.cancel_question(m_id, reason="non_dental_media")
-                                    if m_id != msg_id:
-                                        clinical_rescue.mark_case_and_album_rescued(
-                                            config.DB_PATH, m_id, c_id, sender_id=s_id, timestamp=dt
-                                        )
+                        for m in (messages or []):
+                            m_id = getattr(m, "id", None)
+                            if m_id:
+                                lifeline_manager.cancel_question(m_id, reason="non_dental_media")
+                                if c_id and rescue_enabled and m_id != msg_id:
+                                    clinical_rescue.mark_case_and_album_rescued(
+                                        config.DB_PATH, m_id, c_id, sender_id=s_id, timestamp=dt, status="suppressed"
+                                    )
                     except Exception as rescue_err:
-                        logger.debug("Failed to mark non-dental media as rescued: %s", rescue_err)
+                        logger.debug("Failed to mark non-dental media as suppressed: %s", rescue_err)
                 elif trigger_assistant and not already_replied:
                     async def run_media_assistant_safe():
                         try:

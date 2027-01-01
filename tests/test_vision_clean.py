@@ -523,9 +523,25 @@ def test_vision_artifact_cleanup_and_cad_prompt_contract():
     # Fallback keeps clean modality priority and word-bounded meme check (no currency/poster regex soup)
     assert vision.classify_modality_fallback("Скриншот панорамного снимка ОПТГ: имплант и коронка 3.6") == "PANORAMIC_OPG"
     assert vision.classify_modality_fallback("Скриншот прицельного снимка: коронка на зубе 2.6") == "PERIAPICAL_XRAY"
+    assert vision.classify_modality_fallback("Скриншот Exocad: цементный зазор (cement gap) на коронке 2.6") == "CLINICAL_PHOTO"
+    assert vision.classify_modality_fallback("Скриншот окна 3Shape / Bluecam, граница препарирования") == "CLINICAL_PHOTO"
+    assert vision.classify_modality_fallback("Обычный скриншот Telegram с вопросом про Exocad и рекламой курса") == "NON_DENTAL"
+    assert vision.classify_modality_fallback("Мем про 3D моделирование зубов и цену") == "NON_DENTAL"
+    assert vision.classify_modality_fallback("Прайс-лист на моделирование в Medit и iTero") == "NON_DENTAL"
     assert vision.classify_modality_fallback("Скриншот поста про выступление министра культуры") == "NON_DENTAL"
     assert vision.classify_modality_fallback("Клиническая фотография резорбируемой мембраны при костной пластике") == "CLINICAL_PHOTO"
     assert vision.classify_modality_fallback("Смешной мем про понедельник") == "NON_DENTAL"
+
+    # Non-JSON [МЕТАДАННЫЕ] fallback must also keep CAD/CAM screenshots as CLINICAL_PHOTO,
+    # while rejecting explicit Telegram/ad/meme screenshots mentioning CAD brands
+    cad_meta = vision.extract_vision_metadata(
+        "[ПОДРОБНОЕ ОПИСАНИЕ]\nКарта зазоров в Exocad.\n[МЕТАДАННЫЕ]\nТип: скриншот Exocad, цементный зазор, зуб 16"
+    )
+    assert cad_meta.get("modality") == "CLINICAL_PHOTO", f"Unexpected modality: {cad_meta}"
+    ad_meta = vision.extract_vision_metadata(
+        "[МЕТАДАННЫЕ]\nОбычный скриншот Telegram с вопросом про Exocad и рекламой курса"
+    )
+    assert ad_meta.get("modality") == "NON_DENTAL", f"Unexpected modality: {ad_meta}"
 
     # CAD/CAM screenshot classification lives in the Vision LLM prompt, not substring blacklists
     captured_prompts = []
@@ -546,7 +562,8 @@ def test_vision_artifact_cleanup_and_cad_prompt_contract():
         Image.new("RGB", (4, 4), color=(120, 180, 120)).save(img_file, format="JPEG")
         res = asyncio.run(vision.describe_image([str(img_file)], caption="Зеленая зона 0, желтая 0,045", use_cache=False))
     assert res is not None and captured_prompts
-    assert "CAD/CAM" in captured_prompts[0] and "НЕ NON_DENTAL" in captured_prompts[0]
+    for tok in ("Exocad", "3Shape", "Bluecam", "hyperDENT", "CEREC", "CRM", "НЕ NON_DENTAL"):
+        assert tok in captured_prompts[0], f"Missing {tok!r} in vision prompt"
     assert "(разбор)" not in captured_prompts[0] and "(без кавычек)" not in captured_prompts[0]
     assert "не меняй цвета и значения местами" in captured_prompts[0]
 

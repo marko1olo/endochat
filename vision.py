@@ -307,8 +307,8 @@ def extract_vision_metadata(raw_text: str) -> dict:
             parsed = json.loads(meta_m.group(1).strip())
             if isinstance(parsed, dict):
                 return _enrich_vision_metadata(parsed, raw_text)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Vision metadata JSON block parse failed: %s", exc)
 
     # 2. Поиск любого JSON блока с modality (независимо от порядка ключей)
     m_json = re.search(r'\{[^{}]*"modality"\s*:\s*"([^"]+)"[^{}]*\}', raw_text, re.DOTALL)
@@ -317,8 +317,8 @@ def extract_vision_metadata(raw_text: str) -> dict:
             parsed = json.loads(m_json.group(0).strip())
             if isinstance(parsed, dict):
                 return _enrich_vision_metadata(parsed, raw_text)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Vision inline modality JSON parse failed: %s", exc)
 
     # 3. Разбор не-JSON формата [МЕТАДАННЫЕ] (списки, ключ-значение)
     meta_section_m = re.search(r"\[(?:МЕТАДАННЫЕ|METADATA)\][\s:\-]*([\s\S]*?)(?=\n\s*\[|\Z)", raw_text, re.IGNORECASE)
@@ -332,9 +332,13 @@ def extract_vision_metadata(raw_text: str) -> dict:
             parsed["modality"] = "CBCT"
         elif any(w in sec_lower for w in ["панорамн", "оптг", "panoramic"]):
             parsed["modality"] = "PANORAMIC_OPG"
+        elif any(w in sec_lower for w in _NON_DENTAL_EXPLICIT_MARKERS) or _MEME_WORD_RE.search(sec_lower):
+            parsed["modality"] = "NON_DENTAL"
+        elif any(w in sec_lower for w in _CAD_VIEWER_MARKERS):
+            parsed["modality"] = "CLINICAL_PHOTO"
         elif any(w in sec_lower for w in ["клиническ", "фото", "внутриротов", "clinical"]):
             parsed["modality"] = "CLINICAL_PHOTO"
-        elif any(w in sec_lower for w in ["немедицинск", "скриншот", "мем", "non_dental"]):
+        elif any(w in sec_lower for w in ["скриншот", "non_dental"]):
             parsed["modality"] = "NON_DENTAL"
         else:
             parsed["modality"] = classify_modality_fallback(sec_text)
@@ -349,7 +353,8 @@ def extract_vision_metadata(raw_text: str) -> dict:
         if tooth_m:
             try:
                 parsed["target_tooth"] = int(tooth_m.group(1).replace(".", ""))
-            except Exception:
+            except Exception as exc:
+                logger.debug("Vision target_tooth parse failed for %r: %s", tooth_m.group(1), exc)
                 parsed["target_tooth"] = None
 
         denticle_keywords = [
@@ -368,6 +373,18 @@ def extract_vision_metadata(raw_text: str) -> dict:
 
 _MEME_WORD_RE = re.compile(r'(?i)\bмем(?:а|ы|ов|у|ом|е|ами|ах)?\b')
 
+_NON_DENTAL_EXPLICIT_MARKERS = (
+    "немедицинск", "реклам", "баннер", "прайс", "мессенджер",
+    "telegram", "телеграм", "переписк",
+)
+
+_CAD_VIEWER_MARKERS = (
+    "exocad", "3shape", "bluecam", "itero", "medit", "hyperdent", "cerec",
+    "cad/cam", "cement gap", "цементный зазор", "цементного зазора",
+    "margin line", "граница препарирования", "3d-модел", "3d модел",
+    "интраоральн", "сканбоди", "scanbody", "титанового основани", "титановое основани",
+)
+
 
 def classify_modality_fallback(text: str) -> str:
     """Минимальный фоллбек определения модальности по тексту, если JSON отсутствовал."""
@@ -380,7 +397,11 @@ def classify_modality_fallback(text: str) -> str:
         return "PANORAMIC_OPG"
     if any(x in t for x in ["прицельн", "визиограф", "радиовизиогр", "периапикальн"]):
         return "PERIAPICAL_XRAY"
-    if _MEME_WORD_RE.search(t) or any(s in t for s in ["скриншот", "бутылк", "немедицинск", "документ"]):
+    if _MEME_WORD_RE.search(t) or any(s in t for s in _NON_DENTAL_EXPLICIT_MARKERS):
+        return "NON_DENTAL"
+    if any(s in t for s in _CAD_VIEWER_MARKERS):
+        return "CLINICAL_PHOTO"
+    if any(s in t for s in ["скриншот", "бутылк", "документ"]):
         return "NON_DENTAL"
     if any(s in t for s in [
         "клиническая фотография", "клиническое фото", "фотопротокол", "внутриротовое фото",
@@ -743,9 +764,10 @@ def _recompress_image_bytes_sync(raw_bytes: bytes, max_dim: int, quality: int) -
             if img is not None:
                 try:
                     img.close()
-                except Exception:
-                    pass
-    except Exception:
+                except Exception as close_err:
+                    logger.debug("Vision PIL image close failed: %s", close_err)
+    except Exception as exc:
+        logger.debug("Vision image recompress failed (keeping original): %s", exc)
         return raw_bytes
 
 
@@ -1585,7 +1607,7 @@ async def describe_image(file_paths, caption: str = None, is_passive: bool = Fal
 
             context = (
                 f" Контекст от автора: '{caption}'. "
-                "Если автор явно указал соответствие цветов/зон/чисел на кадре или схеме, сохраняй это соответствие точно — не меняй цвета и значения местами."
+                "Если автор явно указал соответствие цветов, зон и чисел на кадре или цветовой карте (например, какой цвет соответствует какому значению зазора), сохраняй это соответствие точно — не меняй цвета и значения местами."
                 if caption else ""
             )
             # Описание снимка уходит в отвечающий промпт и становится основанием
@@ -1610,7 +1632,8 @@ async def describe_image(file_paths, caption: str = None, is_passive: bool = Fal
                 f"Стоматологическое фото.{context}{album_notice}{video_collage_guidance} "
                 f"Оцени любой кадр (фото, RG, ОПТГ, КЛКТ, скан). "
                 f"НЕМЕДИЦИНСКИЕ (мем, котик, еда, чат, прайс, реклама, бытовой скриншот): разбери их смысл, не выдумывай зубы. "
-                f"Скриншоты стоматологических CAD/CAM-программ (Exocad, 3Shape, iTero, Medit, hyperDENT, CEREC, просмотрщики КЛКТ/РВГ) — это стоматологический кадр: ставь modality CLINICAL_PHOTO (или CBCT/PANORAMIC_OPG/PERIAPICAL_XRAY для снимков), НЕ NON_DENTAL. "
+                f"Стоматологические CAD/CAM-скрины и 3D-просмотрщики (Exocad, 3Shape, Bluecam, iTero, Medit, hyperDENT, CEREC, просмотрщики КЛКТ/РВГ) — клинический кадр, ставь CLINICAL_PHOTO (или модальность снимка), НЕ NON_DENTAL. "
+                f"Не выводи заголовки окон/CRM, ФИО пациентов со скриншота и служебные ярлыки/заглушки в скобках. "
                 f"КАТЕГОРИЧЕСКИЙ ЗАПРЕТ ЗЕРКАЛИРОВАНИЯ И ПЕРЕСКАЗА (ZERO MIRRORING & DEEP SYNTHESIS): не повторяй подпись. "
                 f"клинико-рентгенологический статус (Macro+Micro): прикус, материалы, этап лечения, фасад/орально. "
                 f"4 ЗОНЫ (RG/КТ/ОПТГ; 4.8 не отменяет дентикль 4.7): "

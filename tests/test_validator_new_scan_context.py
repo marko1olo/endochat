@@ -11,6 +11,7 @@ tests/test_validator_new_scan_context.py
 """
 
 import asyncio
+from datetime import datetime, timedelta
 import os
 import sys
 import unittest
@@ -281,8 +282,8 @@ class TestValidatorNewScanContext(unittest.IsolatedAsyncioTestCase):
 
         async def fake_gemini(prompt, ctx, timeout=None):
             resp = MagicMock()
-            # Валидатор ложно отклоняет по неклинической категории format из-за отсутствия вопроса
-            resp.text = '{"ok": false, "category": "format", "reason": "Реплика врача не содержит вопроса"}'
+            # Валидатор ложно отклоняет по неклинической категории style из-за отсутствия вопроса
+            resp.text = '{"ok": false, "category": "style", "reason": "Реплика врача не содержит вопроса"}'
             return resp, None
 
         with patch.object(assistant, "generate_gemini_text_async", side_effect=fake_gemini):
@@ -384,7 +385,7 @@ class TestValidatorNewScanContext(unittest.IsolatedAsyncioTestCase):
 
         async def fake_gemini(prompt, ctx, timeout=None):
             resp = MagicMock()
-            resp.text = '{"ok": false, "category": "format", "reason": "Слишком подробно, формат памятки, не указан зуб"}'
+            resp.text = '{"ok": false, "category": "style", "reason": "Слишком подробно, формат памятки, не указан зуб"}'
             return resp, None
 
         with patch.object(assistant, "generate_gemini_text_async", side_effect=fake_gemini):
@@ -396,6 +397,154 @@ class TestValidatorNewScanContext(unittest.IsolatedAsyncioTestCase):
 
         self.assertTrue(ok, "Ложный отказ за 'слишком подробно / формат памятки / не указан зуб' обязан быть оверрулен")
         self.assertIn("chairside_concise_approved", reason)
+
+    async def test_pediatric_prompts_and_no_adult_false_positives(self):
+        """
+        Архитектура без прозовых регулярок:
+        - взрослые запросы ('35 лет, прорезается 38 зуб', 'макс. 800 мг' при ветрянке) НЕ блокируются;
+        - промпт рецензента check_response_quality содержит явные правила по ацикловиру, лидокаин-гелю FDA 2014 и category='template' для Rp./043/у.
+        """
+        self.assertIsNone(
+            assistant._check_draft_pediatric_safety(
+                ["Врач: У пациента 35 лет прорезается 38 зуб, допустим ли Камистад?"],
+                "Для взрослого пациента при перикоронарите допустим Камистад локально коротким курсом.",
+            ),
+            "Взрослый пациент 35 лет с прорезыванием зуба 38 НЕ должен блокироваться!",
+        )
+        self.assertIsNone(
+            assistant._check_draft_pediatric_safety(
+                ["Врач: Ребёнок 6 лет, ветряная оспа, схема ацикловира?"],
+                "Детям старше 2 лет при ветряной оспе назначают 20 мг/кг (макс. 800 мг) × 4 раза/сут.",
+            ),
+            "Корректная фраза 'макс. 800 мг' при ветряной оспе НЕ должна блокироваться!",
+        )
+
+        captured_val_prompt = None
+
+        async def fake_val_llm(prompt, ctx, timeout=None):
+            nonlocal captured_val_prompt
+            captured_val_prompt = prompt
+            return MagicMock(text='{"ok": true, "category": "ok", "reason": "ok"}'), None
+
+        with patch.object(assistant, "generate_gemini_text_async", side_effect=fake_val_llm):
+            ok, _ = await assistant.check_response_quality(
+                ["Врач: Ребёнок 2 года, герпетический стоматит"],
+                "Ацикловир детям: 15–20 мг/кг × 5 раз/сут.",
+                invited=True,
+            )
+        self.assertTrue(ok)
+        self.assertIsNotNone(captured_val_prompt)
+        self.assertIn("ацикловир", captured_val_prompt.lower())
+        self.assertIn("15–20 мг/кг", captured_val_prompt)
+        self.assertIn("FDA Black Box 2014", captured_val_prompt)
+        self.assertIn('НИКОГДА не помечай `Rp.:`/`043/у` как "format"', captured_val_prompt)
+
+        import clinical_cognitive_core
+        self.assertIn("ацикловир", clinical_cognitive_core.RUNTIME_COGNITIVE_CORE.lower())
+        self.assertIn("15–20 мг/кг", clinical_cognitive_core.RUNTIME_COGNITIVE_CORE)
+        self.assertIn("FDA Boxed Warning 2014", clinical_cognitive_core.RUNTIME_COGNITIVE_CORE)
+
+    async def test_vision_no_stale_history_without_reply_and_validator_marks_draft(self):
+        """P1: новое фото без reply_to не тянет 3ч историю в Vision, а валидатор получает пометку о черновике."""
+        chat_id = 777222333
+        now = datetime.now()
+        old_history = [
+            {
+                "sender_name": "User",
+                "text": "Зуб 27, небный канал, глубокий кариес.",
+                "date": (now - timedelta(minutes=30)).isoformat(),
+            },
+            {
+                "sender_name": "Assistant",
+                "text": "По зубу 27 проверьте MB2.",
+                "date": (now - timedelta(minutes=29)).isoformat(),
+            },
+        ]
+        captured_vision_captions = []
+        captured_validator_ctx = []
+
+        class _FakeVisDesc(str):
+            def __new__(cls, text):
+                obj = super().__new__(cls, text)
+                obj.image_urls = ["data:image/jpeg;base64,ZmFrZQ=="]
+                obj.metadata = {"modality": "КЛКТ", "target_tooth": "47"}
+                return obj
+
+        async def fake_describe(files, caption="", is_passive=False):
+            captured_vision_captions.append(caption)
+            return _FakeVisDesc("КЛКТ нижней челюсти 47-48.\nТактика: ИФА/РПГА и Ketac Molar.")
+
+        async def fake_val(ctx_msgs, draft, invited=True, reference="", target_lang=None, return_category=False):
+            captured_validator_ctx.append(ctx_msgs)
+            if return_category:
+                return True, "ok", "ok"
+            return True, "ok"
+
+        mock_event = MagicMock()
+        mock_event.chat_id = chat_id
+        mock_event.sender_id = chat_id
+        mock_event.message = MagicMock(
+            id=1001,
+            message="Что на снимке?",
+            text="Что на снимке?",
+            photo=MagicMock(size=1024),
+            video=None,
+            voice=None,
+            audio=None,
+            video_note=None,
+            document=None,
+            reply_to_msg_id=None,
+            reply_to=None,
+            grouped_id=None,
+            file=MagicMock(size=1024, mime_type="image/jpeg", name="scan.jpg"),
+        )
+        mock_event._album_events = [mock_event]
+
+        async def fake_download(file=""):
+            p = f"{file}scan.jpg"
+            with open(p, "wb") as fh:
+                fh.write(b"\xff\xd8\xff\xd9")
+            return p
+
+        mock_event.message.download_media = AsyncMock(side_effect=fake_download)
+        mock_client = AsyncMock()
+        mock_client.get_me = AsyncMock(return_value=MagicMock(id=999999))
+        action_cm = MagicMock()
+        action_cm.__aenter__ = AsyncMock(return_value=None)
+        action_cm.__aexit__ = AsyncMock(return_value=None)
+        mock_client.action = MagicMock(return_value=action_cm)
+        mock_mem_update = AsyncMock()
+
+        with patch("assistant.database.save_pm_message", AsyncMock(return_value=1)), \
+             patch("assistant.database.update_pm_message_prefix_preserving_tail", AsyncMock()), \
+             patch("assistant.database.get_last_pm_messages", AsyncMock(return_value=old_history)), \
+             patch("assistant.database.get_user_interactive_state", AsyncMock(return_value=None)), \
+             patch("assistant.database.get_user_profile", AsyncMock(return_value={})), \
+             patch("assistant.database.get_user_recent_group_messages", AsyncMock(return_value=[])), \
+             patch("assistant.user_memory.get_clinician_memory", AsyncMock(return_value={})), \
+             patch("assistant.user_memory.update_clinician_memory_async", mock_mem_update), \
+             patch("assistant.vision.describe_image", side_effect=fake_describe), \
+             patch("assistant.vision.vision_cascade_budget_seconds", return_value=20.0), \
+             patch("assistant._prepare_direct_pm_image_urls", AsyncMock(return_value=["data:image/jpeg;base64,ZmFrZQ=="])), \
+             patch("visiodent_enhancer.is_periapical_xray_confirmed", return_value=False), \
+             patch("assistant.generate_gemini_text_async", AsyncMock(return_value=(MagicMock(text="На КЛКТ зубы 47-48 нижней челюсти без патологии."), None))), \
+             patch("assistant.check_response_quality", side_effect=fake_val), \
+             patch("assistant.send_message_chunks_async", AsyncMock(return_value=MagicMock(ok=True, value=MagicMock(id=777), sent_count=1))), \
+             patch("assistant._async_pm_supplement_job", AsyncMock()), \
+             patch("assistant.runtime_guard.create_task", side_effect=lambda coro, name="": asyncio.create_task(coro)):
+            await assistant.handle_private_message(mock_client, mock_event)
+            await asyncio.sleep(0.05)
+
+        self.assertTrue(captured_vision_captions)
+        self.assertNotIn("27", captured_vision_captions[0], "Новое фото без reply_to не должно тянуть старый кейс 27 в Vision!")
+        self.assertTrue(captured_validator_ctx)
+        joined_val = "\n".join(captured_validator_ctx[0])
+        self.assertIn("НЕПРОВЕРЕННЫЙ предварительный черновик", joined_val)
+        self.assertIn("оригинальные байты изображения", joined_val)
+        self.assertTrue(mock_mem_update.await_count >= 1)
+        mem_user_msg = mock_mem_update.await_args.kwargs.get("user_message", "")
+        self.assertNotIn("ИФА/РПГА", mem_user_msg)
+        self.assertNotIn("Ketac Molar", mem_user_msg)
 
 
 if __name__ == "__main__":

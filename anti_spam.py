@@ -213,8 +213,8 @@ _BOT_RIGHTS_TTL_SECONDS = 300.0
 _RECENT_HANDLED_EVENTS: Dict[Tuple[int, int, bool, bool, str], float] = {}
 _RECENT_HANDLED_TTL = 600.0
 
-# In-memory скользящее окно недавних сообщений отправителя (ловит одновременные дубли в пределах 50 мс)
-_RECENT_SENDER_WINDOW: Dict[int, Deque[Tuple[float, str]]] = {}
+# In-memory скользящее окно недавних сообщений отправителя: (ts, msg_id, norm_text)
+_RECENT_SENDER_WINDOW: Dict[int, Deque[Tuple[float, Optional[int], str]]] = {}
 _RECENT_SENDER_WINDOW_TTL = 3600.0
 
 # Дедуп на identical admin alerts (sender_id, normalized_text_prefix) -> timestamp
@@ -416,7 +416,8 @@ def _extract_host(url: str) -> str:
         if host.startswith("www."):
             host = host[4:]
         return host
-    except Exception:
+    except Exception as exc:
+        logger.debug("anti_spam: urlparse failed for %r: %s", candidate, exc)
         return ""
 
 
@@ -456,8 +457,8 @@ def _extract_entities_and_buttons(message_obj: Any) -> Tuple[List[str], List[str
     try:
         if getattr(message_obj, "fwd_from", None) is not None:
             is_forwarded = True
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("anti_spam: fwd_from inspect failed: %s", exc)
 
     entities = getattr(message_obj, "entities", None) or []
     for ent in entities:
@@ -638,14 +639,37 @@ def extract_message_signals(
     )
 
 
-def _record_and_fetch_window_texts(sender_id: int, norm_text: str, now_m: float) -> List[str]:
+def _record_and_fetch_window_texts(
+    sender_id: int,
+    norm_text: str,
+    now_m: float,
+    *,
+    msg_id: Optional[int] = None,
+    exclude_msg_ids: Optional[Set[int]] = None,
+) -> List[Tuple[Optional[int], str]]:
     dq = _RECENT_SENDER_WINDOW.setdefault(sender_id, deque(maxlen=10))
     cutoff = now_m - _RECENT_SENDER_WINDOW_TTL
     while dq and dq[0][0] < cutoff:
         dq.popleft()
-    prev = [t for _ts, t in dq]
+    excluded = set(exclude_msg_ids or ())
+    if msg_id is not None:
+        excluded.add(int(msg_id))
+    prev: List[Tuple[Optional[int], str]] = []
+    for _ts, entry_mid, entry_text in dq:
+        if entry_mid is not None and int(entry_mid) in excluded:
+            continue
+        prev.append((entry_mid, entry_text))
     if norm_text:
-        dq.append((now_m, norm_text))
+        cur_mid = int(msg_id) if msg_id is not None else None
+        if cur_mid is not None:
+            kept = deque(
+                (item for item in dq if item[1] != cur_mid),
+                maxlen=10,
+            )
+            kept.append((now_m, cur_mid, norm_text))
+            _RECENT_SENDER_WINDOW[sender_id] = kept
+        else:
+            dq.append((now_m, None, norm_text))
     if len(_RECENT_SENDER_WINDOW) > 2000:
         for k in [k for k, v in _RECENT_SENDER_WINDOW.items() if not v or v[-1][0] < cutoff]:
             _RECENT_SENDER_WINDOW.pop(k, None)
@@ -1248,13 +1272,50 @@ async def check_and_handle_group_message(
 
     recent_texts: List[str] = []
     norm_for_win = normalize_for_matching(text)
+    exclude_ids = sorted({int(mid) for mid in ([msg_id] + list(album_msg_ids or [])) if mid})
+    exclude_set = set(exclude_ids)
     if not trust_stats.get("whitelisted") and int(trust_stats.get("msg_count") or 0) < _cfg_trusted_msg_count():
-        recent_texts.extend(_record_and_fetch_window_texts(sender_id, norm_for_win, now_m))
+        seen_msg_ids: Set[int] = set()
+        seen_unkeyed_norms: Set[str] = set()
+        mem_entries = _record_and_fetch_window_texts(
+            sender_id,
+            norm_for_win,
+            now_m,
+            msg_id=int(msg_id),
+            exclude_msg_ids=exclude_set,
+        )
+        for entry_mid, entry_text in mem_entries:
+            if entry_mid is not None:
+                if entry_mid in seen_msg_ids or entry_mid in exclude_set:
+                    continue
+                seen_msg_ids.add(entry_mid)
+            else:
+                norm_e = normalize_for_matching(entry_text).lower()
+                if norm_e in seen_unkeyed_norms:
+                    continue
+                seen_unkeyed_norms.add(norm_e)
+            recent_texts.append(entry_text)
         try:
-            db_texts = await database.get_recent_sender_texts(sender_id, hours=24, limit=5)
-            recent_texts.extend(db_texts)
+            if hasattr(database, "get_recent_sender_messages"):
+                db_rows = await database.get_recent_sender_messages(
+                    sender_id, hours=24, limit=5, exclude_msg_ids=exclude_ids
+                )
+                for db_mid, db_text in db_rows:
+                    if int(db_mid) in exclude_set or int(db_mid) in seen_msg_ids:
+                        continue
+                    seen_msg_ids.add(int(db_mid))
+                    recent_texts.append(db_text)
+            else:
+                db_texts = await database.get_recent_sender_texts(
+                    sender_id, hours=24, limit=5, exclude_msg_ids=exclude_ids
+                )
+                known_norms = {normalize_for_matching(t).lower() for t in recent_texts}
+                for db_text in db_texts:
+                    if normalize_for_matching(db_text).lower() in known_norms:
+                        continue
+                    recent_texts.append(db_text)
         except Exception as rec_err:
-            logger.debug("anti_spam: get_recent_sender_texts failed for sender_id=%s: %s", sender_id, rec_err)
+            logger.debug("anti_spam: get_recent_sender_messages failed for sender_id=%s: %s", sender_id, rec_err)
 
     signals = extract_message_signals(
         text,
@@ -1487,8 +1548,8 @@ async def check_media_ocr_spam(
             ln = getattr(sender_obj, "last_name", "") or ""
             sender_name = f"{fn} {ln}".strip()
             sender_username = getattr(sender_obj, "username", None)
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("anti_spam: OCR sender lookup failed for msg_id=%s: %s", getattr(message_obj, "id", None), exc)
     return await check_and_handle_group_message(
         bot_client,
         message_obj,
@@ -1535,8 +1596,8 @@ async def handle_moderation_callback(
     if not caller_id or int(caller_id) not in allowed:
         try:
             await event.answer("⛔ Доступно только администраторам чата.", alert=True)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("anti_spam: unauthorized callback answer failed caller=%s: %s", caller_id, exc)
         return True
 
     parts = data_str.split(":")

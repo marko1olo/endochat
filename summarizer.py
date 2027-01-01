@@ -163,8 +163,8 @@ def _is_endo_repo() -> bool:
             return True
         if getattr(config, "STOMCHAT_BOT_ID", None) and not getattr(config, "ENDOCHAT_BOT_ID", None):
             return False
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("_is_endo_repo config check failed: %s", exc)
     env_db = str(os.getenv("DB_PATH", "") or "").lower()
     if "endo" in env_db:
         return True
@@ -190,8 +190,8 @@ def _get_bot_username() -> str:
         u = getattr(assistant, "BOT_USERNAME", None)
         if u:
             return str(u).lstrip("@")
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("_get_bot_username assistant lookup failed: %s", exc)
     is_endo = _is_endo_repo()
     try:
         import config
@@ -200,8 +200,8 @@ def _get_bot_username() -> str:
         )
         if u:
             return str(u).lstrip("@")
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("_get_bot_username config lookup failed: %s", exc)
     u = os.getenv("BOT_USERNAME") or os.getenv("ENDOCHAT_BOT_USERNAME" if is_endo else "STOMCHAT_BOT_USERNAME")
     if u:
         return u.lstrip("@")
@@ -563,8 +563,11 @@ async def _deliver_digest_pdf_or_fallback(
                                 try:
                                     import assistant as _ast_mod
                                     bot_sender_id = getattr(_ast_mod, "BOT_ID", None) or bot_sender_id
-                                except Exception:
-                                    pass
+                                except Exception as ast_err:
+                                    logger.debug(
+                                        "assistant.BOT_ID lookup failed for %s PDF msg_id=%s: %s",
+                                        kind, sent_pdf_id, ast_err,
+                                    )
                                 bot_uname = _get_bot_username()
                                 await asyncio.wait_for(
                                     database.save_message(
@@ -978,8 +981,11 @@ async def _find_recent_matching_message(client, chat_id, topic_id, text):
                 message_text = getattr(message, "message", None) or getattr(message, "raw_text", "") or ""
                 if _normalize_delivery_text(message_text) == wanted:
                     return message
-        except Exception:
-            pass
+        except Exception as fake_err:
+            logger.debug(
+                "fake client recent delivery scan failed chat=%s topic=%s: %s",
+                chat_id, topic_id, fake_err,
+            )
         return None
 
     # 2. Локальная проверка по SQLite (bot_sent_messages + messages) перед сетевым вызовом,
@@ -1752,14 +1758,76 @@ def _build_weekly_teaser(full_html: str, date_str: str, page_url, is_endo: bool)
     )
 
 
+def _parse_summary_dt(date_val):
+    """Безопасно разбирает дату/время сообщения в наивный datetime (или None)."""
+    if not date_val:
+        return None
+    if isinstance(date_val, datetime):
+        return date_val.replace(tzinfo=None)
+    raw = str(date_val).strip()
+    if not raw:
+        return None
+    norm = raw.replace("T", " ")
+    for fmt, length in (
+        ("%Y-%m-%d %H:%M:%S", 19),
+        ("%Y-%m-%d %H:%M", 16),
+        ("%Y-%m-%d", 10),
+    ):
+        try:
+            return datetime.strptime(norm[:length], fmt)
+        except ValueError:
+            continue
+    try:
+        return datetime.fromisoformat(raw.replace("Z", "+00:00")).replace(tzinfo=None)
+    except ValueError:
+        return None
+
+
+def _format_summary_timestamp(date_val, *, include_date: bool) -> str:
+    """Форматирует метку времени для лога дайджеста, сохраняя HH:MM для отслеживания поправок."""
+    dt = _parse_summary_dt(date_val)
+    if dt is not None:
+        return dt.strftime("%d.%m %H:%M") if include_date else dt.strftime("%H:%M")
+    if isinstance(date_val, str) and date_val.strip():
+        return date_val.strip()[:10] if include_date else ""
+    return ""
+
+
+def _msg_author_identity(msg):
+    """Возвращает нормализованную пару (sender_id_int_or_None, clean_name) для связки самопоправок."""
+    raw_name = (msg[1] or "").strip() if len(msg) > 1 else ""
+    raw_sid = msg[8] if len(msg) > 8 else None
+    sid = None
+    if raw_sid is not None:
+        try:
+            cand = int(raw_sid)
+            if cand > 0:
+                sid = cand
+        except (ValueError, TypeError):
+            sid = None
+    return sid, raw_name
+
+
+def _is_same_author(author_a, author_b) -> bool:
+    sid_a, name_a = author_a
+    sid_b, name_b = author_b
+    if sid_a is not None and sid_b is not None:
+        return sid_a == sid_b
+    if sid_a is not None or sid_b is not None:
+        return False
+    low_a = name_a.lower()
+    low_b = name_b.lower()
+    return bool(low_a and low_a == low_b and low_a not in ("unknown", "none", "коллега", "аноним"))
+
+
 async def _build_summary_log(
     filtered_messages,
     *,
     header: str,
     include_date: bool = False,
-    media_prefix_template: str = "(На фото в MSG_{m_id}: {desc})\n",
+    media_prefix_template: str = "(На фото в MSG_{m_id} — предварительное автоописание; при расхождении приоритет у текста и поправок автора: {desc})\n",
 ):
-    """Собирает очищенный лог переписки, счётчик авторов и карту медиавложений без дублей альбомов."""
+    """Собирает очищенный лог переписки с временем, контекстом ответов, самопоправками и картой медиавложений."""
     full_text_parts = [header]
     media_map = {}
     media_captions = {}
@@ -1771,6 +1839,7 @@ async def _build_summary_log(
         timeout=30,
     )
     batch_ids = {msg[0] for msg in filtered_messages}
+    msg_author_map = {msg[0]: _msg_author_identity(msg) for msg in filtered_messages}
     quoted_context = 0
     author_counts = Counter()
     seen_album_descs = {}
@@ -1790,14 +1859,18 @@ async def _build_summary_log(
                     elif txt:
                         author_counts[uid] += 1
             except (ValueError, TypeError):
-                pass
+                logger.debug("Invalid sender_id=%r in summary log msg_id=%s", sender_id, m_id)
 
-        quote_text, was_quoted = _reply_context(reply_id, reply_lookup, batch_ids)
-        quoted_context += was_quoted
+        cur_author = _msg_author_identity(msg)
+        if reply_id and reply_id in batch_ids and _is_same_author(cur_author, msg_author_map.get(reply_id, (None, ""))):
+            quote_text = f"(Ответ себе / уточнение к MSG_{reply_id}) "
+        else:
+            quote_text, was_quoted = _reply_context(reply_id, reply_lookup, batch_ids)
+            quoted_context += was_quoted
 
-        if include_date:
-            dt_str = date.strftime('%d.%m') if isinstance(date, datetime) else str(date)[:10]
-            full_text_parts.append(f"MSG_{m_id} | {dt_str} | {name}: {quote_text}{text or ''}\n")
+        ts_str = _format_summary_timestamp(date, include_date=include_date)
+        if ts_str:
+            full_text_parts.append(f"MSG_{m_id} | {ts_str} | {name}: {quote_text}{text or ''}\n")
         else:
             full_text_parts.append(f"MSG_{m_id} | {name}: {quote_text}{text or ''}\n")
 
@@ -1820,21 +1893,28 @@ async def _build_summary_log(
 
 
 def filter_useful_messages(messages):
-    """Фильтрует список сообщений, удаляя короткий флуд, смайлики, анонсы дайджестов бота и неинформативные реплики."""
+    """
+    Фильтрует список сообщений, удаляя короткий флуд, смайлики, анонсы дайджестов бота
+    и неинформативные реплики. Сохраняет содержательные ответы и числовые уточнения/поправки
+    того же автора (<=30 мин), даже если в них нет терминов из словаря (напр. «Ошиблась, 0,045»).
+    """
     if not messages:
         return []
 
-    useful = []
+    kept_indices = set()
+    kept_ids = set()
+    non_digest_indices = []
 
-    for msg in messages:
-        # Распаковка полей
+    for idx, msg in enumerate(messages):
         # m_id, name, username, text, m_desc, date, reply_id, m_url = msg
+        m_id = msg[0] if len(msg) > 0 else None
         m_desc = msg[4] if len(msg) > 4 else None
         m_url = msg[7] if len(msg) > 7 else None
         text = msg[3] if len(msg) > 3 else None
 
         if text and _is_bot_digest_message(text):
             continue
+        non_digest_indices.append(idx)
 
         desc_str = str(m_desc).strip() if m_desc else ""
         has_real_desc = bool(
@@ -1844,7 +1924,9 @@ def filter_useful_messages(messages):
             and not _is_nonclinical_caption(desc_str)
         )
         if has_real_desc or (m_url and not _is_nonclinical_caption(desc_str)):
-            useful.append(msg)
+            kept_indices.add(idx)
+            if m_id is not None:
+                kept_ids.add(m_id)
             continue
 
         if not text:
@@ -1855,15 +1937,66 @@ def filter_useful_messages(messages):
 
         # Оставляем, если есть знак вопроса и длина сообщения больше 7 символов
         if "?" in text_strip and len(text_strip) > 7:
-            useful.append(msg)
+            kept_indices.add(idx)
+            if m_id is not None:
+                kept_ids.add(m_id)
             continue
 
         # Оставляем, если есть профессиональное содержание
         if _is_useful_text(text_lower):
-            useful.append(msg)
+            kept_indices.add(idx)
+            if m_id is not None:
+                kept_ids.add(m_id)
             continue
 
-    return useful
+    # Второй проход: сохраняем ответы на уже отобранные сообщения и недавние числовые уточнения
+    # того же автора без привязки к reply_to (например, «Ошиблась, 0,045» или «0,045»).
+    changed = True
+    while changed:
+        changed = False
+        author_last_dts = []
+        for k_idx in kept_indices:
+            k_msg = messages[k_idx]
+            k_dt = _parse_summary_dt(k_msg[5] if len(k_msg) > 5 else None)
+            if k_dt is not None:
+                author_last_dts.append((_msg_author_identity(k_msg), k_dt))
+
+        for idx in non_digest_indices:
+            if idx in kept_indices:
+                continue
+            msg = messages[idx]
+            m_id = msg[0] if len(msg) > 0 else None
+            text = msg[3] if len(msg) > 3 else None
+            if not text:
+                continue
+            text_strip = text.strip()
+            if not text_strip:
+                continue
+
+            has_digit = any(ch.isdigit() for ch in text_strip)
+            is_substantive = has_digit or not user_memory.is_trivial_message(text_strip)
+            if not is_substantive:
+                continue
+
+            reply_id = msg[6] if len(msg) > 6 else None
+            keep_followup = bool(reply_id and reply_id in kept_ids)
+            if not keep_followup and has_digit:
+                m_dt = _parse_summary_dt(msg[5] if len(msg) > 5 else None)
+                m_author = _msg_author_identity(msg)
+                if m_dt is not None and (m_author[0] is not None or m_author[1]):
+                    for prev_author, prev_dt in author_last_dts:
+                        delta_sec = (m_dt - prev_dt).total_seconds()
+                        if 0 <= delta_sec <= 1800 and _is_same_author(m_author, prev_author):
+                            keep_followup = True
+                            break
+
+            if keep_followup:
+                kept_indices.add(idx)
+                if m_id is not None:
+                    kept_ids.add(m_id)
+                changed = True
+
+    return [msg for idx, msg in enumerate(messages) if idx in kept_indices]
 
 async def process_summary_batch(messages, client, chat_id, topic_id=None, msg_count=0, cached_message=None, delivery_hook=None):
     if not messages:
@@ -1923,7 +2056,7 @@ async def process_summary_batch(messages, client, chat_id, topic_id=None, msg_co
         filtered_messages,
         header="ЛОГ ПЕРЕПИСКИ СТОМАТОЛОГОВ:\n\n",
         include_date=False,
-        media_prefix_template="(На фото в MSG_{m_id}: {desc})\n",
+        media_prefix_template="(На фото в MSG_{m_id} — предварительное автоописание; при расхождении приоритет у текста и поправок автора: {desc})\n",
     )
     logger.info(
         f"summary build done chat={chat_id} chars={len(full_text)} "
@@ -1992,6 +2125,8 @@ async def process_summary_batch(messages, client, chat_id, topic_id=None, msg_co
     2. Если в начале или середине лога была важная дискуссия, она ОБЯЗАТЕЛЬНО должна попасть в отчет.
     3. Твоя цель — равномерный охват главных тем за отчетный период.
     4. Если один автор пишет несколько сообщений подряд — воспринимай это как единый связный рассказ.
+    5. ПОПРАВКИ АВТОРА И ТОЧНОСТЬ ФАКТОВ: учитывай хронологию (время, MSG_ID, «Ответ себе / уточнение») — при самопоправке используй только исправленное значение, при конфликте с автоописанием фото верь тексту автора. Числа без единиц или похожие на опечатку в разряде помечай как требующие уточнения. Разговорные оценки/гиперболы не выноси в протоколы как универсальное правило. Названия ПО, систем и брендов передавай точно, как в логе (без подмены на более популярный аналог).
+    6. ТИХИЙ ИЛИ ПРАЗДНИЧНЫЙ ДЕНЬ: не ссылайся на прошлые выпуски и не выдумывай кейсы — честно дай короткую заметку по реальным сообщениям.
     === ПРАВИЛА (КАК ПИСАТЬ) ===
     1. ТОТАЛЬНЫЙ ЗАПРЕТ БЮРОКРАТИЧЕСКИХ ШТАМПОВ И ВСТУПИТЕЛЬНОЙ ВОДЫ (ZERO FLUFF LOCK):
     Категорически запрещены любые бюрократические преамбулы и вступительные штампы: «В данном чате велось активное обсуждение...», «Коллеги поделились опытом...», «Врачебное сообщество обратило внимание...», «В ходе сегодняшней дискуссии коллеги обсудили...», «Подводя итоги...», «В заключение хочется отметить...», «Сообщество пришло к выводу...».
@@ -2011,7 +2146,7 @@ async def process_summary_batch(messages, client, chat_id, topic_id=None, msg_co
     1. БЕЗ ВОДЯНОГО ВСТУПЛЕНИЯ: не пиши "Вот выжимка", "В этом обзоре мы рассмотрим". Начинай сразу с сути дня — например "Сегодня в чате спорили о..." или "Главная проблема дня возникла с...".
     2. ЦЕЛЕВОЙ ОБЪЕМ И ЛИМИТ ДЛИНЫ: пиши связный, живой и содержательный клинический обзор в пределах {DAILY_CHAR_BUDGET} символов. Раскрывай клинические кейсы и протоколы понятно, не сжимая их в телеграф, но строго уложись в лимит (не больше {DAILY_CHAR_BUDGET} символов).
     3. Разрешено использовать маркеры списков (- или •) для перечисления пунктов.
-    4. ВЫДЕЛЯЙ важные термины, имена врачей, бренды и выводы **жирным шрифтом**.
+    4. ВЫДЕЛЯЙ важные термины, имена врачей, бренды и выводы **жирным шрифтом**. ДЛЯ КУРСИВА используй строго HTML-тег <i>...</i> (ЗАПРЕЩЕНЫ одиночные звёздочки *italic* вроде *lamina dura* и *J Esthet Restor Dent*). ДЛЯ ЦИТАТ ЗАПРЕЩЕНЫ строки с символом «>» в начале — пиши обычным абзацем либо в теге <blockquote>...</blockquote>. Тег <br> ЗАПРЕЩЕН.
     5. Каждый новый раздел ОБЯЗАН начинаться с новой строки со знака ## (или # для главного фокуса дня) и отделяться от текста ПУСТОЙ СТРОКОЙ (\n\n). Запрещено сливать заголовок раздела и текст в один абзац!
     6. === ПРАВИЛО РАБОТЫ С КЛИНИЧЕСКИМИ СНИМКАМИ ===
     Если в тексте сообщений к данному кейсу прикреплено фото (в логе есть строка "(На фото в MSG_12345: ...)"):
@@ -2299,7 +2434,7 @@ async def process_weekly_batch(messages, client, chat_id, topic_id=None, deliver
         filtered_messages,
         header="ПОЛНЫЙ ЛОГ НЕДЕЛИ (Raw Data):\n\n",
         include_date=True,
-        media_prefix_template="[ВАЖНО: К этому сообщению прикреплено ФОТО/ВИДЕО: {desc}]\n",
+        media_prefix_template="[К MSG_{m_id} прикреплено ФОТО/ВИДЕО — предварительное автоописание; при расхождении приоритет у текста и поправок автора: {desc}]\n",
     )
     logger.info(
         f"weekly build done chat={chat_id} chars={len(full_text)} "
@@ -2393,13 +2528,14 @@ async def process_weekly_batch(messages, client, chat_id, topic_id=None, deliver
     4. ГЛУБИНА ВМЕСТО СВАЛКИ: Выбери и разбери **6–8 самых содержательных и показательных случаев недели** так, чтобы читатель полностью понял контекст, версии коллег и решение. Никогда не сваливай 15–20 мелких обрывков в нумерованный список «11... 12... 13...» по три строчки на каждый.
     5. АРГУМЕНТАЦИЯ: Если методику раскритиковали — объясни человеческим языком ПОЧЕМУ (биомеханика, биология тканей, ошибка переноса, риск перелома).
     6. БЕЗ УЧЕБНОГО ЛИКБЕЗА: Пишешь для практикующих коллег, не объясняй базовые термины из 1-го курса (что такое вертипреп, коффердам или феррул).
-    7. АНТИ-ФАНТАЗИЯ: Не выдумывай факты, которых не было в переписке. Если в логе советовали сомнительный/токсичный метод (мышьяк, резорцин, солкосерил, сода) — отметь это как «⚠️ Предупреждение редакции» и дай безопасный EBM-ориентир.
+    7. АНТИ-ФАНТАЗИЯ, ПОПРАВКИ И ТОЧНОСТЬ: Не выдумывай факты и не ссылайся на прошлые выпуски. При самопоправках автора оставляй только исправленное значение; при конфликте с автоописанием медиа верь тексту автора. Подозрительные числа без единиц помечай как требующие уточнения; разговорные гиперболы не выноси в протоколы как закон. Названия ПО и брендов сохраняй точно, без подмены на аналоги. Сомнительные/токсичные советы (мышьяк, резорцин, солкосерил, сода) отмечай как «⚠️ Предупреждение редакции» с безопасным EBM-ориентиром.
+    7.1. ТИХАЯ ИЛИ ПРАЗДНИЧНАЯ НЕДЕЛЯ: Если в логе почти нет клинических случаев (например, поздравления и открытки), не раздувай текст и не выдумывай кейсы — честно оформи короткую сводку реальных сообщений и опусти пустые разделы.
     8. ДИНАМИЧЕСКИЕ ЗАГОЛОВКИ: Вместо скучных «Терапия / Ортопедия» давай живые заголовки разделов по реальным темам этой недели.
     9. ЮМОР В ОРДИНАТОРСКОЙ: Шутки подавай легко и живо, как в ординаторской. Без казённых дисклеймеров.
     10. БЕЗ ЖАЛОБ НА НЕПОЛНОТУ ЛОГА: Запрещены фразы «автор не отписался», «номер зуба не указан», «в логе нет сведений», «цены не приведены». Если цен не было — просто не создавай раздел про деньги и не пиши отписок.
     === ПРАВИЛА ОФОРМЛЕНИЯ (ЖЕСТКО) ===
     1. Разрешено использовать маркеры списков (- или •) и эмодзи в заголовках разделов.
-    2. Структурируй текст настоящими переводами строк и **ЖИРНЫМ ШРИФТОМ** (HTML-теги `<b>` и `<i>`, тег `<br>` ЗАПРЕЩЕН).
+    2. Структурируй текст настоящими переводами строк и **ЖИРНЫМ ШРИФТОМ** (HTML-теги `<b>` и `<i>`, тег `<br>` ЗАПРЕЩЕН). ЗАПРЕЩЕНЫ одиночные звёздочки *italic* (для курсива только <i>...</i>) и сырые Markdown-цитаты со знаком «>» в начале строки (при необходимости цитаты используй <blockquote>...</blockquote>).
     3. Если автор в логе обозначен как "Unknown", НЕ приписывай его слова конкретному врачу: пиши обезличенно («один из коллег» / «участник чата»). Придумывать ему имя ЗАПРЕЩЕНО.
     === СТРУКТУРА СТАТЬИ (СТРОГО СОБЛЮДАТЬ) ===
     

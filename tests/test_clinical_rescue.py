@@ -516,6 +516,82 @@ def _run_tests_impl():
     except Exception:
         pass
 
+    print("\n[12] Статус suppressed не сжигает суточный лимит 4/24ч и текст про Солкосерил точен")
+    sup_tmp_dir = tempfile.mkdtemp()
+    sup_db_path = os.path.join(sup_tmp_dir, "test_suppressed.db")
+    sup_chat = -100777888
+    # Legacy 3-column table without status
+    with sqlite3.connect(sup_db_path) as conn:
+        conn.execute("""
+            CREATE TABLE clinical_rescues (
+                msg_id INTEGER PRIMARY KEY,
+                chat_id INTEGER,
+                rescued_at TEXT
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE messages (
+                msg_id INTEGER PRIMARY KEY,
+                sender_id INTEGER,
+                sender_name TEXT,
+                text TEXT,
+                date TEXT,
+                reply_to_msg_id INTEGER,
+                has_media INTEGER DEFAULT 0,
+                media_description TEXT
+            )
+        """)
+        conn.commit()
+    cr.ensure_rescue_table(sup_db_path)
+    cols = cr._get_table_columns(sqlite3.connect(sup_db_path), "clinical_rescues")
+    check("миграция legacy clinical_rescues добавила колонку status", "status" in cols)
+    for i in range(5):
+        cr.mark_case_and_album_rescued(sup_db_path, 700 + i, sup_chat, status="suppressed")
+    check("5 suppressed-записей не сжигают лимит 24ч (count==0)",
+          cr.get_rescues_count_24h(sup_db_path, sup_chat) == 0)
+    cr.mark_case_and_album_rescued(sup_db_path, 801, sup_chat, status="rescued")
+    check("1 реальный rescue считается в лимит 24ч (count==1)",
+          cr.get_rescues_count_24h(sup_db_path, sup_chat) == 1)
+
+    captured_prompts = []
+
+    async def _test_solcoseryl_prompt():
+        cand_s = {
+            "id": 901,
+            "chat_id": sup_chat,
+            "sender_id": 4242,
+            "sender_name": "Тест",
+            "message": "Как лечить язву после NaOCl?",
+            "has_media": True,
+            "media_description": "Скриншот экрана приложения",
+            "timestamp": t_25m,
+        }
+        # Non-dental suppression via generate_clinical_rescue_text must record status='suppressed'
+        await cr.generate_clinical_rescue_text(cand_s, sup_db_path)
+        cand_llm = dict(cand_s, id=902, media_description="Клиническое фото слизистой")
+        with patch("blocking_tools.generate_gemini_text_async", new_callable=AsyncMock) as mg:
+            mg.return_value = (MagicMock(text="NOT_CLINICAL_CASE"), None)
+            await cr.generate_clinical_rescue_text(cand_llm, sup_db_path)
+            if mg.call_args:
+                captured_prompts.append(mg.call_args.args[0])
+
+    asyncio.run(_test_solcoseryl_prompt())
+    with sqlite3.connect(sup_db_path) as conn:
+        statuses = dict(conn.execute("SELECT msg_id, status FROM clinical_rescues WHERE msg_id IN (901, 902)").fetchall())
+    check("generate_clinical_rescue_text пишет status='suppressed' для 901 и 902",
+          statuses.get(901) == "suppressed" and statuses.get(902) == "suppressed", str(statuses))
+    check("suppressed 901/902 по-прежнему не повышают count 24ч",
+          cr.get_rescues_count_24h(sup_db_path, sup_chat) == 1)
+    check("промпт запрещает Солкосерил без ложного утверждения про мировой отзыв 2020 г.",
+          bool(captured_prompts) and "солкосерил" in captured_prompts[0].lower()
+          and "отозван с мирового рынка и из рф еще в 2020" not in captured_prompts[0].lower())
+
+    try:
+        os.remove(sup_db_path)
+        os.rmdir(sup_tmp_dir)
+    except Exception:
+        pass
+
     # Очистка
     try:
         os.remove(prod_db_path)

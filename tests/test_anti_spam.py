@@ -329,7 +329,8 @@ def test_pm_quality_fixes_specialty_order_and_cognitive_core_text():
     assert "аварийный профиль" not in clinical_cognitive_core.VISION_COGNITIVE_ARCHITECTURE.lower()
     assert "профиль прорезывания (emergence profile)" in clinical_cognitive_core.VISION_COGNITIVE_ARCHITECTURE
     assert "не воспроизводи" in clinical_cognitive_core.VISION_COGNITIVE_ARCHITECTURE.lower()
-    assert "не приписывай непрошеные шаблоны" in clinical_cognitive_core.RUNTIME_COGNITIVE_CORE.lower()
+    assert "непрошеные блоки" in clinical_cognitive_core.RUNTIME_COGNITIVE_CORE.lower()
+    assert "043/у" in clinical_cognitive_core.RUNTIME_COGNITIVE_CORE.lower()
 
 
 def test_evasion_spaced_letters_mid_zw_whatsapp_and_reaction_partial_fallback():
@@ -373,3 +374,83 @@ def test_evasion_spaced_letters_mid_zw_whatsapp_and_reaction_partial_fallback():
     ):
         is_ok, _ = cag.verify_and_guard_anatomy(bad_case)
         assert not is_ok, f"Missed real violation on {bad_case!r}"
+
+
+def test_unique_message_edit_and_ocr_do_not_self_flag_duplicate_x3(isolated_mod_db):
+    bot = MagicMock()
+    bot.get_permissions = AsyncMock(
+        return_value=SimpleNamespace(is_creator=False, is_admin=False, delete_messages=False, ban_users=False)
+    )
+    allow_dec = (
+        {"is_migration_phishing": 0.01, "is_job_or_money_scam": 0.05, "is_drug_or_crypto_spam": 0.01, "is_legit_medical_or_meta": 0.92},
+        None,
+    )
+    unique_text = "Коллеги, подскажите по тактике при работе с зубом 36, оплата 5000 руб за КЛКТ?"
+    sender_id = 600123
+
+    # Persist msg 189312 in DB exactly as save_message does before MessageEdited / post-OCR runs
+    asyncio.run(
+        database.save_message(
+            msg_id=189312,
+            sender_id=sender_id,
+            sender_name="Новый Врач",
+            sender_username=None,
+            text=unique_text,
+            date=datetime.now(timezone.utc),
+        )
+    )
+
+    ev_new = _make_event(unique_text, msg_id=189312, sender_id=sender_id)
+    ev_edit = _make_event(unique_text + " (уточнил)", msg_id=189312, sender_id=sender_id)
+    ev_ocr = _make_event(unique_text, msg_id=189312, sender_id=sender_id)
+    ev_dup2 = _make_event(unique_text, msg_id=189313, sender_id=sender_id)
+    ev_dup3 = _make_event(unique_text, msg_id=189314, sender_id=sender_id)
+
+    with patch("anti_spam.gemini_client.create_decision_async", new=AsyncMock(return_value=allow_dec)):
+        r_new = asyncio.run(
+            anti_spam.check_and_handle_group_message(
+                bot, ev_new, text=unique_text, sender_id=sender_id, admin_ids={900001}, alert_ids=[900001]
+            )
+        )
+        r_edit = asyncio.run(
+            anti_spam.check_and_handle_group_message(
+                bot, ev_edit, text=unique_text + " (уточнил)", sender_id=sender_id, is_edit=True, admin_ids={900001}, alert_ids=[900001]
+            )
+        )
+        r_ocr = asyncio.run(
+            anti_spam.check_media_ocr_spam(
+                bot, ev_ocr.message, text=unique_text, media_description="Скриншот КЛКТ", album_msg_ids=[189312], admin_ids={900001}, alert_ids=[900001]
+            )
+        )
+        # Real second distinct message must report duplicate_count == 1 (дубль_x2), NOT dup_count == 2 (дубль_x3)!
+        r_dup2 = asyncio.run(
+            anti_spam.check_and_handle_group_message(
+                bot, ev_dup2, text=unique_text, sender_id=sender_id, admin_ids={900001}, alert_ids=[900001]
+            )
+        )
+        asyncio.run(
+            database.save_message(
+                msg_id=189313,
+                sender_id=sender_id,
+                sender_name="Новый Врач",
+                sender_username=None,
+                text=unique_text,
+                date=datetime.now(timezone.utc),
+            )
+        )
+        r_dup3 = asyncio.run(
+            anti_spam.check_and_handle_group_message(
+                bot, ev_dup3, text=unique_text, sender_id=sender_id, admin_ids={900001}, alert_ids=[900001]
+            )
+        )
+
+    for label, res in (("new", r_new), ("edit", r_edit), ("ocr", r_ocr)):
+        assert res.signals is not None
+        assert res.signals.duplicate_count == 0, f"{label} falsely counted self: {res.signals.clue_tags}"
+        assert res.signals.is_duplicate_burst is False
+        assert not any(t.startswith("дубль_x") for t in res.signals.clue_tags)
+
+    assert r_dup2.signals.duplicate_count == 1, f"expected 1, got {r_dup2.signals.duplicate_count}: {r_dup2.signals.clue_tags}"
+    assert "дубль_x2" in r_dup2.signals.clue_tags
+    assert r_dup3.signals.duplicate_count == 2, f"expected 2, got {r_dup3.signals.duplicate_count}: {r_dup3.signals.clue_tags}"
+    assert "дубль_x3" in r_dup3.signals.clue_tags

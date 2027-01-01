@@ -234,12 +234,12 @@ class TestPMChairsideMentorToneAndContinuity(unittest.IsolatedAsyncioTestCase):
             "Врач (сейчас): обошел",
         ]
 
-        # 1. Валидатор отклоняет по неклинической категории style/format (краткость, нет 3-шагов/артикулов)
+        # 1. Валидатор отклоняет по неклинической категории style (краткость, нет 3-шагов/артикулов)
         paranoid_cases = [
             ("style", "слишком краткий ответ, нет альтернативного плана"),
-            ("format", "черновик короткий, отсутствует трехшаговый стандарт"),
-            ("format", "не описан домашний режим пациента и сроки контроля"),
-            ("format", "нет каталожных артикулов и мало информации"),
+            ("style", "черновик короткий, отсутствует трехшаговый стандарт"),
+            ("style", "не описан домашний режим пациента и сроки контроля"),
+            ("style", "нет каталожных артикулов и мало информации"),
         ]
 
         for category, reason in paranoid_cases:
@@ -258,10 +258,11 @@ class TestPMChairsideMentorToneAndContinuity(unittest.IsolatedAsyncioTestCase):
                     )
                     self.assertIn("chairside_concise_approved", res_reason)
 
-        # 2. Категории clinical / safety / template или отсутствие category НЕ перебиваются никогда (0 regex-угадываний!)
+        # 2. Категории clinical / safety / template / format или отсутствие category НЕ перебиваются никогда (0 regex-угадываний!)
         strict_rejects = [
             ('{"ok": false, "category": "clinical", "reason": "слишком кратко; при некрозе требует витальность"}', "clinical"),
             ('{"ok": false, "category": "template", "reason": "формат памятки: добавлен лишний Rp.: без просьбы"}', "template"),
+            ('{"ok": false, "category": "format", "reason": "добавлен непрошенный блок Rp.: и Форма 043/у"}', "format"),
             ('{"ok": false, "reason": "отказ без category"}', "missing_category"),
         ]
         for payload, label in strict_rejects:
@@ -290,6 +291,224 @@ class TestPMChairsideMentorToneAndContinuity(unittest.IsolatedAsyncioTestCase):
                 context, toxic_draft, invited=True, reference=""
             )
             self.assertFalse(ok, "Токсичные практики (мышьяк) обязаны блокироваться валидатором даже при краткости!")
+
+    async def test_pm_reject_never_releases_template_or_clinical_draft(self):
+        """
+        Регрессия P0: после отклонения check_response_quality с category='template' (Rp.:/043/у)
+        или 'clinical' (ошибка RW/Тцанк/витальности) и падения резервной генерации
+        отклонённый черновик НЕ должен утекать врачу (никакого старого _safety_reject_hit!).
+        """
+        chat_id = 777111222
+        now = datetime.now()
+        fake_history = [
+            {
+                "sender_name": "User",
+                "text": "Пациентка с язвой на слизистой, подозреваю пузырчатку.",
+                "date": (now - timedelta(minutes=2)).isoformat(),
+            }
+        ]
+        scenarios = [
+            ("template", "добавлен непрошенный блок Rp.: и Форма 043/у", "Rp.: Sol. ... Форма 043/у: Объективно..."),
+            ("clinical", "ошибочная рекомендация RW вместо RPR/ИФА/РПГА", "Назначьте анализ крови RW через 2 недели."),
+            ("", "отказ без категории", "Подозрение на пемфигоид, сделайте мазок на клетки Тцанка."),
+        ]
+        for category, reason, bad_draft in scenarios:
+            with self.subTest(category=category):
+                mock_client = _create_mock_client()
+                mock_event = MagicMock()
+                mock_event.chat_id = chat_id
+                mock_event.sender_id = chat_id
+                mock_event.message = MagicMock(
+                    id=901,
+                    message="Что назначить сейчас?",
+                    text="Что назначить сейчас?",
+                    photo=None,
+                    video=None,
+                    voice=None,
+                    audio=None,
+                    video_note=None,
+                    document=None,
+                )
+                mock_send_chunks = AsyncMock()
+                mock_enqueue = AsyncMock(return_value=42)
+
+                async def fake_gen(_prompt, _ctx, timeout=300.0, **kwargs):
+                    return MagicMock(text=bad_draft), None
+
+                async def fake_validator(*args, return_category=False, **kwargs):
+                    if return_category:
+                        return False, reason, category
+                    return False, reason
+
+                with patch("assistant.database.save_pm_message", AsyncMock(return_value=10)), \
+                     patch("assistant.database.get_last_pm_messages", AsyncMock(return_value=fake_history)), \
+                     patch("assistant.database.get_user_interactive_state", AsyncMock(return_value=None)), \
+                     patch("assistant.database.get_user_profile", AsyncMock(return_value={})), \
+                     patch("assistant.database.get_user_recent_group_messages", AsyncMock(return_value=[])), \
+                     patch("assistant.database.enqueue_deferred_pm_job", mock_enqueue), \
+                     patch("assistant.user_memory.get_clinician_memory", AsyncMock(return_value={})), \
+                     patch("assistant.user_memory.update_clinician_memory_async", AsyncMock()), \
+                     patch("assistant.generate_gemini_text_async", side_effect=fake_gen), \
+                     patch("assistant.check_response_quality", side_effect=fake_validator), \
+                     patch("assistant.generate_dialogue_fallback_async", AsyncMock(return_value=("", "fallback_down"))), \
+                     patch("assistant.send_message_chunks_async", mock_send_chunks), \
+                     patch("assistant._async_pm_supplement_job", AsyncMock()):
+                    await assistant.handle_private_message(mock_client, mock_event)
+
+                mock_send_chunks.assert_not_awaited()
+                mock_enqueue.assert_awaited()
+                mock_client.send_message.assert_awaited()
+                sent_msg = mock_client.send_message.call_args.kwargs.get("message", "")
+                self.assertNotIn("Rp.:", sent_msg)
+                self.assertNotIn("RW", sent_msg)
+                self.assertNotIn("Тцанка", sent_msg)
+
+    async def test_pm_reject_allows_style_fallback_when_all_guards_pass(self):
+        """Если валидатор вернул явный category='style' и резервная генерация упала, чистый черновик допускается."""
+        chat_id = 777111223
+        mock_client = _create_mock_client()
+        mock_event = MagicMock()
+        mock_event.chat_id = chat_id
+        mock_event.sender_id = chat_id
+        mock_event.message = MagicMock(
+            id=902,
+            message="Коротко: какой торк формирователя десны?",
+            text="Коротко: какой торк формирователя десны?",
+            photo=None,
+            video=None,
+            voice=None,
+            audio=None,
+            video_note=None,
+            document=None,
+        )
+        safe_draft = "Формирователь десны затягивают вручную с усилием 10–15 Н·см."
+        mock_send_chunks = AsyncMock(return_value=MagicMock(ok=True, value=MagicMock(id=5555), sent_count=1))
+
+        async def fake_validator(*args, return_category=False, **kwargs):
+            if return_category:
+                return False, "слишком кратко", "style"
+            return False, "слишком кратко"
+
+        with patch("assistant.database.save_pm_message", AsyncMock(return_value=11)), \
+             patch("assistant.database.get_last_pm_messages", AsyncMock(return_value=[])), \
+             patch("assistant.database.get_user_interactive_state", AsyncMock(return_value=None)), \
+             patch("assistant.database.get_user_profile", AsyncMock(return_value={})), \
+             patch("assistant.database.get_user_recent_group_messages", AsyncMock(return_value=[])), \
+             patch("assistant.user_memory.get_clinician_memory", AsyncMock(return_value={})), \
+             patch("assistant.user_memory.update_clinician_memory_async", AsyncMock()), \
+             patch("assistant.generate_gemini_text_async", AsyncMock(return_value=(MagicMock(text=safe_draft), None))), \
+             patch("assistant.check_response_quality", side_effect=fake_validator), \
+             patch("assistant.generate_dialogue_fallback_async", AsyncMock(return_value=("", "fallback_down"))), \
+             patch("assistant.send_message_chunks_async", mock_send_chunks), \
+             patch("assistant._async_pm_supplement_job", AsyncMock()):
+            await assistant.handle_private_message(mock_client, mock_event)
+
+        mock_send_chunks.assert_awaited()
+
+    async def test_pm_polite_fast_path_persists_tg_msg_id_and_kind(self):
+        """P2: быстрый ответ 'Спасибо' сохраняет реальный tg_msg_id и message_kind='pm_reply'."""
+        chat_id = 777111224
+        mock_client = _create_mock_client()
+        mock_event = MagicMock()
+        mock_event.chat_id = chat_id
+        mock_event.sender_id = chat_id
+        mock_event.message = MagicMock(
+            id=903,
+            message="Спасибо!",
+            text="Спасибо!",
+            photo=None,
+            video=None,
+            voice=None,
+            audio=None,
+            video_note=None,
+            document=None,
+        )
+        mock_save = AsyncMock(return_value=12)
+        sent_obj = MagicMock(ok=True, value=MagicMock(id=887766))
+        with patch("assistant.database.save_pm_message", mock_save), \
+             patch("assistant.database.get_user_interactive_state", AsyncMock(return_value=None)), \
+             patch("assistant.tg_safety.send_message", AsyncMock(return_value=sent_obj)):
+            await assistant.handle_private_message(mock_client, mock_event)
+
+        assistant_saves = [c for c in mock_save.await_args_list if len(c.args) >= 2 and c.args[1] == "Assistant"]
+        self.assertEqual(len(assistant_saves), 1)
+        self.assertEqual(assistant_saves[0].kwargs.get("tg_msg_id"), 887766)
+        self.assertEqual(assistant_saves[0].kwargs.get("message_kind"), "pm_reply")
+
+    async def test_pm_reject_never_releases_bad_fallback_candidate(self):
+        """Если резервная генерация вернула dev-жаргон, CJK или неверный язык — cand_fb блокируется."""
+        chat_id = 777111225
+        bad_fallbacks = [
+            ("dev_jargon", "По данным модели Gemini и базы SQLite примените 3% NaOCl."),
+            ("cjk", "Промойте канал 3% NaOCl 正确."),
+            ("lang_mismatch", "Використовуйте кофердам та іригацію 3% NaOCl у пацієнта."),
+        ]
+        for label, bad_fb in bad_fallbacks:
+            with self.subTest(bad_fb=label):
+                mock_client = _create_mock_client()
+                mock_event = MagicMock()
+                mock_event.chat_id = chat_id
+                mock_event.sender_id = chat_id
+                mock_event.message = MagicMock(
+                    id=905,
+                    message="Какой раствор использовать при ирригации зуба 36?",
+                    text="Какой раствор использовать при ирригации зуба 36?",
+                    photo=None,
+                    video=None,
+                    voice=None,
+                    audio=None,
+                    video_note=None,
+                    document=None,
+                )
+                mock_send_chunks = AsyncMock()
+                mock_enqueue = AsyncMock(return_value=99)
+
+                async def fake_val(*args, return_category=False, **kwargs):
+                    if return_category:
+                        return False, "ошибка", "clinical"
+                    return False, "ошибка"
+
+                with patch("assistant.database.save_pm_message", AsyncMock(return_value=15)), \
+                     patch("assistant.database.get_last_pm_messages", AsyncMock(return_value=[])), \
+                     patch("assistant.database.get_user_interactive_state", AsyncMock(return_value=None)), \
+                     patch("assistant.database.get_user_profile", AsyncMock(return_value={})), \
+                     patch("assistant.database.get_user_recent_group_messages", AsyncMock(return_value=[])), \
+                     patch("assistant.database.enqueue_deferred_pm_job", mock_enqueue), \
+                     patch("assistant.user_memory.get_clinician_memory", AsyncMock(return_value={})), \
+                     patch("assistant.user_memory.update_clinician_memory_async", AsyncMock()), \
+                     patch("assistant.generate_gemini_text_async", AsyncMock(return_value=(MagicMock(text="bad"), None))), \
+                     patch("assistant.check_response_quality", side_effect=fake_val), \
+                     patch("assistant.generate_dialogue_fallback_async", AsyncMock(return_value=(bad_fb, "fb"))), \
+                     patch("assistant.send_message_chunks_async", mock_send_chunks), \
+                     patch("assistant._async_pm_supplement_job", AsyncMock()):
+                    await assistant.handle_private_message(mock_client, mock_event)
+
+                mock_send_chunks.assert_not_awaited()
+                mock_enqueue.assert_awaited()
+
+    def test_memory_media_tag_strips_vision_tactics_and_media_fp(self):
+        """P1: _build_memory_media_tag без metadata не тащит сырую прозу Vision; с metadata оставляет только тип/зуб."""
+        vis_desc = (
+            "Заключение: прицельная рентгенограмма зуба 36.\n"
+            "Тактика: ИФА/РПГА, назначить Ketac Molar и Fuji IX.\n"
+            "Рекомендуется: экстракция."
+        )
+        self.assertEqual(assistant._build_memory_media_tag(vis_desc), "[Клинический снимок]")
+
+        class _MetaDesc(str):
+            metadata = {"modality": "ОПТГ", "target_tooth": "36"}
+
+        tag_meta = assistant._build_memory_media_tag(_MetaDesc(vis_desc))
+        self.assertEqual(tag_meta, "[Клинический снимок: ОПТГ, зуб 36]")
+        self.assertNotIn("Ketac Molar", tag_meta)
+        self.assertNotIn("ИФА", tag_meta)
+
+        fp1 = assistant._compute_media_fingerprint(["data:image/jpeg;base64,AAAA"])
+        fp2 = assistant._compute_media_fingerprint(["data:image/jpeg;base64,AAAA"])
+        fp3 = assistant._compute_media_fingerprint(["data:image/jpeg;base64,BBBB"])
+        self.assertEqual(fp1, fp2)
+        self.assertNotEqual(fp1, fp3)
+        self.assertEqual(len(fp1), 32)
 
 
 if __name__ == "__main__":

@@ -342,8 +342,63 @@ def _build_journal_html(
     html_body = re.sub(r'(<p[^>]*>)\s*[.,;:!?—\-]\s*(?:<br[^>]*>)?\s*', r'\1', html_body, flags=re.IGNORECASE)
     html_body = re.sub(r'(<p[^>]*>)(?:\s*<br[^>]*>)+\s*', r'\1', html_body, flags=re.IGNORECASE)
 
-    # 1.2 Нормализуем абзацы: если передан текст с \n\n (как из summarizer),
-    # оборачиваем абзацы в <p>...</p>, аналогично пайплайну Telegraph.
+    # 1.2 Нормализуем абзацы и сырые markdown-цитаты (> / &gt;) в <blockquote>
+    _quote_line_re = re.compile(
+        r'^(?:(?P<open><(?:b|strong|i|em)\b[^>]*>)[ \t]*)?(?:&gt;|>)(?:[ \t]+(?=\S)|(?![ \t\d&>]|$))(?P<body>[\s\S]*)$',
+        re.IGNORECASE,
+    )
+
+    def _split_blockquotes_in_block(block: str) -> list[str]:
+        stripped = block.strip()
+        if not stripped:
+            return []
+        if stripped.startswith(("<figure", "<table", "<thead", "<tbody", "<tr", "<th", "<td", "<div", "<hr", "<img", "<blockquote", "<h", "<ul", "<ol", "<section", "<article")):
+            return [stripped]
+        inner = stripped
+        wrapped_in_p = False
+        p_match = re.match(r'^<p[^>]*>([\s\S]*)</p>$', stripped, re.IGNORECASE)
+        if p_match:
+            inner = p_match.group(1)
+            wrapped_in_p = True
+        raw_lines = re.split(r'(?:\r?\n|<br\s*/?>)', inner)
+        if not any(_quote_line_re.match(ln.strip()) for ln in raw_lines):
+            return [stripped]
+        blocks: list[str] = []
+        cur_type = None
+        cur_lines: list[str] = []
+
+        def _flush():
+            if not cur_lines:
+                return
+            joined = "<br>".join(cur_lines).strip()
+            if not joined:
+                return
+            if cur_type == "quote":
+                blocks.append(f"<blockquote>{joined}</blockquote>")
+            else:
+                blocks.append(f"<p>{joined}</p>")
+
+        for ln in raw_lines:
+            ln_s = ln.strip()
+            if not ln_s:
+                continue
+            qm = _quote_line_re.match(ln_s)
+            if qm:
+                if cur_type != "quote":
+                    _flush()
+                    cur_type = "quote"
+                    cur_lines = []
+                quote_open = qm.group("open") or ""
+                cur_lines.append(f"{quote_open}{qm.group('body').strip()}")
+            else:
+                if cur_type != "text":
+                    _flush()
+                    cur_type = "text"
+                    cur_lines = []
+                cur_lines.append(ln_s)
+        _flush()
+        return blocks if blocks else ([stripped] if wrapped_in_p else [])
+
     paragraphs = html_body.split('\n\n')
     formatted_body = []
     for p in paragraphs:
@@ -363,11 +418,12 @@ def _build_journal_html(
             # Срезаем повисшие знаки препинания в самом начале абзаца
             p = re.sub(r'^(<p[^>]*>)?\s*[.,;:!?—\-]\s*', r'\1', p)
 
-        if p.startswith(("<h", "<p", "<figure", "<blockquote", "<ul", "<ol", "<hr", "<img", "<div", "<table", "<thead", "<tbody", "<tr", "<th", "<td", "<section", "<article")):
-            formatted_body.append(p)
-        else:
-            p_br = p.replace("\n", "<br>")
-            formatted_body.append(f"<p>{p_br}</p>")
+        for chunk in _split_blockquotes_in_block(p):
+            if chunk.startswith(("<h", "<p", "<figure", "<blockquote", "<ul", "<ol", "<hr", "<img", "<div", "<table", "<thead", "<tbody", "<tr", "<th", "<td", "<section", "<article")):
+                formatted_body.append(chunk)
+            else:
+                p_br = chunk.replace("\n", "<br>")
+                formatted_body.append(f"<p>{p_br}</p>")
     processed_body = "\n".join(formatted_body)
 
     # 2. Стилизуем блоки разделов (с эмодзи или номерами) в акцентные полосы
@@ -595,6 +651,30 @@ def _build_journal_html(
     fig_pattern = r'(<figure>(?:(?!</?figure>)[\s\S])*?</figure>)'
     gallery_pattern = re.compile(rf'{fig_pattern}\s*{fig_pattern}')
     processed_body = gallery_pattern.sub(r'<div class="figures-gallery-2col">\1\2</div>', processed_body)
+
+    # 5.5 Безопасный рендер остаточного одиночного *курсива* (без URL, HTML-тегов, <code>, <pre>, <a>, <i>, <em> и формул вида 2 * 3)
+    _protected_html_re = re.compile(
+        r'(<code\b[^>]*>[\s\S]*?</code>|<pre\b[^>]*>[\s\S]*?</pre>|<a\b[^>]*>[\s\S]*?</a>|<i\b[^>]*>[\s\S]*?</i>|<em\b[^>]*>[\s\S]*?</em>|<[^>]+>)',
+        re.IGNORECASE,
+    )
+    _inline_url_re = re.compile(r'(https?://[^\s<>"]+|www\.[^\s<>"]+)', re.IGNORECASE)
+    _single_italic_re = re.compile(r'(?<![*\w])\*([^\s*](?:[^*\n]*?[^\s*])?)\*(?![*\w])')
+
+    def _render_safe_italic_markdown(raw_html: str) -> str:
+        tokens = _protected_html_re.split(raw_html)
+        for i in range(0, len(tokens), 2):
+            seg = tokens[i]
+            if not seg or "*" not in seg:
+                continue
+            url_parts = _inline_url_re.split(seg)
+            for j in range(0, len(url_parts), 2):
+                chunk = url_parts[j]
+                if chunk and "*" in chunk:
+                    url_parts[j] = _single_italic_re.sub(r'<i>\1</i>', chunk)
+            tokens[i] = "".join(url_parts)
+        return "".join(tokens)
+
+    processed_body = _render_safe_italic_markdown(processed_body)
 
     # 6. Микротипографика: неразрывные пробелы после коротких предлогов и правильные тире
     # Обрабатываем только текстовые сегменты (не трогаем HTML-теги, href и атрибуты)

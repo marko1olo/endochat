@@ -616,3 +616,59 @@ def test_round4_pragmatic_redteam_regressions(tmp_path):
         assert fake_t not in po_prof.tracked_teeth, f"Unit leaked as fake FDI tooth: {fake_t}"
     assert "лингвальный" in assistant.sanitize_clinical_pm_output("На 1.3-2.3 фиксируют лингвальный элемент.", target_lang="ru")
     assert "піднебінно від MB1" in assistant.sanitize_clinical_pm_output("Пошук MB2 проводиться лингвально от MB1.", target_lang="uk")
+
+
+def test_deferred_retry_hint_and_memory_update(tmp_path, monkeypatch):
+    """P1: при ретрае deferred_pm_jobs в промпт добавляется корректирующая подсказка; после успеха обновляется память."""
+    orig_db = config.DB_PATH
+    monkeypatch.setattr(config, "DB_PATH", str(tmp_path / "deferred_hint_mem.db"))
+    captured_prompts = []
+
+    async def _run():
+        await database.init_db()
+        job_id = await database.enqueue_deferred_pm_job(
+            chat_id=991122,
+            user_text="Подскажите протокол по зубу 36",
+            prompt_text="Базовый промпт 36",
+            context_msgs=["Врач (сейчас): Подскажите протокол по зубу 36"],
+            target_lang="ru",
+            delay_seconds=1,
+            max_retries=3,
+        )
+        await database.mark_deferred_pm_retry(
+            job_id,
+            1,
+            1,
+            "validator_rejected: не добавляйте непрошенный блок Rp.:",
+        )
+        with database._connection() as db:
+            row = db.execute(
+                f"SELECT {database._DEFERRED_PM_SELECT_COLS} FROM deferred_pm_jobs WHERE id = ?",
+                (job_id,),
+            ).fetchone()
+        job = database._row_to_deferred_pm_job(row)
+
+        async def _fake_gen(prompt, ctx, timeout=240.0):
+            captured_prompts.append(prompt)
+            return MagicMock(text="Чистый протокол по зубу 36 без лишних шаблонов."), None
+
+        mock_mem = AsyncMock()
+        with patch.object(assistant, "generate_gemini_text_async", side_effect=_fake_gen), \
+             patch.object(assistant, "check_response_quality", AsyncMock(return_value=(True, "ok"))), \
+             patch.object(assistant, "send_message_chunks_async", AsyncMock(return_value=MagicMock(ok=True, value=MagicMock(id=321), sent_count=1))), \
+             patch.object(assistant.user_memory, "update_clinician_memory_async", mock_mem), \
+             patch.object(assistant.runtime_guard, "create_task", side_effect=lambda coro, name="": asyncio.create_task(coro)):
+            res = await assistant.process_deferred_pm_job(object(), job)
+            await asyncio.sleep(0.05)
+
+        assert res == "done"
+        assert len(captured_prompts) == 1
+        assert "КОРРЕКТИРУЮЩАЯ ПОДСКАЗКА" in captured_prompts[0]
+        assert "Rp.:" in captured_prompts[0]
+        assert mock_mem.await_count == 1
+        assert mock_mem.await_args.kwargs.get("user_id") == 991122
+
+    try:
+        asyncio.run(_run())
+    finally:
+        config.DB_PATH = orig_db

@@ -5643,28 +5643,20 @@ def sanitize_and_validate_chad_output(candidate_text: str) -> tuple[bool, str, s
     return True, cleaned, "ok"
 
 
-async def check_response_quality(context_msgs: list, draft_reply: str, invited: bool = False,
-                                 reference: str = "", target_lang: Optional[str] = None) -> tuple[bool, str]:
+async def _check_response_quality_with_meta(
+    context_msgs: list,
+    draft_reply: str,
+    invited: bool = False,
+    reference: str = "",
+    target_lang: Optional[str] = None,
+) -> tuple[bool, str, str]:
     """
-    Post-generation validator: проверяет черновик ответа бота на галлюцинации,
-    клинический бред и несоответствие контексту.
-    Возвращает (allow: bool, reason: str).
-
-    invited=True  — пользователь спросил напрямую (ответ на реплику бота, упоминание, ЛС).
-    invited=False — бот влезает в разговор сам (пассивный триггер).
-
-    Политика при НЕДОСТУПНОМ валидаторе (таймаут, сетевая ошибка, мусор вместо JSON):
-      * invited=False -> глушим черновик. Молчание незваного бота не стоит ничего,
-        непроверенная клиническая отсебятина стоит дорого. Каскад моделей банит
-        модель на 20 минут после первого 503, так что "валидатор недоступен" —
-        это не редкий край, а регулярное состояние.
-      * invited=True  -> пропускаем. Врач задал вопрос и ждёт ответа; молча
-        проигнорировать его хуже, чем отдать текст, уже прошедший EBM-инструкции
-        основного промпта. Пишем WARNING, чтобы это было видно в логах.
-    Явный отказ валидатора (ok:false) глушит черновик ВСЕГДА, на обоих путях.
+    Post-generation validator с возвратом структурированной категории отказа:
+    Возвращает (allow: bool, reason: str, category: str).
+    category ∈ {"ok", "clinical", "safety", "template", "style", "format", "unavailable", ""}.
     """
     if not draft_reply or not draft_reply.strip():
-        return False, "empty_draft"
+        return False, "empty_draft", "format"
 
     # Deterministic anatomical root & surface orientation guard (Domain 1: FDI 11-48)
     if clinical_anatomy_guard:
@@ -5679,18 +5671,18 @@ async def check_response_quality(context_msgs: list, draft_reply: str, invited: 
         )
         if not _is_anat_valid:
             logger.error("VALIDATOR BLOCKED ANATOMICAL ROOT/SURFACE HALLUCINATION: %s", _anat_violations)
-            return False, f"anatomy_violation: {'; '.join(_anat_violations)}"
+            return False, f"anatomy_violation: {'; '.join(_anat_violations)}", "clinical"
 
     _effective_target_lang = target_lang if target_lang in ("uk", "ru") else _detect_turn_language_single(_extract_last_user_text(context_msgs))
     _plain_draft = re.sub(r"<[^>]+>", " ", draft_reply)
 
     if _CJK_LEAK_RE.search(draft_reply):
         logger.warning("VALIDATOR BLOCKED CJK LEAK in draft")
-        return False, "cjk_leak"
+        return False, "cjk_leak", "template"
 
     if _META_DROP_RE.search(draft_reply):
         logger.warning("VALIDATOR BLOCKED META LEAK in draft")
-        return False, "meta_leak"
+        return False, "meta_leak", "template"
 
     _plain_no_urls = re.sub(r"https?://\S+", " ", _plain_draft)
     _plain_no_lab_srv = re.sub(
@@ -5700,36 +5692,36 @@ async def check_response_quality(context_msgs: list, draft_reply: str, invited: 
     )
     if _DEV_JARGON_RE.search(_plain_no_lab_srv):
         logger.warning("VALIDATOR BLOCKED DEV JARGON LEAK in draft")
-        return False, "dev_jargon_leak"
+        return False, "dev_jargon_leak", "template"
 
     _ped_err = _check_draft_pediatric_safety(context_msgs, draft_reply)
     if _ped_err:
         logger.error("VALIDATOR BLOCKED PEDIATRIC SAFETY VIOLATION: %s", _ped_err)
-        return False, _ped_err
+        return False, _ped_err, "safety"
 
     _lang_err = _check_draft_language_parity(draft_reply, _effective_target_lang)
     if _lang_err:
         logger.warning("VALIDATOR BLOCKED LANGUAGE PARITY/SURZHYK VIOLATION: %s", _lang_err)
-        return False, _lang_err
+        return False, _lang_err, "template"
 
     def _unavailable(detail):
         if invited:
             # Deterministic safety checks: even on fail-open, never release toxicities, leaks, pediatric errors, or wrong language
             if _has_toxic_practice(draft_reply):
                 logger.error("VALIDATOR UNAVAILABLE: blocked toxic clinical practice in draft fail-open (%s)", detail)
-                return False, f"validator_unavailable: toxic_practice_blocked ({detail})"
+                return False, f"validator_unavailable: toxic_practice_blocked ({detail})", "safety"
             if _CJK_LEAK_RE.search(draft_reply):
-                return False, f"validator_unavailable: cjk_leak ({detail})"
+                return False, f"validator_unavailable: cjk_leak ({detail})", "template"
             if _META_DROP_RE.search(draft_reply):
-                return False, f"validator_unavailable: meta_leak ({detail})"
+                return False, f"validator_unavailable: meta_leak ({detail})", "template"
             if _DEV_JARGON_RE.search(_plain_no_lab_srv):
-                return False, f"validator_unavailable: dev_jargon_leak ({detail})"
+                return False, f"validator_unavailable: dev_jargon_leak ({detail})", "template"
             _ped_fail = _check_draft_pediatric_safety(context_msgs, draft_reply)
             if _ped_fail:
-                return False, f"validator_unavailable: {_ped_fail} ({detail})"
+                return False, f"validator_unavailable: {_ped_fail} ({detail})", "safety"
             _lang_fail = _check_draft_language_parity(draft_reply, _effective_target_lang)
             if _lang_fail:
-                return False, f"validator_unavailable: {_lang_fail} ({detail})"
+                return False, f"validator_unavailable: {_lang_fail} ({detail})", "template"
             try:
                 import clinical_anatomy_guard
                 _fail_ctx = (
@@ -5739,7 +5731,7 @@ async def check_response_quality(context_msgs: list, draft_reply: str, invited: 
                 anat_ok, anat_errors = clinical_anatomy_guard.verify_and_guard_anatomy(draft_reply, context=_fail_ctx)
                 if not anat_ok:
                     logger.warning("VALIDATOR UNAVAILABLE and anatomical guard failed: %s", anat_errors)
-                    return False, f"validator_unavailable: anatomical_integrity_blocked ({anat_errors})"
+                    return False, f"validator_unavailable: anatomical_integrity_blocked ({anat_errors})", "clinical"
             except Exception as _cg_err:
                 logger.warning("clinical_anatomy_guard check error during validator unavailable: %s", _cg_err)
 
@@ -5756,9 +5748,9 @@ async def check_response_quality(context_msgs: list, draft_reply: str, invited: 
                 detail,
                 str(context_msgs[-1])[:200] if context_msgs else "no_context"
             )
-            return True, f"validator_unavailable: {detail}"
+            return True, f"validator_unavailable: {detail}", "unavailable"
         logger.warning(f"Response validator unavailable ({detail}). Uninvited reply — suppressing.")
-        return False, f"validator_unavailable: {detail}"
+        return False, f"validator_unavailable: {detail}", "unavailable"
 
     try:
         if isinstance(context_msgs, str):
@@ -5868,7 +5860,10 @@ async def check_response_quality(context_msgs: list, draft_reply: str, invited: 
      * ПРОТИВОРЕЧИЕ СРОКОВ ПРИ СПЕЦИФИЧЕСКОЙ НАСТОРОЖЕННОСТИ: Если черновик называет первичную сифилому (твёрдый шанкр) приоритетным диагнозом для исключения, но откладывает ПЕРВИЧНУЮ сдачу серологических анализов на 10–14 дней ожидания — ОТКЛОНИ! (Сдача сейчас + повтор через 10–14/28 дней — корректно.)
      * ВИТАЛЬНОСТЬ VS ЭНДОДОНТИЯ: Требование «зуб витальный по ЭОД/холоду» как условие для эндодонтического лечения некротизированного/сильно резорбированного зуба — клиническое противоречие, ОТКЛОНИ!
      * МОЛЧАЛИВОЕ РАСХОЖДЕНИЕ С ОПИСАНИЕМ СНИМКА: Если в описании прикреплённого снимка указан файл/инструмент/конструкция в канале, а черновик без оговорки об ограничении снимка утверждает, что каналы пусты — ОТКЛОНИ!
-   — Педиатрия: артикаин >5 мг/кг у ребёнка <12 лет / <40 кг — токсическая передозировка, ОТКЛОНИ.
+   — Педиатрия:
+     * артикаин >5 мг/кг у ребёнка <12 лет / <40 кг — токсическая передозировка, ОТКЛОНИ (`category: "safety"`).
+     * ацикловир детям (герп. стоматит): 15–20 мг/кг × 5 (≥2 лет ≤200 мг, <2 лет ≤100 мг); завышенную разовую дозу (кроме ветрянки/подростков/суточной) — ОТКЛОНИ (`category: "safety"`).
+     * гели/спреи с лидокаином у детей ≤4 лет без предупреждения FDA Black Box 2014 — ОТКЛОНИ (`category: "safety"`); взрослым не отклоняй.
    — Топографические ошибки и анатомический бред: перепутал зуб, орган, сторону, поверхность, либо нарушил анатомический порядок зубной дуги (резцы [1,2] -> клык [3] -> премоляры [4,5] -> моляры [6,7,8]; премоляров мезиальнее клыков НЕ СУЩЕСТВУЕТ; в молочном прикусе премоляров нет — только резцы [1,2], клык [3] и моляры [4,5]); у зубов нижней челюсти (31-48, 71-85) НЕТ небного корня, небного канала или небной поверхности (строго язычная); у зубов верхней челюсти (11-28, 51-65) НЕТ язычного корня или язычной стенки (корень и стенка — небные) — КАТЕГОРИЧЕСКИ ОТКЛОНИ! ВНИМАНИЕ: Разбор зубов или челюсти с вновь прикрепленного снимка или из текущего вопроса врача (даже если ранее в истории обсуждалась другая челюсть/зуб) НЕ ЯВЛЯЕТСЯ топографической ошибкой или подменой зуба!
 
 3. ПРОФЕССИОНАЛЬНЫЙ ТОН И КОЛЛЕГИАЛЬНОСТЬ:
@@ -5899,8 +5894,9 @@ async def check_response_quality(context_msgs: list, draft_reply: str, invited: 
 Поле category (при ok=false выбирай строго одну категорию):
 - "clinical" — клиническая, диагностическая, фармакологическая, анатомическая ошибка, противоречие, расхождение со снимком или подмена темы;
 - "safety" — токсическая/ятрогенная практика, педиатрическая передозировка или опасный совет;
-- "template" — незапрошенный рецепт Rp., шаблон медкарты 043/у, отписка, утечка системных деталей или неверный язык;
-- "style" / "format" — замечания исключительно к краткости, длине, отсутствию вопроса в реплике врача, отсутствию 3-шагового шаблона/артикулов/КТ на материаловедческом вопросе или формату памятки (при отсутствии клинических ошибок).
+- "template" — незапрошенный рецепт Rp., шаблон медкарты 043/у, лабораторный наряд/бланк с плейсхолдерами `[указать ...]`, отписка, утечка системных деталей или неверный язык (НИКОГДА не помечай `Rp.:`/`043/у` как "format"!);
+- "style" — замечания исключительно к краткости, длине, отсутствию вопроса в реплике врача, отсутствию 3-шагового шаблона/артикулов/КТ на материаловедческом вопросе или стилю памятки (при отсутствии клинических ошибок и непрошенных бланков);
+- "format" — прочие структурные/форматные дефекты, не относящиеся к стилю или краткости.
 """
         ctx = {"kind": "response_validator", "thinking_level": "MEDIUM"}
         _val_timeout = 75.0 if (reference and len(reference) > 15000) else 60.0
@@ -5922,26 +5918,54 @@ async def check_response_quality(context_msgs: list, draft_reply: str, invited: 
         reason = str(data.get("reason") or "").strip()
         is_ok = data["ok"] is True or str(data["ok"]).strip().lower() == "true"
         if is_ok:
-            return True, reason or "approved"
+            return True, reason or "approved", "ok"
 
         # Структурированная обработка отказа по полю category из JSON-вердикта валидатора:
         # никаких регулярок и эвристического парсинга русского текста reason!
-        # Отклонения clinical/safety/template (или без category) уважаем безусловно.
+        # Перебиваем исключительно чистую неклиническую категорию "style" (краткость/длина/заголовок).
+        # Отклонения clinical/safety/template/format (или без category) уважаем безусловно.
         category = str(data.get("category") or "").strip().lower()
-        if invited and category in ("style", "format"):
+        if invited and category == "style":
             if not _has_toxic_practice(draft_reply) and not _META_DROP_RE.search(draft_reply):
                 logger.info(
                     "VALIDATOR NON-CLINICAL REJECT OVERRULED (category=%s): %s",
                     category, reason,
                 )
-                return True, f"chairside_concise_approved (overruled:{category}: {reason})"
+                return True, f"chairside_concise_approved (overruled:{category}: {reason})", category
 
-        return False, reason or "rejected by validator"
+        return False, reason or "rejected by validator", category
     except asyncio.CancelledError:
         raise
     except Exception as e:
         logger.warning(f"Response quality validator exception: {e}")
         return _unavailable(f"exception: {e}")
+
+
+async def check_response_quality(
+    context_msgs: list,
+    draft_reply: str,
+    invited: bool = False,
+    reference: str = "",
+    target_lang: Optional[str] = None,
+    *,
+    return_category: bool = False,
+):
+    """
+    Post-generation validator: проверяет черновик ответа бота на галлюцинации,
+    клинический бред и несоответствие контексту.
+    По умолчанию возвращает (allow: bool, reason: str) для обратной совместимости;
+    при return_category=True возвращает (allow: bool, reason: str, category: str).
+    """
+    ok, reason, category = await _check_response_quality_with_meta(
+        context_msgs,
+        draft_reply,
+        invited=invited,
+        reference=reference,
+        target_lang=target_lang,
+    )
+    if return_category:
+        return ok, reason, category
+    return ok, reason
 
 
 async def generate_dialogue_fallback_async(
@@ -15864,9 +15888,22 @@ async def handle_private_message(bot_client, event):
                     else:
                         polite_reply = "На зв'язку." if _ij_lang == "uk" else "На связи."
 
-                    await bot_client.send_message(entity=chat_id, message=polite_reply, parse_mode='html')
+                    polite_send_res = await tg_safety.send_message(
+                        bot_client,
+                        chat_id,
+                        polite_reply,
+                        parse_mode='html',
+                        op="send_message:pm_polite_reply",
+                        logger=logger,
+                    )
                     try:
-                        await database.save_pm_message(chat_id, "Assistant", polite_reply)
+                        await database.save_pm_message(
+                            chat_id,
+                            "Assistant",
+                            polite_reply,
+                            tg_msg_id=_extract_tg_msg_id(polite_send_res),
+                            message_kind="pm_reply",
+                        )
                     except Exception as db_save_err:
                         logger.error(f"Failed to persist polite reply in DB: {db_save_err}")
                     return
@@ -18037,7 +18074,31 @@ async def handle_private_message(bot_client, event):
                     # Vision — вспомогательное дополнение (метаданные, авто-коллаж, текстовая сводка в БД).
                     # Если он упал/таймаутнулся/вернул пусто — НЕ теряем фото: напрямую кодируем их
                     # в image_urls для мультимодальных моделей (DeepSeek / Gemini).
-                    vision_caption = f"Caption: {text or ''}\nContext: {history_context_text[:1000]}"
+                    # Не подмешиваем 3-часовую историю в Vision для нового фото без reply_to/явного продолжения —
+                    # это исключает подтверждающую предвзятость на снимке другого пациента/зуба.
+                    _vis_reply_to = _extract_reply_to_msg_id(getattr(event, "message", None))
+                    _vis_continues_prev_photo = bool(
+                        _vis_reply_to is not None
+                        or (
+                            recent_session_history
+                            and dialogue_turn in ("DIALOGUE_ANSWER", "DIALOGUE_FOLLOWUP")
+                            and any(
+                                marker in (m.get("text") or "")
+                                for m in recent_session_history[-2:]
+                                for marker in ("[Прикреплён клинический снимок:", "[Клинический снимок:")
+                            )
+                            and bool(
+                                re.search(
+                                    r"(?i)\b(?:этот\s+же|тот\s+же|контроль\w*|после\s+обтурац|повторн\w*\s+сним|дополн\w*\s+проекц|второй\s+ракурс|цей\s+самий|той\s+самий|контрольн\w*)\b",
+                                    text or "",
+                                )
+                            )
+                        )
+                    )
+                    if _vis_continues_prev_photo and history_context_text:
+                        vision_caption = f"Caption: {text or ''}\nContext: {history_context_text[:1000]}"
+                    else:
+                        vision_caption = f"Caption: {text or ''}"
                     try:
                         _pm_vision_budget = min(float(vision.vision_cascade_budget_seconds()) + 30.0, 60.0)
                         media_description = await asyncio.wait_for(
@@ -18607,8 +18668,8 @@ async def handle_private_message(bot_client, event):
    - КАТЕГОРИЧЕСКИ ЗАПРЕЩЕН Markdown (**жирный**, *курсив*, ### заголовки, ``` блоки) и неподдерживаемые HTML-теги (<mark>, <span>, <div>, <p>).
 6. СМАЙЛИКИ: Никаких смайликов и эмодзи.
 7. МЕТА-ПРАВИЛО: Категорически запрещено обсуждать разработку бота, триггеры, команды, админов или притворяться живым участником чата. Если врач прямо спрашивает о твоих возможностях (голосовые сообщения, видеокружки, снимки/КТ, команды) — ответь прямо: принимаю голосовые сообщения, видеокружки и фото/снимки/КТ напрямую, а также есть /calc и /fdi; категорически запрещено употреблять слова «расшифровка», «транскрибация», STT, LLM или упоминать серверы.
-8. ЗАПРЕТ ОТОЗВАННЫХ ПРЕПАРАТОВ (СОЛКОСЕРИЛ, АКТОВЕГИН):
-   КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО рекомендовать Солкосерил (дентальную пасту/мазь/желе) и Актовегин! Препарат отозван производителем с мирового рынка и из РФ еще в 2020 г., не продается и не имеет доказанной эффективности. При декубитальных язвах, афтах, травмах и ожогах слизистой (в т.ч. гипохлоритом NaOCl) назначай ТОЛЬКО современные доступные доказательные средства: Асепта бальзам адгезивный, Холисал гель, Винилин (бальзам Шостаковского), Афтофикс. Запрещено химическое прижигание спиртом/перекисью/марганцовкой.
+8. ЗАПРЕТ НЕРЕКОМЕНДУЕМЫХ ПРЕПАРАТОВ (СОЛКОСЕРИЛ, АКТОВЕГИН):
+   КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО рекомендовать Солкосерил (дентальную пасту/мазь/желе) и Актовегин! Нет доказанной клинической эффективности в стоматологии, препараты животного происхождения (риски безопасности); производство и поставки Солкосерила прекращены, ряд форм Актовегина снят с обращения. При декубитальных язвах, афтах, травмах и ожогах слизистой (в т.ч. гипохлоритом NaOCl) назначай ТОЛЬКО современные доступные доказательные средства: Асепта бальзам адгезивный, Холисал гель, Винилин (бальзам Шостаковского), Афтофикс. Запрещено химическое прижигание спиртом/перекисью/марганцовкой.
 9. ПРОТОКОЛ БОЛИ ПРИ ИРРИГАЦИИ / ГИПОХЛОРИТОВОЙ АВАРИИ:
    КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО промывание ЭДТА, лимонной кислотой или другими кислотами («для нейтрализации» — кислоты вызывают тяжелейший ожог тканей!).
    Строгий протокол: немедленно прекратить подачу NaOCl, обильное промывание стерильным 0.9% физраствором (10–20 мл без давления), местная инфильтрационная анестезия для купирования острой боли, системные НПВП, наружный холод (15 мин через 15 мин в 1-е сутки), глюкокортикоиды (дексаметазон 4–8 мг) при выраженном отеке, разъяснение пациенту и динамический контроль.
@@ -18621,7 +18682,13 @@ async def handle_private_message(bot_client, event):
 12. ИСКОРЕНЕНИЕ СУБЪЕКТИВНОГО «Я БЫ» И НЕЙРОСЕТЕВЫХ КЛИШЕ:
    Живой, прямой слог опытного клинициста у кресла на равных («Начинай с...», «Проверь...», «Оптимально выбрать», «Показано», «Рекомендуется», «Целесообразно», «Протокол: 1)...») — без учебниковых оборотов («Причиной ... является...»). Категорически запрещены любые формы первого лица и сослагательного наклонения: «Я бы...», «Я бы сначала...», «Не стал бы...», «Не назначал бы...», «на вашем месте я бы». Никаких клише («в данном клиническом случае», «следует отметить», «важно подчеркнуть», «давайте разберем»).
 13. ГИГИЕНА РАЗМЕТКИ <b>:
-   Выделяй тегом <b> только ключевые термины, цифры и дозировки! Запрещено оборачивать в <b> всё предложение целиком."""
+   Выделяй тегом <b> только ключевые термины, цифры и дозировки! Запрещено оборачивать в <b> всё предложение целиком.
+14. ТОЧНОСТЬ IFU, ФОРМУЛИРОВОК И ПРИВАТНОСТИ:
+   - Сверяй числовые минимумы и торки с IFU конкретной системы; всегда различай прямой (30–35 Н·см) и угловой (15–20 Н·см) MUA.
+   - Не угадывай платформу имплантата без паспорта/калибровки; при отсроченной нагрузке пиши «заглушки/формирователи + съёмный временный протез».
+   - Эндо-перио: невитальная пульпа ведёт через канал; витальный зуб с узким глубоким карманом — пародонт или трещина.
+   - Не выводи заголовки CRM/ФИО со скриншотов и непрошеные блоки `Rp.:`, `043/у` или наряды с `[указать ...]`.
+   - Детям: ацикловир при герп. стоматите 15–20 мг/кг × 5 (≤200 мг ≥2 лет, ≤100 мг <2 лет); гели с лидокаином ≤4 лет противопоказаны (FDA 2014)."""
             else:
                 try:
                     recent_pm_texts = [m["text"] for m in history[-6:] if m.get("text")]
@@ -18677,14 +18744,15 @@ async def handle_private_message(bot_client, event):
      - Реагирую на стоматологические вопросы, если в диалоге есть клинические маркеры.
      - Отвечаю на обращения к "боту" в сдержанном профессиональном тоне.
      - Каждую ночь генерирую подробный дайджест со всеми важными обсуждениями.
-9. ЗАПРЕТ ОТОЗВАННЫХ ПРЕПАРАТОВ (СОЛКОСЕРИЛ, АКТОВЕГИН):
-   КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО рекомендовать Солкосерил (дентальную пасту/мазь/желе) и Актовегин! Препарат отозван производителем с мирового рынка и из РФ еще в 2020 г., не продается и не имеет доказанной эффективности. При декубитальных язвах, афтах, травмах и ожогах слизистой (в т.ч. гипохлоритом NaOCl) назначай ТОЛЬКО современные доступные доказательные средства: Асепта бальзам адгезивный, Холисал гель, Винилин (бальзам Шостаковского), Афтофикс. Запрещено химическое прижигание спиртом/перекисью/марганцовкой.
+9. ЗАПРЕТ НЕРЕКОМЕНДУЕМЫХ ПРЕПАРАТОВ (СОЛКОСЕРИЛ, АКТОВЕГИН):
+   КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО рекомендовать Солкосерил (дентальную пасту/мазь/желе) и Актовегин! Нет доказанной клинической эффективности в стоматологии, препараты животного происхождения (риски безопасности); производство и поставки Солкосерила прекращены, ряд форм Актовегина снят с обращения. При декубитальных язвах, афтах, травмах и ожогах слизистой (в т.ч. гипохлоритом NaOCl) назначай ТОЛЬКО современные доступные доказательные средства: Асепта бальзам адгезивный, Холисал гель, Винилин (бальзам Шостаковского), Афтофикс. Запрещено химическое прижигание спиртом/перекисью/марганцовкой.
 10. ПРОТОКОЛЫ БЕЗОПАСНОСТИ, АНАТОМИЯ И ФАРМАКОЛОГИЯ:
    - При боли от ирригации / аварии NaOCl: кислоты/ЭДТА строго запрещены! Только стерильный 0.9% физраствор, анестезия, холод, дексаметазон 4-8 мг при отеке.
    - Верхняя челюсть (1.1-2.8, MB2): строго нёбно/палатально (запрещено «лингвально»).
    - Артикаин 4%: 1.7 мл = 68 мг, 1.8 мл = 72 мг, дельта = 4.0 мг (не 5.88 мг). Антиоксидант — метабисульфит натрия (парабены запрещены). Запрещены вымышленные авторские эпонимы.
    - Безличный стиль: «Рекомендуется», «Показано», «Целесообразно» (без «Я бы»).
-   - Разметка <b>: только ключевые термины, цифры и дозы, не все предложение целиком."""
+   - Разметка <b>: только ключевые термины, цифры и дозы, не все предложение целиком.
+   - Точность IFU и приватность: сверяй минимумы и торки с IFU (прямой vs угловой MUA), не угадывай платформу имплантата без паспорта; эндо-перио — невитальная пульпа через канал, витальный зуб — пародонт/трещина; без заголовков CRM/ФИО со скринов и непрошеных `Rp.:`/`043/у` с `[указать ...]`."""
 
             if is_continuation_request:
                 dialogue_focus_block = f"""[ПРОДОЛЖЕНИЕ ПРЕДЫДУЩЕГО КЛИНИЧЕСКОГО РАЗБОРА (CONTINUATION)]:
@@ -18827,6 +18895,7 @@ async def handle_private_message(bot_client, event):
         current_prompt = prompt
         current_context_msgs = list(context_msgs)
         last_pm_reason = ""
+        last_pm_category = ""
 
         # Этап 3: Формирую доказательный протокол лечения (ZERO DEAD SCREEN CAROUSEL)
         if ticker and ticker.is_active:
@@ -18979,14 +19048,24 @@ async def handle_private_message(bot_client, event):
                 last_pm_candidate = candidate_text
 
                 # Проверка качества ответа рецензентом: обязательно добавляем актуальный вопрос врача
-                # и машинное описание прикрепленного снимка (если есть),
-                # чтобы валидатор при смене темы/снимка знал о новой анатомической зоне и не считал это ошибкой топографии
+                # и предварительную машинную заметку к снимку (явно помеченную как НЕПРОВЕРЕННЫЙ черновик,
+                # особенно когда основная модель получила оригинальные изображения напрямую),
+                # чтобы валидатор знал о новой анатомической зоне и не отклонял верное мультимодальное чтение.
                 media_desc_snippet = ""
                 if has_media and media_description:
                     raw_desc = str(media_description).strip()
                     if len(raw_desc) > 6000:
                         raw_desc = raw_desc[:6000] + "..."
-                    media_desc_snippet = f" [Прикреплен снимок / данные визуализации: {raw_desc}]"
+                    if pm_image_urls:
+                        media_desc_snippet = (
+                            f" [Прикреплен снимок / НЕПРОВЕРЕННЫЙ предварительный черновик визуализации "
+                            f"(основная модель также получила оригинальные байты изображения напрямую — "
+                            f"при расхождении не отклоняй корректное прямое чтение снимка!): {raw_desc}]"
+                        )
+                    else:
+                        media_desc_snippet = (
+                            f" [Прикреплен снимок / данные визуализации (непроверенный предварительный черновик): {raw_desc}]"
+                        )
                 elif has_media:
                     media_desc_snippet = " [прикреплены медиа/снимки]"
 
@@ -19018,12 +19097,33 @@ async def handle_private_message(bot_client, event):
                     and not _check_draft_language_parity(candidate_text, target_lang)
                 )
                 if _skip_llm_validator:
-                    pm_ok, pm_reason = True, "skipped_trivial_conversational"
+                    pm_ok, pm_reason, pm_category = True, "skipped_trivial_conversational", "ok"
                 else:
-                    pm_ok, pm_reason = await check_response_quality(
-                        validator_context_msgs, candidate_text, invited=True, reference=pm_reference_text, target_lang=target_lang
-                    )
+                    try:
+                        _val_res = await check_response_quality(
+                            validator_context_msgs,
+                            candidate_text,
+                            invited=True,
+                            reference=pm_reference_text,
+                            target_lang=target_lang,
+                            return_category=True,
+                        )
+                    except TypeError:
+                        # Совместимость с тестами/моками, принимающими старую сигнатуру без return_category
+                        _val_res = await check_response_quality(
+                            validator_context_msgs,
+                            candidate_text,
+                            invited=True,
+                            reference=pm_reference_text,
+                            target_lang=target_lang,
+                        )
+                    if isinstance(_val_res, (list, tuple)) and len(_val_res) >= 3:
+                        pm_ok, pm_reason, pm_category = _val_res[0], _val_res[1], str(_val_res[2] or "").strip().lower()
+                    else:
+                        pm_ok, pm_reason = _val_res[0], _val_res[1]
+                        pm_category = "ok" if pm_ok else ""
                 last_pm_reason = pm_reason or ""
+                last_pm_category = pm_category
 
                 if not pm_ok:
                     logger.warning("PM validator REJECTED draft chat_id=%s (%s/%s): %s", chat_id, attempt, max_retries, pm_reason)
@@ -19063,11 +19163,30 @@ async def handle_private_message(bot_client, event):
                 else:
                     fb_candidate, fb_reason = "", "pm_budget_exhausted"
                 if fb_candidate:
-                    cand_fb = sanitize_clinical_pm_output(fb_candidate, target_lang=target_lang)
+                    _fb_no_urls_srv = re.sub(
+                        r"(?i)(?:облачн\w*\s+сервер\w*|хмарн\w*\s+сервер\w*|сервер\w*\s+(?:лаборатор\w*|зуботехн\w*|фрезерн\w*|клиник\w*|клінік\w*|medit|exocad|3shape|itero|dentsply|straumann)|(?:medit|exocad|3shape|itero|cloud)\s+сервер\w*)",
+                        " ",
+                        re.sub(r"https?://\S+", " ", re.sub(r"<[^>]+>", " ", fb_candidate or "")),
+                    )
+                    if _DEV_JARGON_RE.search(_fb_no_urls_srv):
+                        logger.warning("PM fallback rejected due to raw dev jargon leak chat_id=%s", chat_id)
+                        cand_fb = ""
+                    else:
+                        cand_fb = sanitize_clinical_pm_output(fb_candidate, target_lang=target_lang)
+                    _cand_fb_no_urls_srv = re.sub(
+                        r"(?i)(?:облачн\w*\s+сервер\w*|хмарн\w*\s+сервер\w*|сервер\w*\s+(?:лаборатор\w*|зуботехн\w*|фрезерн\w*|клиник\w*|клінік\w*|medit|exocad|3shape|itero|dentsply|straumann)|(?:medit|exocad|3shape|itero|cloud)\s+сервер\w*)",
+                        " ",
+                        re.sub(r"https?://\S+", " ", re.sub(r"<[^>]+>", " ", cand_fb or "")),
+                    )
                     if (
-                        not _has_toxic_practice(cand_fb)
+                        cand_fb
+                        and not _DEV_JARGON_RE.search(_cand_fb_no_urls_srv)
+                        and not _has_toxic_practice(cand_fb)
                         and not is_silence_or_service_output(cand_fb)
+                        and not _check_draft_language_parity(cand_fb, target_lang)
                         and not _check_draft_pediatric_safety(validator_context_msgs, cand_fb)
+                        and not _CJK_LEAK_RE.search(cand_fb)
+                        and not _META_DROP_RE.search(cand_fb)
                         and (not clinical_anatomy_guard or clinical_anatomy_guard.verify_and_guard_anatomy(cand_fb, context=text or "")[0])
                     ):
                         reply_text = cand_fb
@@ -19076,19 +19195,15 @@ async def handle_private_message(bot_client, event):
                     " ",
                     re.sub(r"https?://\S+", " ", re.sub(r"<[^>]+>", " ", last_pm_candidate or "")),
                 )
-                _reject_low = (last_pm_reason or "").lower()
-                _safety_reject_hit = any(
-                    k in _reject_low for k in (
-                        "доз", "протокол", "галлюцин", "безопас", "опасн", "токсич",
-                        "противопоказ", "передоз", "артикул", "pmid", "doi", "топограф",
-                        "анатом", "ошибк", "риск", "неверн", "ятроген", "недостоверн",
-                        "флегмон", "асфикс", "летальн", "отравлен", "dev_jargon", "cjk_leak", "meta_leak",
-                    )
-                )
+                # Структурированный запрет выпуска отклонённого черновика:
+                # никаких хрупких списков русских подстрок!
+                # Отклонённые clinical / safety / template / format (или без явной категории) БЛОКИРУЮТСЯ жёстко.
+                # Фоллбек-выпуск возможен ТОЛЬКО при явной неклинической категории style + всех детерминированных гардах.
+                _allow_nonclinical_release = last_pm_category == "style"
                 if (
                     not reply_text
                     and last_pm_candidate
-                    and not _safety_reject_hit
+                    and _allow_nonclinical_release
                     and not _DEV_JARGON_RE.search(_cand_no_urls_srv)
                     and not _has_toxic_practice(last_pm_candidate)
                     and not is_silence_or_service_output(last_pm_candidate)
@@ -19133,9 +19248,11 @@ async def handle_private_message(bot_client, event):
                         )
                         if tool_grounding_ref and tool_grounding_ref[:120] not in _deferred_prompt:
                             _deferred_prompt = f"{_deferred_prompt}\n\n[СОХРАНЁННЫЕ РЕЗУЛЬТАТЫ ПОИСКА]\n{tool_grounding_ref[:12000]}"
+                        _enqueue_imgs = list(direct_pm_image_urls or getattr(media_description, "image_urls", None) or [])
+                        _media_fp = _compute_media_fingerprint(_enqueue_imgs)
                         _queued_ok = False
                         try:
-                            _job_id = await database.enqueue_deferred_pm_job(
+                            _enqueue_kwargs = dict(
                                 chat_id=chat_id,
                                 user_text=text or "[прикреплены медиа/снимки]",
                                 prompt_text=_deferred_prompt,
@@ -19152,7 +19269,14 @@ async def handle_private_message(bot_client, event):
                                 max_retries=3,
                                 ttl_seconds=7200,
                             )
-                            _enqueue_imgs = list(direct_pm_image_urls or getattr(media_description, "image_urls", None) or [])
+                            if _media_fp:
+                                try:
+                                    _sig = inspect.signature(database.enqueue_deferred_pm_job)
+                                    if "media_fingerprint" in _sig.parameters:
+                                        _enqueue_kwargs["media_fingerprint"] = _media_fp
+                                except (TypeError, ValueError):
+                                    pass
+                            _job_id = await database.enqueue_deferred_pm_job(**_enqueue_kwargs)
                             if _enqueue_imgs:
                                 _saved_img_cnt = _save_deferred_media(_job_id, _enqueue_imgs)
                                 if _saved_img_cnt:
@@ -19295,10 +19419,11 @@ async def handle_private_message(bot_client, event):
                 sender_username = getattr(sender, "username", "") or ""
                 sender_first_name = getattr(sender, "first_name", "") or ""
                 _mem_user_src = orig_user_text if orig_user_text is not None else (text or "")
-                if media_description and _mem_user_src:
-                    user_msg_summary = f"[Клинический снимок: {media_description}]\nВопрос врача: {_mem_user_src}"
-                elif media_description:
-                    user_msg_summary = f"[Клинический снимок: {media_description}]"
+                _mem_media_tag = _build_memory_media_tag(media_description)
+                if _mem_media_tag and _mem_user_src:
+                    user_msg_summary = f"{_mem_media_tag}\nВопрос врача: {_mem_user_src}"
+                elif _mem_media_tag:
+                    user_msg_summary = _mem_media_tag
                 else:
                     user_msg_summary = _mem_user_src
                 import runtime_guard
@@ -19422,6 +19547,36 @@ async def _prepare_direct_pm_image_urls(file_paths: List[str]) -> List[str]:
         except Exception as fit_err:
             logger.warning("Direct PM image budget fit failed: %s", fit_err)
     return list(vision._build_image_data_urls(image_bytes_list))
+
+
+def _compute_media_fingerprint(image_urls) -> str:
+    """Короткий SHA-256 отпечаток прикреплённых изображений для дедупликации deferred_pm_jobs."""
+    if not image_urls:
+        return ""
+    hasher = hashlib.sha256()
+    has_any = False
+    for item in list(image_urls)[:_DEFERRED_MEDIA_MAX_FILES]:
+        if isinstance(item, bytes) and item:
+            hasher.update(item)
+            has_any = True
+        elif isinstance(item, str) and item.strip():
+            hasher.update(item.strip().encode("utf-8", errors="ignore"))
+            has_any = True
+    return hasher.hexdigest()[:32] if has_any else ""
+
+
+def _build_memory_media_tag(media_description) -> str:
+    """Короткая структурированная метка снимка для user_memory без прозы и тактики Vision."""
+    if not media_description:
+        return ""
+    meta = getattr(media_description, "metadata", None)
+    if isinstance(meta, dict):
+        modality = str(meta.get("modality") or meta.get("image_type") or "").strip()
+        tooth = str(meta.get("target_tooth") or "").strip()
+        if modality or tooth:
+            parts = [p for p in (modality, f"зуб {tooth}" if tooth else "") if p]
+            return f"[Клинический снимок: {', '.join(parts)}]"
+    return "[Клинический снимок]"
 
 
 def _save_deferred_media(job_id: int, image_urls) -> int:
@@ -19599,6 +19754,22 @@ async def process_deferred_pm_job(bot_client, job: dict) -> str:
         return await _fail_or_retry_deferred_pm_job(bot_client, job, "empty_prompt")
 
     saved_image_urls = _load_deferred_media(job_id)
+    last_error_str = str(job.get("last_error") or "").strip()
+    effective_prompt_text = prompt_text
+    if int(job.get("retry_count") or 0) > 0 and last_error_str:
+        _hint_reason = last_error_str
+        for _pfx in ("validator_rejected:", "anatomy_violation:", "toxic_practice_detected"):
+            if _hint_reason.lower().startswith(_pfx):
+                _hint_reason = _hint_reason[len(_pfx):].strip() if _pfx.endswith(":") else _hint_reason
+                break
+        _hint_reason = _hint_reason[:400].strip()
+        if _hint_reason and not _hint_reason.lower().startswith(("generation_", "send_", "empty_")):
+            effective_prompt_text = (
+                f"{prompt_text}\n\n"
+                f"[КОРРЕКТИРУЮЩАЯ ПОДСКАЗКА ПОСЛЕ ПРОШЛОЙ ПРОВЕРКИ (ПОПЫТКА {int(job.get('retry_count') or 0) + 1})]: "
+                f"Предыдущий черновик не прошёл контроль качества по причине: {_hint_reason}. "
+                "Устрани указанное замечание, сохрани точность данных и не добавляй непрошенных шаблонов."
+            )
     status_ctx = {
         "kind": "pm_chat",
         "chat_id": chat_id,
@@ -19613,7 +19784,7 @@ async def process_deferred_pm_job(bot_client, job: dict) -> str:
         status_ctx["media_description"] = media_description
 
     try:
-        response, error = await generate_gemini_text_async(prompt_text, status_ctx, timeout=240.0)
+        response, error = await generate_gemini_text_async(effective_prompt_text, status_ctx, timeout=240.0)
     except Exception as gen_exc:
         logger.warning("Deferred PM job #%s generation exception for chat_id=%s: %s", job_id, chat_id, gen_exc)
         return await _fail_or_retry_deferred_pm_job(bot_client, job, f"generation_exception: {gen_exc}")
@@ -19729,6 +19900,29 @@ async def process_deferred_pm_job(bot_client, job: dict) -> str:
         logger.error("Deferred PM job #%s delivered, but save_pm_message failed for chat_id=%s: %s", job_id, chat_id, db_err)
     await database.mark_deferred_pm_done(job_id)
     _cleanup_deferred_media(job_id)
+    try:
+        _mem_media_tag = _build_memory_media_tag(media_description)
+        _mem_user_msg = (
+            f"{_mem_media_tag}\nВопрос врача: {user_text}"
+            if (_mem_media_tag and user_text and user_text != "[прикреплены медиа/снимки]")
+            else (_mem_media_tag or user_text)
+        )
+        _mem_bot_reply = re.sub(
+            r"\n{0,2}(?:[📖📚🔗]\s*)?(?:<b>|<i>)?(?:Источники|Джерела)\s*:?(?:</b>|</i>)?\s*:?(?:\n(?:\s*(?:\d+\.|[•\-])\s+[^\n]+))+",
+            "",
+            candidate,
+            flags=re.IGNORECASE,
+        ).strip() or candidate
+        runtime_guard.create_task(
+            user_memory.update_clinician_memory_async(
+                user_id=chat_id,
+                user_message=_mem_user_msg,
+                bot_response=_mem_bot_reply,
+            ),
+            name=f"update_clinician_memory_deferred_{job_id}",
+        )
+    except Exception as mem_exc:
+        logger.warning("Deferred PM job #%s: clinician memory update spawn failed for chat_id=%s: %s", job_id, chat_id, mem_exc)
     logger.info("Deferred PM job #%s delivered successfully to chat_id=%s", job_id, chat_id)
     return "done"
 

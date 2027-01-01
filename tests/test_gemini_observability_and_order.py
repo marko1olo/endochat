@@ -21,18 +21,20 @@ import user_memory as um
 
 def test_response_validator_promotes_3_flash_preview_before_3_6():
     val = gc.cascade_for_context({"kind": "response_validator"})
-    assert val[0] == ("gemini-3-flash-preview", "gemini")
-    assert val[1] == ("gemini-3.6-flash", "gemini")
-    assert val[2] == ("gemini-3.5-flash-lite", "gemini")
-    assert val[3] == ("openai/gpt-oss-120b", "groq")
+    # 500-RPD 3.5-flash-lite goes first to protect 20-RPD smart models, then 3-flash-preview before 3.6-flash
+    assert val[0] == ("gemini-3.5-flash-lite", "gemini")
+    assert val[1] == ("gemini-3-flash-preview", "gemini")
+    assert val[2] == ("openai/gpt-oss-120b", "groq")
+    assert val[3] == ("gemini-3.6-flash", "gemini")
     assert all(p != "agentrouter" for _, p in val)
     assert all("3.1-flash-lite" not in m for m, _ in val)
 
-    # Other cascades remain unaffected (3.6-flash still precedes 3-flash-preview in vision/chat)
+    # Vision keeps 3.5-flash-lite first and proven 3-flash-preview ahead of 3.6-flash
     vis = gc.cascade_for_context({"kind": "vision"})
     assert vis[0] == ("gemini-3.5-flash-lite", "gemini")
     assert ("gemini-3-flash-preview", "gemini") in vis
     assert ("gemini-3.6-flash", "gemini") in vis
+    assert vis.index(("gemini-3-flash-preview", "gemini")) < vis.index(("gemini-3.6-flash", "gemini"))
 
 
 def test_agentrouter_hang_cap_125s_with_live_fallback():
@@ -95,10 +97,10 @@ def test_agentrouter_hang_cap_125s_with_live_fallback():
 
     assert res is not None and res.text == "OK_FALLBACK"
     ar_calls = [t for m, t, _ in seen if m == "deepseek-v4.1-flash"]
-    assert ar_calls == [125.0], f"Expected single AgentRouter call capped at 125.0s, got {ar_calls}"
-    # Fallback model starts with healthy remaining budget (~178.5s after 125s hang + 2.5s pacing backoff)
+    assert ar_calls == [110.0], f"Expected single AgentRouter call capped at 110.0s, got {ar_calls}"
+    # Fallback model starts with healthy remaining budget (~193.5s after 110s hang + 2.5s pacing backoff)
     fb_start = next(start for m, _, start in seen if m != "deepseek-v4.1-flash")
-    assert 125.0 <= fb_start <= 128.0, f"Expected fallback start ~127.5s, got {fb_start}"
+    assert 110.0 <= fb_start <= 113.0, f"Expected fallback start ~112.5s, got {fb_start}"
 
     # Without live fallback keys, AgentRouter keeps full budget (not artificially capped at 125s)
     clock_t[0] = 0.0

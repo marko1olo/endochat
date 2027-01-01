@@ -340,3 +340,137 @@ def test_extract_digest_topics_renumbers_gaps_and_prompts_omit_author_in_heading
     for kind in ("daily", "weekly"):
         assert "без имени врача" in captured[kind]
         assert "разбор кейса Доктора Сергеева" not in captured[kind]
+
+
+def test_date_text_interprets_naive_as_msk_not_host_tz():
+    from datetime import timezone
+    import database
+
+    # Naive 22:00 MSK MUST ALWAYS convert to 19:00 UTC (-3h), regardless of host timezone (e.g., Windows UTC+4).
+    naive_msk = datetime(2027, 1, 1, 22, 0, 0)
+    assert database._date_text(naive_msk) == "2027-01-01 19:00:00"
+
+    # tz-aware UTC remains unchanged.
+    aware_utc = datetime(2027, 1, 1, 19, 0, 0, tzinfo=timezone.utc)
+    assert database._date_text(aware_utc) == "2027-01-01 19:00:00"
+
+    # tz-aware non-UTC converts properly by its own tzinfo.
+    from datetime import timedelta
+    aware_plus4 = datetime(2027, 1, 1, 23, 0, 0, tzinfo=timezone(timedelta(hours=4)))
+    assert database._date_text(aware_plus4) == "2027-01-01 19:00:00"
+
+
+@pytest.mark.asyncio
+async def test_daily_summary_excludes_bot_sent_and_summarized_recycled_day(tmp_path, monkeypatch):
+    from datetime import timedelta, timezone
+    import config
+    import database
+
+    monkeypatch.setattr(config, "DB_PATH", str(tmp_path / "daily_quiet.db"))
+    monkeypatch.setattr(config, "SOURCE_CHAT_ID", -100555666)
+    await database.init_db()
+
+    msk = timezone(timedelta(hours=3))
+    # 7 already-summarized Dec 31 greetings inside the overlap window [20:00..22:00 MSK]
+    for i in range(7):
+        await database.save_message(
+            msg_id=189300 + i,
+            sender_id=1000 + i,
+            sender_name=f"Доктор {i}",
+            sender_username=None,
+            text=f"С Новым годом, коллеги #{i}!",
+            date=datetime(2026, 12, 31, 20, 5 + i, 0, tzinfo=msk),
+        )
+    await database.mark_messages_as_summarized([189300 + i for i in range(7)])
+
+    # 2 bot posts from Jan 1 (in bot_sent_messages for SOURCE_CHAT_ID)
+    for b_id in (189420, 189422):
+        await database.save_message(
+            msg_id=b_id,
+            sender_id=777,
+            sender_name="StomChat",
+            sender_username="docendo_bot",
+            text="Дайджест за 31 декабря",
+            date=datetime(2027, 1, 1, 10, 0, 0, tzinfo=msk),
+        )
+        await database.save_bot_sent_message(b_id, -100555666)
+
+    # 2 genuine fresh Jan 1 human messages (1 shares msg_id with a bot post in ANOTHER chat!)
+    await database.save_message(
+        msg_id=189425,
+        sender_id=2001,
+        sender_name="Др. Альфа",
+        sender_username=None,
+        text="Коллеги, с праздником! Вопрос по 36 зубу.",
+        date=datetime(2027, 1, 1, 14, 0, 0, tzinfo=msk),
+    )
+    await database.save_bot_sent_message(189425, -100999999)  # other chat collision must NOT hide SOURCE_CHAT_ID human msg
+    await database.save_message(
+        msg_id=189426,
+        sender_id=2002,
+        sender_name="Др. Бета",
+        sender_username=None,
+        text="Подскажите по протоколу ирригации.",
+        date=datetime(2027, 1, 1, 18, 0, 0, tzinfo=msk),
+    )
+
+    start_msk = datetime(2026, 12, 31, 20, 0, 0)
+    end_msk = datetime(2027, 1, 1, 22, 0, 0)
+    rows = await database.get_messages_for_daily_summary(
+        start_msk, end_msk, min_count=100, allow_backfill=False
+    )
+    ids = [r[0] for r in rows]
+    assert ids == [189425, 189426], f"Expected only 2 fresh human msgs, got {ids}"
+
+    # Also ensure allow_backfill=True never pulls bot_sent_messages or already-summarized rows
+    await database.save_message(
+        msg_id=189100,
+        sender_id=777,
+        sender_name="StomChat",
+        sender_username="docendo_bot",
+        text="Старый пост бота",
+        date=datetime(2026, 12, 30, 12, 0, 0, tzinfo=msk),
+    )
+    await database.save_bot_sent_message(189100, -100555666)
+    rows_bf = await database.get_messages_for_daily_summary(
+        start_msk, end_msk, min_count=100, allow_backfill=True
+    )
+    ids_bf = [r[0] for r in rows_bf]
+    assert ids_bf == [189425, 189426]
+
+
+def test_digest_pdf_renders_single_italic_and_blockquotes_safely():
+    body = (
+        "Обычный *курсив* и (*особый нюанс*) и **полужирный**.\n\n"
+        "<i>уже курсив *и ещё*</i> и <em>внутри *em*</em>.\n\n"
+        "Математика 2 * 3 = 6, сравнение x>y и >5 мм, а также 10*15*20 мм не искажаются.\n\n"
+        "Код: <code>*ptr * 2</code> и ссылка: https://example.com/a*b*c и "
+        '<a href="https://example.org/*x*">https://example.org/*x*</a>.\n\n'
+        "> Первая строка цитаты врача\n"
+        "> Вторая строка с *курсивом*\n\n"
+        "&gt; Экранированная цитата\n\n"
+        ">Без пробела цитата\n\n"
+        "<b>&gt; жирная цитата</b>\n\n"
+        "Вступление:\n> Короткая реплика коллеги"
+    )
+    doc = digest_pdf._build_journal_html(body, title="Тест Markdown", date_str="01.01.2027")
+    assert "<i>курсив</i>" in doc
+    assert "(<i>особый нюанс</i>)" in doc
+    assert "**полужирный**" in doc
+    assert "<i>уже курсив *и&nbsp;ещё*</i>" in doc
+    assert "<em>внутри *em*</em>" in doc
+    assert "<i><i>" not in doc and "</i></i>" not in doc
+    assert "2 * 3 = 6" in doc
+    assert "10*15*20" in doc
+    assert "x&gt;y" in doc or "x>y" in doc
+    assert ">5 мм" in doc
+    assert "<code>*ptr * 2</code>" in doc
+    assert "https://example.com/a*b*c" in doc
+    assert '<a href="https://example.org/*x*">https://example.org/*x*</a>' in doc
+    assert "<blockquote>Первая строка цитаты врача<br>Вторая строка с&nbsp;<i>курсивом</i></blockquote>" in doc
+    assert "<blockquote>Экранированная цитата</blockquote>" in doc
+    assert "<blockquote>Без пробела цитата</blockquote>" in doc
+    assert "<blockquote><b>жирная цитата</b></blockquote>" in doc
+    assert "<blockquote>Короткая реплика коллеги</blockquote>" in doc
+    assert doc.count("<blockquote>") == doc.count("</blockquote>") == 5
+    assert doc.count("<i>") == doc.count("</i>")

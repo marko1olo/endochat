@@ -205,13 +205,20 @@ def _connection():
         db.close()
 
 
+_MSK_TZ = timezone(timedelta(hours=3))
+
+
 def _date_text(dt):
     """
     Приводит любой datetime к строке в UTC — именно UTC лежит в колонке `date`.
-    Если уже передана строка, возвращает её как есть.
+    Наивный datetime трактуется как MSK (Europe/Moscow, UTC+3), а НЕ часовой пояс
+    хоста, чтобы окна планировщика (assistant.get_msk_now) не сдвигались на
+    Windows UTC+4 относительно Linux UTC. Если передана строка — возвращает как есть.
     """
     if isinstance(dt, str):
         return dt
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=_MSK_TZ)
     return dt.astimezone(timezone.utc).replace(tzinfo=None).strftime("%Y-%m-%d %H:%M:%S")
 
 
@@ -484,6 +491,7 @@ async def init_db():
                     target_lang TEXT NOT NULL DEFAULT 'ru',
                     has_media INTEGER NOT NULL DEFAULT 0,
                     media_description TEXT,
+                    media_fingerprint TEXT NOT NULL DEFAULT '',
                     tool_grounding_ref TEXT,
                     retry_count INTEGER NOT NULL DEFAULT 0,
                     max_retries INTEGER NOT NULL DEFAULT 3,
@@ -496,6 +504,11 @@ async def init_db():
                 )
                 """
             )
+            try:
+                db.execute("ALTER TABLE deferred_pm_jobs ADD COLUMN media_fingerprint TEXT NOT NULL DEFAULT ''")
+            except sqlite3.OperationalError as exc:
+                if "duplicate column" not in str(exc).lower():
+                    logger.warning("deferred_pm_jobs migration media_fingerprint error: %s", exc)
             db.execute(
                 "CREATE INDEX IF NOT EXISTS idx_deferred_pm_jobs_pending "
                 "ON deferred_pm_jobs (status, next_retry_at)"
@@ -881,50 +894,88 @@ async def init_db():
         logger.debug("VDO protocol seeding: %s", vdo_err)
 
 
-async def get_messages_for_daily_summary(start_time, end_time, min_count=100, allow_backfill=True):
+async def get_messages_for_daily_summary(
+    start_time,
+    end_time,
+    min_count=100,
+    allow_backfill=True,
+    exclude_bot_sent=True,
+    exclude_summarized=True,
+):
+    source_chat_id = getattr(config, "SOURCE_CHAT_ID", None)
+
     def operation():
         with _connection() as db:
+            extra_clauses = []
+            extra_params = []
+            if exclude_summarized:
+                extra_clauses.append("is_summarized = 0")
+            if exclude_bot_sent:
+                bot_cols = {
+                    row[1]
+                    for row in db.execute("PRAGMA table_info(bot_sent_messages)").fetchall()
+                }
+                if "msg_id" in bot_cols:
+                    if "chat_id" in bot_cols and source_chat_id is not None:
+                        extra_clauses.append(
+                            "NOT EXISTS (SELECT 1 FROM bot_sent_messages b "
+                            "WHERE b.msg_id = messages.msg_id AND (b.chat_id = ? OR b.chat_id IS NULL))"
+                        )
+                        extra_params.append(source_chat_id)
+                    else:
+                        extra_clauses.append(
+                            "NOT EXISTS (SELECT 1 FROM bot_sent_messages b "
+                            "WHERE b.msg_id = messages.msg_id)"
+                        )
+
+            extra_sql = (" AND " + " AND ".join(extra_clauses)) if extra_clauses else ""
+
             period_messages = db.execute(
-                """
+                f"""
                 SELECT msg_id, sender_name, sender_username, text, media_description, date, reply_to_msg_id, media_remote_url, sender_id, media_short_caption
                 FROM messages
                 WHERE date >= ? AND date <= ?
                   AND (has_media = 0 OR (media_description IS NOT NULL AND media_description != '') OR date < datetime('now', '-5 minutes'))
+                  {extra_sql}
                 ORDER BY date ASC
                 """,
-                (_date_text(start_time), _date_text(end_time)),
+                (_date_text(start_time), _date_text(end_time), *extra_params),
             ).fetchall()
 
             total_msgs = list(period_messages)
             if allow_backfill and len(total_msgs) < min_count:
-                # Добор из прошлого — только то, что ещё НЕ уходило в сводку.
-                # Без этого условия в тихий день дайджест пересказывал
-                # сообществу вчерашний.
-                #
-                # Замер на локальном снимке базы (144 дня, снимок может
-                # отставать от боевого): добор срабатывает на 15 днях и
-                # поднимает 495 сообщений, из которых 442 (89%) уже
-                # публиковались; в худший день повторами были все 66 из 100.
-                # Числа — про масштаб; сам дефект от них не зависит, он в том,
-                # что запрос игнорировал флаг, заведённый ровно для этого.
-                # Флаг для того и заведён, см. mark_messages_as_summarized:
-                # «сообщение, уже ушедшее в сводку, не должно всплыть в
-                # следующей ещё раз» — здесь это правило и нарушалось.
-                #
-                # Добор по msg_id в ORDER BY — по той же причине, что в
-                # get_last_n_messages: граница LIMIT падает внутрь одной секунды
-                # в 5.5% случаев, и без второго ключа непонятно, какую из реплик
-                # секунды взяли, а какую оставили следующему разу.
+                # Добор из прошлого — только то, что ещё НЕ уходило в сводку
+                # и не является собственным сообщением бота.
                 needed = min_count - len(total_msgs)
+                old_clauses = ["date < ?", "is_summarized = 0"]
+                old_params = [_date_text(start_time)]
+                if exclude_bot_sent:
+                    bot_cols = {
+                        row[1]
+                        for row in db.execute("PRAGMA table_info(bot_sent_messages)").fetchall()
+                    }
+                    if "msg_id" in bot_cols:
+                        if "chat_id" in bot_cols and source_chat_id is not None:
+                            old_clauses.append(
+                                "NOT EXISTS (SELECT 1 FROM bot_sent_messages b "
+                                "WHERE b.msg_id = messages.msg_id AND (b.chat_id = ? OR b.chat_id IS NULL))"
+                            )
+                            old_params.append(source_chat_id)
+                        else:
+                            old_clauses.append(
+                                "NOT EXISTS (SELECT 1 FROM bot_sent_messages b "
+                                "WHERE b.msg_id = messages.msg_id)"
+                            )
+                old_params.append(needed)
                 old_messages = db.execute(
-                    """
+                    f"""
                     SELECT msg_id, sender_name, sender_username, text, media_description, date, reply_to_msg_id, media_remote_url, sender_id, media_short_caption
                     FROM messages
-                    WHERE date < ? AND is_summarized = 0
+                    WHERE {' AND '.join(old_clauses)}
                     ORDER BY date DESC, msg_id DESC
                     LIMIT ?
                     """,
-                    (_date_text(start_time), needed),
+                    tuple(old_params),
                 ).fetchall()
                 total_msgs = old_messages[::-1] + total_msgs
 
@@ -3538,6 +3589,7 @@ def _row_to_deferred_pm_job(row) -> Dict[str, Any]:
         "last_error": row[16] or "",
         "created_at": row[17],
         "updated_at": row[18],
+        "media_fingerprint": row[19] if len(row) > 19 and row[19] else "",
     }
 
 
@@ -3545,7 +3597,7 @@ _DEFERRED_PM_SELECT_COLS = (
     "id, chat_id, reply_to_msg_id, user_text, prompt_text, context_msgs_json, "
     "reference_text, target_lang, has_media, media_description, tool_grounding_ref, "
     "retry_count, max_retries, next_retry_at, expires_at, status, last_error, "
-    "created_at, updated_at"
+    "created_at, updated_at, media_fingerprint"
 )
 
 
@@ -3560,6 +3612,7 @@ async def enqueue_deferred_pm_job(
     target_lang: str = "ru",
     has_media: bool = False,
     media_description: str = "",
+    media_fingerprint: str = "",
     tool_grounding_ref: str = "",
     delay_seconds: int = 180,
     max_retries: int = 3,
@@ -3572,6 +3625,7 @@ async def enqueue_deferred_pm_job(
     safe_prompt = str(prompt_text or "")[:_DEFERRED_PM_MAX_PROMPT_CHARS]
     safe_reference = str(reference_text or "")[:_DEFERRED_PM_MAX_REFERENCE_CHARS]
     safe_media_desc = str(media_description or "").strip()[:_DEFERRED_PM_MAX_MEDIA_DESC_CHARS]
+    safe_media_fp = str(media_fingerprint or "").strip()[:128]
     safe_tool_grounding = str(tool_grounding_ref or "")[:_DEFERRED_PM_MAX_TOOL_GROUNDING_CHARS]
     safe_lang = str(target_lang or "ru").strip().lower()[:10] or "ru"
     safe_max_retries = max(1, int(max_retries))
@@ -3600,29 +3654,49 @@ async def enqueue_deferred_pm_job(
                 ).fetchone()
                 if existing:
                     return int(existing[0])
-            existing_text = db.execute(
-                """
-                SELECT id FROM deferred_pm_jobs
-                WHERE status IN ('pending', 'processing')
-                  AND chat_id = ?
-                  AND user_text = ?
-                  AND created_at >= ?
-                ORDER BY id DESC
-                LIMIT 1
-                """,
-                (chat_id_int, safe_user_text, dedup_cutoff),
-            ).fetchone()
-            if existing_text:
-                return int(existing_text[0])
+            # Не схлопываем разные медиа-сообщения без подписи / без отпечатка в один job_id,
+            # иначе второе фото перезапишет {job_id}_00.jpg первого.
+            if has_media and safe_media_fp:
+                existing_media = db.execute(
+                    """
+                    SELECT id FROM deferred_pm_jobs
+                    WHERE status IN ('pending', 'processing')
+                      AND chat_id = ?
+                      AND user_text = ?
+                      AND has_media = 1
+                      AND media_fingerprint = ?
+                      AND created_at >= ?
+                    ORDER BY id DESC
+                    LIMIT 1
+                    """,
+                    (chat_id_int, safe_user_text, safe_media_fp, dedup_cutoff),
+                ).fetchone()
+                if existing_media:
+                    return int(existing_media[0])
+            elif not has_media:
+                existing_text = db.execute(
+                    """
+                    SELECT id FROM deferred_pm_jobs
+                    WHERE status IN ('pending', 'processing')
+                      AND chat_id = ?
+                      AND user_text = ?
+                      AND created_at >= ?
+                    ORDER BY id DESC
+                    LIMIT 1
+                    """,
+                    (chat_id_int, safe_user_text, dedup_cutoff),
+                ).fetchone()
+                if existing_text:
+                    return int(existing_text[0])
             cur = db.execute(
                 """
                 INSERT INTO deferred_pm_jobs (
                     chat_id, reply_to_msg_id, user_text, prompt_text, context_msgs_json,
-                    reference_text, target_lang, has_media, media_description, tool_grounding_ref,
-                    retry_count, max_retries, next_retry_at, expires_at, status, last_error,
-                    created_at, updated_at
+                    reference_text, target_lang, has_media, media_description, media_fingerprint,
+                    tool_grounding_ref, retry_count, max_retries, next_retry_at, expires_at,
+                    status, last_error, created_at, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, 'pending', '', ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, 'pending', '', ?, ?)
                 """,
                 (
                     chat_id_int,
@@ -3634,6 +3708,7 @@ async def enqueue_deferred_pm_job(
                     safe_lang,
                     1 if has_media else 0,
                     safe_media_desc,
+                    safe_media_fp,
                     safe_tool_grounding,
                     safe_max_retries,
                     next_retry_ts,
@@ -3987,28 +4062,55 @@ async def get_sender_trust_stats(user_id: int) -> Dict[str, Any]:
     return await _run_db(operation)
 
 
-async def get_recent_sender_texts(sender_id: int, hours: int = 24, limit: int = 5) -> List[str]:
-    """Возвращает недавние тексты отправителя в группе (для детекта дубликат-спама)."""
+async def get_recent_sender_messages(
+    sender_id: int,
+    hours: int = 24,
+    limit: int = 5,
+    exclude_msg_ids: Optional[List[int]] = None,
+) -> List[tuple]:
+    """Возвращает пары (msg_id, text) недавних сообщений отправителя с исключением указанных msg_id."""
     uid = int(sender_id or 0)
     if uid <= 0:
         return []
     safe_limit = max(1, min(int(limit), 20))
+    excluded = sorted({int(mid) for mid in (exclude_msg_ids or []) if mid})
 
     def operation():
         cutoff_ts = _utc_ts(-max(1, int(hours)) * 3600)
+        excl_sql = ""
+        params: List[Any] = [uid, cutoff_ts]
+        if excluded:
+            placeholders = ",".join("?" for _ in excluded)
+            excl_sql = f" AND msg_id NOT IN ({placeholders})"
+            params.extend(excluded)
+        params.append(safe_limit)
         with _connection() as db:
             rows = db.execute(
-                """
-                SELECT text FROM messages
+                f"""
+                SELECT msg_id, text FROM messages
                 WHERE sender_id = ? AND date >= ? AND text IS NOT NULL AND length(trim(text)) > 0
+                {excl_sql}
                 ORDER BY id DESC
                 LIMIT ?
                 """,
-                (uid, cutoff_ts, safe_limit),
+                tuple(params),
             ).fetchall()
-            return [str(r[0]) for r in rows if r and r[0]]
+            return [(int(r[0]), str(r[1])) for r in rows if r and r[0] is not None and r[1]]
 
     return await _run_db(operation)
+
+
+async def get_recent_sender_texts(
+    sender_id: int,
+    hours: int = 24,
+    limit: int = 5,
+    exclude_msg_ids: Optional[List[int]] = None,
+) -> List[str]:
+    """Возвращает недавние тексты отправителя в группе (для детекта дубликат-спама)."""
+    rows = await get_recent_sender_messages(
+        sender_id, hours=hours, limit=limit, exclude_msg_ids=exclude_msg_ids
+    )
+    return [text for _mid, text in rows]
 
 
 async def record_moderation_event(
@@ -4126,6 +4228,34 @@ async def claim_moderation_event_action(
 # ==============================================================================
 # ВОССТАНОВЛЕНИЕ ПРЕРВАННЫХ ЛС ПОСЛЕ РЕСТАРТА / КРАША
 # ==============================================================================
+
+
+async def has_pm_reply_since(user_id: int, created_at_utc: str) -> bool:
+    """
+    Проверяет, был ли уже доставлен более свежий прямой ответ (pm_reply) после создания
+    задачи. Глобальный счётчик pm_reply_deferred не используется без привязки к job_id,
+    чтобы сбой mark_deferred_pm_done у job2 не отменял несвязанную задачу job1.
+    """
+    uid = int(user_id or 0)
+    ts = str(created_at_utc or "").strip()
+    if uid <= 0 or not ts:
+        return False
+
+    def operation():
+        with _connection() as db:
+            newer_reply = db.execute(
+                """
+                SELECT 1 FROM pm_messages
+                WHERE user_id = ?
+                  AND message_kind = 'pm_reply'
+                  AND date > ?
+                LIMIT 1
+                """,
+                (uid, ts),
+            ).fetchone()
+            return bool(newer_reply)
+
+    return await _run_db(operation)
 
 
 async def has_pm_reply_after(user_id: int, pm_row_id: int) -> bool:

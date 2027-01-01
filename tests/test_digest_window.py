@@ -54,9 +54,12 @@ def local_offset():
     return (datetime.now() - datetime.now(timezone.utc).replace(tzinfo=None))
 
 
-def as_telethon_utc(local_naive):
-    """Локальное время -> то, что Telethon положит в message.date (tz-aware UTC)."""
-    return local_naive.astimezone(timezone.utc)
+MSK_TZ = timezone(timedelta(hours=3))
+
+
+def as_telethon_utc(msk_naive):
+    """Время MSK -> то, что Telethon положит в message.date (tz-aware UTC)."""
+    return msk_naive.replace(tzinfo=MSK_TZ).astimezone(timezone.utc)
 
 
 async def seed(msg_id, local_naive, text):
@@ -81,8 +84,8 @@ async def run():
         print("      хост в UTC — исходный баг здесь не воспроизводится,")
         print("      но окно всё равно обязано быть корректным")
 
-    # «Сейчас» фиксируем как локальное наивное — ровно так его берёт планировщик.
-    now_local = datetime.now().replace(microsecond=0)
+    # «Сейчас» фиксируем как наивное MSK — ровно так его отдаёт assistant.get_msk_now().
+    now_local = datetime.now(MSK_TZ).replace(tzinfo=None, microsecond=0)
     yesterday = (now_local - timedelta(days=1)).date()
 
     print("\n[1] Наполняем сутки по местному времени врачей")
@@ -161,8 +164,8 @@ async def run():
           f"got {database._date_text(probe)}")
 
     naive_probe = datetime(2026, 6, 21, 20, 0, 0)
-    expected = naive_probe.astimezone(timezone.utc).replace(tzinfo=None).strftime("%Y-%m-%d %H:%M:%S")
-    check("наивное локальное переводится в UTC",
+    expected = naive_probe.replace(tzinfo=MSK_TZ).astimezone(timezone.utc).replace(tzinfo=None).strftime("%Y-%m-%d %H:%M:%S")
+    check("наивное MSK переводится в UTC независимо от часового пояса хоста",
           database._date_text(naive_probe) == expected,
           f"got {database._date_text(naive_probe)}")
 

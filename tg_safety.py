@@ -99,8 +99,8 @@ def is_prod_chat(chat_id) -> bool:
             src = getattr(cfg, "SOURCE_CHAT_ID", None)
             if src and cid == int(src):
                 return True
-        except Exception:
-            pass
+        except Exception as exc:
+            _LOG.debug("tg_safety.is_prod_chat SOURCE_CHAT_ID check failed: %s", exc)
     return False
 
 
@@ -307,6 +307,16 @@ _USER_FAULT_NAMES = frozenset({
     "PeerIdInvalidError",
 })
 
+# Постоянно деактивированные / удалённые аккаунты: повторная доставка бессмысленна.
+_PERMANENT_DEAD_RECIPIENT_NAMES = frozenset({
+    "InputUserDeactivatedError",
+    "UserDeactivatedError",
+    "UserDeactivatedBanError",
+})
+
+# Кулдаун подавления уведомлений на удалённого админа (1 сутки на процесс).
+_DEAD_ADMIN_COOLDOWN_SECONDS = _env_float("TG_SAFETY_DEAD_ADMIN_COOLDOWN", 86400.0)
+
 # Повторяемое: сеть моргнула или у Telegram внутренние проблемы.
 _TRANSIENT_NAMES = frozenset({
     "ServerError", "RpcCallFailError", "RpcMcgetFailError",
@@ -338,7 +348,8 @@ def _telethon_classes():
     resolved = {"flood": (), "terminal": (), "transient": ()}
     try:
         from telethon import errors as tl_errors
-    except Exception:
+    except Exception as exc:
+        _LOG.debug("tg_safety._telethon_classes unavailable: %s", exc)
         _TELETHON_CLASSES = resolved
         return resolved
 
@@ -454,8 +465,10 @@ class FloodCooldown:
         try:
             from telethon import utils as tl_utils
             return tl_utils.get_peer_id(chat_id)
-        except Exception:
+        except ImportError:
             pass
+        except Exception as exc:
+            _LOG.debug("tg_safety.FloodCooldown._normalize_key get_peer_id failed: %s", exc)
         if hasattr(chat_id, "id"):
             try:
                 return int(chat_id.id)
@@ -522,15 +535,24 @@ class FloodCooldown:
 # ключам чатов, поэтому два чата в работе друг друга не задевают. Вызывающий
 # может передать свой экземпляр (или None, чтобы отключить кулдаун вовсе).
 _DEFAULT_COOLDOWN = FloodCooldown()
+_DEAD_ADMIN_COOLDOWN = FloodCooldown(max_entries=256)
 
 
 def default_cooldown():
     return _DEFAULT_COOLDOWN
 
 
+def _is_permanent_dead_recipient_error(error) -> bool:
+    """True для навсегда удалённых/деактивированных аккаунтов Telegram (не для блоков/сети)."""
+    if error is None:
+        return False
+    return bool(_names_of(error) & _PERMANENT_DEAD_RECIPIENT_NAMES)
+
+
 def reset_cooldowns():
     """Только для проверок и перезапуска: забыть все кулдауны."""
     _DEFAULT_COOLDOWN.clear()
+    _DEAD_ADMIN_COOLDOWN.clear()
 
 
 class TgOutcome:
@@ -840,8 +862,8 @@ def _sanitize_telegram_html(text: str) -> str:
             from html_safe import balance_html
             body, unclosed = balance_html(s_text)
             s_text = body + "".join(f"</{tag}>" for tag in reversed(unclosed))
-        except Exception:
-            pass
+        except Exception as exc:
+            _LOG.debug("tg_safety._sanitize_telegram_html balance_html failed: %s", exc)
 
     return s_text
 
@@ -933,6 +955,8 @@ async def notify_admins(client, recipient_ids, text, *, buttons=None,
     """
     Отправляет служебное уведомление каждому получателю независимо:
     FloodWait или закрытая личка у одного админа не мешают доставке остальным.
+    Навсегда удалённые/деактивированные аккаунты подавляются на сутки после
+    одного громкого лога, чтобы не спамить ошибками на каждое событие.
     """
     log = logger or _LOG
     results = {}
@@ -945,15 +969,33 @@ async def notify_admins(client, recipient_ids, text, *, buttons=None,
         if uid <= 0 or uid in seen:
             continue
         seen.add(uid)
+        remaining = _DEAD_ADMIN_COOLDOWN.remaining(uid)
+        if remaining > 0:
+            results[uid] = False
+            log.debug(
+                "tg_safety.notify_admins: skipping permanently deactivated recipient=%s "
+                "(suppressed for %.0fs more) op=%s",
+                uid, remaining, op,
+            )
+            continue
         kwargs = {"parse_mode": parse_mode}
         if buttons is not None:
             kwargs["buttons"] = buttons
         out = await send_message(client, uid, text, timeout=timeout, op=op, logger=log, **kwargs)
         results[uid] = bool(getattr(out, "ok", False))
         if results[uid]:
+            _DEAD_ADMIN_COOLDOWN.clear(uid)
             log.info(
                 "tg_safety.notify_admins: delivered ok for recipient=%s op=%s",
                 uid, op,
+            )
+        elif _is_permanent_dead_recipient_error(getattr(out, "error", None)):
+            err_name = type(out.error).__name__
+            _DEAD_ADMIN_COOLDOWN.block(uid, _DEAD_ADMIN_COOLDOWN_SECONDS)
+            log.error(
+                "tg_safety.notify_admins: recipient=%s permanently deactivated (%s); "
+                "suppressing alerts for %.0fs op=%s",
+                uid, err_name, _DEAD_ADMIN_COOLDOWN_SECONDS, op,
             )
         else:
             log.warning(

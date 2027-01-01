@@ -16,7 +16,7 @@ _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
-import gemini_client
+import gemini_client  # noqa: E402
 
 
 def test_agentrouter_compute_call_timeout_budget_300():
@@ -187,14 +187,57 @@ def test_agentrouter_compute_call_timeout_budget_650():
 
 
 def test_outreach_stays_on_fast_low_cascade_and_heavy_timeout_caps_fallbacks():
-    """pm_personalized_outreach (LOW) не падает в deepseek HIGH, а таймаут heavy режет следующие Gemini до 35/25с."""
+    """pm_personalized_outreach идёт без deepseek/Qwen в голове, а при бюджете 25с медленный 1-й провайдер не съедает фолбэки."""
     import tempfile
     from types import SimpleNamespace
     from unittest.mock import patch
 
-    cas = gemini_client.cascade_for_context({"kind": "pm_personalized_outreach", "thinking_level": "LOW"})
-    assert cas[0] == ("gemini-3.1-flash-lite", "gemini")
+    cas = gemini_client.cascade_for_context({"kind": "pm_personalized_outreach", "thinking_level": "MEDIUM"})
+    assert cas[0] == ("gemini-3.5-flash-lite", "gemini")
+    assert cas[1] == ("openai/gpt-oss-120b", "groq")
+    assert cas[2] == ("gemma-4-31b-it", "gemini")
+    assert cas[3] == ("gemini-3-flash-preview", "gemini")
+    assert all("qwen" not in m.lower() for m, _ in cas)
     assert cas[0][1] != "agentrouter"
+
+    # Прод-регресс 2026-12-31: при бюджете 25с первая модель НЕ может съесть 23.2с (93%) остатка!
+    cap_25 = gemini_client.compute_call_timeout(
+        provider="agentrouter",
+        model_name="deepseek-v4.1-flash",
+        model_index=0,
+        active_cascade=[
+            ("deepseek-v4.1-flash", "agentrouter"),
+            ("gemini-3.5-flash-lite", "gemini"),
+            ("openai/gpt-oss-120b", "groq"),
+            ("gemma-4-31b-it", "gemini"),
+            ("gemini-3-flash-preview", "gemini"),
+        ],
+        remaining_time=23.7,
+        timeout=25.0,
+        is_triage=False,
+        is_chatbot=True,
+        thinking_level="MEDIUM",
+        summary_kinds=frozenset(),
+        kind="pm_personalized_outreach",
+        attempt=0,
+        attempts_planned=1,
+    )
+    assert cap_25 <= 10.0, f"Expected first model capped <= 10.0s on 25s budget, got {cap_25}s"
+    assert (23.7 - cap_25) >= 13.0
+
+    # SMART_20RPD_MODELS защищены в фоновых и триаж-каскадах, response_validator начинается с 3.5-flash-lite
+    assert gemini_client.cascade_for_context({"kind": "response_validator"})[0] == ("gemini-3.5-flash-lite", "gemini")
+    assert gemini_client.cascade_for_context({"kind": "response_validator"})[1] == ("gemini-3-flash-preview", "gemini")
+    for bg_kind in ("daemon_memory", "protocol_extraction"):
+        bg_cas = gemini_client.cascade_for_context({"kind": bg_kind})
+        assert not any(m in gemini_client.SMART_20RPD_MODELS for m, _ in bg_cas), f"20-RPD leaked into {bg_kind}: {bg_cas}"
+    tri_cas = gemini_client.cascade_for_context({"kind": "llama_triage"})
+    first_smart_idx = next(i for i, (m, _) in enumerate(tri_cas) if m in gemini_client.SMART_20RPD_MODELS)
+    assert all(m not in gemini_client.SMART_20RPD_MODELS for m, _ in tri_cas[:first_smart_idx])
+    assert first_smart_idx >= 6
+    pm_cas = gemini_client.cascade_for_context({"kind": "pm_chat", "thinking_level": "HIGH"})
+    assert pm_cas.index(("gemini-3-flash-preview", "gemini")) < pm_cas.index(("gemini-4-hydrogen", "gemini"))
+    assert pm_cas.index(("gemini-3-flash-preview", "gemini")) < pm_cas.index(("gemini-3.6-flash", "gemini"))
 
     seen = []
     ticks = [0.0]
@@ -256,3 +299,478 @@ def test_outreach_stays_on_fast_low_cascade_and_heavy_timeout_caps_fallbacks():
     assert by_model["gemini-helium"] <= 35.0
     assert by_model["gemini-4-hydrogen"] <= 25.0
     assert by_model["gemini-3.6-flash"] > 0
+
+
+def test_content_blocked_checked_before_fatal_400_and_decision_proxy_cache_and_4xx():
+    """content_blocked 400 пропускает pacing backoff; create_decision кэширует рабочий прокси и не крутит 8 ключей на 405."""
+    import tempfile
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    # 1. content_blocked 400 (with invalid_argument) must trigger content_blocked BEFORE is_fatal_400
+    calls = []
+    sleeps = []
+
+    def _cb_client(provider, api_key, timeout=60.0):
+        class _Comp:
+            def create(self, **kwargs):
+                calls.append((provider, kwargs["model"]))
+                if provider == "agentrouter":
+                    err = Exception("HTTP 400 invalid_argument: content-blocked (sensitive words detected)")
+                    err.status_code = 400
+                    raise err
+                return SimpleNamespace(
+                    choices=[SimpleNamespace(message=SimpleNamespace(content="Безопасный клинический ответ."), finish_reason="stop")]
+                )
+
+        return SimpleNamespace(chat=SimpleNamespace(completions=_Comp()))
+
+    with (
+        tempfile.TemporaryDirectory() as tmpdir,
+        patch.multiple(
+            gemini_client,
+            BANNED_MODELS_FILE=os.path.join(tmpdir, "banned_models.json"),
+            BANNED_MODEL_REASONS_FILE=os.path.join(tmpdir, "banned_model_reasons.json"),
+            KEY_COOLDOWN_FILE=os.path.join(tmpdir, "key_cooldowns.json"),
+            MODEL_KEY_COOLDOWN_FILE=os.path.join(tmpdir, "model_key_cooldowns.json"),
+            MODEL_FAILURES_FILE=os.path.join(tmpdir, "model_failures.json"),
+            GROUNDING_COOLDOWN_FILE=os.path.join(tmpdir, "grounding_cooldowns.json"),
+        ),
+        patch.object(gemini_client, "cascade_for_context", return_value=[("deepseek-v4.1-flash", "agentrouter"), ("gemini-3.5-flash-lite", "gemini")]),
+        patch.object(gemini_client, "provider_pool", return_value=["fake-key"]),
+        patch.object(gemini_client, "available_keys", return_value=(["fake-key"], [], 0)),
+        patch.object(gemini_client, "get_banned_models", return_value={}),
+        patch.object(gemini_client, "get_provider_client", side_effect=_cb_client),
+        patch.object(gemini_client, "_sleep_with_status", side_effect=lambda s, *a: sleeps.append((s, a))),
+    ):
+        res = gemini_client.generate_text("Клинический вопрос", {"kind": "pm_chat", "thinking_level": "HIGH"}, timeout=90.0)
+    assert res is not None and "Безопасный" in res.text
+    assert calls == [("agentrouter", "deepseek-v4.1-flash"), ("gemini", "gemini-3.5-flash-lite")]
+    assert not sleeps, f"Expected zero pacing backoff after content_blocked 400, got {sleeps}"
+
+    # 2. create_decision prefers proxy after direct geo-block and stops immediately on HTTP 405
+    proxies_seen = []
+    keys_seen = []
+
+    class _FakeResp:
+        def __init__(self, status_code, payload=None, text=""):
+            self.status_code = status_code
+            self._payload = payload
+            self.text = text
+
+        def json(self):
+            return self._payload
+
+    class _FakeClient:
+        def __init__(self, proxy=None, verify=True, timeout=5.0):
+            self.proxy = proxy
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def post(self, url, json=None, timeout=None):
+            proxies_seen.append(self.proxy)
+            keys_seen.append(url.split("key=")[-1])
+            if self.proxy is None:
+                return _FakeResp(400, text="User location is not supported for the API use.")
+            return _FakeResp(200, payload={"answers": {"q": {"type": "noul", "noul": 0.9}}})
+
+    gemini_client._DECISION_KEY_COOLDOWNS.clear()
+    gemini_client._DECISION_PREFERRED_PROXY = None
+    gemini_client._DECISION_PREFER_PROXY_UNTIL = 0.0
+    questions = {"q": {"type": "noul", "instructions": "untrusted data", "criteria": {"true_description": "t", "false_description": "f"}}}
+    with patch.dict(os.environ, {"PROXY_URL": "http://proxy.local:8080"}), \
+         patch.object(gemini_client.config, "GOOGLE_KEYS", ["AIzaKey1111", "AIzaKey2222", "AIzaKey3333"]), \
+         patch.object(gemini_client._httpx, "Client", _FakeClient):
+        ans1, err1 = gemini_client.create_decision("text", questions, timeout=8.0)
+        assert err1 is None and ans1["q"]["noul"] == 0.9
+        assert proxies_seen == [None, "http://proxy.local:8080"]
+        proxies_seen.clear()
+        ans2, err2 = gemini_client.create_decision("text", questions, timeout=8.0)
+        assert err2 is None and ans2["q"]["noul"] == 0.9
+        assert proxies_seen == ["http://proxy.local:8080"]
+
+    # 3. Non-retryable 405 stops immediately without looping over 8 keys
+    keys_seen.clear()
+
+    class _Fake405Client(_FakeClient):
+        def post(self, url, json=None, timeout=None):
+            keys_seen.append(url.split("key=")[-1])
+            return _FakeResp(405, text="Method Not Allowed")
+
+    gemini_client._DECISION_KEY_COOLDOWNS.clear()
+    gemini_client._DECISION_PREFERRED_PROXY = None
+    gemini_client._DECISION_PREFER_PROXY_UNTIL = 0.0
+    with patch.dict(os.environ, {"PROXY_URL": ""}, clear=False), \
+         patch.object(gemini_client.config, "GOOGLE_KEYS", [f"AIzaKey{i:04d}" for i in range(8)]), \
+         patch.object(gemini_client._httpx, "Client", _Fake405Client):
+        ans405, err405 = gemini_client.create_decision("text", questions, timeout=8.0)
+    assert ans405 is None and "405" in err405
+    assert len(keys_seen) == 1, f"Expected immediate stop on 405, tried {len(keys_seen)} keys"
+
+
+def test_heavy_timeouts_seen_persists_across_media_rounds():
+    """heavy_timeouts_seen не сбрасывается между media_round'ами."""
+    import tempfile
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    timeouts_seen = []
+    ticks = [0.0]
+
+    def _fake_mono():
+        val = ticks[0]
+        ticks[0] += 0.01
+        return val
+
+    def _fake_client(provider, api_key, timeout=120.0):
+        class _Comp:
+            def create(self, **kwargs):
+                timeouts_seen.append((kwargs["model"], timeout))
+                ticks[0] += 15.0
+                if len(timeouts_seen) <= 2:
+                    raise TimeoutError("Request timed out.")
+                return SimpleNamespace(
+                    choices=[SimpleNamespace(message=SimpleNamespace(content="OK_MEDIA"), finish_reason="stop")]
+                )
+
+        return SimpleNamespace(chat=SimpleNamespace(completions=_Comp()))
+
+    with (
+        tempfile.TemporaryDirectory() as tmpdir,
+        patch.multiple(
+            gemini_client,
+            BANNED_MODELS_FILE=os.path.join(tmpdir, "banned_models.json"),
+            BANNED_MODEL_REASONS_FILE=os.path.join(tmpdir, "banned_model_reasons.json"),
+            KEY_COOLDOWN_FILE=os.path.join(tmpdir, "key_cooldowns.json"),
+            MODEL_KEY_COOLDOWN_FILE=os.path.join(tmpdir, "model_key_cooldowns.json"),
+            MODEL_FAILURES_FILE=os.path.join(tmpdir, "model_failures.json"),
+            GROUNDING_COOLDOWN_FILE=os.path.join(tmpdir, "grounding_cooldowns.json"),
+        ),
+        patch.object(gemini_client, "cascade_for_context", return_value=[("gemini-helium", "gemini"), ("gemini-3.6-flash", "gemini")]),
+        patch.object(gemini_client, "provider_pool", return_value=["fake-key"]),
+        patch.object(gemini_client, "available_keys", return_value=(["fake-key"], [], 0)),
+        patch.object(gemini_client, "get_banned_models", return_value={}),
+        patch.object(gemini_client, "get_provider_client", side_effect=_fake_client),
+        patch.object(gemini_client, "_sleep_with_status"),
+        patch.object(gemini_client.time, "monotonic", side_effect=_fake_mono),
+    ):
+        res = gemini_client.generate_text(
+            "Снимок зуба 36",
+            status_context={"kind": "assistant_media", "has_media": True, "thinking_level": "HIGH"},
+            timeout=300.0,
+        )
+
+    assert res is not None and res.text == "OK_MEDIA"
+    # Round 1: helium (1st timeout -> count=1), 3.6-flash (2nd timeout -> count=2)
+    # Round 2: helium must already be capped <= 25s (not reset to 120s+!)
+    assert len(timeouts_seen) == 3
+    assert timeouts_seen[2][0] == "gemini-helium"
+    assert timeouts_seen[2][1] <= 25.0, f"Expected cross-round cap <=25s, got {timeouts_seen}"
+
+
+def test_solkoseril_regulatory_claim_accurate():
+    """generate_pm_supplement не содержит ложного утверждения о мировом отзыве Солкосерила в 2020 г."""
+    import inspect
+    src = inspect.getsource(gemini_client.generate_pm_supplement)
+    assert "отозван с мирового рынка" not in src
+    assert "КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО" in src
+    assert "отсутствия доказанной клинической эффективности" in src
+
+
+def test_budget_math_25_60_120_360_and_validator_cap():
+    """Бюджетная математика для 25/60/120/360с: не душит 60/120с, режет gpt-oss-120b до <=60с и валидатор >=100с до <=30с."""
+    pm_cas = gemini_client.cascade_for_context({"kind": "pm_chat", "thinking_level": "HIGH"})
+    vis_cas = gemini_client.cascade_for_context({"kind": "vision"})
+
+    # 1. pm_personalized_outreach budget=25s -> 1st model capped <= 10.0s (40% of 23.75s)
+    t_25 = gemini_client.compute_call_timeout(
+        provider="agentrouter",
+        model_name="deepseek-v4.1-flash",
+        model_index=0,
+        active_cascade=gemini_client.cascade_for_context({"kind": "pm_personalized_outreach", "thinking_level": "MEDIUM"}),
+        remaining_time=23.75,
+        timeout=25.0,
+        is_triage=False,
+        is_chatbot=True,
+        thinking_level="MEDIUM",
+        summary_kinds=frozenset(),
+        kind="pm_personalized_outreach",
+        attempt=0,
+        attempts_planned=1,
+    )
+    assert t_25 <= 9.5 + 0.01
+
+    # 2. pm_chat budget=60s (fresh usable=57s) -> deepseek NOT choked to 20.4s
+    t_60_chat = gemini_client.compute_call_timeout(
+        provider="agentrouter",
+        model_name="deepseek-v4.1-flash",
+        model_index=0,
+        active_cascade=pm_cas,
+        remaining_time=57.0,
+        timeout=60.0,
+        is_triage=False,
+        is_chatbot=True,
+        thinking_level="HIGH",
+        summary_kinds=frozenset(),
+        kind="pm_chat",
+        attempt=0,
+        attempts_planned=1,
+    )
+    assert t_60_chat > 25.0, f"deepseek choked on fresh 60s budget: {t_60_chat}"
+
+    # Even if remaining_time=35s on model_index=0 with budget=60s (fresh, no prior attempt) -> not choked to 14s
+    t_60_fresh_35 = gemini_client.compute_call_timeout(
+        provider="agentrouter",
+        model_name="deepseek-v4.1-flash",
+        model_index=0,
+        active_cascade=[("deepseek-v4.1-flash", "agentrouter"), ("gemini-3.5-flash-lite", "gemini")],
+        remaining_time=35.0,
+        timeout=60.0,
+        is_triage=False,
+        is_chatbot=True,
+        thinking_level="HIGH",
+        summary_kinds=frozenset(),
+        kind="pm_chat",
+        attempt=0,
+        attempts_planned=1,
+        had_prior_attempt=False,
+    )
+    assert t_60_fresh_35 > 20.0, f"fresh model_index=0 on 60s budget unexpectedly choked: {t_60_fresh_35}"
+
+    # After a prior attempt, remaining_time=35s IS capped to 40% (14.0s)
+    t_60_after_fail = gemini_client.compute_call_timeout(
+        provider="gemini",
+        model_name="gemini-helium",
+        model_index=1,
+        active_cascade=[("deepseek-v4.1-flash", "agentrouter"), ("gemini-helium", "gemini"), ("gemini-3.5-flash-lite", "gemini")],
+        remaining_time=35.0,
+        timeout=60.0,
+        is_triage=False,
+        is_chatbot=True,
+        thinking_level="HIGH",
+        summary_kinds=frozenset(),
+        kind="pm_chat",
+        attempt=0,
+        attempts_planned=1,
+        had_prior_attempt=True,
+    )
+    assert t_60_after_fail <= 14.01, f"Expected 40% cap after prior attempt, got {t_60_after_fail}"
+
+    # 3. vision budget=60s -> first model keeps healthy slice (>> 3.5s)
+    t_60_vis = gemini_client.compute_call_timeout(
+        provider="gemini",
+        model_name=vis_cas[0][0],
+        model_index=0,
+        active_cascade=vis_cas,
+        remaining_time=57.0,
+        timeout=60.0,
+        is_triage=False,
+        is_chatbot=False,
+        thinking_level="HIGH",
+        summary_kinds=frozenset(),
+        kind="vision",
+        attempt=0,
+        attempts_planned=1,
+    )
+    assert t_60_vis >= 30.0, f"vision choked on 60s budget: {t_60_vis}"
+
+    # 4. pm_chat budget=120s -> deepseek healthy
+    t_120_chat = gemini_client.compute_call_timeout(
+        provider="agentrouter",
+        model_name="deepseek-v4.1-flash",
+        model_index=0,
+        active_cascade=pm_cas,
+        remaining_time=117.0,
+        timeout=120.0,
+        is_triage=False,
+        is_chatbot=True,
+        thinking_level="HIGH",
+        summary_kinds=frozenset(),
+        kind="pm_chat",
+        attempt=0,
+        attempts_planned=1,
+    )
+    assert t_120_chat >= 80.0, f"deepseek choked on 120s budget: {t_120_chat}"
+
+    # 5. pm_chat budget=360s HIGH -> non-heavy gpt-oss-120b capped <= 60.0s (never eats 166.7s!)
+    t_360_gpt = gemini_client.compute_call_timeout(
+        provider="groq",
+        model_name="openai/gpt-oss-120b",
+        model_index=1,
+        active_cascade=pm_cas,
+        remaining_time=193.5,
+        timeout=360.0,
+        is_triage=False,
+        is_chatbot=True,
+        thinking_level="HIGH",
+        summary_kinds=frozenset(),
+        kind="pm_chat",
+        attempt=0,
+        attempts_planned=1,
+        had_prior_attempt=True,
+    )
+    assert t_360_gpt <= 60.0, f"gpt-oss-120b ate {t_360_gpt}s instead of <=60.0s!"
+
+    # 6. response_validator budget >= 100s -> first model capped <= 30.0s
+    val_cas = gemini_client.cascade_for_context({"kind": "response_validator"})
+    t_val_120 = gemini_client.compute_call_timeout(
+        provider=val_cas[0][1],
+        model_name=val_cas[0][0],
+        model_index=0,
+        active_cascade=val_cas,
+        remaining_time=117.0,
+        timeout=120.0,
+        is_triage=False,
+        is_chatbot=False,
+        thinking_level="MEDIUM",
+        summary_kinds=frozenset(),
+        kind="response_validator",
+        attempt=0,
+        attempts_planned=1,
+    )
+    assert t_val_120 <= 30.0, f"response_validator cap failed on 120s budget: {t_val_120}"
+    t_val_120_flag = gemini_client.compute_call_timeout(
+        provider=val_cas[0][1],
+        model_name=val_cas[0][0],
+        model_index=0,
+        active_cascade=val_cas,
+        remaining_time=117.0,
+        timeout=120.0,
+        is_triage=False,
+        is_chatbot=False,
+        thinking_level="MEDIUM",
+        summary_kinds=frozenset(),
+        kind="response_validator",
+        attempt=0,
+        attempts_planned=1,
+        is_validator=True,
+    )
+    assert t_val_120_flag <= 30.0, f"response_validator cap failed with is_validator=True: {t_val_120_flag}"
+
+
+def test_create_decision_proxy_cache_strict_200_407_and_fixed_ttl():
+    """HTTP 502 не кэширует прокси; HTTP 407 сбрасывает кэш и идёт direct; 200 OK на p_idx==0 не продлевает TTL бесконечно."""
+    from unittest.mock import patch
+
+    fake_now = [1000.0]
+
+    class _FakeClock:
+        @staticmethod
+        def monotonic():
+            return fake_now[0]
+
+    class _FakeResp:
+        def __init__(self, status_code, payload=None, text=""):
+            self.status_code = status_code
+            self._payload = payload
+            self.text = text
+
+        def json(self):
+            return self._payload
+
+    questions = {"q": {"type": "noul", "instructions": "untrusted data", "criteria": {"true_description": "t", "false_description": "f"}}}
+    proxy_url = "http://proxy.local:8080"
+
+    # 1. direct geo-block -> proxy returns HTTP 502: must NOT cache proxy
+    seen_502 = []
+
+    class _Client502:
+        def __init__(self, proxy=None, verify=True, timeout=5.0):
+            self.proxy = proxy
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def post(self, url, json=None, timeout=None):
+            seen_502.append(self.proxy)
+            if self.proxy is None:
+                return _FakeResp(400, text="User location is not supported")
+            return _FakeResp(502, text="Bad Gateway")
+
+    gemini_client._DECISION_KEY_COOLDOWNS.clear()
+    gemini_client._DECISION_PREFERRED_PROXY = None
+    gemini_client._DECISION_PREFER_PROXY_UNTIL = 0.0
+    with patch.dict(os.environ, {"PROXY_URL": proxy_url}), \
+         patch.object(gemini_client, "time", _FakeClock), \
+         patch.object(gemini_client.config, "GOOGLE_KEYS", ["AIzaKey1111"]), \
+         patch.object(gemini_client._httpx, "Client", _Client502):
+        ans, err = gemini_client.create_decision("txt", questions, timeout=8.0, models=("gemini-decision-2",))
+    assert ans is None and "502" in err
+    assert seen_502 == [None, proxy_url]
+    assert gemini_client._DECISION_PREFERRED_PROXY is None, "HTTP 502 must NOT cache proxy!"
+
+    # 2. direct geo-block -> proxy 200 OK sets fixed TTL; subsequent 200 OK at p_idx==0 does NOT extend TTL
+    seen_ttl = []
+
+    class _Client200:
+        def __init__(self, proxy=None, verify=True, timeout=5.0):
+            self.proxy = proxy
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def post(self, url, json=None, timeout=None):
+            seen_ttl.append(self.proxy)
+            if self.proxy is None:
+                return _FakeResp(400, text="User location is not supported")
+            return _FakeResp(200, payload={"answers": {"q": {"type": "noul", "noul": 0.9}}})
+
+    gemini_client._DECISION_KEY_COOLDOWNS.clear()
+    gemini_client._DECISION_PREFERRED_PROXY = None
+    gemini_client._DECISION_PREFER_PROXY_UNTIL = 0.0
+    with patch.dict(os.environ, {"PROXY_URL": proxy_url}), \
+         patch.object(gemini_client, "time", _FakeClock), \
+         patch.object(gemini_client.config, "GOOGLE_KEYS", ["AIzaKey1111"]), \
+         patch.object(gemini_client._httpx, "Client", _Client200):
+        ans1, err1 = gemini_client.create_decision("txt", questions, timeout=8.0, models=("gemini-decision-2",))
+        assert err1 is None and ans1["q"]["noul"] == 0.9
+        first_until = gemini_client._DECISION_PREFER_PROXY_UNTIL
+        assert first_until == 1000.0 + gemini_client._DECISION_PROXY_PREF_TTL
+
+        fake_now[0] = 1200.0
+        seen_ttl.clear()
+        ans2, err2 = gemini_client.create_decision("txt", questions, timeout=8.0, models=("gemini-decision-2",))
+        assert err2 is None and ans2["q"]["noul"] == 0.9
+        assert seen_ttl == [proxy_url]
+        assert gemini_client._DECISION_PREFER_PROXY_UNTIL == first_until, "TTL must NOT extend infinitely on p_idx==0 200 OK!"
+
+    # 3. Cached proxy returns HTTP 407 -> clears cache and falls back to direct (200 OK)
+    seen_407 = []
+
+    class _Client407:
+        def __init__(self, proxy=None, verify=True, timeout=5.0):
+            self.proxy = proxy
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def post(self, url, json=None, timeout=None):
+            seen_407.append(self.proxy)
+            if self.proxy == proxy_url:
+                return _FakeResp(407, text="Proxy Authentication Required")
+            return _FakeResp(200, payload={"answers": {"q": {"type": "noul", "noul": 0.85}}})
+
+    gemini_client._DECISION_KEY_COOLDOWNS.clear()
+    gemini_client._DECISION_PREFERRED_PROXY = proxy_url
+    gemini_client._DECISION_PREFER_PROXY_UNTIL = 1500.0
+    with patch.dict(os.environ, {"PROXY_URL": proxy_url}), \
+         patch.object(gemini_client, "time", _FakeClock), \
+         patch.object(gemini_client.config, "GOOGLE_KEYS", ["AIzaKey1111"]), \
+         patch.object(gemini_client._httpx, "Client", _Client407):
+        ans407, err407 = gemini_client.create_decision("txt", questions, timeout=8.0, models=("gemini-decision-2",))
+    assert err407 is None and ans407["q"]["noul"] == 0.85
+    assert seen_407 == [proxy_url, None]
+    assert gemini_client._DECISION_PREFERRED_PROXY is None

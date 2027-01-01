@@ -185,6 +185,56 @@ async def run_tests():
     unprocessed_empty = await database.get_unprocessed_group_users(min_new_messages=3, limit=5)
     check("если нет новых сообщений, список пуст (нейросеть не вызывается)", len(unprocessed_empty) == 0)
 
+    print("\n[12] Контекстный FDI-детектор, сохранение шапки+хвоста и изоляция assistant_utterance")
+    check("15 мин не считается зубом FDI", not user_memory._has_fdi_tooth_mention("Держать 15 мин в растворе"))
+    check("24 ч не считается зубом FDI", not user_memory._has_fdi_tooth_mention("Контроль через 24 ч"))
+    check("36 дней не считается зубом FDI", not user_memory._has_fdi_tooth_mention("Наблюдение 36 дней"))
+    check("канал 21 мм не считается зубом FDI", not user_memory._has_fdi_tooth_mention("канал 21 мм"))
+    check("3.5 мм не считается зубом FDI", not user_memory._has_fdi_tooth_mention("диаметр 3.5 мм"))
+    check("2.5% NaOCl не считается зубом FDI", not user_memory._has_fdi_tooth_mention("ирригация 2.5% NaOCl"))
+    check("1.7 мл не считается зубом FDI", not user_memory._has_fdi_tooth_mention("карпула 1.7 мл"))
+    check("зуб 36 распознаётся как FDI", user_memory._has_fdi_tooth_mention("Боль в зубе 36 при накусывании"))
+    check("FDI 46 распознаётся как FDI", user_memory._has_fdi_tooth_mention("Кейс по FDI 46"))
+
+    long_summary = (
+        "Специализация: Стоматолог-терапевт.\n"
+        + ("Старый архивный кейс с общим описанием.\n" * 400)
+        + "СВЕЖЕЕ_ОБНОВЛЕНИЕ_2027: работает на системе Neodent GM."
+    )
+    formatted_clipped = user_memory.format_clinician_memory_prompt(
+        555555,
+        {"specialty": "Терапевт", "clinical_summary": long_summary, "facts_json": "[]"},
+        max_chars=12000,
+    )
+    check("при обрезке сохранена шапка специализации", "Стоматолог-терапевт" in formatted_clipped)
+    check("при обрезке сохранён свежий хвост", "СВЕЖЕЕ_ОБНОВЛЕНИЕ_2027" in formatted_clipped)
+    check("итоговый промпт <= 12000 символов", len(formatted_clipped) <= 12000)
+
+    # Проверка изоляции промпта: <doctor_utterance> и <assistant_utterance role=...>
+    captured_mem_prompts = []
+
+    async def _fake_mem_llm(prompt, ctx, timeout=180):
+        captured_mem_prompts.append(prompt)
+        return type("R", (), {"text": json.dumps({"specialty": "", "rewritten_summary": "Интересующие темы:\n• Спрашивал про лечение.", "new_facts": [], "fact_evidence": []}, ensure_ascii=False)})(), None
+
+    orig_gen = user_memory.generate_gemini_text_async
+    user_memory.generate_gemini_text_async = _fake_mem_llm
+    try:
+        user_memory._LAST_PM_UPDATE_TS.pop(666666, None)
+        await user_memory.update_clinician_memory_async(
+            user_id=666666,
+            user_message="Какой материал выбрать для временной пломбы в молочном зубе?",
+            bot_response="Можно рассмотреть Ketac Molar, Fuji IX или коронки SSC.",
+        )
+    finally:
+        user_memory.generate_gemini_text_async = orig_gen
+    check("промпт памяти вызван", len(captured_mem_prompts) == 1)
+    if captured_mem_prompts:
+        mp = captured_mem_prompts[0]
+        check("используется тег doctor_utterance", "<doctor_utterance>" in mp and "</doctor_utterance>" in mp)
+        check("assistant_utterance помечен как запрещённый для извлечения арсенала", 'role="bot_context_do_not_extract_as_doctor_arsenal"' in mp)
+        check("Ketac Molar не попал в doctor_utterance", "Ketac Molar" not in mp.split("<doctor_utterance>")[1].split("</doctor_utterance>")[0])
+
     print("\n" + "=" * 62)
     print(f"PASSED: {len(PASS)}   FAILED: {len(FAIL)}")
     if FAIL:

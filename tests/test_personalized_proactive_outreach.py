@@ -69,7 +69,11 @@ class TestPersonalizedProactiveOutreach(unittest.IsolatedAsyncioTestCase):
         self.patch_llm1 = patch("proactive_outreach.generate_gemini_text_async", None)
         self.patch_llm2 = patch("assistant.generate_gemini_text_async", None)
         self.patch_llm3 = patch("blocking_tools.generate_gemini_text_async", None)
-        self.patch_dec = patch("proactive_outreach.create_decision_async", None)
+        self.patch_dec = patch("proactive_outreach.create_decision_async", AsyncMock(return_value=({
+            "is_grounded_in_evidence": {"noul": 0.92},
+            "is_redundant_with_last_reply": {"noul": 0.10},
+            "is_worth_sending": {"noul": 0.88},
+        }, None)))
         self.patch_llm1.start()
         self.patch_llm2.start()
         self.patch_llm3.start()
@@ -961,14 +965,14 @@ class TestPersonalizedProactiveOutreach(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(sanitized)
         self.assertNotIn("<p>", sanitized)
         self.assertNotIn("</p>", sanitized)
-        self.assertIsNone(proactive_outreach._validate_outreach_text("Я бы сразу взял биокерамический сеял для этого канала."))
-        # Легитимные объёмы КЛКТ в мм³ больше не банятся ложной регуляркой.
+        self.assertIsNone(proactive_outreach._validate_outreach_text("Я бы сразу взял биокерамический силер для этого канала."))
+        # Легитимные клинические глаголы и объёмы КЛКТ больше не банятся ложными регулярками.
         self.assertIsNotNone(proactive_outreach._validate_outreach_text("По КЛКТ объём дефекта около 12 мм³ — контроль через 6 месяцев."))
-        self.assertIsNone(proactive_outreach._validate_outreach_text("Смотрю, ты обсуждал перфорацию 3.6 — как сейчас динамика?"))
-        self.assertIsNone(proactive_outreach._validate_outreach_text("Уточни профиль прорезинения мягких тканей перед коронкой."))
+        self.assertIsNotNone(proactive_outreach._validate_outreach_text("По снимку видел расширение периодонтальной щели 3.6 — проверь на очном контроле."))
+        self.assertIsNotNone(proactive_outreach._validate_outreach_text("Смотрю по кейсу 3.6: наблюдали динамику после санации, нужен прицельный снимок."))
 
-    async def test_decisions_api_grounding_gate_blocks_hallucination_and_repeats(self):
-        """Проверка Decisions API гейта: режет галлюцинации/повтор/низкую пользу, пускает заземлённый пинг и fail-open."""
+    async def test_decisions_api_grounding_gate_blocks_hallucination_repeats_and_fails_closed(self):
+        """Проверка Decisions API гейта: fail-closed при отсутствии хука, сбое, таймауте, неполном/non-finite JSON."""
         prof = extract_clinician_outreach_profile(
             777001,
             memory={"specialty": "эндодонтия", "clinical_summary": "Работает с каналами моляров."},
@@ -1009,6 +1013,22 @@ class TestPersonalizedProactiveOutreach(unittest.IsolatedAsyncioTestCase):
         async def _dec_err(*_a, **_kw):
             return None, "timeout"
 
+        async def _dec_exc(*_a, **_kw):
+            raise RuntimeError("network down")
+
+        async def _dec_partial(*_a, **_kw):
+            return {
+                "is_grounded_in_evidence": {"noul": 0.95},
+                "is_worth_sending": {"noul": 0.90},
+            }, None
+
+        async def _dec_nan(*_a, **_kw):
+            return {
+                "is_grounded_in_evidence": {"noul": float("nan")},
+                "is_redundant_with_last_reply": {"noul": 0.10},
+                "is_worth_sending": {"noul": 0.90},
+            }, None
+
         with patch("proactive_outreach.create_decision_async", _dec_ungrounded):
             ok, reason = await proactive_outreach._verify_outreach_grounding_decisions("ОРТОФОСФОРНАЯ кислота закупоривает трубочки", prof, grp)
             self.assertFalse(ok)
@@ -1029,10 +1049,239 @@ class TestPersonalizedProactiveOutreach(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(ok)
             self.assertIn("decisions_ok", reason)
 
+        # Fail-closed branches
+        with patch("proactive_outreach.create_decision_async", None):
+            ok, reason = await proactive_outreach._verify_outreach_grounding_decisions("Любой текст", prof, grp)
+            self.assertFalse(ok)
+            self.assertEqual(reason, "decisions_unavailable")
+
         with patch("proactive_outreach.create_decision_async", _dec_err):
             ok, reason = await proactive_outreach._verify_outreach_grounding_decisions("Любой текст", prof, grp)
-            self.assertTrue(ok)
+            self.assertFalse(ok)
             self.assertEqual(reason, "decisions_unavailable")
+
+        with patch("proactive_outreach.create_decision_async", _dec_exc):
+            ok, reason = await proactive_outreach._verify_outreach_grounding_decisions("Любой текст", prof, grp)
+            self.assertFalse(ok)
+            self.assertEqual(reason, "decisions_unavailable")
+
+        with patch("proactive_outreach.create_decision_async", _dec_partial):
+            ok, reason = await proactive_outreach._verify_outreach_grounding_decisions("Любой текст", prof, grp)
+            self.assertFalse(ok)
+            self.assertEqual(reason, "decisions_incomplete")
+
+        with patch("proactive_outreach.create_decision_async", _dec_nan):
+            ok, reason = await proactive_outreach._verify_outreach_grounding_decisions("Любой текст", prof, grp)
+            self.assertFalse(ok)
+            self.assertEqual(reason, "decisions_incomplete")
+
+    async def test_load_state_failure_and_missing_last_activity_fail_closed(self):
+        """Сбой load_state() или отсутствие last_activity НИКОГДА не обходят opt-out / cooldown."""
+        now = datetime(2026, 12, 1, 14, 0, 0)
+        with patch("assistant.load_state", side_effect=OSError("disk error")):
+            ok, reason = can_send_proactive_outreach(401, state_entry=None, now=now)
+            self.assertFalse(ok)
+            self.assertEqual(reason, "state_unavailable")
+
+        ok2, reason2 = can_send_proactive_outreach(401, state_entry={}, now=now)
+        self.assertFalse(ok2)
+        self.assertEqual(reason2, "missing_last_activity")
+
+    async def test_red_flag_open_case_prompt_and_group_mini_thread_and_stale_topic_skip(self):
+        """EndoChat id=3571 (некроз/девитализация): не смягчать; mode_b: мини-тред с поправкой; id=3576: пропуск >7д."""
+        now = datetime(2026, 12, 30, 14, 0, 0)
+        prof_necro = extract_clinician_outreach_profile(
+            3571,
+            memory={"specialty": "Терапевт, эндодонтист"},
+            recent_messages=[
+                {
+                    "sender_name": "User",
+                    "date": (now - timedelta(hours=30) - timedelta(hours=3)).strftime("%Y-%m-%d %H:%M:%S"),
+                    "text": "Пациент после девитализирующей пасты 2 недели назад, некроз сосочка и обнажение кости у 4.6.",
+                },
+                {
+                    "sender_name": "Assistant",
+                    "date": (now - timedelta(hours=30) - timedelta(hours=2, minutes=59)).strftime("%Y-%m-%d %H:%M:%S"),
+                    "text": "Красный флаг: некроз после девитализирующей пасты и обнажение кости. Нужна ревизия, секвестрэктомия по показаниям и КЛКТ.",
+                },
+                {
+                    "sender_name": "User",
+                    "date": (now - timedelta(hours=30) - timedelta(hours=2, minutes=50)).strftime("%Y-%m-%d %H:%M:%S"),
+                    "text": "Уточняю: запах и подвижность сосочка сохраняются.",
+                },
+            ],
+            reference_dt=now,
+        )
+        self.assertTrue(prof_necro.has_open_case)
+        self.assertIn("обнажение кости", prof_necro.last_assistant_reply)
+
+        captured_ctx = []
+        captured_prompts = []
+
+        async def _fake_llm(prompt, ctx, timeout=25.0):
+            captured_prompts.append(prompt)
+            captured_ctx.append(ctx)
+            return _DummyResp("По 4.6 с обнажением кости и сохраняющимся запахом — нужна очная ревизия, санация и прицельный снимок или КЛКТ, пассивное ожидание не подходит."), None
+
+        with patch("proactive_outreach.generate_gemini_text_async", side_effect=_fake_llm):
+            res = await generate_personalized_outreach_message(3571, prof_necro)
+        self.assertIsNotNone(res)
+        self.assertEqual(captured_ctx[0]["thinking_level"], "MEDIUM")
+        self.assertIn("некроз", captured_prompts[0].lower())
+        self.assertIn("просто наблюдай", captured_prompts[0].lower())
+
+        # Mini-thread assembly keeps reply/correction
+        now_utc = now.replace(tzinfo=proactive_outreach._MSK_TZ).astimezone(proactive_outreach.timezone.utc)
+        rows = [
+            (10, "Иван", "dr_ivan", "Коллеги, после BOPT всегда делаю ретракцию двойной нитью.", "", (now_utc - timedelta(days=1)).strftime("%Y-%m-%d %H:%M:%S"), None),
+            (11, "Мария", "dr_maria", "Поправляю: при тонком биотипе двойная нить часто вызывает рецессию.", "", (now_utc - timedelta(days=1, minutes=-5)).strftime("%Y-%m-%d %H:%M:%S"), 10),
+        ]
+        with patch("database.get_messages_for_period", AsyncMock(return_value=rows)):
+            threads = await proactive_outreach._fetch_recent_group_discussions(days=7, reference_dt=now)
+        self.assertTrue(any("Поправляю" in t["text"] and "двойной нитью" in t["text"] for t in threads))
+
+        # Stale profile topic (19 days old, no fresh group topic) skipped before LLM & commits last_triage_evaluated
+        stale_state = {
+            "pm_pings": {
+                "3576": {
+                    "last_activity": (now - timedelta(days=19)).isoformat(),
+                    "bot_id": 7971556097,
+                }
+            }
+        }
+        commits = []
+        llm_spy = AsyncMock(side_effect=AssertionError("LLM must not be called for stale 19-day topic"))
+        with patch("assistant.load_state", return_value=stale_state), \
+             patch("assistant.commit_pm_ping", side_effect=lambda cid, **kw: commits.append((cid, kw))), \
+             patch("assistant.get_msk_now", return_value=now), \
+             patch("assistant.is_ping_quiet_hours", return_value=False), \
+             patch("assistant.is_pm_ping_work_hours", return_value=True), \
+             patch("config.ENABLE_PM_PROACTIVE_PINGS", True), \
+             patch("config.BOT_ID", 7971556097), \
+             patch("proactive_outreach.generate_gemini_text_async", llm_spy), \
+             patch("user_memory.get_clinician_memory", AsyncMock(return_value={"specialty": "Эндодонтист", "clinical_summary": "Работает с BioRoot RCS", "facts_json": json.dumps(["BioRoot RCS"])})), \
+             patch("database.get_user_profile", AsyncMock(return_value={})), \
+             patch("database.get_last_pm_messages", AsyncMock(return_value=[{"sender_name": "User", "text": "Вопрос по BioRoot RCS", "date": (now_utc - timedelta(days=19)).strftime("%Y-%m-%d %H:%M:%S")}])), \
+             patch("database.get_messages_for_period", AsyncMock(return_value=[])), \
+             patch("database.get_messages_for_range", AsyncMock(return_value=[])), \
+             patch("database.get_user_interactive_state", AsyncMock(return_value=None)):
+            sent = await check_and_send_personalized_outreach(type("FakeBot", (), {"get_input_entity": AsyncMock(return_value=3576)})())
+        self.assertEqual(sent, 0)
+        self.assertEqual(llm_spy.await_count, 0)
+        self.assertTrue(any(cid == "3576" and "last_triage_evaluated" in kw for cid, kw in commits))
+
+        # llm_error also commits last_triage_evaluated to prevent retry spam every cycle
+        fresh_state = {
+            "pm_pings": {
+                "3577": {
+                    "last_activity": (now - timedelta(days=3)).isoformat(),
+                    "bot_id": 7971556097,
+                }
+            }
+        }
+        commits.clear()
+        with patch("assistant.load_state", return_value=fresh_state), \
+             patch("assistant.commit_pm_ping", side_effect=lambda cid, **kw: commits.append((cid, kw))), \
+             patch("assistant.get_msk_now", return_value=now), \
+             patch("assistant.is_ping_quiet_hours", return_value=False), \
+             patch("assistant.is_pm_ping_work_hours", return_value=True), \
+             patch("config.ENABLE_PM_PROACTIVE_PINGS", True), \
+             patch("config.BOT_ID", 7971556097), \
+             patch("proactive_outreach.generate_gemini_text_async", AsyncMock(return_value=(None, "timeout"))), \
+             patch("user_memory.get_clinician_memory", AsyncMock(return_value={"specialty": "Эндодонтист", "clinical_summary": "Кейс по BioRoot RCS", "facts_json": json.dumps(["BioRoot RCS"])})), \
+             patch("database.get_user_profile", AsyncMock(return_value={})), \
+             patch("database.get_last_pm_messages", AsyncMock(return_value=[{"sender_name": "User", "text": "Пациент с болью в 4.6, заложил кальций.", "date": (now_utc - timedelta(days=2)).strftime("%Y-%m-%d %H:%M:%S")}])), \
+             patch("database.get_messages_for_period", AsyncMock(return_value=[])), \
+             patch("database.get_messages_for_range", AsyncMock(return_value=[])), \
+             patch("database.get_user_interactive_state", AsyncMock(return_value=None)):
+            sent_err = await check_and_send_personalized_outreach(type("FakeBot", (), {"get_input_entity": AsyncMock(return_value=3577)})())
+        self.assertEqual(sent_err, 0)
+        self.assertTrue(any(cid == "3577" and "last_triage_evaluated" in kw for cid, kw in commits))
+
+        # Dynamic lookup picks up updated gemini_client.create_decision_async when module attribute is unpatched
+        dyn_mock = AsyncMock(return_value=({
+            "is_grounded_in_evidence": {"noul": 0.91},
+            "is_redundant_with_last_reply": {"noul": 0.12},
+            "is_worth_sending": {"noul": 0.85},
+        }, None))
+        with patch.object(proactive_outreach, "create_decision_async", proactive_outreach._ORIG_CREATE_DECISION_ASYNC), \
+             patch.object(proactive_outreach.gemini_client, "create_decision_async", dyn_mock):
+            ok_dyn, reason_dyn = await proactive_outreach._verify_outreach_grounding_decisions("По 4.6 нужна ревизия.", prof_necro, [])
+        self.assertTrue(ok_dyn)
+        self.assertIn("decisions_ok", reason_dyn)
+        self.assertEqual(dyn_mock.await_count, 1)
+
+    async def test_long_reply_tail_red_flags_and_two_level_mini_thread(self):
+        """Длинный last_assistant_reply (>2600 chars) сохраняет красные флаги в хвосте; мини-тред тянет 2 уровня и правку '0,045'."""
+        now = datetime(2026, 12, 30, 14, 0, 0)
+        filler = "Обычный клинический контекст по изоляции и рентгенологическому контролю. " * 45
+        self.assertGreater(len(filler), 2600)
+        long_reply = filler + " КРАСНЫЙ ФЛАГ: обнажение кости и риск секвестрации — требуется срочная очная ревизия."
+        prof = extract_clinician_outreach_profile(
+            8801,
+            memory={"specialty": "Терапевт, эндодонтист"},
+            recent_messages=[
+                {
+                    "sender_name": "User",
+                    "date": (now - timedelta(hours=30)).strftime("%Y-%m-%d %H:%M:%S"),
+                    "text": "Пациент после девитализирующей пасты у 4.6.",
+                },
+                {
+                    "sender_name": "Assistant",
+                    "date": (now - timedelta(hours=29, minutes=59)).strftime("%Y-%m-%d %H:%M:%S"),
+                    "text": long_reply,
+                },
+            ],
+            reference_dt=now,
+        )
+        self.assertIn("обнажение кости", prof.last_assistant_reply)
+        self.assertIn("секвестрации", prof.last_assistant_reply)
+
+        captured_evidence = []
+
+        async def _capture_dec(ev, _q, timeout=10.0):
+            captured_evidence.append(ev)
+            return {
+                "is_grounded_in_evidence": {"noul": 0.90},
+                "is_redundant_with_last_reply": {"noul": 0.15},
+                "is_worth_sending": {"noul": 0.85},
+            }, None
+
+        with patch("proactive_outreach.create_decision_async", _capture_dec):
+            ok, _ = await proactive_outreach._verify_outreach_grounding_decisions("По 4.6 нужна ревизия.", prof, [])
+        self.assertTrue(ok)
+        self.assertIn("обнажение кости", captured_evidence[0])
+        self.assertIn("секвестрации", captured_evidence[0])
+
+        captured_prompts = []
+
+        async def _capture_llm(prompt, _ctx, timeout=25.0):
+            captured_prompts.append(prompt)
+            return _DummyResp("По 4.6 с обнажением кости — нужна очная ревизия и КЛКТ."), None
+
+        with patch("proactive_outreach.generate_gemini_text_async", side_effect=_capture_llm):
+            await generate_personalized_outreach_message(8801, prof)
+        self.assertIn("обнажение кости", captured_prompts[0])
+        self.assertIn("секвестрации", captured_prompts[0])
+
+        # 2-level nested thread: 100 <- 101 <- 102 ("0,045") + 3rd direct reply (103) + 4th reply (104)
+        now_utc = now.replace(tzinfo=proactive_outreach._MSK_TZ).astimezone(proactive_outreach.timezone.utc)
+        base_dt = now_utc - timedelta(days=1)
+        rows = [
+            (100, "Иван", "dr_ivan", "Коллеги, обсуждаем препарирование BOPT и лимит торка 0,45 Нсм.", "", base_dt.strftime("%Y-%m-%d %H:%M:%S"), None),
+            (101, "Мария", "dr_maria", "Первый ответ: уточни единицы измерения.", "", (base_dt + timedelta(minutes=1)).strftime("%Y-%m-%d %H:%M:%S"), 100),
+            (102, "Олег", "dr_oleg", "0,045", "", (base_dt + timedelta(minutes=2)).strftime("%Y-%m-%d %H:%M:%S"), 101),
+            (103, "Алина", "dr_alina", "Второй ответ: согласна по биотипу.", "", (base_dt + timedelta(minutes=3)).strftime("%Y-%m-%d %H:%M:%S"), 100),
+            (104, "Павел", "dr_pavel", "Третий ответ: проверил на модели.", "", (base_dt + timedelta(minutes=4)).strftime("%Y-%m-%d %H:%M:%S"), 100),
+            (105, "Никита", "dr_nikita", "Четвёртый ответ: ретракция важна.", "", (base_dt + timedelta(minutes=5)).strftime("%Y-%m-%d %H:%M:%S"), 100),
+        ]
+        with patch("database.get_messages_for_period", AsyncMock(return_value=rows)):
+            threads = await proactive_outreach._fetch_recent_group_discussions(days=7, reference_dt=now)
+        self.assertTrue(threads)
+        root_thread = next(t["text"] for t in threads if "BOPT" in t["text"])
+        self.assertIn("0,045", root_thread)
+        self.assertIn("Третий ответ", root_thread)
+        self.assertIn("Четвёртый ответ", root_thread)
 
 
 if __name__ == "__main__":

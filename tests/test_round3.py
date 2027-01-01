@@ -35,22 +35,19 @@ check("tz-aware UTC не сдвигается (путь save_message)",
       database._date_text(aware_utc) == "2026-06-21 19:36:17",
       f"got {database._date_text(aware_utc)}")
 
-naive_local = datetime(2026, 6, 21, 20, 0, 0)
-expected = naive_local.astimezone(timezone.utc).replace(tzinfo=None).strftime("%Y-%m-%d %H:%M:%S")
-check("наивное локальное конвертируется в UTC (путь планировщика)",
-      database._date_text(naive_local) == expected,
-      f"got {database._date_text(naive_local)}, expected {expected}")
+naive_msk = datetime(2026, 6, 21, 20, 0, 0)
+expected = naive_msk.replace(tzinfo=timezone(timedelta(hours=3))).astimezone(timezone.utc).replace(tzinfo=None).strftime("%Y-%m-%d %H:%M:%S")
+check("наивное MSK конвертируется в UTC (путь планировщика, независимо от TZ хоста)",
+      database._date_text(naive_msk) == expected,
+      f"got {database._date_text(naive_msk)}, expected {expected}")
 
-offset_h = round((datetime.now() - datetime.now(timezone.utc).replace(tzinfo=None)).total_seconds() / 3600)
-if offset_h != 0:
-    shifted = datetime.strptime(database._date_text(naive_local), "%Y-%m-%d %H:%M:%S")
-    check(f"сдвиг равен смещению хоста ({offset_h}ч)",
-          round((naive_local - shifted).total_seconds() / 3600) == offset_h)
-else:
-    check("хост в UTC — сдвига нет, проверка неприменима", True)
+shifted = datetime.strptime(database._date_text(naive_msk), "%Y-%m-%d %H:%M:%S")
+check("сдвиг наивного времени строго равен MSK (UTC+3)",
+      round((naive_msk - shifted).total_seconds() / 3600) == 3,
+      f"got {naive_msk} -> {shifted}")
 
-check("окно не теряет вечерние часы: 20:00 local попадает в выборку",
-      database._date_text(naive_local) < database._date_text(naive_local + timedelta(hours=4)))
+check("окно не теряет вечерние часы: 20:00 MSK попадает в выборку",
+      database._date_text(naive_msk) < database._date_text(naive_msk + timedelta(hours=4)))
 
 print("\n[2] RAG: короткие термины и двусторонний дентальный матч")
 check("«зуб» попадает в ключи", "зуб" in A.extract_keywords("болит зуб после каналов"))

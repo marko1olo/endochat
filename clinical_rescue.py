@@ -137,15 +137,23 @@ def is_case_already_rescued(db_path: str, msg_id: int, chat_id: Optional[int] = 
 
 
 def ensure_rescue_table(db_path: str, conn=None):
-    """Гарантирует существование таблицы clinical_rescues в БД без вложенных соединений."""
+    """Гарантирует существование таблицы clinical_rescues и колонки status без вложенных соединений."""
     def _create_on(c):
         c.execute("""
             CREATE TABLE IF NOT EXISTS clinical_rescues (
                 msg_id INTEGER PRIMARY KEY,
                 chat_id INTEGER,
-                rescued_at TEXT
+                rescued_at TEXT,
+                status TEXT NOT NULL DEFAULT 'rescued'
             )
         """)
+        cols = _get_table_columns(c, "clinical_rescues")
+        if "status" not in cols:
+            try:
+                c.execute("ALTER TABLE clinical_rescues ADD COLUMN status TEXT NOT NULL DEFAULT 'rescued'")
+            except sqlite3.OperationalError as exc:
+                if "duplicate column" not in str(exc).lower():
+                    raise
         c.execute("CREATE INDEX IF NOT EXISTS idx_clinical_rescues_chat_date ON clinical_rescues(chat_id, rescued_at)")
 
     try:
@@ -430,20 +438,22 @@ def mark_case_and_album_rescued(
     msg_id: int,
     chat_id: int,
     sender_id: Optional[int] = None,
-    timestamp: Optional[str] = None
+    timestamp: Optional[str] = None,
+    status: str = "rescued",
 ):
     """
     Помечает кейс и все сообщения того же автора в пределах 10 минут (альбом/серию)
-    в таблице clinical_rescues, исключая повторные спасения других кадров.
+    в таблице clinical_rescues со статусом 'rescued' или 'suppressed'.
     """
+    safe_status = status if status in ("rescued", "suppressed") else "rescued"
     try:
         with _open_rescue_db(db_path, timeout=30.0) as conn:
             ensure_rescue_table(db_path, conn=conn)
             now_iso = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
             conn.execute("""
-                INSERT OR REPLACE INTO clinical_rescues (msg_id, chat_id, rescued_at)
-                VALUES (?, ?, ?)
-            """, (msg_id, chat_id, now_iso))
+                INSERT OR REPLACE INTO clinical_rescues (msg_id, chat_id, rescued_at, status)
+                VALUES (?, ?, ?, ?)
+            """, (msg_id, chat_id, now_iso, safe_status))
 
             if sender_id and timestamp:
                 cols = _get_table_columns(conn, "messages")
@@ -466,12 +476,12 @@ def mark_case_and_album_rescued(
                 for (a_id,) in cur.fetchall():
                     if a_id and a_id != msg_id:
                         conn.execute("""
-                            INSERT OR REPLACE INTO clinical_rescues (msg_id, chat_id, rescued_at)
-                            VALUES (?, ?, ?)
-                        """, (a_id, chat_id, now_iso))
+                            INSERT OR REPLACE INTO clinical_rescues (msg_id, chat_id, rescued_at, status)
+                            VALUES (?, ?, ?, ?)
+                        """, (a_id, chat_id, now_iso, safe_status))
             conn.commit()
     except Exception as e:
-        logger.warning("Failed to mark case %s (and album) as rescued: %s", msg_id, e)
+        logger.warning("Failed to mark case %s (and album) as %s: %s", msg_id, safe_status, e)
 
 
 def mark_case_rescued(
@@ -479,21 +489,26 @@ def mark_case_rescued(
     msg_id: int,
     chat_id: int,
     sender_id: Optional[int] = None,
-    timestamp: Optional[str] = None
+    timestamp: Optional[str] = None,
+    status: str = "rescued",
 ):
-    """Помечает сообщение как спасенное в БД."""
-    mark_case_and_album_rescued(db_path, msg_id, chat_id, sender_id=sender_id, timestamp=timestamp)
+    """Помечает сообщение как спасенное или подавленное в БД."""
+    mark_case_and_album_rescued(
+        db_path, msg_id, chat_id, sender_id=sender_id, timestamp=timestamp, status=status
+    )
 
 
 def get_rescues_count_24h(db_path: str, chat_id: int) -> int:
-    """Возвращает число спасений за последние 24 часа."""
+    """Возвращает число реальных спасений (status='rescued') за последние 24 часа."""
     try:
         with _open_rescue_db(db_path, timeout=30.0) as conn:
+            ensure_rescue_table(db_path, conn=conn)
             cursor = conn.cursor()
             cursor.execute("""
                 SELECT COUNT(*) FROM clinical_rescues
                 WHERE chat_id = ?
                   AND datetime(rescued_at) >= datetime('now', '-24 hours')
+                  AND COALESCE(status, 'rescued') = 'rescued'
             """, (chat_id,))
             row = cursor.fetchone()
             return row[0] if row else 0
@@ -567,7 +582,8 @@ async def generate_clinical_rescue_text(candidate: Dict[str, Any], db_path: str,
             msg_id,
             candidate.get("chat_id"),
             candidate.get("sender_id"),
-            candidate.get("timestamp") or candidate.get("date")
+            candidate.get("timestamp") or candidate.get("date"),
+            "suppressed",
         )
         return None
 
@@ -580,7 +596,8 @@ async def generate_clinical_rescue_text(candidate: Dict[str, Any], db_path: str,
             msg_id,
             candidate.get("chat_id"),
             candidate.get("sender_id"),
-            candidate.get("timestamp") or candidate.get("date")
+            candidate.get("timestamp") or candidate.get("date"),
+            "suppressed",
         )
         return None
 
@@ -620,7 +637,7 @@ async def generate_clinical_rescue_text(candidate: Dict[str, Any], db_path: str,
         "3. Форматирование СТРОГО в чистом HTML (<b>, <i>, <code>). НИКАКОГО сырого Markdown (никаких ** или ##)!\n"
         "4. КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО использовать эмодзи и задавать дежурные псевдо-вовлекающие вопросы в конце ответа.\n"
         "5. Если к посту прикреплен снимок или дано его описание, детально проанализируй анатомию, периапикальное состояние и обтурацию. Никогда не говори, что снимки не видны, если они переданы.\n"
-        "6. ЗАПРЕТ ОТОЗВАННЫХ ПРЕПАРАТОВ (СОЛКОСЕРИЛ, АКТОВЕГИН): КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО рекомендовать Солкосерил (дентальную пасту/мазь/желе) и Актовегин! Препарат отозван с мирового рынка и из РФ еще в 2020 г., не продается и не имеет доказанной эффективности. При декубитальных язвах, афтах, травмах и ожогах слизистой (в т.ч. гипохлоритом NaOCl) назначай ТОЛЬКО современные доступные доказательные средства: Асепта бальзам адгезивный, Холисал гель, Винилин (бальзам Шостаковского), Афтофикс. Запрещено химическое прижигание спиртом/перекисью/марганцовкой.\n"
+        "6. ЗАПРЕТ ПРЕПАРАТОВ БЕЗ ДОКАЗАТЕЛЬНОЙ БАЗЫ (СОЛКОСЕРИЛ, АКТОВЕГИН): КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО рекомендовать Солкосерил (дентальную пасту/мазь/желе) и Актовегин! У препаратов нет доказанной клинической эффективности (EBM); производство и поставки Солкосерила прекращены с перебоями, а часть лекарственных форм и регистраций отменена (не заявляй о тотальном мировом отзыве всех форм в 2020 г.). При декубитальных язвах, афтах, травмах и ожогах слизистой (в т.ч. гипохлоритом NaOCl) назначай ТОЛЬКО современные доступные доказательные средства: Асепта бальзам адгезивный, Холисал гель, Винилин (бальзам Шостаковского), Афтофикс. Запрещено химическое прижигание спиртом/перекисью/марганцовкой.\n"
         "7. ЗОЛОТОЙ 3-ШАГОВЫЙ СТАНДАРТ: 1) Прямой ответ и конкретные материалы/инструменты 2) Клинический фокус фиксации/выполнения у кресла 3) Альтернативный практический протокол.\n"
     )
 
@@ -647,7 +664,8 @@ async def generate_clinical_rescue_text(candidate: Dict[str, Any], db_path: str,
                     msg_id,
                     candidate.get("chat_id"),
                     candidate.get("sender_id"),
-                    candidate.get("timestamp") or candidate.get("date")
+                    candidate.get("timestamp") or candidate.get("date"),
+                    "suppressed",
                 )
                 return None
 
@@ -661,7 +679,8 @@ async def generate_clinical_rescue_text(candidate: Dict[str, Any], db_path: str,
                     msg_id,
                     candidate.get("chat_id"),
                     candidate.get("sender_id"),
-                    candidate.get("timestamp") or candidate.get("date")
+                    candidate.get("timestamp") or candidate.get("date"),
+                    "suppressed",
                 )
                 return None
 
@@ -675,7 +694,8 @@ async def generate_clinical_rescue_text(candidate: Dict[str, Any], db_path: str,
                     msg_id,
                     candidate.get("chat_id"),
                     candidate.get("sender_id"),
-                    candidate.get("timestamp") or candidate.get("date")
+                    candidate.get("timestamp") or candidate.get("date"),
+                    "suppressed",
                 )
                 return None
             # Очистка от случайных Markdown-тегов
