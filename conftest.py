@@ -2,15 +2,45 @@
 conftest.py — корневой конфиг pytest для StomChat.
 
 Две категории тестов:
-  - PYTEST-тесты (75 файлов): нативные def test_* / class Test* → запускаются pytest'ом.
-  - СКРИПТ-тесты (81 файл): старый формат PASS/FAIL + sys.exit(0/1) на уровне модуля
-    → запускаются через run_all_suites.py (subprocess).
+  - PYTEST-тесты: нативные def test_* / class Test* → запускаются pytest'ом.
+  - СКРИПТ-тесты (96 файлов в collect_ignore): старый формат PASS/FAIL + sys.exit(0/1)
+    на уровне модуля → запускаются напрямую python <test> через run_all_suites.py.
 
 При попытке pytest собрать скрипт-тест он делает sys.exit при импорте
 и вызывает INTERNALERROR. Поэтому они исключены из сбора здесь.
 """
-import config
-import database
+import os
+import shutil
+import tempfile
+
+_SESSION_TEMP_DIR = None
+
+
+def pytest_configure(config):
+    """Redirect mutable runtime files into a session temp dir before test imports."""
+    global _SESSION_TEMP_DIR
+    if _SESSION_TEMP_DIR is None:
+        _SESSION_TEMP_DIR = tempfile.mkdtemp(prefix="stomchat_pytest_")
+
+    env_defaults = {
+        "STOMCHAT_LOG_PATH": os.path.join(_SESSION_TEMP_DIR, "bot_test.log"),
+        "STOMCHAT_HEARTBEAT_PATH": os.path.join(_SESSION_TEMP_DIR, "bot_test_heartbeat.json"),
+        "STOMCHAT_SUMMARY_STATUS_PATH": os.path.join(_SESSION_TEMP_DIR, "bot_test_summary_status.json"),
+        "STOMCHAT_WATCHDOG_DUMP_PATH": os.path.join(_SESSION_TEMP_DIR, "bot_test_watchdog_dump.txt"),
+        "SCHEDULER_STATE_PATH": os.path.join(_SESSION_TEMP_DIR, "bot_test_state.json"),
+        "STOMCHAT_MEDIA_TEMP_DIR": os.path.join(_SESSION_TEMP_DIR, "temp_media"),
+        "STOMCHAT_VISION_CACHE_FILE": os.path.join(_SESSION_TEMP_DIR, "vision_cache.json"),
+        "STOMCHAT_PDF_OUTPUT_DIR": os.path.join(_SESSION_TEMP_DIR, "pdf_digests"),
+    }
+    for key, value in env_defaults.items():
+        os.environ.setdefault(key, value)
+
+
+def pytest_unconfigure(config):
+    global _SESSION_TEMP_DIR
+    if _SESSION_TEMP_DIR:
+        shutil.rmtree(_SESSION_TEMP_DIR, ignore_errors=True)
+        _SESSION_TEMP_DIR = None
 
 collect_ignore = [
     "tests/test_bot_modernization_4features.py",
@@ -101,6 +131,7 @@ collect_ignore = [
     "tests/test_zero_slash_and_menu.py",
     # Скрипт-тесты без def test_* (изоляция от глобальных мутаций):
     "tests/test_archive_dump.py",
+    "tests/test_bookmarks_ux.py",
     "tests/test_digest_branding_redteam.py",
     "tests/test_fix_group_quiz_buttons.py",
     "tests/test_memory_performance_redteam.py",

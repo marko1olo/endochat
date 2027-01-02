@@ -16,7 +16,6 @@ import json
 import logging
 import os
 import shutil
-import sqlite3
 import sys
 import tarfile
 import tempfile
@@ -40,20 +39,69 @@ def _get_project_root() -> Path:
     return Path(__file__).resolve().parent.parent
 
 
-def _detect_db_name(root: Path) -> str:
-    # Определение по config.py или наличию файла
+def _load_config_module(root: Path):
     try:
         if str(root) not in sys.path:
             sys.path.insert(0, str(root))
         import config
-        cfg_db = getattr(config, "DB_PATH", None)
-        if cfg_db:
-            return Path(str(cfg_db)).name
-    except Exception:
-        pass
+        return config
+    except Exception as exc:
+        logger.debug("Не удалось загрузить config из %s: %s", root, exc)
+        return None
+
+
+def _detect_db_name(root: Path) -> str:
+    # Определение по config.py или наличию файла
+    cfg = _load_config_module(root)
+    cfg_db = getattr(cfg, "DB_PATH", None) if cfg is not None else None
+    if cfg_db:
+        return Path(str(cfg_db)).name
     if (root / "endo_bot.db").exists():
         return "endo_bot.db"
     return "stomat_bot.db"
+
+
+def _detect_candidate_dbs(root: Path, db_name: str) -> list[str]:
+    """Определяет список SQLite БД для снапшота с приоритетом config.ARCHIVE_DB_PATH / WIKI_DB_PATH."""
+    candidates: list[str] = [db_name]
+    cfg = _load_config_module(root)
+    is_endo = "endo" in db_name.lower() or "endochat" in str(root).lower()
+    defaults = (
+        ("ARCHIVE_DB_PATH", "endo_archive.db" if is_endo else "stomat_archive.db"),
+        ("WIKI_DB_PATH", "endo_wiki.db" if is_endo else "stomat_wiki.db"),
+    )
+    for attr, fallback_name in defaults:
+        raw_val = getattr(cfg, attr, None) if cfg is not None else None
+        if raw_val:
+            p = Path(str(raw_val))
+            resolved = p.resolve() if p.is_absolute() else (root / p).resolve()
+            if resolved.parent == root.resolve():
+                cand = resolved.name
+            else:
+                logger.warning("Пропущен %s=%s вне корня проекта %s", attr, raw_val, root)
+                continue
+        else:
+            cand = fallback_name
+        if cand and cand not in candidates:
+            candidates.append(cand)
+    return candidates
+
+
+def _prune_restore_backups(backups_root: Path, keep: int = 5) -> int:
+    """Хранит не более keep последних подкаталогов резервных копий восстановления."""
+    if not backups_root.exists():
+        return 0
+    dirs = [p for p in backups_root.iterdir() if p.is_dir() and p.name.startswith("restore_")]
+    dirs.sort(key=lambda d: (d.stat().st_mtime, d.name), reverse=True)
+    removed = 0
+    for stale in dirs[max(0, keep):]:
+        try:
+            shutil.rmtree(stale)
+            removed += 1
+            logger.info("Удалена устаревшая резервная копия восстановления: %s", stale.name)
+        except OSError as exc:
+            logger.warning("Не удалось удалить устаревший каталог %s: %s", stale, exc)
+    return removed
 
 
 def _is_sqlite_file(name: str) -> bool:
@@ -119,10 +167,7 @@ def create_snapshot(output_dir: Path = None, tag: str = "") -> Path:
         payload_dir.mkdir()
 
         # 1. Горячий бекап ВСЕХ настроенных SQLite WAL БД (основная, archive, wiki) через backup_db
-        candidate_dbs = []
-        for candidate in (db_name, "stomat_archive.db", "stomat_wiki.db"):
-            if candidate not in candidate_dbs:
-                candidate_dbs.append(candidate)
+        candidate_dbs = _detect_candidate_dbs(root, db_name)
         backed_up_dbs = []
         for cand_name in candidate_dbs:
             cand_path = root / cand_name
@@ -195,8 +240,8 @@ def create_snapshot(output_dir: Path = None, tag: str = "") -> Path:
             if tmp_archive.exists():
                 try:
                     tmp_archive.unlink()
-                except OSError:
-                    pass
+                except OSError as rm_exc:
+                    logger.debug("Не удалось удалить временный архив %s: %s", tmp_archive, rm_exc)
 
     # Симлинк / копия latest_snapshot.tar.gz
     latest_path = output_dir / f"latest_{db_name.split('.')[0]}_snapshot.tar.gz"
@@ -269,7 +314,7 @@ def verify_snapshot(archive_path: Path) -> bool:
     return True
 
 
-def restore_snapshot(archive_path: Path, force: bool = False) -> bool:
+def restore_snapshot(archive_path: Path, force: bool = False, keep_restore_backups: int = 5) -> bool:
     if not verify_snapshot(archive_path):
         logger.error("Восстановление отменено: архив поврежден или не прошел верификацию.")
         return False
@@ -289,8 +334,15 @@ def restore_snapshot(archive_path: Path, force: bool = False) -> bool:
         with open(manifest_file, "r", encoding="utf-8") as mf:
             manifest = json.load(mf)
 
-        # Создаем бекап (.bak) существующих файлов перед заменой
+        # Создаем бекап существующих файлов в ротируемый подкаталог snapshots/restore_backups/
         backup_stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+        restore_backups_root = root / "snapshots" / "restore_backups"
+        restore_backup_dir = restore_backups_root / f"restore_{backup_stamp}_{os.getpid()}_{time.time_ns()}"
+
+        def _ensure_backup_dir() -> Path:
+            restore_backup_dir.mkdir(parents=True, exist_ok=True)
+            return restore_backup_dir
+
         for filename in manifest.get("files", {}):
             if not filename or filename in (".", "..") or Path(filename).name != filename or "/" in filename or "\\" in filename:
                 logger.error("Восстановление прервано: небезопасное имя файла %r", filename)
@@ -301,23 +353,31 @@ def restore_snapshot(archive_path: Path, force: bool = False) -> bool:
                 return False
 
             if target.exists():
-                bak_path = root / f"{filename}.bak_{backup_stamp}"
+                bak_path = _ensure_backup_dir() / filename
                 try:
                     shutil.copy2(target, bak_path)
                 except Exception as e:
-                    logger.warning("Не удалось создать .bak для %s: %s", filename, e)
+                    logger.warning("Не удалось создать резервную копию для %s: %s", filename, e)
 
-            # Если это SQLite (.db или .session), убираем старые WAL/SHM файлы чтобы они не конфликтовали с новой базой
+            # Если это SQLite (.db или .session), старые WAL/SHM ОБЯЗАНЫ быть удалены до подмены БД
             if _is_sqlite_file(filename):
                 for suffix in ("-wal", "-shm"):
                     stale_wal = root / f"{filename}{suffix}"
                     if stale_wal.exists():
                         try:
-                            shutil.copy2(stale_wal, root / f"{stale_wal.name}.bak_{backup_stamp}")
+                            shutil.copy2(stale_wal, _ensure_backup_dir() / stale_wal.name)
+                        except Exception as copy_exc:
+                            logger.warning("Не удалось сохранить копию устаревшего WAL %s: %s", stale_wal.name, copy_exc)
+                        try:
                             stale_wal.unlink()
                             logger.info("Удален устаревший журнал WAL: %s", stale_wal.name)
-                        except Exception as e:
-                            logger.warning("Не удалось удалить устаревший WAL %s: %s", stale_wal, e)
+                        except Exception as unlink_exc:
+                            logger.error("КРИТИЧЕСКАЯ ОШИБКА: не удалось удалить устаревший WAL %s: %s", stale_wal, unlink_exc)
+                            raise RuntimeError(
+                                f"Cannot remove stale SQLite journal file {stale_wal}: {unlink_exc}"
+                            ) from unlink_exc
+                        if stale_wal.exists():
+                            raise RuntimeError(f"Stale SQLite journal file still exists after unlink: {stale_wal}")
 
             # Атомарное восстановление через временный файл + os.replace
             src_file = tmp_dir / filename
@@ -329,8 +389,8 @@ def restore_snapshot(archive_path: Path, force: bool = False) -> bool:
                 if tmp_target.exists():
                     try:
                         tmp_target.unlink()
-                    except OSError:
-                        pass
+                    except OSError as rm_exc:
+                        logger.debug("Не удалось удалить временный файл %s: %s", tmp_target, rm_exc)
             logger.info("Восстановлен файл: %s (%d байт)", filename, target.stat().st_size)
 
             # Для баз данных SQLite и сессий проводим финальную валидацию целостности
@@ -346,6 +406,8 @@ def restore_snapshot(archive_path: Path, force: bool = False) -> bool:
                     logger.info("Восстановленный SQLite файл %s успешно прошел PRAGMA integrity_check", filename)
                 except Exception as e:
                     logger.warning("Не удалось запустить verify_database_integrity для %s: %s", filename, e)
+
+        _prune_restore_backups(restore_backups_root, keep=keep_restore_backups)
 
     logger.info("Восстановление успешно завершено.")
     return True
@@ -371,7 +433,11 @@ def main():
         is_ok = verify_snapshot(Path(args.verify))
         sys.exit(0 if is_ok else 1)
     elif args.restore:
-        is_ok = restore_snapshot(Path(args.restore))
+        try:
+            is_ok = restore_snapshot(Path(args.restore))
+        except RuntimeError as exc:
+            logger.error("Восстановление аварийно остановлено: %s", exc)
+            sys.exit(1)
         sys.exit(0 if is_ok else 1)
 
 

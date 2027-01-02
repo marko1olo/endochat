@@ -534,10 +534,10 @@ def format_reply_notification(
     escaped_sender = html.escape(sender_name or "Коллега")
     clean_reply = clean_snippet(reply_text, limit=200)
 
-    msg = "💬 <b>Ответ на ваше сообщение в группе</b>\n\n"
+    msg = "💬 <b>Ответ в группе</b>\n\n"
     if parent_snippet:
         msg += f"<i>На ваше:</i> «{clean_snippet(parent_snippet, limit=100)}»\n\n"
-    msg += f"👤 <b>{escaped_sender}</b> ответил(а):\n«{clean_reply}»\n\n"
+    msg += f"👤 <b>{escaped_sender}</b> пишет в ответ:\n«{clean_reply}»\n\n"
     msg += f"🔗 <a href='{group_link}'>Перейти к ответу в группе</a>"
 
     buttons = None
@@ -557,7 +557,7 @@ def format_mention_notification(
     clean_mention = clean_snippet(mention_text, limit=200)
 
     msg = "🏷️ <b>Вас упомянули в группе</b>\n\n"
-    msg += f"👤 <b>{escaped_sender}</b> обратился(лась) к вам:\n«{clean_mention}»\n\n"
+    msg += f"👤 <b>{escaped_sender}</b> упомянул вас в ветке:\n«{clean_mention}»\n\n"
     msg += f"🔗 <a href='{group_link}'>Перейти к сообщению в группе</a>"
 
     buttons = None
@@ -1730,10 +1730,10 @@ async def _generate_dispute_commentary(
 {pm_block}
 
 ФОРМАТ И ПРАВИЛА:
-1. Начни естественно и безлично, без обращения «коллега»/«коллеги», например: «В чате сейчас разбирается тема ... По сути клинической развилки: ...»
+1. Сразу заходи в суть клинической развилки — без обращения «коллега»/«коллеги», без канцелярита и без шаблонных вступлений вроде «Привет! Сейчас в чате...» или «В чате сейчас разбирается тема... По сути клинической развилки:».
 2. Дай конкретные аргументы по биомеханике, тактике, материалам или рискам — строго по сути их спора, без воды, общих фраз и менторского тона.
 3. Точность: сохраняй точные названия ПО, систем и брендов (без подмены на аналоги); при самопоправках и расхождении с описанием снимка приоритет у последнего текста автора. Перед ответом мысленно сверь FDI-анатомию (челюсть, каналы, поверхности).
-4. Тон: уважительный, живой, от коллеги к коллеге на «ты». Без экзаменующих вопросов и клише.
+4. Тон: тёплый, живой, спокойный тон коллеги без официоза (можно на «ты» или на «вы», держи один регистр в сообщении). Короткие фразы (до 20–22 слов), активные глаголы, без экзаменующих вопросов и клише.
 5. Запрещены токсические методики (мышьяк, резорцин-формалин, солкосерил), «я бы» и фразы от первого лица («я использую», «как сам однажды»).
 6. Только валидный Telegram HTML (<b>, <i> при необходимости; НИКАКИХ <p>, <br>, <ul>), без Markdown-звёздочек (*italic*) и без строк с «>» в начале.
 7. Если по сути спора добавить нечего или это не клиническая дискуссия — верни ровно: NO_PING."""
@@ -1798,17 +1798,27 @@ async def _generate_highlight_teaser(
     recent_msgs: List[Dict[str, Any]],
     sample_uid: int,
     recent_pm_context: str = "",
+    avoid_openers: Optional[List[str]] = None,
 ) -> Optional[str]:
-    """Механика Б: генерирует живой тизер «годноты» с фактурой и участниками (kind='pm_ping')."""
+    """Механика Б: генерирует живой тизер обсуждения с фактурой и участниками (kind='pm_ping')."""
     clean_names = [n for n in (_sanitize_colleague_display_name(x) for x in triage.get("participant_names", [])[:4]) if n]
     who = ", ".join(clean_names) or "коллеги"
     thread_lines = _format_thread_lines(recent_msgs, limit=14, include_uid=False)
     pm_block = ""
     if (recent_pm_context or "").strip():
         pm_block = (
-            "\nНедавний контекст ЛС получателя (учитывай уже данные советы, красные флаги и возражения "
-            "вроде «не мой случай!»; не противоречь, не дублируй уже разобранный ответ и при конфликте верни NO_PING):\n"
+            "\nНедавний контекст ЛС получателя (мягко учитывай уместную связь с темой, уже данные советы, "
+            "красные флаги и возражения вроде «не мой случай!»; не противоречь, не дублируй уже разобранный ответ "
+            "и при конфликте верни NO_PING):\n"
             f"{recent_pm_context.strip()}\n"
+        )
+    cleaned_openers = [str(x).strip()[:80] for x in (avoid_openers or []) if str(x or "").strip()][:6]
+    avoid_block = ""
+    if cleaned_openers:
+        quoted = "; ".join(f"«{o}»" for o in cleaned_openers)
+        avoid_block = (
+            f"\nНе начинай сообщение так же, как уже отправленные тизеры этой волны ({quoted}) — "
+            "начни с другой живой клинической детали.\n"
         )
     try:
         import clinical_cognitive_core
@@ -1825,12 +1835,12 @@ async def _generate_highlight_teaser(
 Суть разбора: {triage['dispute_summary']}
 Фрагмент обсуждения (хронологический мини-тред; BOT_REPLY — прошлые реплики ассистента):
 {thread_lines}
-{pm_block}
+{pm_block}{avoid_block}
 
 ПРАВИЛА:
-1. Сразу дай реальную фактуру: что именно вкусного/полезного разбирают и кто из коллег участвует (без «куда пропал» и пустого кликбейта).
+1. Сразу дай реальную клиническую фактуру: какая конкретная деталь или развилка обсуждается и кто из коллег участвует. Запрещены шаблоны «Привет! Сейчас в чате...», «куда пропал», пустой кликбейт и хайп вроде «крутой разбор» или «полезного мяса».
 2. Точность: сохраняй точные названия ПО, систем и брендов (без подмены на аналоги); при самопоправках и расхождении с описанием снимка приоритет у последнего текста автора. Перед ответом мысленно сверь FDI-анатомию.
-3. Живой тон на «ты» от коллеги к коллеге, 2–4 предложения.
+3. Тёплый, живой тон коллеги без официоза (можно на «ты» или на «вы», держи один регистр), 2–4 коротких предложения (до 20–22 слов), активные глаголы, без канцелярита.
 4. Только валидный Telegram HTML (<b>, <i> при необходимости; НИКАКИХ <p>, <br>, <ul>), без Markdown-звёздочек (*italic*), без строк с «>» и без ссылок (кнопку и ссылку добавит система).
 5. Если обсуждение не стоит внимания — верни ровно: NO_PING."""
 
@@ -2374,6 +2384,7 @@ async def evaluate_and_send_dispute_and_highlight_pings(
             # Ограничиваем волну максимум 2 релевантными коллегами и генерируем персональный тизер
             # на каждого, чтобы не рассылать копипаст одинакового текста в одну секунду.
             teaser_thread_lines = _format_thread_lines(fresh_msgs, limit=14, include_uid=False)
+            used_openers: List[str] = []
             for uid in highlight_peers[:max_highlight_recipients]:
                 recent_pm_context = await _load_recent_pm_context(uid)
                 teaser_text = await _generate_highlight_teaser(
@@ -2382,9 +2393,14 @@ async def evaluate_and_send_dispute_and_highlight_pings(
                     fresh_msgs,
                     sample_uid=uid,
                     recent_pm_context=recent_pm_context,
+                    avoid_openers=list(used_openers),
                 )
                 if not teaser_text:
                     continue
+                plain_teaser = re.sub(r"<[^>]+>", "", teaser_text).strip()
+                opener = " ".join(plain_teaser.split()[:8]).strip()[:80]
+                if opener and opener not in used_openers:
+                    used_openers.append(opener)
                 ground_ok, ground_reason = await _verify_linker_grounding_decisions(
                     msg_text=teaser_text,
                     triage=triage,

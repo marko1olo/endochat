@@ -330,7 +330,8 @@ class TestQuizPollUX(unittest.IsolatedAsyncioTestCase):
         self.assertIn(question, captured_msg, "Текст вопроса должен сохраняться в карточке")
         self.assertIn("❌ <b>НЕВЕРНО!</b>", captured_msg, "Должен быть вердикт об ошибке")
         self.assertIn("Ваш выбор: <b>A</b> | Правильный ответ: <b>B</b>", captured_msg)
-        self.assertIn("💡 <b>Клиническое обоснование (EBM):</b>", captured_msg)
+        self.assertIn("💡 <b>Почему так:</b>", captured_msg)
+        self.assertNotIn("(EBM)", captured_msg)
         self.assertIn(explanation, captured_msg)
 
         # 2. Проверяем кнопки
@@ -389,10 +390,35 @@ class TestQuizPollUX(unittest.IsolatedAsyncioTestCase):
         self.assertIn("📋 <b>Кейс:</b> <i>Какова первоочередная тактика при сепарации NiTi-файла?</i>", debrief)
         self.assertIn("✅ <b>Эталонная тактика:</b> <i>Попытка обхода отломка (Bypass)</i>", debrief)
         self.assertIn("📊 <i>Итоги викторины: проголосовало 24 врачей, верный ответ выбрали 62.5%.</i>", debrief)
-        self.assertIn("💡 <b>Клиническое обоснование (EBM):</b>", debrief)
+        self.assertIn("💡 <b>Почему так:</b>", debrief)
+        self.assertNotIn("(EBM)", debrief)
         self.assertIn("При сепарации инструмента в апикальной трети", debrief)
         self.assertIn("💬 <b>Клинический вопрос к чату:</b>", debrief)
         self.assertIn("Кто сталкивался с отломом NiTi в искривленном мезиальном канале", debrief)
+
+    async def test_evening_poll_debrief_fallback_and_dynamic_prompt_no_ebm(self):
+        """Фолбэк без explanation и промпт динамического дебрифинга не содержат утечку (EBM)."""
+        fallback = poll_engine.generate_evening_poll_debrief(question="Тест?", topic="Терапия")
+        self.assertIn("💡 <b>Почему так:</b>", fallback)
+        self.assertNotIn("EBM", fallback)
+
+        captured = []
+
+        async def fake_llm(prompt, status_ctx=None, timeout=30.0):
+            captured.append(prompt)
+            return MagicMock(text="Короткий живой разбор по существу вопроса и рисков у кресла."), None
+
+        payload = poll_engine.PollPayload(
+            question="Какая тактика при перфорации?",
+            options=["МТА", "Кальций"],
+            poll_type=poll_engine.PollType.QUIZ,
+            correct_option_id=0,
+            explanation_deep="МТА герметизирует дефект.",
+        )
+        res = await poll_engine.synthesize_dynamic_evening_poll_debrief(payload, {"total_votes": 10}, fake_llm)
+        self.assertIn("Короткий живой разбор", res)
+        self.assertEqual(len(captured), 1)
+        self.assertIn("без аббревиатуры EBM", captured[0])
 
 
 if __name__ == "__main__":

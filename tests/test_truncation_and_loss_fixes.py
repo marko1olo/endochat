@@ -25,7 +25,7 @@ import user_memory
 
 def test_user_memory_format_clinician_memory_prompt_defaults_and_facts_cap():
     sig = inspect.signature(user_memory.format_clinician_memory_prompt)
-    assert sig.parameters["max_chars"].default == 12000
+    assert sig.parameters["max_chars"].default == 24000
 
     # Large realistic clinical facts (<=400 chars each, total >2800 chars) must NOT starve clinical_summary
     detail_pad = " при работе под операционным микроскопом с изоляцией коффердамом и строгим соблюдением адгезивных и эндодонтических протоколов с последующим контролем прицельной рентгенографией"
@@ -44,7 +44,7 @@ def test_user_memory_format_clinician_memory_prompt_defaults_and_facts_cap():
     }
 
     prompt = user_memory.format_clinician_memory_prompt(10001, mem)
-    assert len(prompt) <= 12000
+    assert len(prompt) <= 24000
     assert "Эндодонтист" in prompt
     # Summary retains substantial room (far above the old 400-char starvation floor)
     summary_marker = "• Актуальное клиническое досье (оборудование, материалы, протоколы, кейсы):\n"
@@ -54,7 +54,7 @@ def test_user_memory_format_clinician_memory_prompt_defaults_and_facts_cap():
     summary_part = prompt.split(summary_marker, 1)[1].split(facts_marker, 1)[0]
     facts_part = prompt.split(facts_marker, 1)[1]
     assert len(summary_part) >= 5000, f"clinical_summary starved: {len(summary_part)}"
-    assert len(facts_part) <= int(12000 * 0.35), f"facts_str exceeded 35% cap: {len(facts_part)}"
+    assert len(facts_part) <= int(24000 * 0.35), f"facts_str exceeded 35% cap: {len(facts_part)}"
     # Newest fact is retained
     assert "протокол номер 9" in facts_part
 

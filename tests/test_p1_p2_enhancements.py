@@ -106,6 +106,99 @@ def test_doc_extractor_docx_txt_pdf_and_security(tmp_path):
     assert "evil\">name" not in blk
 
 
+def test_doc_extractor_lane_c_hardening(tmp_path, monkeypatch):
+    # 1. Legitimate 70 KB repetitive dental table DOCX (<= 256 KB) must NOT be rejected as zip_bomb_rejected
+    rep_docx = tmp_path / "table_70k.docx"
+    rows = "".join(
+        "<w:tr><w:tc><w:p><w:r><w:t>Зуб 36 норма </w:t></w:r></w:p></w:tc></w:tr>" for _ in range(950)
+    )
+    table_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        f"<w:body><w:tbl>{rows}</w:tbl></w:body></w:document>"
+    ).encode("utf-8")
+    assert 60_000 < len(table_xml) <= doc_extractor.MAX_DOCX_RATIO_MIN_BYTES
+    with zipfile.ZipFile(rep_docx, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("word/document.xml", table_xml)
+    res_rep = doc_extractor.extract_document_text(str(rep_docx), "table_70k.docx")
+    assert res_rep["ok"] is True and "Зуб 36 норма" in res_rep["text"]
+
+    # 2. Zip entry count cap (> 2000) rejected
+    many_docx = tmp_path / "many.docx"
+    with zipfile.ZipFile(many_docx, "w", compression=zipfile.ZIP_STORED) as zf:
+        zf.writestr(
+            "word/document.xml",
+            '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+            '<w:body><w:p><w:r><w:t>ok</w:t></w:r></w:p></w:body></w:document>',
+        )
+        for i in range(doc_extractor.MAX_DOCX_ENTRIES):
+            zf.writestr(f"word/x_{i}.xml", b"x")
+    assert doc_extractor.extract_document_text(str(many_docx), "many.docx")["error"] == "zip_bomb_rejected"
+
+    # 3. Duplicate word/document.xml entries rejected
+    dup_docx = tmp_path / "dup.docx"
+    minimal_xml = (
+        b'<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        b'<w:body><w:p><w:r><w:t>ok</w:t></w:r></w:p></w:body></w:document>'
+    )
+    with zipfile.ZipFile(dup_docx, "w", compression=zipfile.ZIP_STORED) as zf:
+        zf.writestr("word/document.xml", minimal_xml)
+        zf.writestr("word/document.xml", minimal_xml)
+    assert doc_extractor.extract_document_text(str(dup_docx), "dup.docx")["error"] == "invalid_docx"
+
+    # 4. Binary NUL bytes rejected in _extract_plain_text (while valid UTF-16 still works)
+    bin_txt = tmp_path / "fake.txt"
+    bin_txt.write_bytes(b"ELF\x00\x01\x02binary payload")
+    res_bin = doc_extractor.extract_document_text(str(bin_txt), "fake.txt", "text/plain")
+    assert res_bin["ok"] is False and res_bin["error"] == "binary_file"
+
+    # 5. Non-document extensions (.py, .exe, .sh) blocked even when MIME claims text/plain
+    for bad_name in ("script.py", "dropper.exe", "run.sh", "payload.ps1"):
+        assert doc_extractor.detect_document_kind(bad_name, "text/plain") == ""
+    assert doc_extractor.detect_document_kind("notes_no_ext", "text/plain") == "text"
+
+    # 6. Trailing empty [Стр. N] header stripped when truncation cuts right after header
+    pdf_hdr = tmp_path / "hdr.pdf"
+    pdf_hdr.write_bytes(b"%PDF-1.4\n%%fake")
+    fake_res = {
+        "ok": True,
+        "kind": "pdf",
+        "text": "[Стр. 1]\nКороткий клинический абзац\n\n[Стр. 2]\nПродолжение длинного текста второй страницы",
+        "pages": 2,
+        "truncated": False,
+        "error": "",
+    }
+    monkeypatch.setattr(doc_extractor, "_extract_pdf_text", lambda *_a, **_kw: dict(fake_res))
+    cut_at = fake_res["text"].index("[Стр. 2]") + len("[Стр. 2]")
+    res_trunc = doc_extractor.extract_document_text(str(pdf_hdr), "hdr.pdf", max_chars=cut_at)
+    assert res_trunc["ok"] is True and res_trunc["truncated"] is True
+    assert "[Стр. 2]" not in res_trunc["text"]
+    assert res_trunc["text"].endswith("Короткий клинический абзац")
+
+    # 7. pypdf mojibake triggers fitz fallback and prefers cleaner fitz text even if shorter
+    monkeypatch.undo()
+    mojibake_page = SimpleNamespace(extract_text=lambda: "\ufffd" * 120)
+    fake_reader = SimpleNamespace(is_encrypted=False, pages=[mojibake_page])
+    fake_pypdf = SimpleNamespace(PdfReader=lambda _p: fake_reader)
+
+    class _FakeFitzDoc:
+        needs_pass = False
+        def __enter__(self):
+            return self
+        def __exit__(self, *_args):
+            return False
+        def __len__(self):
+            return 1
+        def __getitem__(self, _idx):
+            return SimpleNamespace(get_text=lambda _mode="text": "Чистый текст КЛКТ 36 зуба")
+
+    fake_fitz = SimpleNamespace(open=lambda *_a, **_kw: _FakeFitzDoc())
+    with patch.dict(sys.modules, {"pypdf": fake_pypdf, "fitz": fake_fitz}):
+        res_mj = doc_extractor._extract_pdf_text(str(pdf_hdr))
+    assert res_mj["ok"] is True and "Чистый текст КЛКТ 36 зуба" in res_mj["text"]
+    assert "\ufffd" not in res_mj["text"]
+
+
 def test_pm_messages_migration_proactive_filter_and_edit_handler(tmp_path):
     orig_db = config.DB_PATH
     config.DB_PATH = str(tmp_path / "test_p1p2.db")

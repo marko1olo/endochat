@@ -196,7 +196,7 @@ class TestReactionEngineDecisions:
                  patch("gemini_client.generate_text", side_effect=AssertionError("LLM must not be called")):
                 res = reaction_engine.evaluate_batch_sync(msgs)
             assert len(captured) == 1
-            assert len(captured[0]) == 20  # w_0..w_9 + e_0..e_9
+            assert len(captured[0]) == 30  # w_0..w_9 + e_0..e_9 + c_0..c_9
             assert [r["msg_id"] for r in res] == [1, 2]
             assert all(r["reaction"] != "🔥" for r in res)
         finally:

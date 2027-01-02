@@ -25,7 +25,11 @@ MAX_TEXT_DOC_BYTES = 2 * 1024 * 1024
 MAX_PDF_PAGES = 40
 MAX_DOCX_XML_BYTES = 5 * 1024 * 1024
 MAX_DOCX_COMPRESSION_RATIO = 100
+MAX_DOCX_RATIO_MIN_BYTES = 256 * 1024
+MAX_DOCX_ENTRIES = 2000
 MAX_EXTRACTED_CHARS = 36000
+
+_TRAILING_PAGE_HDR_RE = re.compile(r"(?:\n\s*|\A)\[Стр\. \d+\]\s*$")
 
 _DOC_EXTENSIONS = (".pdf", ".docx", ".txt", ".md")
 _DOC_MIME_MAP = {
@@ -37,6 +41,12 @@ _DOC_MIME_MAP = {
 _REJECTED_NON_DOC_EXTENSIONS = frozenset({
     ".zip", ".rar", ".7z", ".tar", ".gz",
     ".dcm", ".dicom", ".exe", ".dll", ".bat", ".sh", ".msi",
+    ".py", ".pyw", ".pyc", ".js", ".mjs", ".ts", ".tsx", ".jsx",
+    ".ps1", ".cmd", ".vbs", ".pl", ".rb", ".php", ".go", ".rs",
+    ".java", ".c", ".cpp", ".h", ".hpp", ".cs", ".sql",
+    ".html", ".htm", ".svg", ".xml", ".json", ".yaml", ".yml",
+    ".toml", ".ini", ".cfg", ".env", ".bin", ".so", ".dylib",
+    ".elf", ".apk", ".dmg", ".iso", ".deb", ".rpm",
     ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".heic", ".tiff",
     ".mp4", ".mov", ".avi", ".mkv", ".webm", ".mp3", ".wav", ".ogg", ".opus",
     ".doc", ".rtf", ".xls", ".xlsx", ".ppt", ".pptx",
@@ -84,7 +94,7 @@ def _normalize_whitespace(text: str) -> str:
     return text.strip()
 
 
-def _extract_docx_xml_paragraphs(raw_xml: bytes) -> Optional[list]:
+def _extract_docx_xml_paragraphs(raw_xml: bytes, part_name: str = "") -> Optional[list]:
     """Проверяет XML на DTD/entity и извлекает параграфы O(N) явным стеком."""
     import xml.parsers.expat as _expat
     try:
@@ -96,7 +106,8 @@ def _extract_docx_xml_paragraphs(raw_xml: bytes) -> Optional[list]:
         _chk_parser.Parse(raw_xml, True)
     except ValueError:
         return None
-    except _expat.ExpatError:
+    except _expat.ExpatError as expat_err:
+        logger.debug("DOCX XML parse error in %s: %s", part_name or "<xml>", expat_err)
         return []
 
     ns_w = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
@@ -166,9 +177,12 @@ def _extract_docx_text(path: str) -> Dict[str, object]:
     truncated = False
     _extra_part_re = re.compile(r"^word/(?:header\d*|footer\d*|footnotes|endnotes|comments)\.xml$", re.IGNORECASE)
     with zipfile.ZipFile(path, "r") as zf:
-        names = set(zf.namelist())
-        if "word/document.xml" not in names:
+        raw_names = zf.namelist()
+        if len(raw_names) > MAX_DOCX_ENTRIES:
+            return {"ok": False, "kind": "docx", "text": "", "pages": 0, "truncated": False, "error": "zip_bomb_rejected"}
+        if sum(1 for n in raw_names if n == "word/document.xml") != 1:
             return {"ok": False, "kind": "docx", "text": "", "pages": 0, "truncated": False, "error": "invalid_docx"}
+        names = set(raw_names)
         ordered_parts = ["word/document.xml"] + sorted(n for n in names if _extra_part_re.match(n))
         for part_name in ordered_parts:
             info = zf.getinfo(part_name)
@@ -183,7 +197,11 @@ def _extract_docx_text(path: str) -> Dict[str, object]:
                 continue
             if info.file_size > 0 and info.compress_size <= 0:
                 return {"ok": False, "kind": "docx", "text": "", "pages": 0, "truncated": False, "error": "zip_bomb_rejected"}
-            if info.compress_size > 0 and (info.file_size / info.compress_size) > MAX_DOCX_COMPRESSION_RATIO:
+            if (
+                info.file_size > MAX_DOCX_RATIO_MIN_BYTES
+                and info.compress_size > 0
+                and (info.file_size / info.compress_size) > MAX_DOCX_COMPRESSION_RATIO
+            ):
                 return {"ok": False, "kind": "docx", "text": "", "pages": 0, "truncated": False, "error": "zip_bomb_rejected"}
 
             with zf.open(info, "r") as stream:
@@ -195,7 +213,7 @@ def _extract_docx_text(path: str) -> Dict[str, object]:
                 truncated = True
                 break
 
-            part_paras = _extract_docx_xml_paragraphs(raw_xml)
+            part_paras = _extract_docx_xml_paragraphs(raw_xml, part_name=part_name)
             if part_paras is None:
                 return {"ok": False, "kind": "docx", "text": "", "pages": 0, "truncated": False, "error": "unsafe_xml"}
             if part_name == "word/document.xml" and not part_paras and len(raw_xml) > 0:
@@ -239,7 +257,8 @@ def _extract_pdf_text(
             # Многие лабораторные PDF имеют только owner-пароль (ограничение печати) и открываются пустым паролем
             try:
                 _dec = reader.decrypt("")
-            except Exception:
+            except Exception as dec_err:
+                logger.debug("pypdf decrypt('') failed for %s: %s", os.path.basename(path), dec_err)
                 _dec = 0
             if not _dec:
                 pypdf_encrypted = True
@@ -268,9 +287,14 @@ def _extract_pdf_text(
         backend_error = True
         logger.warning("pypdf extraction failed for %s: %s", os.path.basename(path), pypdf_err)
 
-    _non_ws_len = len(re.sub(r"\s+", "", "".join(re.sub(r"^\[Стр\. \d+\]\s*", "", p) for p in pages_text)))
+    _pypdf_non_ws = re.sub(r"\s+", "", "".join(re.sub(r"^\[Стр\. \d+\]\s*", "", p) for p in pages_text))
+    _non_ws_len = len(_pypdf_non_ws)
+    _pypdf_mojibake_ratio = (
+        sum(1 for ch in _pypdf_non_ws if ch == "\ufffd" or ord(ch) < 32 or (0xE000 <= ord(ch) <= 0xF8FF)) / _non_ws_len
+        if _non_ws_len > 0 else 0.0
+    )
     need_fitz = (not timed_out) and (
-        (not pages_text) or backend_error or pypdf_encrypted or (_non_ws_len < 30)
+        (not pages_text) or backend_error or pypdf_encrypted or (_non_ws_len < 30) or (_pypdf_mojibake_ratio >= 0.15)
     )
     if need_fitz and (deadline is None or time.monotonic() < deadline):
         try:
@@ -298,8 +322,15 @@ def _extract_pdf_text(
                         if fitz_acc_chars >= max_chars:
                             fitz_truncated = True
                             break
-                fitz_non_ws = len(re.sub(r"\s+", "", "".join(re.sub(r"^\[Стр\. \d+\]\s*", "", p) for p in fitz_pages)))
-                if fitz_pages and (not pages_text or fitz_non_ws >= _non_ws_len):
+                _fitz_non_ws_str = re.sub(r"\s+", "", "".join(re.sub(r"^\[Стр\. \d+\]\s*", "", p) for p in fitz_pages))
+                fitz_non_ws = len(_fitz_non_ws_str)
+                _fitz_mojibake_ratio = (
+                    sum(1 for ch in _fitz_non_ws_str if ch == "\ufffd" or ord(ch) < 32 or (0xE000 <= ord(ch) <= 0xF8FF)) / fitz_non_ws
+                    if fitz_non_ws > 0 else 0.0
+                )
+                fitz_is_cleaner = (_fitz_mojibake_ratio + 0.05) < _pypdf_mojibake_ratio
+                fitz_not_worse = (_fitz_mojibake_ratio <= (_pypdf_mojibake_ratio + 0.05)) and (fitz_non_ws >= _non_ws_len)
+                if fitz_pages and (not pages_text or fitz_is_cleaner or fitz_not_worse):
                     pages_text = fitz_pages
                     total_pages = fitz_total
                     truncated = fitz_truncated
@@ -333,7 +364,11 @@ def _extract_plain_text(path: str) -> Dict[str, object]:
         return {"ok": False, "kind": "text", "text": "", "pages": 0, "truncated": False, "error": "doc_too_large"}
     if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
         decoded = raw.decode("utf-16", errors="replace")
+        if "\x00" in decoded:
+            return {"ok": False, "kind": "text", "text": "", "pages": 0, "truncated": False, "error": "binary_file"}
     else:
+        if b"\x00" in raw:
+            return {"ok": False, "kind": "text", "text": "", "pages": 0, "truncated": False, "error": "binary_file"}
         try:
             decoded = raw.decode("utf-8-sig")
         except UnicodeDecodeError:
@@ -383,7 +418,10 @@ def extract_document_text(
         last_nl = cut.rfind("\n")
         if last_nl > int(max_chars * 0.7):
             cut = cut[:last_nl]
-        res["text"] = cut.strip()
+        cut = cut.strip()
+        if res.get("kind") == "pdf":
+            cut = _TRAILING_PAGE_HDR_RE.sub("", cut).strip()
+        res["text"] = cut
         res["truncated"] = True
     return res
 

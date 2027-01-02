@@ -7,12 +7,11 @@ param (
 
 $ErrorActionPreference = "Stop"
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
-$ProjectRoot = Split-Path -Parent $ScriptDir
 
 if (-not $Vps) {
-    Write-Host "[ОШИБКА] Не указан адрес VPS." -ForegroundColor Red
-    Write-Host "Использование: .\\scripts\\switch_to_local.ps1 -Vps user@1.2.3.4 [-Key C:\\path\\to\\id_rsa]" -ForegroundColor Yellow
-    Write-Host "Или установите переменную окружения: `$env:FAILOVER_VPS_HOST = 'user@1.2.3.4'"
+    Write-Host "[ERROR] VPS address is required." -ForegroundColor Red
+    Write-Host "Usage: .\scripts\switch_to_local.ps1 -Vps user@1.2.3.4 [-Key C:\path\to\id_rsa] [-RemoteDir /opt/endochat] [-Force]" -ForegroundColor Yellow
+    Write-Host "Or set environment variable: `$env:FAILOVER_VPS_HOST = 'user@1.2.3.4'"
     exit 1
 }
 
@@ -22,3 +21,4 @@ if ($RemoteDir) { $argsList += @("--remote-dir", $RemoteDir) }
 if ($Force) { $argsList += "--force" }
 
 python @argsList
+exit $LASTEXITCODE

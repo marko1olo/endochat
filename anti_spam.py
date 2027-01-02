@@ -60,9 +60,10 @@ logger = logging.getLogger(__name__)
 
 # Невидимые символы (отделяем от нормальных эмодзи ZWJ U+200D!)
 _BOM_PREFIX_RE = re.compile(r"^\ufeff+")
+_CONFUSABLE_DOTS_RE = re.compile(r"[\u2024\u3002\uff0e]")
 _MID_ZERO_WIDTH_RE = re.compile(r"[\u200b\u200c\u200e\u200f\u2060\u00ad\u034f]")
 _STRIP_INVISIBLES_RE = re.compile(r"[\ufeff\u200b\u200c\u200e\u200f\u2060\u00ad\u034f\ufe0e\ufe0f]")
-_SPACED_LETTERS_RUN_RE = re.compile(r"(?<!\w)(?:[a-zA-Zа-яёА-ЯЁіїєґІЇЄҐ]\s+){3,}[a-zA-Zа-яёА-ЯЁіїєґІЇЄҐ](?!\w)")
+_SPACED_LETTERS_RUN_RE = re.compile(r"(?<!\w)(?:[a-zA-Zа-яёА-ЯЁіїєґІЇЄҐ][ \t]){3,}[a-zA-Zа-яёА-ЯЁіїєґІЇЄҐ](?!\w)")
 
 # Карта латинских и греческих омоглифов -> кириллица для нормализации и детекта смешения алфавитов
 _CONFUSABLE_TO_CYR: Dict[str, str] = {
@@ -97,6 +98,34 @@ _CONFUSABLE_TO_CYR: Dict[str, str] = {
     "υ": "у", "Υ": "У",
     "χ": "х", "Χ": "Х",
 }
+_CONFUSABLE_TO_LATIN: Dict[str, str] = {
+    "а": "a", "А": "A",
+    "в": "b", "В": "B",
+    "е": "e", "Е": "E",
+    "к": "k", "К": "K",
+    "м": "m", "М": "M",
+    "н": "h", "Н": "H",
+    "о": "o", "О": "O",
+    "р": "p", "Р": "P",
+    "с": "c", "С": "C",
+    "т": "t", "Т": "T",
+    "у": "y", "У": "Y",
+    "х": "x", "Х": "X",
+    "і": "i", "І": "I",
+    "α": "a", "Α": "A",
+    "β": "b", "Β": "B",
+    "ε": "e", "Ε": "E",
+    "η": "h", "Η": "H",
+    "ι": "i", "Ι": "I",
+    "κ": "k", "Κ": "K",
+    "μ": "m", "Μ": "M",
+    "ο": "o", "Ο": "O",
+    "ρ": "p", "Ρ": "P",
+    "ς": "c", "σ": "c", "Σ": "C",
+    "τ": "t", "Τ": "T",
+    "υ": "y", "Υ": "Y",
+    "χ": "x", "Χ": "X",
+}
 _CYR_TO_CONFUSABLE: Set[str] = set("авекмнорстухАВЕКМНОРСТУХіІзЗ")
 _CONFUSABLE_SET: Set[str] = set(_CONFUSABLE_TO_CYR.keys())
 
@@ -114,16 +143,20 @@ _BENIGN_MIXED_EXACT_RE = re.compile(
 
 # URL, приглашения и голые домены/шортенеры без завершающего слэша
 _RAW_URL_RE = re.compile(
-    r"(?i)\b(?:https?://|tg://|www\.)[^\s<>\"')]+|\b(?:t\.me|telegram\.me)/[^\s<>\"')]+"
-    r"|\b[a-z0-9-]+\.(?:ly|cc|gg|xyz|top|click|site|online|vip|club|ru|su|com|net|org|io|me|it)/[^\s<>\"')]*",
+    r"(?i)\b(?:hxxps?://|https?://|tg://|www\.)[^\s<>\"')]+"
+    r"|\b(?:(?:t|т)\.(?:m|м)(?:e|е)|telegram\.(?:m|м)(?:e|е))/[^\s<>\"')]+"
+    r"|\b(?:[a-z0-9а-яё][a-z0-9а-яё-]*\.)+(?:ly|cc|gg|xyz|top|click|site|online|vip|club|info|app|link|pro|ru|su|рф|com|net|org|io|me|it)[/\\][^\s<>\"')]*",
 )
 _BARE_SHORT_DOMAIN_RE = re.compile(
-    r"(?i)(?<![@/.\w])(?:"
+    r"(?i)(?<![@/.\w-])(?:"
     r"(?:bit\.ly|tinyurl\.com|clck\.ru|cutt\.ly|is\.gd|rb\.gy|t\.co|goo\.gl|pin\.it|"
     r"vk\.cc|soo\.gd|shorturl\.at|ow\.ly|buff\.ly|rebrand\.ly|u\.to)"
-    r"|(?:[a-z0-9][a-z0-9-]{2,}\.(?:ly|cc|gg|xyz|top|click|site|online|vip|club|ru|su|com|net|org|io|me))"
+    r"|(?:(?:[a-z0-9][a-z0-9-]*\.)*(?=[a-z0-9-]*[a-z])[a-z0-9][a-z0-9-]+\.(?:ly|cc|gg|xyz|top|click|site|online|vip|club|info|app|link|pro|ru|su|com|net|org|io|me))"
+    r"|(?:(?:[a-zа-яё0-9][a-zа-яё0-9-]*\.)*(?=[a-zа-яё0-9-]*[a-zа-яё])[a-zа-яё0-9][a-zа-яё0-9-]+\.рф)"
     r")(?=$|[\s,;:!?)\]}>\"'])"
 )
+_DOI_RE = re.compile(r"(?i)\b(?:doi:\s*)?10\.\d{4,9}/[^\s<>\"')]+")
+_WA_ME_RE = re.compile(r"(?i)\bwa\.me/")
 _INVITE_URL_RE = re.compile(
     r"(?i)(?:(?:t\.me|telegram\.me)/(?:\+|joinchat/)|tg://join\?invite=)"
 )
@@ -217,8 +250,8 @@ _RECENT_HANDLED_TTL = 600.0
 _RECENT_SENDER_WINDOW: Dict[int, Deque[Tuple[float, Optional[int], str]]] = {}
 _RECENT_SENDER_WINDOW_TTL = 3600.0
 
-# Дедуп на identical admin alerts (sender_id, normalized_text_prefix) -> timestamp
-_RECENT_ALERT_DEDUP: Dict[Tuple[int, str], float] = {}
+# Дедуп на identical admin alerts (sender_id, normalized_text_prefix, urls_hash) -> timestamp
+_RECENT_ALERT_DEDUP: Dict[Tuple[int, str, str], float] = {}
 _RECENT_ALERT_TTL = 180.0
 
 
@@ -343,9 +376,16 @@ def _content_hash(text: str, urls: Sequence[str], media_description: str = "") -
     return h.hexdigest()[:12]
 
 
+def _normalize_url_surface(text: str) -> str:
+    """Убирает невидимые символы и нормализует омоглифические точки перед извлечением URL."""
+    if not text:
+        return ""
+    return _CONFUSABLE_DOTS_RE.sub(".", _STRIP_INVISIBLES_RE.sub("", text).replace("\u200d", ""))
+
+
 def defang_url(url: str) -> str:
     """Делает потенциально вредоносную ссылку некликабельной в отчёте админу."""
-    s = str(url or "").strip()
+    s = _normalize_url_surface(str(url or "")).strip()
     if not s:
         return ""
     s = re.sub(r"(?i)^https://", "hxxps://", s)
@@ -358,7 +398,8 @@ def defang_text_urls(text: str) -> str:
     """Обезвреживает полные и голые URL в тексте для безопасного отображения админам."""
     if not text:
         return ""
-    out = _RAW_URL_RE.sub(lambda m: defang_url(m.group(0)), text)
+    norm = _normalize_url_surface(text)
+    out = _RAW_URL_RE.sub(lambda m: defang_url(m.group(0)), norm)
     out = _BARE_SHORT_DOMAIN_RE.sub(
         lambda m: m.group(0) if m.group(0).lower() in _BENIGN_BARE_WORDS else defang_url(m.group(0)),
         out,
@@ -366,13 +407,19 @@ def defang_text_urls(text: str) -> str:
     return out
 
 
+def _normalize_for_matching_keep_breaks(text: str) -> str:
+    """Убирает BOM/невидимые символы, нормализует точки и омоглифы, сохраняя двойные пробелы и переносы."""
+    if not text:
+        return ""
+    cleaned = _normalize_url_surface(text)
+    return "".join(_CONFUSABLE_TO_CYR.get(ch, ch) for ch in cleaned)
+
+
 def normalize_for_matching(text: str) -> str:
     """Убирает BOM/невидимые символы и сворачивает латинские/греческие омоглифы к кириллице."""
     if not text:
         return ""
-    cleaned = _STRIP_INVISIBLES_RE.sub("", text).replace("\u200d", "")
-    out_chars = [_CONFUSABLE_TO_CYR.get(ch, ch) for ch in cleaned]
-    return re.sub(r"\s+", " ", "".join(out_chars)).strip()
+    return re.sub(r"\s+", " ", _normalize_for_matching_keep_breaks(text)).strip()
 
 
 def _detect_mixed_script_words(text: str) -> List[str]:
@@ -402,13 +449,20 @@ def _detect_mixed_script_words(text: str) -> List[str]:
     return hits[:10]
 
 
+def _has_backslash_in_authority(url: str) -> bool:
+    s = _normalize_url_surface(str(url or "")).strip()
+    s = re.sub(r"(?i)^hxxp(s?)://", r"http\1://", s)
+    s = re.sub(r"(?i)^[a-z][a-z0-9+.-]*://", "", s)
+    authority = re.split(r"[/?#]", s, maxsplit=1)[0]
+    return "\\" in authority
+
+
 def _extract_host(url: str) -> str:
-    candidate = str(url or "").strip()
+    candidate = _normalize_url_surface(str(url or "")).strip()
     if not candidate:
         return ""
-    candidate_norm = normalize_for_matching(candidate)
-    if candidate_norm.lower().startswith("t.ме/"):
-        return "t.me"
+    candidate = re.sub(r"(?i)^hxxp(s?)://", r"http\1://", candidate)
+    candidate = candidate.replace("\\", "/")
     if not re.match(r"(?i)^[a-z]+://", candidate):
         candidate = "https://" + candidate
     try:
@@ -421,27 +475,35 @@ def _extract_host(url: str) -> str:
         return ""
 
 
+def _host_to_latin_confusable(host: str) -> str:
+    return "".join(_CONFUSABLE_TO_LATIN.get(ch, ch) for ch in (host or ""))
+
+
 def _is_shortener_host(host: str) -> bool:
     if not host:
         return False
-    if host in _SHORTENER_DOMAINS:
+    host_lat = _host_to_latin_confusable(host)
+    if host in _SHORTENER_DOMAINS or host_lat in _SHORTENER_DOMAINS:
         return True
-    if host.endswith(".ly") and len(host) <= 12:
+    if host_lat.endswith(".ly") and len(host_lat) <= 12:
         return True
     return False
 
 
-def _is_legit_clinical_host(host: str) -> bool:
+def _is_legit_clinical_host(host: str, raw_url: str = "") -> bool:
     if not host:
+        return False
+    if raw_url and _has_backslash_in_authority(raw_url):
         return False
     return any(host == d or host.endswith("." + d) for d in _LEGIT_CLINICAL_DOMAINS)
 
 
 def _normalize_url_for_invite_check(url: str) -> str:
-    # Приводим омоглифы домена t.мe -> t.me для детекта скрытых инвайтов
-    u = str(url or "").strip()
-    u = u.replace("м", "m").replace("М", "M").replace("е", "e").replace("Е", "E")
-    return u
+    # Нормализуем невидимые символы, точки, hxxps:// и омоглифы домена (t.мe -> t.me)
+    u = _normalize_url_surface(str(url or "")).strip()
+    u = re.sub(r"(?i)^hxxp(s?)://", r"http\1://", u)
+    u = u.replace("\\", "/")
+    return "".join(_CONFUSABLE_TO_LATIN.get(ch, ch) for ch in u)
 
 
 def _extract_entities_and_buttons(message_obj: Any) -> Tuple[List[str], List[str], List[str], bool]:
@@ -487,9 +549,10 @@ def _extract_entities_and_buttons(message_obj: Any) -> Tuple[List[str], List[str
 
 
 def _extract_urls_from_text(text_stripped: str) -> List[str]:
-    urls = [u.rstrip(".,;:!?)]}") for u in _RAW_URL_RE.findall(text_stripped)]
+    norm_text = _normalize_url_surface(text_stripped)
+    urls = [u.rstrip(".,;:!?)]}") for u in _RAW_URL_RE.findall(norm_text)]
     seen = {u.lower() for u in urls}
-    for m in _BARE_SHORT_DOMAIN_RE.finditer(text_stripped):
+    for m in _BARE_SHORT_DOMAIN_RE.finditer(norm_text):
         dom = m.group(0).strip().rstrip(".,;:!?)]}")
         low = dom.lower()
         if low in _BENIGN_BARE_WORDS or low in seen:
@@ -500,10 +563,30 @@ def _extract_urls_from_text(text_stripped: str) -> List[str]:
 
 
 def _collapse_spaced_letters(text: str) -> str:
-    """Склеивает разрядку букв ('п л а ч у 5 0 0 0' -> 'плачу 5 0 0 0') для пре-фильтра."""
+    """Склеивает разрядку букв ('п л а ч у  5 0 0 0' -> 'плачу  5 0 0 0'), сохраняя разрывы слов."""
     if not text:
         return ""
-    return _SPACED_LETTERS_RUN_RE.sub(lambda m: re.sub(r"\s+", "", m.group(0)), text)
+    return _SPACED_LETTERS_RUN_RE.sub(lambda m: re.sub(r"[ \t]+", "", m.group(0)), text)
+
+
+def _token_jaccard(norm_a: str, norm_b: str) -> float:
+    toks_a = set(_WORD_RE.findall(norm_a))
+    toks_b = set(_WORD_RE.findall(norm_b))
+    if len(toks_a) < 5 or len(toks_b) < 5:
+        return 0.0
+    union = toks_a | toks_b
+    if not union:
+        return 0.0
+    return len(toks_a & toks_b) / len(union)
+
+
+def _strip_dois_and_urls_for_money_check(text: str) -> str:
+    if not text:
+        return ""
+    cleaned = _DOI_RE.sub(" ", text)
+    cleaned = _RAW_URL_RE.sub(" ", cleaned)
+    cleaned = _BARE_SHORT_DOMAIN_RE.sub(" ", cleaned)
+    return cleaned
 
 
 def extract_message_signals(
@@ -516,10 +599,12 @@ def extract_message_signals(
     raw = str(text or "")
     had_bom = bool(_BOM_PREFIX_RE.search(raw))
     has_mid_zw = bool(_MID_ZERO_WIDTH_RE.search(raw))
-    norm = normalize_for_matching(raw)
-    collapsed_spaced = _collapse_spaced_letters(norm)
-    has_spaced = bool(collapsed_spaced != norm and _SPACED_LETTERS_RUN_RE.search(norm))
-    raw_stripped = _STRIP_INVISIBLES_RE.sub("", raw).replace("\u200d", "")
+    norm_ws_preserved = _normalize_for_matching_keep_breaks(raw)
+    norm = re.sub(r"\s+", " ", norm_ws_preserved).strip()
+    collapsed_raw = _collapse_spaced_letters(norm_ws_preserved)
+    collapsed_spaced = re.sub(r"\s+", " ", collapsed_raw).strip()
+    has_spaced = bool(collapsed_spaced != norm and _SPACED_LETTERS_RUN_RE.search(norm_ws_preserved))
+    raw_stripped = _normalize_url_surface(raw)
     combined_for_match = f"{norm}\n{collapsed_spaced}\n{raw_stripped}".strip() if has_spaced else f"{norm}\n{raw_stripped}".strip()
 
     mixed_words = _detect_mixed_script_words(raw)
@@ -543,7 +628,7 @@ def extract_message_signals(
         host = _extract_host(u)
         if _is_shortener_host(host):
             has_shortener = True
-        if host and not _is_legit_clinical_host(host):
+        if (host and not _is_legit_clinical_host(host, u)) or _has_backslash_in_authority(u):
             external_urls.append(u)
 
     is_reply = bool(
@@ -551,21 +636,24 @@ def extract_message_signals(
         or getattr(getattr(message_obj, "reply_to", None), "reply_to_msg_id", None)
     ) if message_obj is not None else False
 
+    money_match_text = _strip_dois_and_urls_for_money_check(combined_for_match)
     is_migration = bool(_MIGRATION_LURE_RE.search(combined_for_match))
-    is_job_money = bool(_SCAM_JOB_MONEY_RE.search(combined_for_match))
+    is_job_money = bool(_SCAM_JOB_MONEY_RE.search(money_match_text) or _WA_ME_RE.search(combined_for_match))
     is_drug_crypto = bool(_SCAM_DRUG_CRYPTO_RE.search(combined_for_match))
 
     is_ocr_clue = False
     if media_description:
         md_norm = normalize_for_matching(media_description)
         md_comb = f"{md_norm}\n{media_description}"
+        md_money_text = _strip_dois_and_urls_for_money_check(md_comb)
         ocr_urls = _extract_urls_from_text(media_description)
         is_ocr_clue = bool(
             _OCR_EXTRA_RE.search(md_comb)
             or _MIGRATION_LURE_RE.search(md_comb)
-            or _SCAM_JOB_MONEY_RE.search(md_comb)
+            or _SCAM_JOB_MONEY_RE.search(md_money_text)
+            or _WA_ME_RE.search(md_comb)
             or _SCAM_DRUG_CRYPTO_RE.search(md_comb)
-            or any(not _is_legit_clinical_host(_extract_host(u)) for u in ocr_urls)
+            or any(not _is_legit_clinical_host(_extract_host(u), u) for u in ocr_urls)
         )
 
     dup_count = 0
@@ -573,7 +661,7 @@ def extract_message_signals(
         norm_low = norm.lower()
         for prev in recent_sender_texts:
             p_norm = normalize_for_matching(prev or "").lower()
-            if p_norm and (p_norm == norm_low or (len(p_norm) >= 30 and norm_low[:45] == p_norm[:45])):
+            if p_norm and (p_norm == norm_low or _token_jaccard(norm_low, p_norm) >= 0.85):
                 dup_count += 1
     is_dup_burst = dup_count >= 1
 
@@ -710,7 +798,7 @@ def should_evaluate_candidate(
         # Исключение — вероятный взлом аккаунта под фишинг переезда или крипто/нарко с ссылкой/омоглифом.
         if signals.is_migration_lure and (has_phish_surface or is_media_ocr):
             return True, True
-        if signals.is_drug_crypto_clue and (signals.external_urls or signals.has_mixed_script_word or signals.has_shortener_url):
+        if signals.is_drug_crypto_clue and has_phish_surface:
             return True, True
         return False, False
 
@@ -1002,6 +1090,8 @@ async def _get_bot_mod_rights(bot_client: Any, chat_id: int) -> Tuple[bool, bool
 
     can_del = False
     can_restrict = False
+    me_ok = False
+    perm_ok = False
     try:
         me_out = await tg_safety.guard(
             lambda: bot_client.get_me(),
@@ -1009,22 +1099,29 @@ async def _get_bot_mod_rights(bot_client: Any, chat_id: int) -> Tuple[bool, bool
             chat_id=chat_id,
             timeout=10.0,
         )
-        me = getattr(me_out, "value", None) if getattr(me_out, "ok", False) else None
+        me_ok = bool(getattr(me_out, "ok", False) and getattr(me_out, "value", None) is not None)
+        me = getattr(me_out, "value", None) if me_ok else None
+        if not me_ok:
+            logger.warning("anti_spam: get_me failed in chat_id=%s reason=%s", chat_id, getattr(me_out, "reason", "err"))
         bot_id = getattr(me, "id", None) or getattr(config, "BOT_ID", None)
         if bot_id:
             perm_out = await tg_safety.get_permissions(
                 bot_client, chat_id, bot_id, timeout=12.0, op="anti_spam:bot_perms"
             )
             if getattr(perm_out, "ok", False) and perm_out.value is not None:
+                perm_ok = True
                 p = perm_out.value
                 is_creator = bool(getattr(p, "is_creator", False))
                 can_del = is_creator or bool(getattr(p, "delete_messages", False))
                 can_restrict = is_creator or bool(getattr(p, "ban_users", False))
+            else:
+                logger.warning("anti_spam: bot get_permissions failed in chat_id=%s reason=%s", chat_id, getattr(perm_out, "reason", "err"))
     except Exception as exc:
         logger.warning("anti_spam: failed to check bot permissions in chat_id=%s: %s", chat_id, exc)
         return False, False
 
-    _BOT_RIGHTS_CACHE[chat_id] = (now_m + _BOT_RIGHTS_TTL_SECONDS, can_del, can_restrict)
+    if me_ok and perm_ok:
+        _BOT_RIGHTS_CACHE[chat_id] = (now_m + _BOT_RIGHTS_TTL_SECONDS, can_del, can_restrict)
     return can_del, can_restrict
 
 
@@ -1263,12 +1360,15 @@ async def check_and_handle_group_message(
     now_m = time.monotonic()
     _prune_caches(now_m)
 
-    # Извлекаем историю и доверие отправителя из SQLite
+    # Извлекаем историю и доверие отправителя из SQLite (при сбое — fail-open!)
     try:
         trust_stats = await database.get_sender_trust_stats(sender_id)
     except Exception as db_err:
-        logger.warning("anti_spam: get_sender_trust_stats failed for sender_id=%s: %s", sender_id, db_err)
-        trust_stats = {"msg_count": 0, "pm_count": 0, "has_clinical_summary": False, "whitelisted": False}
+        logger.warning("anti_spam: get_sender_trust_stats failed (fail-open) for sender_id=%s: %s", sender_id, db_err)
+        return ModerationResult(action="allow", reason="trust_unavailable")
+    if not isinstance(trust_stats, dict):
+        logger.warning("anti_spam: get_sender_trust_stats returned invalid payload (fail-open) for sender_id=%s", sender_id)
+        return ModerationResult(action="allow", reason="trust_unavailable")
 
     recent_texts: List[str] = []
     norm_for_win = normalize_for_matching(text)
@@ -1336,16 +1436,22 @@ async def check_and_handle_group_message(
     if not should_eval:
         return ModerationResult(action="allow", reason="prefilter_skip", signals=signals)
 
-    # Проверяем реальные права отправителя в Telegram (никогда не мутить админа чата!)
+    # Проверяем реальные права отправителя в Telegram (никогда не мутить админа чата; при сбое — fail-open!)
     try:
         sp_out = await tg_safety.get_permissions(
             bot_client, chat_id, sender_id, timeout=10.0, op="anti_spam:sender_perms"
         )
-        if getattr(sp_out, "ok", False) and sp_out.value is not None:
-            if getattr(sp_out.value, "is_admin", False) or getattr(sp_out.value, "is_creator", False):
-                return ModerationResult(action="allow", reason="tg_chat_admin", signals=signals)
     except Exception as sp_err:
-        logger.debug("anti_spam: sender permission check skipped for %s: %s", sender_id, sp_err)
+        logger.warning("anti_spam: sender permission check raised (fail-open) for %s: %s", sender_id, sp_err)
+        return ModerationResult(action="allow", reason="sender_perm_unavailable", signals=signals)
+    if not getattr(sp_out, "ok", False) or getattr(sp_out, "value", None) is None:
+        logger.warning(
+            "anti_spam: sender permission check failed (fail-open) for %s reason=%s",
+            sender_id, getattr(sp_out, "reason", "unavailable"),
+        )
+        return ModerationResult(action="allow", reason="sender_perm_unavailable", signals=signals)
+    if getattr(sp_out.value, "is_admin", False) or getattr(sp_out.value, "is_creator", False):
+        return ModerationResult(action="allow", reason="tg_chat_admin", signals=signals)
 
     scores, dec_err = await evaluate_with_decisions(
         signals,
@@ -1378,7 +1484,7 @@ async def check_and_handle_group_message(
         )
         return ModerationResult(action="allow", scores=scores, reason=reason, signals=signals)
 
-    alert_key = (sender_id, signals.normalized_text[:60].lower())
+    alert_key = (sender_id, signals.normalized_text[:60].lower(), _content_hash("", signals.all_urls))
     skip_alert_spam = (
         action == "report_only"
         and alert_key in _RECENT_ALERT_DEDUP
@@ -1573,6 +1679,27 @@ _MUTE_ISSUED_STATES = frozenset({
 })
 
 
+def _render_existing_alert_html(msg_obj: Any, limit: int = 3600) -> str:
+    """Сохраняет HTML-разметку исходного алерта через Telegram entities, экранируя недоверенный текст."""
+    orig_text = str(getattr(msg_obj, "message", None) or "")
+    if not orig_text:
+        return ""
+    clipped = orig_text[:limit]
+    entities = getattr(msg_obj, "entities", None) or []
+    if entities:
+        try:
+            from telethon.extensions import html as _tg_html
+            max_u16 = len(clipped.encode("utf-16-le")) // 2
+            kept_entities = [
+                e for e in entities
+                if getattr(e, "offset", -1) >= 0 and (getattr(e, "offset", 0) + getattr(e, "length", 0)) <= max_u16
+            ]
+            return _tg_html.unparse(clipped, kept_entities)
+        except Exception as exc:
+            logger.debug("anti_spam: telethon html.unparse fallback to escape: %s", exc)
+    return html.escape(clipped)
+
+
 async def handle_moderation_callback(
     bot_client: Any,
     event: Any,
@@ -1658,17 +1785,20 @@ async def handle_moderation_callback(
         if not claimed:
             await event.answer("ℹ️ Событие уже обработано другим админом.", alert=True)
             return True
-        del_out = await tg_safety.delete_messages(
-            bot_client, chat_id, [msg_id], timeout=15.0, op="mod:delete"
-        )
-        del_ok = getattr(del_out, "ok", False)
-        if not del_ok:
-            _maybe_invalidate_rights_cache(chat_id, del_out)
+        if prev_action == "manual_delete_only":
+            del_ok = True
         else:
-            try:
-                await database.delete_messages_by_ids([msg_id], chat_id=chat_id)
-            except Exception as db_del_err:
-                logger.warning("anti_spam: mod:act DB delete failed msg_id=%s: %s", msg_id, db_del_err)
+            del_out = await tg_safety.delete_messages(
+                bot_client, chat_id, [msg_id], timeout=15.0, op="mod:delete"
+            )
+            del_ok = getattr(del_out, "ok", False)
+            if not del_ok:
+                _maybe_invalidate_rights_cache(chat_id, del_out)
+            else:
+                try:
+                    await database.delete_messages_by_ids([msg_id], chat_id=chat_id)
+                except Exception as db_del_err:
+                    logger.warning("anti_spam: mod:act DB delete failed msg_id=%s: %s", msg_id, db_del_err)
         m_days = _cfg_mute_days()
         until_dt = datetime.now(timezone.utc) + timedelta(days=m_days)
         perm_out = await tg_safety.edit_permissions(
@@ -1677,7 +1807,9 @@ async def handle_moderation_callback(
         mute_ok = bool(perm_out and getattr(perm_out, "ok", False))
         if perm_out and not mute_ok:
             _maybe_invalidate_rights_cache(chat_id, perm_out)
-        if not del_ok and not mute_ok:
+        if del_ok and not mute_ok:
+            await database.update_moderation_event_action(event_id, "manual_delete_only", f"by={caller_id}:mute_failed")
+        elif not del_ok and not mute_ok:
             await database.update_moderation_event_action(event_id, prev_action, "manual_act_failed")
         status_note = f"🛑 Удалено: {'да' if del_ok else 'нет'}, мут {m_days}д: {'да' if mute_ok else 'нет'}."
     elif cmd == "wl":
@@ -1688,8 +1820,15 @@ async def handle_moderation_callback(
             if not claimed:
                 await event.answer("ℹ️ Событие уже обработано другим админом.", alert=True)
                 return True
-            await database.add_user_to_whitelist(sender_id, added_by=int(caller_id), reason="manual_button", source="admin_button")
-            if prev_action in _MUTE_ISSUED_STATES:
+            try:
+                wl_ok = bool(await database.add_user_to_whitelist(sender_id, added_by=int(caller_id), reason="manual_button", source="admin_button"))
+            except Exception as wl_err:
+                logger.warning("anti_spam: mod:wl DB add failed sender_id=%s: %s", sender_id, wl_err)
+                wl_ok = False
+            if not wl_ok:
+                await database.update_moderation_event_action(event_id, prev_action, "whitelist_failed")
+                status_note = "⚠️ Не удалось добавить участника в белый список."
+            elif prev_action in _MUTE_ISSUED_STATES:
                 unm_out = await tg_safety.edit_permissions(
                     bot_client, chat_id, sender_id, timeout=15.0, op="mod:wl_unmute", **_build_unmute_kwargs()
                 )
@@ -1710,9 +1849,9 @@ async def handle_moderation_callback(
     await event.answer(status_note, alert=True)
     try:
         msg_obj = await event.get_message() if hasattr(event, "get_message") else getattr(event, "message", None)
-        orig_text = getattr(msg_obj, "message", None) or ""
-        if orig_text:
-            updated = f"{html.escape(orig_text[:3600])}\n\n<b>Итог:</b> {html.escape(status_note)}"
+        orig_html = _render_existing_alert_html(msg_obj, limit=3600)
+        if orig_html:
+            updated = f"{orig_html}\n\n<b>Итог:</b> {html.escape(status_note)}"
         else:
             updated = f"<b>Итог:</b> {html.escape(status_note)}"
         await event.edit(updated, parse_mode="html", buttons=None)

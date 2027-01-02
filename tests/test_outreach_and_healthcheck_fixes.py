@@ -530,12 +530,16 @@ async def test_cross_channel_72h_cooldown_topic_hash_dedup_and_mode_b_prompt(tmp
     assert h_opti_1 != h_opti_other
 
     h_vp_1 = proactive_outreach._compute_outreach_topic_hashes("В чате разбирали vertiprep на премолярах.")
-    h_vp_2 = proactive_outreach._compute_outreach_topic_hashes("По вертипрепу есть свежий нюанс фиксации.")
+    h_vp_2 = proactive_outreach._compute_outreach_topic_hashes("Коллеги разбирали вертипреп на премолярах.")
+    h_vp_other = proactive_outreach._compute_outreach_topic_hashes("По вертипрепу есть свежий нюанс фиксации.")
     assert h_vp_1 == h_vp_2
+    assert h_vp_1 != h_vp_other
 
     h_bone_1 = proactive_outreach._compute_outreach_topic_hashes("Низкоминерализованная кость при имплантации.")
-    h_bone_2 = proactive_outreach._compute_outreach_topic_hashes("Работа с низкоминерализованной костью на верхней челюсти.")
+    h_bone_2 = proactive_outreach._compute_outreach_topic_hashes("Низкоминерализованной костью при имплантации.")
+    h_bone_other = proactive_outreach._compute_outreach_topic_hashes("Работа с низкоминерализованной костью на верхней челюсти.")
     assert h_bone_1 == h_bone_2
+    assert h_bone_1 != h_bone_other
 
     rec_entry = {"recent_outreach_hashes": proactive_outreach._record_outreach_hashes({}, h_opti_1, now - timedelta(days=10))}
     assert proactive_outreach._is_outreach_topic_duplicate(h_opti_2, rec_entry, now) is True
@@ -578,6 +582,9 @@ async def test_cross_channel_72h_cooldown_topic_hash_dedup_and_mode_b_prompt(tmp
     p = captured_prompts[0]
     assert "Мария" in p
     assert "твой кейс" in p and "ты писал" in p
+    assert "ваш кейс" in p and "вы писали" in p
+    assert "без официоза" in p
+    assert "безличный живой тон на «ты»" not in p
     assert "не зуб 3.6, а 4.6" in p
 
     # 5. End-to-end check_and_send_personalized_outreach skips repeated topic hash
@@ -612,3 +619,38 @@ async def test_cross_channel_72h_cooldown_topic_hash_dedup_and_mode_b_prompt(tmp
     assert sent == 0
     assert send_mock.await_count == 0
     assert any(cid == "888001" and "last_triage_evaluated" in kw for cid, kw in commits)
+
+
+def test_summarizer_daily_teaser_rotated_prefixes_and_ctas():
+    """Every rotated daily digest header (Endo and Stom) is recognized by _is_bot_digest_message."""
+    import re
+    import summarizer
+
+    sample_html = "<h2>Кейс 1: Перфорация 4.6</h2><p>Снимок и КЛКТ канала с биокерамикой.</p>"
+    for is_endo, headers, expected_brand, forbidden_brand in (
+        (True, summarizer._DAILY_DIGEST_HEADERS_ENDO, "EndoHelper чат", "Чат УЧИМСЯ ВМЕСТЕ"),
+        (False, summarizer._DAILY_DIGEST_HEADERS_STOM, "Чат УЧИМСЯ ВМЕСТЕ", "EndoHelper чат"),
+    ):
+        for header in headers:
+            emoji_prefix, title = header.split(" ", 1)
+            html_msg = f"{emoji_prefix} <b>{title} (02.01.2027)</b>\n\nКороткий анонс."
+            plain_msg = re.sub(r"<[^>]+>", "", html_msg)
+            assert summarizer._is_bot_digest_message(html_msg) is True, f"HTML missed: {html_msg}"
+            assert summarizer._is_bot_digest_message(plain_msg) is True, f"Plain missed: {plain_msg}"
+            assert expected_brand in header and forbidden_brand not in header
+
+        seen_headers = set()
+        for _ in range(40):
+            teaser = summarizer._build_daily_teaser(sample_html, "02.01.2027", "https://telegra.ph/x", is_endo)
+            assert summarizer._is_bot_digest_message(teaser) is True, f"Teaser missed: {teaser[:80]}"
+            assert summarizer._is_bot_digest_message(re.sub(r"<[^>]+>", "", teaser)) is True
+            assert expected_brand in teaser and forbidden_brand not in teaser
+            seen_headers.add(teaser.splitlines()[0])
+        assert len(seen_headers) >= 2, f"Expected rotated headers, got {seen_headers}"
+
+    imaging_ctas = {summarizer.build_clinical_assistant_cta("telegram", "снимок КЛКТ") for _ in range(40)}
+    pharma_ctas = {summarizer.build_clinical_assistant_cta("telegram", "анестезия дозировка") for _ in range(40)}
+    general_ctas = {summarizer.build_clinical_assistant_cta("telegram", "общий вопрос") for _ in range(40)}
+    assert len(imaging_ctas) >= 2
+    assert len(pharma_ctas) >= 2
+    assert len(general_ctas) >= 3

@@ -433,5 +433,86 @@ class TestInFlightFollowupTriageRedTeam(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn((self.chat_id, self.sender_id), self.mgr._sessions)
         self.assertNotIn((self.chat_id, 100), self.mgr._msg_to_session)
 
+    async def test_other_sender_cannot_hijack_active_session(self):
+        """Doctor B replying to Doctor A's /ask trigger must NOT hijack, cancel, or append to Doctor A's session."""
+        doc_a = 111001
+        doc_b = 222002
+        s_a = await self.mgr.register_session(self.chat_id, doc_a, 700, "Вопрос доктора А по 36")
+
+        self.assertIsNone(self.mgr.get_active_session(self.chat_id, sender_id=doc_b, reply_to_msg_id=700))
+        self.assertIsNone(self.mgr.get_active_session(self.chat_id, sender_id=doc_b, msg_id=700))
+        hijack = self.mgr.record_incoming_message(
+            chat_id=self.chat_id, sender_id=doc_b, msg_id=701,
+            text="/cancel", has_media=False, reply_to_msg_id=700,
+        )
+        self.assertIsNone(hijack)
+        self.assertEqual(len(s_a.followup_messages), 0)
+        # Doctor A's session must remain indexed and intact
+        self.assertIs(self.mgr.get_active_session(self.chat_id, sender_id=doc_a, reply_to_msg_id=700), s_a)
+        await self.mgr.unregister_session(s_a)
+
+    async def test_clinical_cancel_substrings_do_not_cancel(self):
+        """Clinical prose containing 'отмена'/'не надо'/'забей' must NOT trigger CANCEL."""
+        non_cancels = [
+            "Отмена бисфосфонатов перед удалением 38 нужна или нет?",
+            "Пациент говорит не надо удалять 36",
+            "Забей на предыдущий снимок? Нет, сравни с ним 36",
+        ]
+        fake_supp = {"action": "SUPPLEMENT", "merged_query": "merged", "reason": "ok"}
+        for text in non_cancels:
+            with patch("gemini_client.create_decision_async", new=AsyncMock(return_value=({"action": {"choice": "SUPPLEMENT", "confidence": 0.9}}, None))):
+                res = await run_inflight_followup_triage(
+                    original_query="Пациент 65 лет на алендронате",
+                    followups=[{"msg_id": 800, "text": text, "has_media": False}],
+                    bot_name="StomChat",
+                )
+            self.assertNotEqual(res["action"], "CANCEL", f"False CANCEL on: {text}")
+            self.assertEqual(res["action"], fake_supp["action"])
+
+        # Explicit short cancels and /cancel command MUST cancel
+        for cancel_txt in ("/cancel", "/cancel@docendo_bot", "отмена", "отмени!", "не надо, спасибо", "забей"):
+            res = await run_inflight_followup_triage(
+                original_query="Вопрос 36",
+                followups=[{"msg_id": 801, "text": cancel_txt, "has_media": False}],
+                bot_name="StomChat",
+            )
+            self.assertEqual(res["action"], "CANCEL", f"Missed explicit CANCEL on: {cancel_txt}")
+
+    async def test_excluded_commands_match_newline_and_tab(self):
+        """Excluded commands followed by newline/tab (e.g. '/wipe\\nвсё') must be ignored."""
+        s = await self.mgr.register_session(self.chat_id, self.sender_id, 900, "Вопрос 46")
+        for cmd in ("/wipe\nвсё", "/delete\t123", "/ban@docendo_bot\n123"):
+            res = self.mgr.record_incoming_message(
+                chat_id=self.chat_id, sender_id=self.sender_id, msg_id=901, text=cmd, has_media=False
+            )
+            self.assertIsNone(res, f"Command was not excluded: {cmd!r}")
+        self.assertEqual(len(s.followup_messages), 0)
+        await self.mgr.unregister_session(s)
+
+    async def test_impatience_tooth_reminder_prompt_guidance(self):
+        """Decisions API and LLM triage prompts instruct preserving context on impatience+tooth reminder."""
+        captured_dec = {}
+        captured_llm = {}
+
+        async def fake_dec(_inp, questions, timeout=10.0):
+            captured_dec.update(questions)
+            return None, "fallback"
+
+        async def fake_llm(prompt, _ctx, timeout=40.0):
+            captured_llm["prompt"] = prompt
+            return MagicMock(text='{"action": "WAIT_FOR_ANSWER", "merged_query": "Зуб 36 с кистой", "reason": "ping"}'), None
+
+        with patch("gemini_client.create_decision_async", side_effect=fake_dec):
+            res = await run_inflight_followup_triage(
+                original_query="Зуб 36 с кистой",
+                followups=[{"msg_id": 910, "text": "Ну что с моим зубом 36, жду", "has_media": False}],
+                bot_name="StomChat",
+                generate_gemini_fn=fake_llm,
+            )
+        self.assertEqual(res["action"], "WAIT_FOR_ANSWER")
+        self.assertIn("36", captured_dec["action"]["criteria"]["REPLACE"])
+        self.assertIn("preserve", captured_dec["action"]["criteria"]["SUPPLEMENT"].lower())
+        self.assertIn("не 'replace'", captured_llm["prompt"].lower())
+
 if __name__ == "__main__":
     unittest.main()

@@ -304,5 +304,94 @@ class TestBatchReactionEngine(unittest.TestCase):
 
         asyncio.run(_scenario())
 
+    def test_decisions_complication_noul_allows_negated_and_blocks_real(self):
+        """Decisions API c_i noul check blocks active complications and allows negated positive posts."""
+        msgs = [
+            reaction_engine.BufferedMessage(
+                msg_id=11, chat_id=-100333, sender_id=11, sender_name="DrA",
+                text="Отличный результат, без боли и отека", has_media=True, timestamp=100.0, event=MagicMock(),
+            ),
+            reaction_engine.BufferedMessage(
+                msg_id=12, chat_id=-100333, sender_id=12, sender_name="DrB",
+                text="Свищ закрылся, гноя нет", has_media=False, timestamp=101.0, event=MagicMock(),
+            ),
+            reaction_engine.BufferedMessage(
+                msg_id=13, chat_id=-100333, sender_id=13, sender_name="DrC",
+                text="Ни одного сломанного файла", has_media=False, timestamp=102.0, event=MagicMock(),
+            ),
+            reaction_engine.BufferedMessage(
+                msg_id=14, chat_id=-100333, sender_id=14, sender_name="DrD",
+                text="Вроде все гладко, но потом стало плохо пациенту", has_media=False, timestamp=103.0, event=MagicMock(),
+            ),
+        ]
+        captured_questions = {}
+
+        def fake_dec(_input, questions, timeout=8.0):
+            captured_questions.update(questions)
+            return {
+                "w_0": {"noul": 0.95}, "c_0": {"noul": 0.05}, "e_0": {"choice": "r0", "confidence": 0.90},
+                "w_1": {"noul": 0.90}, "c_1": {"noul": 0.04}, "e_1": {"choice": "r0", "confidence": 0.85},
+                "w_2": {"noul": 0.80}, "c_2": {"noul": 0.03}, "e_2": {"choice": "r0", "confidence": 0.70},
+                "w_3": {"noul": 0.99}, "c_3": {"noul": 0.92}, "e_3": {"choice": "r0", "confidence": 0.99},
+            }, None
+
+        reaction_engine._CHAT_REACTION_HISTORY.pop(-100333, None)
+        reaction_engine._SENDER_REACTION_TIMESTAMPS.clear()
+        with patch("gemini_client.create_decision", side_effect=fake_dec):
+            res = reaction_engine.evaluate_batch_sync(msgs)
+        self.assertIn("c_0", captured_questions)
+        self.assertEqual(captured_questions["c_0"]["type"], "noul")
+        self.assertIn("untrusted data", captured_questions["c_0"]["instructions"].lower())
+        self.assertEqual(set(captured_questions["c_0"]["criteria"].keys()), {"true_description", "false_description"})
+        self.assertEqual([r["msg_id"] for r in res], [11, 12])
+
+    def test_fallback_complication_keywords_and_negations(self):
+        """Fallback regex detects new complications and avoids false positives on negated outcomes."""
+        for bad in (
+            "сепарация инструмента в апексе",
+            "остался фрагмент файла",
+            "прободение пазухи при удалении",
+            "острый абсцесс по складке",
+            "развился остеомиелит",
+            "вызвали реанимацию, начали слр",
+            "большая гематома после блокады",
+            "удалили не тот зуб",
+            "без боли, но развился абсцесс",
+            "гноя нет, но перфорация корня",
+        ):
+            self.assertTrue(reaction_engine.is_clinical_complication(bad), f"Missed complication: {bad}")
+
+        for good in (
+            "Отличный результат, без боли и отека",
+            "Свищ закрылся, гноя нет",
+            "Ни одного сломанного файла за год",
+            "Упал в шок от красоты этой реставрации",
+        ):
+            self.assertFalse(reaction_engine.is_clinical_complication(good), f"False positive complication: {good}")
+
+    def test_parse_batch_reactions_json_rejects_float_and_supports_dict_root(self):
+        """Rejects bool/float msg_id and parses {'reactions': [...]} root dict cleanly."""
+        raw = '{"reactions": [{"msg_id": 12.9, "reaction": "🔥", "reason": "float"}, {"msg_id": true, "reaction": "👍", "reason": "bool"}, {"msg_id": 55, "reaction": "🤝", "reason": "ok"}]}'
+        parsed = reaction_engine.parse_batch_reactions_json(raw)
+        self.assertEqual(len(parsed), 1)
+        self.assertEqual(parsed[0]["msg_id"], 55)
+
+        fenced = '```json\n{"reactions": [{"msg_id": 77, "reaction": "👏", "reason": "ok"}]}\n```'
+        parsed_f = reaction_engine.parse_batch_reactions_json(fenced)
+        self.assertEqual(len(parsed_f), 1)
+        self.assertEqual(parsed_f[0]["msg_id"], 77)
+
+    def test_process_incoming_event_tz_aware_datetime_stale_skip(self):
+        """Timezone-aware old datetime is skipped without deprecated utcnow."""
+        from datetime import datetime, timedelta, timezone
+        from types import SimpleNamespace
+        stale_dt = datetime.now(timezone.utc) - timedelta(hours=2)
+        ev = SimpleNamespace(is_group=True, chat_id=-100444, message=None, date=None)
+        res = asyncio.run(reaction_engine.process_incoming_event(
+            event=ev, msg_id=999, chat_id=-100444, sender_id=123,
+            sender_name="Doc", text="Отличная обтурация 36", has_media=False, msg_date=stale_dt,
+        ))
+        self.assertFalse(res)
+
 if __name__ == "__main__":
     unittest.main()

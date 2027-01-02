@@ -369,6 +369,13 @@ class TestPersonalizedProactiveOutreach(unittest.IsolatedAsyncioTestCase):
         text, buttons = res
         self.assertIn("BOPT", text)
         self.assertTrue(any("РЕЖИМ Б" in p and "Дмитрий" in p for p in captured_prompts))
+        mode_b_p = captured_prompts[0]
+        self.assertIn("без официоза", mode_b_p)
+        self.assertNotIn("безличный живой тон на «ты»", mode_b_p)
+        self.assertIn("твой кейс", mode_b_p)
+        self.assertIn("ваш кейс", mode_b_p)
+        self.assertIn("ты писал", mode_b_p)
+        self.assertIn("вы писали", mode_b_p)
         self.assertTrue(bool(buttons))
 
     # =========================================================================
@@ -1759,6 +1766,8 @@ class TestPersonalizedProactiveOutreach(unittest.IsolatedAsyncioTestCase):
             res_theo = await generate_personalized_outreach_message(9903, prof_theo)
         self.assertIsNone(res_theo)
         self.assertIn("общий теоретический вопрос о практике", captured_prompts[0])
+        self.assertIn("без официоза", captured_prompts[0])
+        self.assertNotIn("безличный живой тон на «ты»", captured_prompts[0])
 
     async def test_lane4_fdi_decimals_closure_word_boundary_oblique_and_entity_cooldown(self):
         """Регрессии Lane 4: голые десятичные числа, 'только зуб ноет', словограницы IDS, 'коллеге', бренд+стем хеш и временный entity error."""

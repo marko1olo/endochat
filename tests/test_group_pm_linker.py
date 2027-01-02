@@ -128,7 +128,9 @@ class TestSnippetAndNotificationFormatting(unittest.TestCase):
             group_link="https://t.me/c/1617420995/1234",
             parent_snippet="Коллеги, какой цемент взять?",
         )
-        self.assertIn("💬 <b>Ответ на ваше сообщение в группе</b>", text)
+        self.assertIn("💬 <b>Ответ в группе</b>", text)
+        self.assertIn("пишет в ответ:", text)
+        self.assertNotIn("ответил(а)", text)
         self.assertIn("Д-р Иванов &lt;Ортопед&gt;", text)
         self.assertIn("https://t.me/c/1617420995/1234", text)
         self.assertIn("Коллеги, какой цемент взять?", text)
@@ -143,6 +145,8 @@ class TestSnippetAndNotificationFormatting(unittest.TestCase):
             group_link="https://t.me/c/1617420995/5678",
         )
         self.assertIn("🏷️ <b>Вас упомянули в группе</b>", text)
+        self.assertIn("упомянул вас в ветке:", text)
+        self.assertNotIn("обратился(лась)", text)
         self.assertIn("Д-р Смирнова", text)
         self.assertIn("https://t.me/c/1617420995/5678", text)
         self.assertIsNotNone(buttons)
@@ -1375,6 +1379,80 @@ class TestDisputeAndHighlightPings(unittest.IsolatedAsyncioTestCase):
             res = await evaluate_and_send_dispute_and_highlight_pings(MockBot(), now=now_msk)
         self.assertEqual(triage_timeouts, [90.0])
         self.assertEqual(sorted(res["highlight_recipients"]), [401, 402, 403, 404])
+
+    async def test_highlight_wave_propagates_avoid_openers_and_live_register(self):
+        """
+        Механика Б передаёт avoid_openers между получателями волны (анти-копипаст),
+        промпты допускают живые «ты» и «вы» без официоза, без «вкусного/полезного» и канцелярских зачинов.
+        """
+        await database.init_db()
+        now_msk = datetime(2026, 12, 27, 14, 0, 0)
+        now_aware = now_msk.replace(tzinfo=timezone(timedelta(hours=3)))
+        await database.save_message(9601, 111, "Д-р А", None, "Перфорация 4.6 и выбор биокерамики", now_aware - timedelta(minutes=25))
+        await database.save_message(9602, 112, "Д-р Б", None, "Сначала гемостаз, затем МТА.", now_aware - timedelta(minutes=15), reply_to_msg_id=9601)
+        await database.save_message(9603, 111, "Д-р А", None, "Экссудат умеренный, коффердам стоит.", now_aware - timedelta(minutes=10), reply_to_msg_id=9602)
+
+        pings = {}
+        for uid in (501, 502):
+            pings[str(uid)] = {"bot_id": 7971556097, "last_activity": (now_msk - timedelta(days=3)).isoformat()}
+            await database.save_pm_message(uid, "User", "Вопрос по эндодонтии 4.6")
+            await database.save_user_memory(uid, specialty="Эндодонтист", clinical_summary="Перелечивание каналов")
+        self._write_state({"pm_pings": pings})
+
+        highlight_prompts = []
+
+        async def fake_llm(prompt, ctx, timeout=30.0):
+            if ctx.get("kind") == "pm_ping_triage":
+                return _DummyLlmResp(json.dumps({
+                    "is_dispute_or_gold": True,
+                    "mode": "highlight",
+                    "topic": "Биокерамика 4.6",
+                    "dispute_summary": "Гемостаз перед МТА.",
+                    "root_msg_id": 9601,
+                    "participant_ids": [111, 112],
+                    "specialty_tags": ["эндодонтия"],
+                }, ensure_ascii=False)), None
+            highlight_prompts.append(prompt)
+            if len(highlight_prompts) == 1:
+                return _DummyLlmResp("<b>Перфорация 4.6:</b> Д-р А и Д-р Б спорят, делать ли гемостаз до МТА."), None
+            return _DummyLlmResp("Гемостаз до МТА при умеренном экссудате — Д-р А и Д-р Б разбирают 4.6."), None
+
+        class MockBot:
+            async def send_message(self, *args, **kwargs):
+                return MagicMock(id=2)
+
+        with patch("group_pm_linker.generate_gemini_text_async", side_effect=fake_llm), \
+             patch("assistant.is_ping_quiet_hours", return_value=False), \
+             patch("assistant.get_msk_now", return_value=now_msk):
+            res = await evaluate_and_send_dispute_and_highlight_pings(MockBot(), now=now_msk)
+
+        self.assertEqual(len(res["highlight_recipients"]), 2)
+        self.assertEqual(len(highlight_prompts), 2)
+        self.assertIn("без официоза", highlight_prompts[0])
+        self.assertIn("держи один регистр", highlight_prompts[0])
+        self.assertNotIn("вкусного/полезного", highlight_prompts[0])
+        self.assertIn("Перфорация 4.6: Д-р А и Д-р Б спорят", highlight_prompts[1])
+
+        # Обратно совместимый прямой вызов без avoid_openers и проверка промпта Механики А
+        dispute_prompts = []
+
+        async def capture_prompt_llm(prompt, ctx, timeout=30.0):
+            dispute_prompts.append(prompt)
+            return _DummyLlmResp("При умеренном экссудате в 4.6 важнее сначала остановить кровоточивость и только потом укладывать МТА."), None
+
+        triage = {
+            "topic": "Перфорация 4.6",
+            "dispute_summary": "Гемостаз перед МТА",
+            "participant_names": ["Д-р А"],
+            "specialty_tags": ["эндодонтия"],
+        }
+        msgs = [{"msg_id": 1, "sender_name": "Д-р А", "text": "Кровит 4.6"}]
+        await group_pm_linker._generate_highlight_teaser(capture_prompt_llm, triage, msgs, sample_uid=501)
+        await group_pm_linker._generate_dispute_commentary(capture_prompt_llm, triage, msgs, sample_uid=501)
+        self.assertEqual(len(dispute_prompts), 2)
+        self.assertIn("без официоза", dispute_prompts[1])
+        self.assertIn("держи один регистр", dispute_prompts[1])
+        self.assertNotIn("например: «В чате сейчас разбирается тема", dispute_prompts[1])
 
 
 if __name__ == "__main__":

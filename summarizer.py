@@ -247,19 +247,23 @@ def build_clinical_assistant_cta(format_type: str = "telegraph", summary_text: s
 
     elif format_type == "telegram":
         if is_imaging:
-            return (
-                f"💬 <i>Есть свой снимок, срез КЛКТ или фото канала? Перешлите в ЛС {link} — "
-                f"разберём детали приватно без выноса в общий чат.</i>"
+            imaging_hooks = (
+                f"💬 <i>Есть свой снимок, срез КЛКТ или фото канала? Перешлите в ЛС {link} — разберём детали приватно, не вынося в общий чат.</i>",
+                f"💬 <i>Снимок или срез КЛКТ по своему пациенту удобно прислать в ЛС {link} — посмотрим спокойно и без лишней ленты.</i>",
             )
+            return random.choice(imaging_hooks)
         if is_pharma:
-            return (
-                f"💬 <i>Нужен точный расчёт карпул, дозировок или проверка совместимости по весу и соматике? "
-                f"Напишите текстом или голосом в ЛС {link}.</i>"
+            pharma_hooks = (
+                f"💬 <i>Нужен расчёт карпул, дозировок или проверка совместимости по весу и соматике? Напишите текстом или голосом в ЛС {link}.</i>",
+                f"💬 <i>Перепроверить дозировку или лимит анестетика по весу и соматике можно быстро в ЛС {link} — текстом или голосовым.</i>",
             )
+            return random.choice(pharma_hooks)
         hooks = (
-            f"💬 <i>Появился кейс у кресла? В ЛС {link} можно прислать фото, рентген, голосовое или видео-кружок — ответ и статьи PubMed будут приватно у вас.</i>",
+            f"💬 <i>Появился кейс у кресла? В ЛС {link} можно прислать фото, рентген, голосовое или кружок — ответ и статьи PubMed будут приватно у вас.</i>",
             f"💬 <i>Кстати, в ЛС {link} удобно переслать снимок или надиктовать случай голосом, чтобы не выносить детали в общий чат.</i>",
             f"💬 <i>Если хочется перепроверить тактику или подтянуть источники PubMed по своему пациенту — пишите или шлите фото в ЛС {link}.</i>",
+            f"💬 <i>Сложный вопрос между приёмами можно разобрать тет-а-тет в ЛС {link}: принимает текст, голос и снимки.</i>",
+            f"💬 <i>Нужен второй взгляд на случай без шума в общей ленте? Напишите в ЛС {link}.</i>",
         )
         return random.choice(hooks)
     return ""
@@ -1555,13 +1559,27 @@ def _is_useful_text(text_lower):
     return dental_vocab.has_dental_term(text_lower)
 
 
+_DAILY_DIGEST_HEADERS_ENDO = (
+    "🎓 Эндодонтический дайджест «EndoHelper чат»",
+    "🩺 Разборы за сутки — «EndoHelper чат»",
+    "📋 Главное за день в «EndoHelper чат»",
+)
+_DAILY_DIGEST_HEADERS_STOM = (
+    "🎓 Дайджест «Чат УЧИМСЯ ВМЕСТЕ»",
+    "🩺 Разборы за сутки — «Чат УЧИМСЯ ВМЕСТЕ»",
+    "📋 Главное за день в «Чат УЧИМСЯ ВМЕСТЕ»",
+)
+
 _BOT_DIGEST_PREFIXES = (
     "🎓 Дайджест из чата",
+    "🎓 Дайджест «",
     "🎓 Эндодонтический дайджест",
     "📄 Клинический Дайджест",
     "📄 Клинический Вестник",
     "🗞 КЛИНИЧЕСКИЙ ВЕСТНИК",
     "📑 КЛИНИЧЕСКИЕ ИТОГИ НЕДЕЛИ",
+    *_DAILY_DIGEST_HEADERS_ENDO,
+    *_DAILY_DIGEST_HEADERS_STOM,
 )
 
 _VISION_WRAPPER_TAG_RE = re.compile(r'</?(?:разбор|до\s+\d+\s+симв|\d+\s+симв)>', re.IGNORECASE)
@@ -1577,7 +1595,8 @@ def _is_bot_digest_message(text: str) -> bool:
     if not text:
         return False
     stripped = text.strip()
-    if stripped.startswith(_BOT_DIGEST_PREFIXES):
+    plain_head = re.sub(r"</?(?:b|strong|i|em)>", "", stripped[:160], flags=re.IGNORECASE).strip()
+    if stripped.startswith(_BOT_DIGEST_PREFIXES) or plain_head.startswith(_BOT_DIGEST_PREFIXES):
         return True
     if "👉 ЧИТАТЬ ПОЛНЫЙ ВЫПУСК" in stripped and "Клинический ассистент" in stripped:
         return True
@@ -1766,9 +1785,10 @@ def _extract_digest_topics(html_doc: str, max_t: int = 3, include_dynamic_sectio
 def _build_daily_teaser(full_html: str, date_str: str, page_url, is_endo: bool) -> str:
     """Формирует тизер дневного дайджеста только из реальных тем выпуска или нейтрального фоллбэка."""
     intros = [
-        "⚡️ Свежий дайджест обсуждений и разборов сообщества за последние 24 часа.",
-        "📋 Сводка ключевых тем, вопросов и практических выводов дня.",
-        "🩺 Обзор профессиональных дискуссий сообщества за сутки.",
+        "Коротко о том, что обсуждали и разбирали в чате за сутки.",
+        "Собрали главные вопросы и рабочие выводы прошедшего дня.",
+        "Ключевые клинические разборы и дискуссии последних 24 часов.",
+        "Что запомнилось в переписке врачей за день — главное ниже.",
     ]
     sel_intro = random.choice(intros)
     dynamic_topics = _extract_digest_topics(full_html, max_t=3, include_dynamic_sections=False)
@@ -1783,9 +1803,10 @@ def _build_daily_teaser(full_html: str, date_str: str, page_url, is_endo: bool) 
         sel_cta = "📄 <b>Полный иллюстрированный выпуск доступен в прикрепленном PDF-файле ниже 👇</b>"
 
     cta_telegram = build_clinical_assistant_cta("telegram", summary_text=full_html)
-    title = "Эндодонтический дайджест «EndoHelper чат»" if is_endo else "Дайджест «Чат УЧИМСЯ ВМЕСТЕ»"
+    header_pool = _DAILY_DIGEST_HEADERS_ENDO if is_endo else _DAILY_DIGEST_HEADERS_STOM
+    emoji_prefix, title = random.choice(header_pool).split(" ", 1)
     return (
-        f"🎓 <b>{title} ({date_str})</b>\n\n"
+        f"{emoji_prefix} <b>{title} ({date_str})</b>\n\n"
         f"{sel_intro}\n\n"
         f"{sel_bullets}\n\n"
         f"{sel_cta}\n\n"

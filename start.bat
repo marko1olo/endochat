@@ -27,6 +27,9 @@ if not exist "%~dp0config.py" if exist "%~dp0config.example.py" goto copy_config
 %PYTHON_CMD% -X utf8 -c "import telethon, dotenv, aiosqlite, google.genai, groq, httpx, openai, PIL, cv2, ddgs, tavily, html_telegraph_poster" >nul 2>nul
 if errorlevel 1 goto install_deps
 
+set "WATCHDOG_EXIT_COUNT=0"
+set "MAX_WATCHDOG_EXITS=3"
+
 :loop
 %PYTHON_CMD% -X utf8 -c "import runtime_guard; runtime_guard.disable_console_quick_edit()" >nul 2>nul
 echo %DATE% %TIME% - Starting stomat bot...
@@ -34,11 +37,27 @@ echo %DATE% %TIME% - Starting stomat bot...
 %PYTHON_CMD% -X utf8 -u "%~dp0main.py"
 set "BOT_EXIT=%ERRORLEVEL%"
 if "%BOT_EXIT%"=="75" goto already_running
+if "%BOT_EXIT%"=="78" goto watchdog_exit
+set "WATCHDOG_EXIT_COUNT=0"
 echo %DATE% %TIME% - Bot stopped with code %BOT_EXIT%. Restart in 5 seconds...
 >> "%SUPERVISOR_LOG%" echo %DATE% %TIME% - Bot stopped with code %BOT_EXIT%. Restart in 5 seconds...
 timeout /t 5 /nobreak >nul 2>nul
 if errorlevel 1 ping -n 6 127.0.0.1 >nul
 goto loop
+
+:watchdog_exit
+set /a WATCHDOG_EXIT_COUNT+=1
+if %WATCHDOG_EXIT_COUNT% GEQ %MAX_WATCHDOG_EXITS% goto watchdog_limit_reached
+echo %DATE% %TIME% - [WATCHDOG] Bot exited with code 78 (%WATCHDOG_EXIT_COUNT%/%MAX_WATCHDOG_EXITS%). Restart in 30 seconds...
+>> "%SUPERVISOR_LOG%" echo %DATE% %TIME% - [WATCHDOG] Bot exited with code 78 (%WATCHDOG_EXIT_COUNT%/%MAX_WATCHDOG_EXITS%). Restart in 30 seconds...
+timeout /t 30 /nobreak >nul 2>nul
+if errorlevel 1 ping -n 31 127.0.0.1 >nul
+goto loop
+
+:watchdog_limit_reached
+echo %DATE% %TIME% - [ERROR] Watchdog exit code 78 repeated %WATCHDOG_EXIT_COUNT% times consecutively. Stopping supervisor to prevent restart loop and API hammering. Check bot_watchdog_dump.txt.
+>> "%SUPERVISOR_LOG%" echo %DATE% %TIME% - [ERROR] Watchdog exit code 78 repeated %WATCHDOG_EXIT_COUNT% times consecutively. Stopping supervisor to prevent restart loop and API hammering. Check bot_watchdog_dump.txt.
+exit /b 78
 
 :already_running
 echo %DATE% %TIME% - Another bot instance is already running (code 75). Supervisor exiting cleanly.

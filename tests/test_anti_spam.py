@@ -454,3 +454,174 @@ def test_unique_message_edit_and_ocr_do_not_self_flag_duplicate_x3(isolated_mod_
     assert "дубль_x2" in r_dup2.signals.clue_tags
     assert r_dup3.signals.duplicate_count == 2, f"expected 2, got {r_dup3.signals.duplicate_count}: {r_dup3.signals.clue_tags}"
     assert "дубль_x3" in r_dup3.signals.clue_tags
+
+
+def test_fail_open_on_trust_and_sender_perm_errors_and_bot_rights_not_cached(isolated_mod_db):
+    bot = MagicMock()
+    bot.get_me = AsyncMock(return_value=SimpleNamespace(id=777))
+    bot.get_permissions = AsyncMock(side_effect=RuntimeError("RPC timeout"))
+    bot.delete_messages = AsyncMock()
+    bot.edit_permissions = AsyncMock()
+
+    ev = _make_event("Наш чат «Yчимся вмeсте» пеpеносится! https://evil.example/join", msg_id=910, sender_id=611001)
+
+    # 1. DB trust failure MUST fail open (allow, trust_unavailable), never call LLM or mute
+    with patch("anti_spam.database.get_sender_trust_stats", new=AsyncMock(side_effect=RuntimeError("DB locked"))), \
+         patch("anti_spam.gemini_client.create_decision_async", new=AsyncMock()) as dec_mock:
+        r_db = asyncio.run(anti_spam.check_and_handle_group_message(bot, ev, text=ev.message.message, sender_id=611001, admin_ids={900001}))
+    assert r_db.action == "allow" and r_db.reason == "trust_unavailable"
+    dec_mock.assert_not_awaited()
+    bot.delete_messages.assert_not_awaited()
+    bot.edit_permissions.assert_not_awaited()
+
+    # 2. Sender permissions RPC failure (exception OR ok=False) MUST fail open
+    with patch("anti_spam.gemini_client.create_decision_async", new=AsyncMock()) as dec_mock:
+        r_sp_exc = asyncio.run(anti_spam.check_and_handle_group_message(bot, ev, text=ev.message.message, sender_id=611001, admin_ids={900001}))
+    assert r_sp_exc.action == "allow" and r_sp_exc.reason == "sender_perm_unavailable"
+    dec_mock.assert_not_awaited()
+
+    failed_out = SimpleNamespace(ok=False, value=None, reason="timeout")
+    with patch("anti_spam.tg_safety.get_permissions", new=AsyncMock(return_value=failed_out)), \
+         patch("anti_spam.gemini_client.create_decision_async", new=AsyncMock()) as dec_mock:
+        r_sp_false = asyncio.run(anti_spam.check_and_handle_group_message(bot, ev, text=ev.message.message, sender_id=611001, admin_ids={900001}))
+    assert r_sp_false.action == "allow" and r_sp_false.reason == "sender_perm_unavailable"
+    dec_mock.assert_not_awaited()
+
+    # 3. _get_bot_mod_rights MUST NOT cache partial/failed get_me or get_permissions results
+    anti_spam._BOT_RIGHTS_CACHE.clear()
+    with patch("anti_spam.tg_safety.guard", new=AsyncMock(return_value=SimpleNamespace(ok=False, value=None, reason="err"))), \
+         patch("anti_spam.tg_safety.get_permissions", new=AsyncMock(return_value=SimpleNamespace(ok=True, value=SimpleNamespace(is_creator=False, delete_messages=True, ban_users=True)))):
+        asyncio.run(anti_spam._get_bot_mod_rights(bot, -1001234567890))
+    assert -1001234567890 not in anti_spam._BOT_RIGHTS_CACHE
+
+    with patch("anti_spam.tg_safety.guard", new=AsyncMock(return_value=SimpleNamespace(ok=True, value=SimpleNamespace(id=777)))), \
+         patch("anti_spam.tg_safety.get_permissions", new=AsyncMock(return_value=SimpleNamespace(ok=False, value=None, reason="timeout"))):
+        asyncio.run(anti_spam._get_bot_mod_rights(bot, -1001234567890))
+    assert -1001234567890 not in anti_spam._BOT_RIGHTS_CACHE
+
+    with patch("anti_spam.tg_safety.guard", new=AsyncMock(return_value=SimpleNamespace(ok=True, value=SimpleNamespace(id=777)))), \
+         patch("anti_spam.tg_safety.get_permissions", new=AsyncMock(return_value=SimpleNamespace(ok=True, value=SimpleNamespace(is_creator=False, delete_messages=True, ban_users=True)))):
+        rights = asyncio.run(anti_spam._get_bot_mod_rights(bot, -1001234567890))
+    assert rights == (True, True)
+    assert -1001234567890 in anti_spam._BOT_RIGHTS_CACHE
+
+
+def test_url_normalization_subdomains_doi_jaccard_spaced_and_hijack_surface():
+    # Confusable dots, zero-width chars, Cyrillic t.мe/+invite, backslash authority, hxxps://
+    sig_dots = anti_spam.extract_message_signals("Зайди на scam\u2024info, bad\u3002app, evil\uff0elink, сайт\u2024рф и fake.cc")
+    for expected in ("scam.info", "bad.app", "evil.link", "сайт.рф", "fake.cc"):
+        assert expected in sig_dots.all_urls, f"Missing {expected} in {sig_dots.all_urls}"
+    defanged = anti_spam.defang_text_urls("stomshop.pro join.link my.app сайт.рф test.info")
+    for expected in ("stomshop[.]pro", "join[.]link", "my[.]app", "сайт[.]рф", "test[.]info"):
+        assert expected in defanged, f"Missing {expected} in {defanged}"
+
+    sig_zw_tme = anti_spam.extract_message_signals("hxxps://t\u200b\u2024мe/+SecretInvite")
+    assert sig_zw_tme.has_invite_url is True
+    assert sig_zw_tme.external_urls
+
+    sig_bs = anti_spam.extract_message_signals("Смотри статью https://evil.com\\@pubmed.ncbi.nlm.nih.gov/123")
+    assert anti_spam._extract_host("https://evil.com\\@pubmed.ncbi.nlm.nih.gov/123") == "evil.com"
+    assert sig_bs.external_urls, "Backslash authority spoof must be treated as external"
+    assert anti_spam._is_legit_clinical_host(
+        anti_spam._extract_host("https://pubmed.ncbi.nlm.nih.gov\\@evil.com"),
+        "https://pubmed.ncbi.nlm.nih.gov\\@evil.com",
+    ) is False
+
+    # Full multi-label subdomain extraction
+    sig_wiley = anti_spam.extract_message_signals("Статья на onlinelibrary.wiley.com и https://onlinelibrary.wiley.com/doi/10.1002/aej.1")
+    assert "onlinelibrary.wiley.com" in sig_wiley.all_urls
+    assert sig_wiley.external_urls == []
+
+    # DOIs/URLs must NOT trigger _SCAM_JOB_MONEY_RE
+    sig_doi = anti_spam.extract_message_signals("Исследование https://doi.org/10.1016/j.joen.2026.01.001 (doi: 10.1016/j.joen.2026.05.002)")
+    assert sig_doi.is_job_money_clue is False
+    assert anti_spam.extract_message_signals("Пиши wa.me/79991234567").is_job_money_clue is True
+
+    # Multi-space word breaks preserved in _collapse_spaced_letters
+    assert anti_spam._collapse_spaced_letters("п л а ч у  р а б о т а") == "плачу  работа"
+
+    # Duplicate burst: tooth 36 vs tooth 11 sharing >45-char opener must NOT flag
+    opener = "Коллеги, добрый вечер! Подскажите, пожалуйста, тактику по зубу "
+    prev_36 = opener + "36 с хроническим периодонтитом и кистой"
+    cur_11 = opener + "11 после травмы со сколом коронки"
+    assert len(opener) > 45
+    sig_diff = anti_spam.extract_message_signals(cur_11, recent_sender_texts=[prev_36])
+    assert sig_diff.is_duplicate_burst is False and sig_diff.duplicate_count == 0
+    sig_same = anti_spam.extract_message_signals(prev_36, recent_sender_texts=[prev_36])
+    assert sig_same.is_duplicate_burst is True and sig_same.duplicate_count == 1
+
+    # Trusted drug/crypto hijack check includes hidden_text_urls, inline_button_urls, webpage_preview_urls, has_invite_url
+    wl_stats = {"whitelisted": True, "msg_count": 20, "pm_count": 0, "has_clinical_summary": True}
+    ent = type("MessageEntityTextUrl", (), {"url": "https://pubmed.ncbi.nlm.nih.gov/"})()
+    msg_hid = SimpleNamespace(entities=[ent], reply_markup=None, fwd_from=None, reply_to_msg_id=None, reply_to=None, media=None)
+    assert anti_spam.should_evaluate_candidate(anti_spam.extract_message_signals("Buy USDT crypto now", msg_hid), wl_stats) == (True, True)
+    btn_markup = SimpleNamespace(rows=[SimpleNamespace(buttons=[SimpleNamespace(url="https://pubmed.ncbi.nlm.nih.gov/")])])
+    msg_btn = SimpleNamespace(entities=[], reply_markup=btn_markup, fwd_from=None, reply_to_msg_id=None, reply_to=None, media=None)
+    assert anti_spam.should_evaluate_candidate(anti_spam.extract_message_signals("Buy USDT crypto now", msg_btn), wl_stats) == (True, True)
+    wp_media = SimpleNamespace(webpage=SimpleNamespace(url="https://pubmed.ncbi.nlm.nih.gov/"))
+    msg_wp = SimpleNamespace(entities=[], reply_markup=None, fwd_from=None, reply_to_msg_id=None, reply_to=None, media=wp_media)
+    assert anti_spam.should_evaluate_candidate(anti_spam.extract_message_signals("Buy USDT crypto now", msg_wp), wl_stats) == (True, True)
+    assert anti_spam.should_evaluate_candidate(anti_spam.extract_message_signals("Buy USDT crypto tg://join?invite=abc"), wl_stats) == (True, True)
+
+
+def test_report_alert_url_hash_mod_act_partial_wl_bool_and_html_preserve(isolated_mod_db):
+    bot = MagicMock()
+    bot.get_me = AsyncMock(return_value=SimpleNamespace(id=777))
+    bot.get_permissions = AsyncMock(side_effect=lambda cid, uid: SimpleNamespace(is_creator=False, is_admin=(uid == 777), delete_messages=True, ban_users=True))
+    bot.delete_messages = AsyncMock(return_value=[])
+    bot.edit_permissions = AsyncMock(return_value=True)
+    bot.send_message = AsyncMock(return_value=SimpleNamespace(id=1))
+
+    # 1. Distinct URLs with identical prefix text must BOTH alert in report_only
+    gray_dec = ({"is_migration_phishing": 0.72, "is_job_or_money_scam": 0.1, "is_drug_or_crypto_spam": 0.05, "is_legit_medical_or_meta": 0.2}, None)
+    prefix = "Посмотрите срочно новый переезд нашего стоматологического чата тут "
+    ev_u1 = _make_event(prefix + "https://phish-one.example/a", msg_id=950, sender_id=622001)
+    ev_u2 = _make_event(prefix + "https://phish-two.example/b", msg_id=951, sender_id=622001)
+    with patch("anti_spam.gemini_client.create_decision_async", new=AsyncMock(return_value=gray_dec)), \
+         patch("anti_spam.tg_safety.notify_admins", new=AsyncMock(return_value={900001: True})) as notify_mock:
+        asyncio.run(anti_spam.check_and_handle_group_message(bot, ev_u1, text=ev_u1.message.message, sender_id=622001, admin_ids={900001}, alert_ids=[900001]))
+        r_u2 = asyncio.run(anti_spam.check_and_handle_group_message(bot, ev_u2, text=ev_u2.message.message, sender_id=622001, admin_ids={900001}, alert_ids=[900001]))
+    assert notify_mock.await_count == 2
+
+    # 2. mod:act where delete succeeds & mute fails -> manual_delete_only (non-terminal), retry succeeds!
+    bot.edit_permissions = AsyncMock(side_effect=RuntimeError("mute failed"))
+    cb_act1 = SimpleNamespace(sender_id=900001, chat_id=900001, answer=AsyncMock(), edit=AsyncMock(), get_message=AsyncMock(return_value=SimpleNamespace(message="Alert")))
+    asyncio.run(anti_spam.handle_moderation_callback(bot, cb_act1, f"mod:act:{r_u2.event_id}", admin_ids={900001}, alert_ids=[900001]))
+    rec_mid = asyncio.run(database.get_moderation_event(r_u2.event_id))
+    assert rec_mid["action"] == "manual_delete_only"
+
+    bot.delete_messages.reset_mock()
+    bot.edit_permissions = AsyncMock(return_value=True)
+    cb_act2 = SimpleNamespace(sender_id=900001, chat_id=900001, answer=AsyncMock(), edit=AsyncMock(), get_message=AsyncMock(return_value=SimpleNamespace(message="Alert")))
+    asyncio.run(anti_spam.handle_moderation_callback(bot, cb_act2, f"mod:act:{r_u2.event_id}", admin_ids={900001}, alert_ids=[900001]))
+    rec_done = asyncio.run(database.get_moderation_event(r_u2.event_id))
+    assert rec_done["action"] == "manual_mute_delete"
+    bot.delete_messages.assert_not_awaited()
+    bot.edit_permissions.assert_awaited_once()
+
+    # 3. mod:wl checks boolean return value of add_user_to_whitelist
+    ev_wl = _make_event("Переезжаем? https://phish-three.example/c", msg_id=952, sender_id=622002)
+    with patch("anti_spam.gemini_client.create_decision_async", new=AsyncMock(return_value=gray_dec)):
+        r_wl = asyncio.run(anti_spam.check_and_handle_group_message(bot, ev_wl, text=ev_wl.message.message, sender_id=622002, admin_ids={900001}, alert_ids=[900001]))
+    cb_wl_fail = SimpleNamespace(sender_id=900001, chat_id=900001, answer=AsyncMock(), edit=AsyncMock(), get_message=AsyncMock(return_value=SimpleNamespace(message="Alert")))
+    with patch("anti_spam.database.add_user_to_whitelist", new=AsyncMock(return_value=False)):
+        asyncio.run(anti_spam.handle_moderation_callback(bot, cb_wl_fail, f"mod:wl:{r_wl.event_id}", admin_ids={900001}, alert_ids=[900001]))
+    assert "не удалось" in cb_wl_fail.answer.call_args[0][0].lower()
+    assert asyncio.run(database.get_moderation_event(r_wl.event_id))["action"] == "report_only"
+
+    # 4. mod: alert edit preserves pre-formatted entities (<b>/<code>) while escaping untrusted <script>
+    from telethon.tl.types import MessageEntityBold, MessageEntityCode
+    raw_alert = "Антиспам\n<script>x</script>"
+    ents = [
+        MessageEntityBold(offset=0, length=len("Антиспам")),
+        MessageEntityCode(offset=len("Антиспам\n"), length=len("<script>x</script>")),
+    ]
+    cb_html = SimpleNamespace(
+        sender_id=900001, chat_id=900001, answer=AsyncMock(), edit=AsyncMock(),
+        get_message=AsyncMock(return_value=SimpleNamespace(message=raw_alert, entities=ents)),
+    )
+    asyncio.run(anti_spam.handle_moderation_callback(bot, cb_html, f"mod:ign:{r_wl.event_id}", admin_ids={900001}, alert_ids=[900001]))
+    edited_html = cb_html.edit.call_args[0][0]
+    assert "<strong>Антиспам</strong>" in edited_html or "<b>Антиспам</b>" in edited_html
+    assert "<code>&lt;script&gt;x&lt;/script&gt;</code>" in edited_html
+    assert "<script>" not in edited_html
