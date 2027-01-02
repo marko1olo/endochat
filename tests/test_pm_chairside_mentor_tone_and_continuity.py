@@ -82,6 +82,10 @@ class TestPMChairsideMentorToneAndContinuity(unittest.IsolatedAsyncioTestCase):
             "какой торк выставить?",
             "чем промыть после извлечения?",
             "что дальше делать?",
+            "витягнув відламок",
+            "витягнула файл",
+            "вийняв штифт",
+            "вийняла коронку",
         ]
         for phrase in phrases:
             with self.subTest(phrase=phrase):
@@ -512,6 +516,84 @@ class TestPMChairsideMentorToneAndContinuity(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(fp1, fp2)
         self.assertNotEqual(fp1, fp3)
         self.assertEqual(len(fp1), 32)
+
+    async def test_trivial_laugh_never_enters_deferred_pm_jobs(self):
+        for laugh in ("ахах", "хаха", "ха-ха", "ахаха", "лол", "lol", "хех"):
+            self.assertTrue(assistant.is_emoji_or_interjection(laugh), f"Expected trivial interjection: {laugh!r}")
+        for clinical in ("хлор", "характер", "Яка доза артикаїну для зуба 36?"):
+            self.assertFalse(assistant.is_emoji_or_interjection(clinical), f"Unexpected interjection: {clinical!r}")
+
+        mock_client = _create_mock_client()
+        mock_event = MagicMock()
+        mock_event.chat_id = 777111999
+        mock_event.sender_id = 777111999
+        mock_event.message = MagicMock(
+            id=990,
+            message="ахах",
+            text="ахах",
+            photo=None,
+            video=None,
+            voice=None,
+            audio=None,
+            video_note=None,
+            document=None,
+        )
+        mock_enqueue = AsyncMock(return_value=123)
+        with patch("assistant.database.save_pm_message", AsyncMock(return_value=20)), \
+             patch("assistant.database.get_last_pm_messages", AsyncMock(return_value=[])), \
+             patch("assistant.database.get_user_interactive_state", AsyncMock(return_value=None)), \
+             patch("assistant.database.get_user_profile", AsyncMock(return_value={})), \
+             patch("assistant.database.get_user_recent_group_messages", AsyncMock(return_value=[])), \
+             patch("assistant.database.enqueue_deferred_pm_job", mock_enqueue), \
+             patch("assistant.user_memory.get_clinician_memory", AsyncMock(return_value={})), \
+             patch("assistant.user_memory.update_clinician_memory_async", AsyncMock()), \
+             patch("assistant.generate_gemini_text_async", AsyncMock(return_value=(None, "503_down"))), \
+             patch("assistant.tg_safety.send_message", AsyncMock(return_value=MagicMock(ok=True, value=MagicMock(id=321)))), \
+             patch("assistant.send_message_chunks_async", AsyncMock(return_value=MagicMock(ok=True, value=MagicMock(id=321), sent_count=1))):
+            await assistant.handle_private_message(mock_client, mock_event)
+
+        mock_enqueue.assert_not_awaited()
+
+    async def test_non_dental_progress_phrases_do_not_hijack_chairside_mentor(self):
+        for phrase in ("достал этот интерфейс", "сделал перерыв", "снял вопрос"):
+            with self.subTest(phrase=phrase):
+                mock_client = _create_mock_client()
+                mock_event = MagicMock()
+                mock_event.chat_id = 777111998
+                mock_event.sender_id = 777111998
+                mock_event.message = MagicMock(
+                    id=991,
+                    message=phrase,
+                    text=phrase,
+                    photo=None,
+                    video=None,
+                    voice=None,
+                    audio=None,
+                    video_note=None,
+                    document=None,
+                )
+                captured_prompts = []
+
+                async def fake_gen(prompt, _ctx, timeout=300.0, **kwargs):
+                    captured_prompts.append(prompt)
+                    return MagicMock(text="Понял, без проблем."), None
+
+                with patch("assistant.database.save_pm_message", AsyncMock(return_value=21)), \
+                     patch("assistant.database.get_last_pm_messages", AsyncMock(return_value=[])), \
+                     patch("assistant.database.get_user_interactive_state", AsyncMock(return_value=None)), \
+                     patch("assistant.database.get_user_profile", AsyncMock(return_value={})), \
+                     patch("assistant.database.get_user_recent_group_messages", AsyncMock(return_value=[])), \
+                     patch("assistant.user_memory.get_clinician_memory", AsyncMock(return_value={})), \
+                     patch("assistant.user_memory.update_clinician_memory_async", AsyncMock()), \
+                     patch("assistant.generate_gemini_text_async", side_effect=fake_gen), \
+                     patch("assistant.check_response_quality", AsyncMock(return_value=(True, "ok"))), \
+                     patch("assistant.send_message_chunks_async", AsyncMock(return_value=MagicMock(ok=True, value=MagicMock(id=322), sent_count=1))), \
+                     patch("assistant._async_pm_supplement_job", AsyncMock()):
+                    await assistant.handle_private_message(mock_client, mock_event)
+
+                self.assertTrue(captured_prompts)
+                self.assertNotIn("ДИРЕКТИВА CHAIRSIDE MENTOR (ход процедуры у кресла)", captured_prompts[-1])
+                self.assertNotIn("2. CHAIRSIDE MENTOR (2–4 ЕМКИХ ПРЕДЛОЖЕНИЯ)", captured_prompts[-1])
 
 
 if __name__ == "__main__":

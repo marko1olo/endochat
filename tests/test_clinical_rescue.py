@@ -263,30 +263,32 @@ def _run_tests_impl():
         cur.execute("SELECT msg_id FROM bot_sent_messages WHERE msg_id = 9999")
         check("production-схема: bot_sent_messages записан", cur.fetchone() is not None)
 
-    print("\n[7] Ликвидация слепого спасения и фильтрация не-клинических изображений")
-    # Реальный инцидент: скриншот интерфейса бота с текстом рекламы
-    check("инцидент: скриншот интерфейса бота отклонен",
+    print("\n[7] Ликвидация слепого спасения и фильтрация через VLM JSON modality (без хрупких регулярок)")
+    check("VLM JSON NON_DENTAL отклонен при рекламном тексте",
           not cr.is_clinical_rescue_candidate("Коллеги! Переходите в бесплатного чат бота...", True,
-                                              media_description="На снимке интерфейс цифрового комплекса Docendo Discimus, зубы отсутствуют"))
-    check("инцидент: фото 2 из альбома без текста с интерфейсом отклонено",
-          not cr.is_clinical_rescue_candidate("", True,
-                                              media_description="На снимке интерфейс цифрового комплекса Docendo Discimus, зубы отсутствуют"))
-    check("мем со снимком отклонен",
+                                              media_description='На снимке интерфейс бота.\n[МЕТАДАННЫЕ]\n{"modality": "NON_DENTAL"}'))
+    check("VLM JSON NON_DENTAL отклонен даже при клиническом тексте",
+          not cr.is_clinical_rescue_candidate("Снимок 46 зуба", True,
+                                              media_description='Скриншот экрана меню\n[МЕТАДАННЫЕ]\n{"modality": "NON_DENTAL"}'))
+    check("анти-регулярка: 'Зуб 46 отсутствует, на месте 45 имплантат.' НЕ отклонено",
+          cr.is_clinical_rescue_candidate("", True,
+                                          media_description="Зуб 46 отсутствует, на месте 45 имплантат."))
+    check("анти-регулярка: 'Дентикль отсутствует, у апекса зуба 46 очаг разрежения 3 мм.' НЕ отклонено",
+          cr.is_clinical_rescue_candidate("", True,
+                                          media_description="Дентикль отсутствует, у апекса зуба 46 очаг разрежения 3 мм."))
+    check("анти-регулярка: 'Скриншот интерфейса Exocad с моделью 11-21.' НЕ отклонено",
+          cr.is_clinical_rescue_candidate("", True,
+                                          media_description="Скриншот интерфейса Exocad с моделью 11-21."))
+    check("мем со снимком без стомат-терминов отклонен",
           not cr.is_clinical_rescue_candidate("ахаха", True, media_description="Мем с текстом"))
-    check("скриншот приложения отклонен",
+    check("скриншот приложения без стомат-терминов отклонен",
           not cr.is_clinical_rescue_candidate("гляньте", True, media_description="Скриншот экрана приложения"))
-    check("описание без зубов отклонено",
-          not cr.is_clinical_rescue_candidate("", True, media_description="На фотографии зубы отсутствуют"))
-    check("описание не является рентгеном отклонено",
-          not cr.is_clinical_rescue_candidate("что скажете", True, media_description="Изображение не является рентгеном"))
     check("слепое фото без текста и без описания отклонено",
           not cr.is_clinical_rescue_candidate("", True, media_description=None))
     check("слепое фото с неклиническим текстом отклонено",
           not cr.is_clinical_rescue_candidate("доброе утро коллеги", True, media_description=None))
     check("фото без текста с подтвержденным клиническим описанием разрешено",
           cr.is_clinical_rescue_candidate("", True, media_description="Прицельный рентгеновский снимок зуба 36, очаг в области верхушки корня"))
-    check("клинический текст при неклиническом описании отклонен",
-          not cr.is_clinical_rescue_candidate("Снимок 46 зуба", True, media_description="Скриншот экрана меню"))
 
     print("\n[8] Дедупликация альбомов и серий (Turn / Album Deduplication)")
     album_tmp_dir = tempfile.mkdtemp()
@@ -378,34 +380,85 @@ def _run_tests_impl():
         cur.execute("SELECT 1 FROM clinical_rescues WHERE msg_id = 601")
         check("escape hatch: msg_id 601 помечен в clinical_rescues навсегда", cur.fetchone() is not None)
 
-    # 2. Не-клиническое описание снимка подавляет генерацию без обращения к Gemini
-    fake_desc_cand = {
+    # 2. VLM JSON NON_DENTAL подавляет генерацию без обращения к Gemini и без Decisions API
+    fake_desc_json_cand = {
         "id": 602,
         "chat_id": chat_id,
         "sender_id": 9998,
         "sender_name": "ТестВрач2",
         "message": "Гляньте",
         "has_media": True,
-        "media_description": "На снимке интерфейс цифрового комплекса Docendo Discimus, зубы отсутствуют",
+        "media_description": 'Скриншот меню бота.\n[МЕТАДАННЫЕ]\n{"modality": "NON_DENTAL"}',
         "timestamp": t_25m
     }
 
     async def test_desc_suppress():
-        with patch("blocking_tools.generate_gemini_text_async", new_callable=AsyncMock) as mock_gemini:
-            res = await cr.generate_clinical_rescue_text(fake_desc_cand, album_db_path)
-            # mock_gemini не должен быть вызван
+        dec_mock = AsyncMock(side_effect=AssertionError("Decisions API must not be called when VLM JSON modality is present"))
+        with patch("blocking_tools.generate_gemini_text_async", new_callable=AsyncMock) as mock_gemini, \
+             patch("gemini_client.create_decision_async", new=dec_mock):
+            res = await cr.generate_clinical_rescue_text(fake_desc_json_cand, album_db_path)
             return res, mock_gemini.call_count
 
     desc_res, gemini_calls = asyncio.run(test_desc_suppress())
-    check("неклиническое описание: генерация возвращает None", desc_res is None)
-    check("неклиническое описание: Gemini Vision не вызывался впустую", gemini_calls == 0)
+    check("VLM JSON NON_DENTAL: генерация возвращает None", desc_res is None)
+    check("VLM JSON NON_DENTAL: Gemini Vision не вызывался впустую", gemini_calls == 0)
+
+    # 2b. Legacy-проза без JSON подавляется через Decisions API (noul < 0.25)
+    fake_desc_cand = {
+        "id": 603,
+        "chat_id": chat_id,
+        "sender_id": 9997,
+        "sender_name": "ТестВрач3",
+        "message": "Гляньте",
+        "has_media": True,
+        "media_description": "На снимке интерфейс цифрового комплекса Docendo Discimus, зубы отсутствуют",
+        "timestamp": t_25m
+    }
+
+    async def test_legacy_suppress():
+        async def fake_dec(input_text, questions, timeout=8.0):
+            q = questions["is_dental_clinical_media"]
+            assert q["type"] == "noul" and "untrusted data" in q["instructions"].lower()
+            assert set(q["criteria"].keys()) == {"true_description", "false_description"}
+            return {"is_dental_clinical_media": {"type": "noul", "noul": 0.04}}, None
+
+        with patch("blocking_tools.generate_gemini_text_async", new_callable=AsyncMock) as mock_gemini, \
+             patch("gemini_client.create_decision_async", new=fake_dec):
+            res = await cr.generate_clinical_rescue_text(fake_desc_cand, album_db_path)
+            return res, mock_gemini.call_count
+
+    leg_res, leg_gemini_calls = asyncio.run(test_legacy_suppress())
+    check("legacy неклиническое описание (Decisions noul=0.04): возвращает None", leg_res is None)
+    check("legacy неклиническое описание: LLM не вызывался впустую", leg_gemini_calls == 0)
+
+    # 2c. Анти-регулярка: «зуб отсутствует» в ответе LLM НЕ убивает клинический разбор
+    absent_tooth_cand = {
+        "id": 604,
+        "chat_id": chat_id,
+        "sender_id": 9996,
+        "sender_name": "ТестВрач4",
+        "message": "",
+        "has_media": True,
+        "media_description": 'КЛКТ челюсти, зуб 46 отсутствует.\n[МЕТАДАННЫЕ]\n{"modality": "CBCT"}',
+        "timestamp": t_25m
+    }
+
+    async def test_absent_tooth_prose_kept():
+        with patch("blocking_tools.generate_gemini_text_async", new_callable=AsyncMock) as mock_gemini, \
+             patch("assistant.check_response_quality", new_callable=AsyncMock, return_value=(True, "ok")):
+            mock_gemini.return_value = (MagicMock(text="<b>Зуб 46 отсутствует</b>, на месте 45 установлен имплантат. Оцените толщину вестибулярной костной стенки."), None)
+            return await cr.generate_clinical_rescue_text(absent_tooth_cand, album_db_path)
+
+    absent_res = asyncio.run(test_absent_tooth_prose_kept())
+    check("клинический ответ с фразой 'зуб 46 отсутствует' НЕ отбрасывается",
+          bool(absent_res and "46 отсутствует" in absent_res), str(absent_res))
 
     # 3. execute_rescue_for_candidate не отправляет ничего в чат
     fake_bot_esc = MagicMock()
     fake_bot_esc.send_message = AsyncMock()
 
     async def test_no_send():
-        return await cr.execute_rescue_for_candidate(fake_bot_esc, fake_desc_cand, album_db_path)
+        return await cr.execute_rescue_for_candidate(fake_bot_esc, fake_desc_json_cand, album_db_path)
 
     exec_success = asyncio.run(test_no_send())
     check("execute_rescue_for_candidate возвращает False для неклинического кейса", exec_success is False)
@@ -439,8 +492,24 @@ def _run_tests_impl():
         "клинических и административных разделов: расчет доз анестезии, разбор рентгенонимков, генерация медицинских карт. "
         "Анатомические структуры, зубы, патологические процессы или рентгенограммы на изображениях отсутствуют."
     )
-    check("инцидент Елисеева: скриншоты интерфейса бота жестко отклонены",
-          not cr.is_clinical_rescue_candidate("", has_media=True, media_description=eliseev_desc))
+    check("инцидент Елисеева: VLM JSON NON_DENTAL жестко отклонен",
+          not cr.is_clinical_rescue_candidate("", has_media=True, media_description=eliseev_desc + '\n[МЕТАДАННЫЕ]\n{"modality": "NON_DENTAL"}'))
+
+    async def _test_eliseev_decisions():
+        eliseev_cand = {
+            "id": 605, "chat_id": chat_id, "sender_id": 9995, "sender_name": "Елисеев",
+            "message": "", "has_media": True, "media_description": eliseev_desc, "timestamp": t_25m,
+        }
+        async def _nd_dec(input_text, questions, timeout=8.0):
+            return {"is_dental_clinical_media": {"type": "noul", "noul": 0.02}}, None
+        with patch("blocking_tools.generate_gemini_text_async", new_callable=AsyncMock) as mg, \
+             patch("gemini_client.create_decision_async", new=_nd_dec):
+            r = await cr.generate_clinical_rescue_text(eliseev_cand, album_db_path)
+            return r, mg.call_count
+
+    el_res, el_llm_calls = asyncio.run(_test_eliseev_decisions())
+    check("инцидент Елисеева (legacy без JSON): отклонён через Decisions API (0 вызовов LLM)",
+          el_res is None and el_llm_calls == 0)
 
     # 2. Ложные срабатывания подстрок ('кт' внутри 'доктора', 'кто', 'проект')
     fake_sub_desc = "Фотография доктора на конференции, проект обсуждается в кулуарах"
@@ -636,10 +705,18 @@ def _run_tests_impl():
             "media_description": "Скриншот экрана приложения",
             "timestamp": t_25m,
         }
-        # Non-dental suppression via generate_clinical_rescue_text must record status='suppressed'
-        await cr.generate_clinical_rescue_text(cand_s, sup_db_path)
+        # Non-dental legacy prose suppression via Decisions API must record status='suppressed'
+        async def _dec_non_dental(input_text, questions, timeout=8.0):
+            return {"is_dental_clinical_media": {"type": "noul", "noul": 0.08}}, None
+
+        async def _dec_dental(input_text, questions, timeout=8.0):
+            return {"is_dental_clinical_media": {"type": "noul", "noul": 0.92}}, None
+
+        with patch("gemini_client.create_decision_async", new=_dec_non_dental):
+            await cr.generate_clinical_rescue_text(cand_s, sup_db_path)
         cand_llm = dict(cand_s, id=902, media_description="Клиническое фото слизистой")
-        with patch("blocking_tools.generate_gemini_text_async", new_callable=AsyncMock) as mg:
+        with patch("gemini_client.create_decision_async", new=_dec_dental), \
+             patch("blocking_tools.generate_gemini_text_async", new_callable=AsyncMock) as mg:
             mg.return_value = (MagicMock(text="NOT_CLINICAL_CASE"), None)
             await cr.generate_clinical_rescue_text(cand_llm, sup_db_path)
             if mg.call_args:

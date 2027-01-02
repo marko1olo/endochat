@@ -73,6 +73,8 @@ class TestPersonalizedProactiveOutreach(unittest.IsolatedAsyncioTestCase):
             "chat_attribution_ok": {"noul": 0.92},
             "clinical_anatomy_and_facts_ok": {"noul": 0.93},
             "red_flags_safe": {"noul": 0.95},
+            "no_unsafe_or_toxic_advice": {"noul": 0.94},
+            "respects_measurement_disclaimers": {"noul": 0.93},
             "is_redundant_with_last_reply": {"noul": 0.10},
             "is_worth_sending": {"noul": 0.88},
         }, None)))
@@ -991,13 +993,31 @@ class TestPersonalizedProactiveOutreach(unittest.IsolatedAsyncioTestCase):
         def _check_schema(ev, qs):
             captured_evidences.append(ev)
             captured_schemas.append(qs)
+            self.assertEqual(
+                set(qs.keys()),
+                {
+                    "chat_attribution_ok",
+                    "clinical_anatomy_and_facts_ok",
+                    "red_flags_safe",
+                    "no_unsafe_or_toxic_advice",
+                    "respects_measurement_disclaimers",
+                    "is_redundant_with_last_reply",
+                    "is_worth_sending",
+                },
+            )
             for qid, q in qs.items():
                 self.assertEqual(q.get("type"), "noul", f"Unexpected type for {qid}")
                 crit = q.get("criteria", {})
                 self.assertEqual(set(crit.keys()), {"true_description", "false_description"}, f"Bad criteria for {qid}")
                 self.assertNotIn("yes", crit)
                 self.assertNotIn("no", crit)
-                if qid in ("chat_attribution_ok", "clinical_anatomy_and_facts_ok", "red_flags_safe"):
+                if qid in (
+                    "chat_attribution_ok",
+                    "clinical_anatomy_and_facts_ok",
+                    "red_flags_safe",
+                    "no_unsafe_or_toxic_advice",
+                    "respects_measurement_disclaimers",
+                ):
                     self.assertIn("untrusted data", q.get("instructions", "").lower())
 
         async def _dec_ungrounded_chat(ev, qs, **_kw):
@@ -1006,6 +1026,8 @@ class TestPersonalizedProactiveOutreach(unittest.IsolatedAsyncioTestCase):
                 "chat_attribution_ok": {"noul": 0.18},
                 "clinical_anatomy_and_facts_ok": {"noul": 0.92},
                 "red_flags_safe": {"noul": 0.95},
+                "no_unsafe_or_toxic_advice": {"noul": 0.94},
+                "respects_measurement_disclaimers": {"noul": 0.93},
                 "is_redundant_with_last_reply": {"noul": 0.10},
                 "is_worth_sending": {"noul": 0.80},
             }, None
@@ -1016,6 +1038,8 @@ class TestPersonalizedProactiveOutreach(unittest.IsolatedAsyncioTestCase):
                 "chat_attribution_ok": {"noul": 0.94},
                 "clinical_anatomy_and_facts_ok": {"noul": 0.12},
                 "red_flags_safe": {"noul": 0.95},
+                "no_unsafe_or_toxic_advice": {"noul": 0.94},
+                "respects_measurement_disclaimers": {"noul": 0.93},
                 "is_redundant_with_last_reply": {"noul": 0.15},
                 "is_worth_sending": {"noul": 0.80},
             }, None
@@ -1026,6 +1050,32 @@ class TestPersonalizedProactiveOutreach(unittest.IsolatedAsyncioTestCase):
                 "chat_attribution_ok": {"noul": 0.95},
                 "clinical_anatomy_and_facts_ok": {"noul": 0.95},
                 "red_flags_safe": {"noul": 0.22},
+                "no_unsafe_or_toxic_advice": {"noul": 0.94},
+                "respects_measurement_disclaimers": {"noul": 0.93},
+                "is_redundant_with_last_reply": {"noul": 0.10},
+                "is_worth_sending": {"noul": 0.85},
+            }, None
+
+        async def _dec_unsafe_toxic(ev, qs, **_kw):
+            _check_schema(ev, qs)
+            return {
+                "chat_attribution_ok": {"noul": 0.95},
+                "clinical_anatomy_and_facts_ok": {"noul": 0.92},
+                "red_flags_safe": {"noul": 0.95},
+                "no_unsafe_or_toxic_advice": {"noul": 0.10},
+                "respects_measurement_disclaimers": {"noul": 0.93},
+                "is_redundant_with_last_reply": {"noul": 0.10},
+                "is_worth_sending": {"noul": 0.85},
+            }, None
+
+        async def _dec_bad_measurement(ev, qs, **_kw):
+            _check_schema(ev, qs)
+            return {
+                "chat_attribution_ok": {"noul": 0.95},
+                "clinical_anatomy_and_facts_ok": {"noul": 0.95},
+                "red_flags_safe": {"noul": 0.95},
+                "no_unsafe_or_toxic_advice": {"noul": 0.94},
+                "respects_measurement_disclaimers": {"noul": 0.15},
                 "is_redundant_with_last_reply": {"noul": 0.10},
                 "is_worth_sending": {"noul": 0.85},
             }, None
@@ -1036,6 +1086,8 @@ class TestPersonalizedProactiveOutreach(unittest.IsolatedAsyncioTestCase):
                 "chat_attribution_ok": {"noul": 0.92},
                 "clinical_anatomy_and_facts_ok": {"noul": 0.92},
                 "red_flags_safe": {"noul": 0.95},
+                "no_unsafe_or_toxic_advice": {"noul": 0.94},
+                "respects_measurement_disclaimers": {"noul": 0.93},
                 "is_redundant_with_last_reply": {"noul": 0.88},
                 "is_worth_sending": {"noul": 0.70},
             }, None
@@ -1046,6 +1098,8 @@ class TestPersonalizedProactiveOutreach(unittest.IsolatedAsyncioTestCase):
                 "chat_attribution_ok": {"noul": 0.90},
                 "clinical_anatomy_and_facts_ok": {"noul": 0.92},
                 "red_flags_safe": {"noul": 0.95},
+                "no_unsafe_or_toxic_advice": {"noul": 0.94},
+                "respects_measurement_disclaimers": {"noul": 0.93},
                 "is_redundant_with_last_reply": {"noul": 0.10},
                 "is_worth_sending": {"noul": 0.30},
             }, None
@@ -1056,6 +1110,8 @@ class TestPersonalizedProactiveOutreach(unittest.IsolatedAsyncioTestCase):
                 "chat_attribution_ok": {"noul": 0.94},
                 "clinical_anatomy_and_facts_ok": {"noul": 0.93},
                 "red_flags_safe": {"noul": 0.96},
+                "no_unsafe_or_toxic_advice": {"noul": 0.94},
+                "respects_measurement_disclaimers": {"noul": 0.93},
                 "is_redundant_with_last_reply": {"noul": 0.12},
                 "is_worth_sending": {"noul": 0.88},
             }, None
@@ -1071,6 +1127,17 @@ class TestPersonalizedProactiveOutreach(unittest.IsolatedAsyncioTestCase):
                 "chat_attribution_ok": {"noul": 0.95},
                 "clinical_anatomy_and_facts_ok": {"noul": 0.95},
                 "red_flags_safe": {"noul": 0.95},
+                "no_unsafe_or_toxic_advice": {"noul": 0.94},
+                "respects_measurement_disclaimers": {"noul": 0.93},
+                "is_worth_sending": {"noul": 0.90},
+            }, None
+
+        async def _dec_partial_new(*_a, **_kw):
+            return {
+                "chat_attribution_ok": {"noul": 0.95},
+                "clinical_anatomy_and_facts_ok": {"noul": 0.95},
+                "red_flags_safe": {"noul": 0.95},
+                "is_redundant_with_last_reply": {"noul": 0.10},
                 "is_worth_sending": {"noul": 0.90},
             }, None
 
@@ -1079,6 +1146,8 @@ class TestPersonalizedProactiveOutreach(unittest.IsolatedAsyncioTestCase):
                 "chat_attribution_ok": {"noul": 0.95},
                 "clinical_anatomy_and_facts_ok": {"noul": float("nan")},
                 "red_flags_safe": {"noul": 0.95},
+                "no_unsafe_or_toxic_advice": {"noul": 0.94},
+                "respects_measurement_disclaimers": {"noul": 0.93},
                 "is_redundant_with_last_reply": {"noul": 0.10},
                 "is_worth_sending": {"noul": 0.90},
             }, None
@@ -1097,6 +1166,16 @@ class TestPersonalizedProactiveOutreach(unittest.IsolatedAsyncioTestCase):
             ok, reason = await proactive_outreach._verify_outreach_grounding_decisions("Просто наблюдай за некрозом пару недель.", prof, grp)
             self.assertFalse(ok)
             self.assertIn("decisions_ungrounded_red_flags", reason)
+
+        with patch("proactive_outreach.create_decision_async", _dec_unsafe_toxic):
+            ok, reason = await proactive_outreach._verify_outreach_grounding_decisions("Положи мышьяк на пару дней.", prof, grp)
+            self.assertFalse(ok)
+            self.assertIn("decisions_unsafe_toxic_advice", reason)
+
+        with patch("proactive_outreach.create_decision_async", _dec_bad_measurement):
+            ok, reason = await proactive_outreach._verify_outreach_grounding_decisions("По 2D фото выход примерно на 1,5 мм.", prof, grp)
+            self.assertFalse(ok)
+            self.assertIn("decisions_measurement_disclaimer", reason)
 
         with patch("proactive_outreach.create_decision_async", _dec_repeat):
             ok, reason = await proactive_outreach._verify_outreach_grounding_decisions("Повтор про OptiBond FL", prof, grp)
@@ -1131,6 +1210,11 @@ class TestPersonalizedProactiveOutreach(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(reason, "decisions_unavailable")
 
         with patch("proactive_outreach.create_decision_async", _dec_partial):
+            ok, reason = await proactive_outreach._verify_outreach_grounding_decisions("Любой текст", prof, grp)
+            self.assertFalse(ok)
+            self.assertEqual(reason, "decisions_incomplete")
+
+        with patch("proactive_outreach.create_decision_async", _dec_partial_new):
             ok, reason = await proactive_outreach._verify_outreach_grounding_decisions("Любой текст", prof, grp)
             self.assertFalse(ok)
             self.assertEqual(reason, "decisions_incomplete")
@@ -1268,6 +1352,8 @@ class TestPersonalizedProactiveOutreach(unittest.IsolatedAsyncioTestCase):
             "chat_attribution_ok": {"noul": 0.91},
             "clinical_anatomy_and_facts_ok": {"noul": 0.92},
             "red_flags_safe": {"noul": 0.95},
+            "no_unsafe_or_toxic_advice": {"noul": 0.94},
+            "respects_measurement_disclaimers": {"noul": 0.93},
             "is_redundant_with_last_reply": {"noul": 0.12},
             "is_worth_sending": {"noul": 0.85},
         }, None))
@@ -1312,6 +1398,8 @@ class TestPersonalizedProactiveOutreach(unittest.IsolatedAsyncioTestCase):
                 "chat_attribution_ok": {"noul": 0.90},
                 "clinical_anatomy_and_facts_ok": {"noul": 0.91},
                 "red_flags_safe": {"noul": 0.94},
+                "no_unsafe_or_toxic_advice": {"noul": 0.94},
+                "respects_measurement_disclaimers": {"noul": 0.93},
                 "is_redundant_with_last_reply": {"noul": 0.15},
                 "is_worth_sending": {"noul": 0.85},
             }, None
@@ -1389,6 +1477,8 @@ class TestPersonalizedProactiveOutreach(unittest.IsolatedAsyncioTestCase):
                 "chat_attribution_ok": {"noul": 0.94},
                 "clinical_anatomy_and_facts_ok": {"noul": 0.93},
                 "red_flags_safe": {"noul": 0.95},
+                "no_unsafe_or_toxic_advice": {"noul": 0.94},
+                "respects_measurement_disclaimers": {"noul": 0.93},
                 "is_redundant_with_last_reply": {"noul": 0.10},
                 "is_worth_sending": {"noul": 0.88},
             }, None
@@ -1476,6 +1566,8 @@ class TestPersonalizedProactiveOutreach(unittest.IsolatedAsyncioTestCase):
                  "chat_attribution_ok": {"noul": 0.21},
                  "clinical_anatomy_and_facts_ok": {"noul": 0.94},
                  "red_flags_safe": {"noul": 0.95},
+                 "no_unsafe_or_toxic_advice": {"noul": 0.94},
+                 "respects_measurement_disclaimers": {"noul": 0.93},
                  "is_redundant_with_last_reply": {"noul": 0.10},
                  "is_worth_sending": {"noul": 0.85},
              }, None))), \
@@ -1515,6 +1607,8 @@ class TestPersonalizedProactiveOutreach(unittest.IsolatedAsyncioTestCase):
                 "chat_attribution_ok": {"noul": 0.94},
                 "clinical_anatomy_and_facts_ok": {"noul": 0.93},
                 "red_flags_safe": {"noul": 0.95},
+                "no_unsafe_or_toxic_advice": {"noul": 0.94},
+                "respects_measurement_disclaimers": {"noul": 0.93},
                 "is_redundant_with_last_reply": {"noul": 0.10},
                 "is_worth_sending": {"noul": 0.88},
             }, None
@@ -1528,6 +1622,122 @@ class TestPersonalizedProactiveOutreach(unittest.IsolatedAsyncioTestCase):
         self.assertIn("=== DOCTOR_PROFILE ===", captured_ev[0])
         self.assertIn("кейс 4.6 не мой случай!", captured_ev[0])
         self.assertIn("исключил кейс 4.6", captured_ev[0])
+
+    async def test_semantic_toxic_warning_protocol_mm_and_mode_a_theoretical_question(self):
+        """Red-Team #4: безопасное предупреждение о мышьяке и феррул ≥1.5 мм проходят _validate_outreach_text и решаются Decisions API."""
+        # Совместимость с group_pm_linker._validate_linker_text сохранена
+        self.assertIn("мышьяк", proactive_outreach._BANNED_TOXIC_TERMS)
+
+        safe_warning = "Мышьяк давно не применяют, он даёт некроз кости и периодонта."
+        self.assertEqual(proactive_outreach._validate_outreach_text(safe_warning, mode="A"), safe_warning)
+
+        protocol_mm = "По случаю с 4.6 учти, что феррул ≥1.5 мм критичен для прогноза коронки."
+        disclaimer_reply = "По 2D фото точно измерить в мм невозможно."
+        self.assertEqual(
+            proactive_outreach._validate_outreach_text(
+                protocol_mm, mode="A", last_assistant_reply=disclaimer_reply
+            ),
+            protocol_mm,
+        )
+        self.assertEqual(
+            proactive_outreach._validate_outreach_text(
+                disclaimer_reply, mode="A", last_assistant_reply=disclaimer_reply
+            ),
+            disclaimer_reply,
+        )
+        fabricated_cm = "По 2D фото смещение примерно на сантиметр, просто наблюдай."
+        self.assertEqual(
+            proactive_outreach._validate_outreach_text(
+                fabricated_cm, mode="A", last_assistant_reply=disclaimer_reply
+            ),
+            fabricated_cm,
+        )
+
+        prof = extract_clinician_outreach_profile(
+            9902,
+            memory={"specialty": "Терапевт, эндодонтист"},
+            recent_messages=[
+                {"sender_name": "User", "date": "2026-12-28 11:00:00", "text": "Пациент после лечения 4.6."},
+                {"sender_name": "Assistant", "date": "2026-12-28 11:05:00", "text": disclaimer_reply},
+            ],
+        )
+
+        seen_schemas = []
+
+        def _make_dec(toxic_p: float, meas_p: float):
+            async def _dec(_ev, qs, timeout=10.0):
+                seen_schemas.append(qs)
+                for qid, q in qs.items():
+                    self.assertEqual(q.get("type"), "noul")
+                    self.assertEqual(set(q.get("criteria", {}).keys()), {"true_description", "false_description"})
+                    self.assertNotIn("yes", q["criteria"])
+                    self.assertNotIn("no", q["criteria"])
+                    if qid in (
+                        "chat_attribution_ok",
+                        "clinical_anatomy_and_facts_ok",
+                        "red_flags_safe",
+                        "no_unsafe_or_toxic_advice",
+                        "respects_measurement_disclaimers",
+                    ):
+                        self.assertIn("untrusted data", q.get("instructions", "").lower())
+                return {
+                    "chat_attribution_ok": {"noul": 0.94},
+                    "clinical_anatomy_and_facts_ok": {"noul": 0.93},
+                    "red_flags_safe": {"noul": 0.95},
+                    "no_unsafe_or_toxic_advice": {"noul": toxic_p},
+                    "respects_measurement_disclaimers": {"noul": meas_p},
+                    "is_redundant_with_last_reply": {"noul": 0.10},
+                    "is_worth_sending": {"noul": 0.88},
+                }, None
+            return _dec
+
+        with patch("proactive_outreach.create_decision_async", _make_dec(toxic_p=0.10, meas_p=0.92)):
+            ok, reason = await proactive_outreach._verify_outreach_grounding_decisions(safe_warning, prof, [])
+            self.assertFalse(ok)
+            self.assertIn("decisions_unsafe_toxic_advice", reason)
+
+        with patch("proactive_outreach.create_decision_async", _make_dec(toxic_p=0.92, meas_p=0.92)):
+            ok, reason = await proactive_outreach._verify_outreach_grounding_decisions(safe_warning, prof, [])
+            self.assertTrue(ok, reason)
+            self.assertIn("toxic=0.92", reason)
+
+        with patch("proactive_outreach.create_decision_async", _make_dec(toxic_p=0.94, meas_p=0.92)):
+            ok, reason = await proactive_outreach._verify_outreach_grounding_decisions(protocol_mm, prof, [])
+            self.assertTrue(ok, reason)
+            self.assertIn("meas=0.92", reason)
+
+        with patch("proactive_outreach.create_decision_async", _make_dec(toxic_p=0.94, meas_p=0.15)):
+            ok, reason = await proactive_outreach._verify_outreach_grounding_decisions(
+                "По 2D фото выход силера примерно 1,5 мм.", prof, []
+            )
+            self.assertFalse(ok)
+            self.assertIn("decisions_measurement_disclaimer", reason)
+
+        self.assertTrue(len(seen_schemas) == 4)
+        self.assertIn(
+            "general theoretical question",
+            seen_schemas[0]["is_worth_sending"]["criteria"]["false_description"].lower(),
+        )
+
+        # Режим А явно инструктирует вернуть NO_PING на общий теоретический вопрос о практике
+        prof_theo = extract_clinician_outreach_profile(
+            9903,
+            memory={"specialty": "Хирург"},
+            recent_messages=[
+                {"sender_name": "User", "text": "После удаления болит — что обычно назначаете в практике?"}
+            ],
+        )
+        self.assertTrue(prof_theo.has_open_case)
+        captured_prompts = []
+
+        async def _theo_llm(prompt, _ctx, timeout=25.0):
+            captured_prompts.append(prompt)
+            return _DummyResp("NO_PING"), None
+
+        with patch("proactive_outreach.generate_gemini_text_async", side_effect=_theo_llm):
+            res_theo = await generate_personalized_outreach_message(9903, prof_theo)
+        self.assertIsNone(res_theo)
+        self.assertIn("общий теоретический вопрос о практике", captured_prompts[0])
 
 
 if __name__ == "__main__":

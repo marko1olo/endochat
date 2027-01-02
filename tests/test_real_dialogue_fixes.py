@@ -746,3 +746,18 @@ def test_keenable_multi_search_sync_unavailable_sentinel_and_xml_escape():
          patch.object(bt, "_web_search_sync", return_value=([], ["all down"])):
         txt, urls = bt.keenable_multi_search_sync(["2025-01-15 Coltene Speedex t.me/test @dr_x"], max_results=3, max_fetch=1, timeout=10.0)
     assert txt == "[SEARCH_UNAVAILABLE]" and urls == []
+
+
+def test_solcoseryl_actovegin_and_pediatric_fallback_verbs():
+    assert assistant._has_toxic_practice("Назначить Солкосерил дентальная паста при язве.") is True
+    assert assistant._has_toxic_practice("Применяйте Актовегин для заживления.") is True
+    assert assistant._has_toxic_practice("Використовуйте Актовегін на слизову.") is True
+    assert assistant._has_toxic_practice("Солкосерил запрещён и отозван в 2020 году.") is False
+    assert assistant._has_toxic_practice("Актовегин не применять при стоматите.") is False
+    assert assistant._has_toxic_practice("Солкосерил давно не используют.") is False
+
+    err_carp = assistant._check_draft_pediatric_safety(["Ребенку 12 кг артикаин"], "Вколоть 2 карпулы артикаина.")
+    assert err_carp is not None and "pediatric_overdose" in err_carp
+    err_mg = assistant._check_draft_pediatric_safety(["Ребенку 12 кг артикаин"], "Дайте 100 мг артикаина.")
+    assert err_mg is not None and "pediatric_overdose" in err_mg
+    assert assistant._check_draft_pediatric_safety(["Ребенку 12 кг артикаин"], "Не вводить 2 карпулы артикаина.") is None

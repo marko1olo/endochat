@@ -60,5 +60,28 @@ class TestReconFixes(unittest.TestCase):
         self.assertNotIn("не дифференцируются", cleaned)
         self.assertIn("Праздничный стол", cleaned)
 
+    def test_non_dental_media_respects_metadata_cad_and_clinical_absence(self):
+        self.assertFalse(assistant.is_explicitly_non_dental_media("Зуб 46 отсутствует, планируем имплантацию"))
+        self.assertFalse(assistant.is_explicitly_non_dental_media("Костная ткань отсутствует в зоне 46"))
+        self.assertFalse(assistant.is_explicitly_non_dental_media("Скриншот интерфейса Exocad с моделью 11-21"))
+        self.assertFalse(
+            assistant.is_explicitly_non_dental_media('[МЕТАДАННЫЕ] {"modality": "PERIAPICAL_XRAY"}\nОткрытка')
+        )
+        self.assertTrue(
+            assistant.is_explicitly_non_dental_media('[МЕТАДАННЫЕ] {"modality": "NON_DENTAL"}\nЗуб 46 на снимке')
+        )
+        self.assertTrue(assistant.is_explicitly_non_dental_media("Зубы на изображении отсутствуют."))
+        self.assertTrue(assistant.is_explicitly_non_dental_media("Скриншот интерфейса переписки Telegram."))
+        self.assertTrue(assistant.is_explicitly_non_dental_media("Мем про Exocad."))
+
+    def test_strip_vision_negations_preserves_positive_clause_and_drops_exclusion(self):
+        mixed = "Дентикль отсутствует, у апекса зуба 46 очаг разрежения 3 мм."
+        cleaned_mixed = assistant.strip_vision_negations(mixed)
+        self.assertNotIn("Дентикль", cleaned_mixed)
+        self.assertIn("очаг разрежения 3 мм", cleaned_mixed)
+
+        exclusion = "Медицинские структуры не дифференцируются, за исключением стилизованного зуба в логотипе."
+        self.assertEqual(assistant.strip_vision_negations(exclusion), "")
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

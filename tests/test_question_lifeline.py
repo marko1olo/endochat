@@ -63,16 +63,33 @@ class TestQuestionLifeline(unittest.IsolatedAsyncioTestCase):
         # 6. Сообщение от другого бота
         self.assertFalse(is_clinical_question_candidate(q1, sender_is_bot=True))
 
-        # 7. Не-клиническое медиа (скриншот интерфейса бота / приложения)
+        # 7. Не-клиническое медиа по структурированному VLM JSON modality / отсутствию терминов
         self.assertFalse(is_clinical_question_candidate(
             "Коллеги, подскажите что делать?",
             has_media=True,
-            media_description="На снимке интерфейс цифрового комплекса Docendo Discimus, зубы отсутствуют"
+            media_description='[МЕТАДАННЫЕ]\n{"modality": "NON_DENTAL"}'
         ))
         self.assertFalse(is_clinical_question_candidate(
             "Что думаете по этому поводу?",
             has_media=True,
             media_description="Скриншот экрана смартфона с перепиской"
+        ))
+
+        # 7b. Анти-регулярки: клинические описания с отрицаниями и CAD/CAM скриншоты НЕ отклоняются
+        self.assertTrue(is_clinical_question_candidate(
+            "Коллеги, подскажите тактику?",
+            has_media=True,
+            media_description="Зуб 46 отсутствует, на месте 45 имплантат."
+        ))
+        self.assertTrue(is_clinical_question_candidate(
+            "Коллеги, что делать с каналом?",
+            has_media=True,
+            media_description="Дентикль отсутствует, у апекса зуба 46 очаг разрежения 3 мм."
+        ))
+        self.assertTrue(is_clinical_question_candidate(
+            "Коллеги, оцените дизайн коронки?",
+            has_media=True,
+            media_description="Скриншот интерфейса Exocad с моделью 11-21."
         ))
 
         # 8. Слепое медиа без клинических терминов и без описания
@@ -302,21 +319,38 @@ class TestQuestionLifeline(unittest.IsolatedAsyncioTestCase):
 
 
     async def test_non_dental_media_and_escape_hatch(self):
-        """Проверяет отсечение не-клинических изображений и escape hatch."""
+        """Проверяет VLM JSON modality, Decisions API (noul) для legacy-прозы, fail-safe и escape hatch."""
         from question_lifeline import PendingQuestion, generate_lifeline_response
-        from unittest.mock import MagicMock
+        from unittest.mock import MagicMock, patch
 
         triggered = []
+
         async def fake_send(chat_id, reply_to_msg_id, text):
             triggered.append((chat_id, reply_to_msg_id, text))
 
+        async def ok_llm(prompt, status_ctx=None, timeout=30.0):
+            return type("Resp", (), {"text": "Оценка посадки и костного объема обязательна до этапа протезирования."})(), None
+
         mgr = QuestionLifelineManager(
             delay_seconds=0,
-            send_message_callback=fake_send
+            send_message_callback=fake_send,
+            llm_caller=ok_llm,
         )
 
-        # 1. Если описание снимка явно не-стоматологическое, _execute_lifeline отменяется
-        pq_nondental = PendingQuestion(
+        # 1a. VLM JSON modality=NON_DENTAL отменяет Lifeline БЕЗ вызова Decisions API
+        dec_calls = []
+
+        async def spy_dec_nondental(input_text, questions, timeout=8.0):
+            dec_calls.append((input_text, questions))
+            q = questions["is_dental_clinical_media"]
+            self.assertEqual(q["type"], "noul")
+            self.assertIn("untrusted data", q["instructions"].lower())
+            self.assertEqual(set(q["criteria"].keys()), {"true_description", "false_description"})
+            self.assertNotIn("yes", q["criteria"])
+            self.assertNotIn("no", q["criteria"])
+            return {"is_dental_clinical_media": {"type": "noul", "noul": 0.05}}, None
+
+        pq_json_nd = PendingQuestion(
             msg_id=9001,
             chat_id=777,
             sender_id=200,
@@ -324,10 +358,63 @@ class TestQuestionLifeline(unittest.IsolatedAsyncioTestCase):
             text="Подскажите что делать?",
             created_at=datetime.datetime.now(),
             has_media=True,
-            media_description="На снимке интерфейс цифрового комплекса Docendo Discimus, зубы отсутствуют"
+            media_description='[МЕТАДАННЫЕ]\n{"modality": "NON_DENTAL"}',
         )
-        await mgr._execute_lifeline(pq_nondental)
-        self.assertEqual(len(triggered), 0, "Не-клиническое описание не должно приводить к отправке Lifeline")
+        with patch("gemini_client.create_decision_async", new=spy_dec_nondental):
+            await mgr._execute_lifeline(pq_json_nd)
+        self.assertEqual(len(triggered), 0, "VLM JSON NON_DENTAL не должен отправлять Lifeline")
+        self.assertEqual(len(dec_calls), 0, "При наличии VLM JSON modality Decisions API не вызывается")
+
+        # 1b. Legacy-проза без JSON вызывает Decisions API (noul=0.05 -> отмена)
+        pq_legacy_nd = PendingQuestion(
+            msg_id=9002,
+            chat_id=777,
+            sender_id=200,
+            sender_name="Сергей",
+            text="Подскажите что делать?",
+            created_at=datetime.datetime.now(),
+            has_media=True,
+            media_description="На снимке интерфейс цифрового комплекса Docendo Discimus, зубы отсутствуют",
+        )
+        with patch("gemini_client.create_decision_async", new=spy_dec_nondental):
+            await mgr._execute_lifeline(pq_legacy_nd)
+        self.assertEqual(len(triggered), 0, "Legacy не-клиническое описание должно отменяться через Decisions API")
+        self.assertEqual(len(dec_calls), 1)
+
+        # 1c. Fail-safe: при ошибке Decisions API клиническая проза НЕ отбрасывается
+        async def failing_dec(input_text, questions, timeout=8.0):
+            return None, "timeout"
+
+        pq_failsafe = PendingQuestion(
+            msg_id=9003,
+            chat_id=777,
+            sender_id=201,
+            sender_name="Анна",
+            text="Какая тактика?",
+            created_at=datetime.datetime.now(),
+            has_media=True,
+            media_description="Дентикль отсутствует, у апекса зуба 46 очаг разрежения 3 мм.",
+        )
+        with patch("gemini_client.create_decision_async", new=failing_dec):
+            await mgr._execute_lifeline(pq_failsafe)
+        self.assertEqual(len(triggered), 1, "При сбое Decisions API реальный клинический кейс не должен теряться")
+
+        # 1d. VLM JSON CLINICAL_PHOTO для Exocad пропускает Decisions API и отправляет Lifeline
+        dec_calls.clear()
+        pq_exocad = PendingQuestion(
+            msg_id=9004,
+            chat_id=778,
+            sender_id=202,
+            sender_name="Игорь",
+            text="Оцените модель 11-21?",
+            created_at=datetime.datetime.now(),
+            has_media=True,
+            media_description='Скриншот интерфейса Exocad с моделью 11-21.\n[МЕТАДАННЫЕ]\n{"modality": "CLINICAL_PHOTO"}',
+        )
+        with patch("gemini_client.create_decision_async", new=spy_dec_nondental):
+            await mgr._execute_lifeline(pq_exocad)
+        self.assertEqual(len(triggered), 2)
+        self.assertEqual(len(dec_calls), 0)
 
         # 2. Escape Hatch: если модель вернула NOT_CLINICAL_CASE
         async def fake_caller(prompt, status_ctx=None, timeout=30.0):

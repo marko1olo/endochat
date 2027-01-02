@@ -237,7 +237,8 @@ def test_sanitize_clinical_pm_output_uk_and_dev_jargon():
 @pytest.mark.asyncio
 async def test_check_response_quality_deterministic_and_failopen_guards():
     # Language mismatch (UK -> RU) rejected before LLM
-    with patch.object(assistant, "generate_gemini_text_async", AsyncMock(return_value=(None, "503_down"))):
+    with patch.object(assistant, "generate_gemini_text_async", AsyncMock(return_value=(None, "503_down"))), \
+         patch("gemini_client.create_decision_async", AsyncMock(return_value=({"pediatric_dose_safe": {"type": "noul", "noul": 0.0}}, None))):
         ok_lang, r_lang = await assistant.check_response_quality(
             ["Врач: Яка тактика при пульпіті зуба 36?"],
             "В данном случае рекомендуется эндодонтическое лечение с изоляцией.",

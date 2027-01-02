@@ -68,33 +68,33 @@ class TestVisionSystematicDrilldown(unittest.TestCase):
         """Проверка, что внутри describe_image промпт модели зрения содержит 4 зоны и запрет слепоты к дентиклям."""
         src = inspect.getsource(vision.describe_image)
 
-        # Запрет слепоты к деталям и туннельного зрения
-        self.assertIn("слепота к деталям", src)
-        self.assertIn("ОБЯЗАТЕЛЬНЫЙ СИСТЕМАТИЧЕСКИЙ 4-ЗОННЫЙ РАДИОЛОГИЧЕСКИЙ АЛГОРИТМ", src)
+        # Запрет игнорирования соседних зубов и подключение полной core-архитектуры
+        self.assertIn("4 ЗОНЫ", src)
+        self.assertIn("оценивай все заметные зубы в кадре, не игнорируя соседние", src)
+        self.assertIn("VISION_COGNITIVE_ARCHITECTURE", src)
 
         # Зона 1: коронка и пульпарная камера
-        self.assertIn("Зона 1 (Коронка и пульпарная камера)", src)
-        self.assertIn("дентиклей/петрификатов пульпы", src)
-        self.assertIn("не пропускать дентикли в центре коронки", src)
+        self.assertIn("1) Коронка/пульпа:", src)
+        self.assertIn("дентикли", src)
 
         # Зона 2: корневая система и каналы
-        self.assertIn("Зона 2 (Корневая система и каналы)", src)
+        self.assertIn("2) Каналы:", src)
         self.assertIn("Вертуччи", src)
         self.assertIn("Шнайдер", src)
 
         # Зона 3: периодонт и кость
-        self.assertIn("Зона 3 (Периапикальный периодонт и окружающая кость)", src)
+        self.assertIn("3) Периапикально/кость:", src)
         self.assertIn("lamina dura", src)
-        self.assertIn("периапикальные очаги деструкции", src)
+        self.assertIn("PAI 1-5", src)
 
         # Зона 4: смежные ориентиры
-        self.assertIn("Зона 4 (Смежные анатомические ориентиры)", src)
-        self.assertIn("нижнечелюстной канал", src)
+        self.assertIn("4) Ориентиры:", src)
+        self.assertIn("НЧК", src)
+        self.assertIn("ментальное отверстие", src)
 
         # Разделение объективного и интерпретации
-        self.assertIn("РАЗДЕЛЕНИЕ ОБЪЕКТИВНОЙ КАРТИНЫ И ИНТЕРПРЕТАЦИИ", src)
-        self.assertIn("Объективная картина: рентген-плотность", src)
-        self.assertIn("Клиническая интерпретация и дифдиагноз", src)
+        self.assertIn("Объективно отдельно от интерпретации и дифдиагноза", src)
+        self.assertIn("Отделяй наблюдение от истолкования", src)
 
     def test_assistant_prompts_mandate_4_zone_systematic_drilldown(self):
         """Проверка, что assistant.py транслирует 4-зонный алгоритм в директивах разбора снимка."""
@@ -238,38 +238,37 @@ class TestVisionSystematicDrilldown(unittest.TestCase):
         """Проверка полноты 4-зонного протокола в system_prompt vision.py."""
         src = inspect.getsource(vision.describe_image)
 
-        # Зона 1: коронка, скрытый апроксимальный кариес, нависающие края, ликвидация слепоты к шарикам/петрификатам
-        self.assertIn("скрытый апроксимальный кариес", src)
-        self.assertIn("нависающие края реставраций", src)
-        self.assertIn("ликвидировать любую слепоту к «шарикам/петрификатам в пульпарной камере»", src)
+        # Зона 1: коронка, скрытый кариес, нависающие края, дентикли
+        self.assertIn("скрытый кариес", src)
+        self.assertIn("нависающие края", src)
+        self.assertIn("дентикли", src)
 
         # Зона 2: каналы, Вертуччи, Шнайдер, отломки, перфорации, обтурация
         self.assertIn("Вертуччи", src)
         self.assertIn("Шнайдер", src)
-        self.assertIn("отломки инструментов", src)
+        self.assertIn("отломки", src)
         self.assertIn("перфорации", src)
         self.assertIn("обтураци", src)
 
-        # Зона 3: периапикальные ткани, lamina dura, периодонтальная щель, PAI 1-5, резорбция
+        # Зона 3: периапикальные ткани, lamina dura, ПЩ, PAI 1-5, резорбция
         self.assertIn("lamina dura", src)
-        self.assertIn("периодонтальной щели", src)
+        self.assertIn("ПЩ", src)
         self.assertIn("PAI 1-5", src)
-        self.assertIn("резорбция корней", src)
+        self.assertIn("резорбция", src)
 
-        # Зона 4: смежные структуры, дно гайморовой пазухи, нижнечелюстной канал, ментальное отверстие
-        self.assertIn("дно гайморовой пазухи", src)
-        self.assertIn("нижнечелюстной канал", src)
+        # Зона 4: смежные структуры, пазуха, НЧК, ментальное отверстие
+        self.assertIn("пазуха", src)
+        self.assertIn("НЧК", src)
         self.assertIn("ментальное отверстие", src)
 
     def test_anti_robotic_clean_ux_mandates_in_system_prompt(self):
         """Проверка запрета роботизированных дежурных фраз и требования чистой клинической картины."""
         src = inspect.getsource(vision.describe_image)
 
-        self.assertIn("КАТЕГОРИЧЕСКИЙ ВЫКОС ДЕЖУРНЫХ РОБОТИЗИРОВАННЫХ ФРАЗ", src)
-        self.assertIn("На представленном снимке визуализируется", src)
-        self.assertIn("Следует отметить, что", src)
-        self.assertIn("В целом можно сказать", src)
-        self.assertIn("четкую, емкую клиническую картину для доктора", src)
+        self.assertIn("Без штампов", src)
+        self.assertIn("На снимке визуализируется", src)
+        self.assertIn("Следует отметить", src)
+        self.assertIn("сразу модальность, FDI, суть", src)
 
     def test_calcificates_autorouting_to_quadrant_2_clahe(self):
         """Проверка автомаршрутизации кальцификатов пульпарной камеры («шарик», «дентикль», «петрификат») в Квадрант 2."""
@@ -365,22 +364,64 @@ class TestVisionSystematicDrilldown(unittest.TestCase):
             loop.close()
 
     def test_postop_crown_evaluation_prompt_and_zone1(self):
-        """Проверка протокола постоперационного аудита коронок в Зоне 1 (излишки цемента, уступ, зазоры)."""
+        """Проверка протокола постоперационного аудита коронок в Зоне 1 (излишки цемента, посадка, зазоры)."""
         src = inspect.getsource(vision.describe_image)
 
-        self.assertIn("ПОСТОПЕРАЦИОННЫЙ АУДИТ КОРОНОК ПОСЛЕ ФИКСАЦИИ", src)
-        self.assertIn("рентгеноконтрастность излишков цемента", src)
-        self.assertIn("точность посадки на уступ", src)
-        self.assertIn("отсутствие щелей и микрозазоров", src)
+        self.assertIn("после фиксации", src)
+        self.assertIn("излишки цемента", src)
+        self.assertIn("посадка", src)
         self.assertIn("open margin", src)
 
     def test_anti_tunnel_vision_mandate_in_vision_prompt(self):
-        """Проверка запрета туннельного зрения и игнорирования центра коронки соседнего зуба."""
+        """Проверка запрета туннельного зрения и игнорирования соседних зубов."""
         src = inspect.getsource(vision.describe_image)
 
-        self.assertIn("АНТИ-ТУННЕЛЬНОЕ ЗРЕНИЕ", src)
-        self.assertIn("ретенция/дистопия 4.8", src)
-        self.assertIn("шарик/дентикль 4.7", src)
+        self.assertIn("оценивай все заметные зубы в кадре, не игнорируя соседние", src)
+        self.assertIn("дентикли", src)
+
+    def test_explicit_vlm_doubt_not_overridden_by_negated_prose(self):
+        """Явный bool has_clinical_doubt/doubt_subject/recommended_quadrant из VLM JSON не перезаписывается негациями прозы."""
+        raw_false = (
+            "[ПОДРОБНОЕ ОПИСАНИЕ]\n"
+            "Дентикль отсутствует, очагов деструкции не выявлено.\n\n"
+            "[МЕТАДАННЫЕ]\n"
+            '{"modality": "PERIAPICAL_XRAY", "target_tooth": 46, "has_clinical_doubt": false, "doubt_subject": null, "recommended_quadrant": null}'
+        )
+        m_false = vision.extract_vision_metadata(raw_false)
+        self.assertIs(m_false.get("has_clinical_doubt"), False)
+        self.assertIsNone(m_false.get("doubt_subject"))
+        self.assertIsNone(m_false.get("recommended_quadrant"))
+
+        raw_true_explicit = (
+            "[ПОДРОБНОЕ ОПИСАНИЕ]\n"
+            "Дентикль отсутствует, у апекса зуба 46 очаг разрежения 3 мм.\n\n"
+            "[МЕТАДАННЫЕ]\n"
+            '{"modality": "PERIAPICAL_XRAY", "target_tooth": 46, "has_clinical_doubt": true, "doubt_subject": "Периапикальный очаг", "recommended_quadrant": 3}'
+        )
+        m_true = vision.extract_vision_metadata(raw_true_explicit)
+        self.assertIs(m_true.get("has_clinical_doubt"), True)
+        self.assertEqual(m_true.get("doubt_subject"), "Периапикальный очаг")
+        self.assertEqual(m_true.get("recommended_quadrant"), 3)
+
+        raw_true_no_quad = (
+            "[ПОДРОБНОЕ ОПИСАНИЕ]\n"
+            "Дентикль отсутствует, у апекса зуба 46 очаг разрежения 3 мм.\n\n"
+            "[МЕТАДАННЫЕ]\n"
+            '{"modality": "PERIAPICAL_XRAY", "target_tooth": 46, "has_clinical_doubt": true, "doubt_subject": "Периапикальный очаг", "recommended_quadrant": null}'
+        )
+        m_true_nq = vision.extract_vision_metadata(raw_true_no_quad)
+        self.assertEqual(m_true_nq.get("recommended_quadrant"), 3)
+
+        raw_non_json_false = (
+            "[ПОДРОБНОЕ ОПИСАНИЕ]\n"
+            "Дентикль отсутствует, очагов нет.\n\n"
+            "[МЕТАДАННЫЕ]\n"
+            "modality: PERIAPICAL_XRAY\n"
+            "has_clinical_doubt: false"
+        )
+        m_nj_false = vision.extract_vision_metadata(raw_non_json_false)
+        self.assertIs(m_nj_false.get("has_clinical_doubt"), False)
+        self.assertIsNone(m_nj_false.get("recommended_quadrant"))
 
     def test_error_handling_corrupted_or_missing_images(self):
         """Проверка безопасной обработки ошибок при поврежденных, пустых или отсутствующих файлах."""

@@ -268,11 +268,24 @@ def _enrich_vision_metadata(parsed: dict, raw_text: str) -> dict:
         parsed["doubt_subject"] = None
         parsed["recommended_quadrant"] = None
         return parsed
-    if parsed.get("has_clinical_doubt") is False:
+    if "has_clinical_doubt" in parsed and isinstance(parsed["has_clinical_doubt"], str):
+        _d_low = parsed["has_clinical_doubt"].strip().lower()
+        if _d_low in ("true", "1", "yes"):
+            parsed["has_clinical_doubt"] = True
+        elif _d_low in ("false", "0", "no"):
+            parsed["has_clinical_doubt"] = False
+    explicit_doubt = parsed.get("has_clinical_doubt")
+    if explicit_doubt is False:
+        return parsed
+    if explicit_doubt is True and parsed.get("doubt_subject") and parsed.get("recommended_quadrant") is not None:
+        return parsed
+    if explicit_doubt is True and not parsed.get("doubt_subject"):
         return parsed
     raw_lower = (raw_text or "").lower()
     subject_lower = str(parsed.get("doubt_subject") or "").lower()
-    combined_lower = f"{subject_lower} {raw_lower}"
+    # Если VLM явно задал has_clinical_doubt=True и doubt_subject, опираемся на doubt_subject,
+    # чтобы отрицания из прозы («дентикль отсутствует, очаг у апекса») не меняли квадрант/тему.
+    combined_lower = subject_lower if (explicit_doubt is True and subject_lower) else f"{subject_lower} {raw_lower}"
 
     denticle_kws = [
         "дентикл", "петрификат", "пульполит", "кальцификат", "кальцинат",
@@ -283,17 +296,20 @@ def _enrich_vision_metadata(parsed: dict, raw_text: str) -> dict:
         parsed["has_clinical_doubt"] = True
         if not parsed.get("doubt_subject"):
             parsed["doubt_subject"] = "Дентикль / петрификат пульпарной камеры"
-        parsed["recommended_quadrant"] = 2
+        if parsed.get("recommended_quadrant") is None:
+            parsed["recommended_quadrant"] = 2
     elif any(w in combined_lower for w in ["отломок", "обломок", "сепарац", "ступен", "нависающ"]):
         parsed["has_clinical_doubt"] = True
         if not parsed.get("doubt_subject"):
             parsed["doubt_subject"] = "Инородное тело / дефект канала"
-        parsed.setdefault("recommended_quadrant", 4)
+        if parsed.get("recommended_quadrant") is None:
+            parsed["recommended_quadrant"] = 4
     elif any(w in combined_lower for w in ["очаг", "периодонтит", "кист", "деструкци", "разрежени", "трещин", "перелом", "резорбци", "радикулярн"]):
         parsed["has_clinical_doubt"] = True
         if not parsed.get("doubt_subject"):
             parsed["doubt_subject"] = "Периапикальный очаг деструкции"
-        parsed.setdefault("recommended_quadrant", 3)
+        if parsed.get("recommended_quadrant") is None:
+            parsed["recommended_quadrant"] = 3
 
     return parsed
 
@@ -326,14 +342,25 @@ def extract_vision_metadata(raw_text: str) -> dict:
             except Exception as exc:
                 logger.debug("Vision metadata JSON block parse failed: %s", exc)
 
-    # 2. Поиск любого JSON блока с modality (balanced-brace, независимо от порядка ключей и вложенных {})
-    for m_json in _MODALITY_JSON_START_RE.finditer(raw_text):
-        brace_end = _find_json_object_end(raw_text, m_json.start())
+    # 2. Поиск любого top-level JSON блока с modality (balanced-brace, без O(N^2) и без захода во вложенные {})
+    _scan_pos = 0
+    _brace_attempts = 0
+    _text_len = len(raw_text)
+    while _scan_pos < _text_len and _brace_attempts < 20:
+        _b_start = raw_text.find("{", _scan_pos)
+        if _b_start == -1:
+            break
+        _brace_attempts += 1
+        brace_end = _find_json_object_end(raw_text, _b_start)
         if brace_end == -1:
+            break
+        snippet = raw_text[_b_start:brace_end].strip()
+        _scan_pos = brace_end
+        if "modality" not in snippet.lower():
             continue
         try:
-            parsed = json.loads(raw_text[m_json.start():brace_end].strip())
-            if isinstance(parsed, dict):
+            parsed = json.loads(snippet)
+            if isinstance(parsed, dict) and parsed.get("modality"):
                 return _enrich_vision_metadata(parsed, raw_text)
         except Exception as exc:
             logger.debug("Vision inline modality JSON parse failed: %s", exc)

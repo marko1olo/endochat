@@ -29,13 +29,38 @@ import os
 import sqlite3
 from typing import Any, Dict, List, Optional
 
-try:
-    from assistant import is_explicitly_non_dental_media, strip_vision_negations
-except Exception:
-    def is_explicitly_non_dental_media(d: str) -> bool:
-        return False
-    def strip_vision_negations(t: str) -> str:
-        return t or ""
+_DENTAL_MODALITIES = frozenset({
+    "PERIAPICAL_XRAY",
+    "CBCT",
+    "PANORAMIC_OPG",
+    "CLINICAL_PHOTO",
+})
+
+
+def _extract_media_modality(description: Optional[str]) -> str:
+    """Извлекает структурированную модальность из VisionDescription.metadata или VLM JSON."""
+    if not description:
+        return ""
+    meta = getattr(description, "metadata", None)
+    if isinstance(meta, dict) and meta.get("modality"):
+        mod = str(meta["modality"]).strip().upper()
+        if mod and mod != "UNKNOWN":
+            return mod
+    try:
+        import vision
+        parsed_meta = vision.extract_vision_metadata(str(description))
+        if isinstance(parsed_meta, dict) and parsed_meta.get("modality"):
+            mod = str(parsed_meta["modality"]).strip().upper()
+            if mod and mod != "UNKNOWN":
+                return mod
+    except Exception as exc:
+        logger.debug("Failed to extract structured vision modality in clinical_rescue: %s", exc)
+    return ""
+
+
+def _is_non_dental_modality(description: Optional[str]) -> bool:
+    """Возвращает True строго при явном VLM JSON modality == NON_DENTAL."""
+    return _extract_media_modality(description) == "NON_DENTAL"
 
 try:
     from dental_vocab import has_dental_term
@@ -178,13 +203,12 @@ def is_clinical_rescue_candidate(
         return False
 
     desc_raw = (media_description or "").strip()
-    if desc_raw and is_explicitly_non_dental_media(desc_raw):
+    media_modality = _extract_media_modality(media_description) if desc_raw else ""
+    if media_modality == "NON_DENTAL":
         return False
 
-    desc_clean = strip_vision_negations(desc_raw).lower() if desc_raw else ""
-
     has_clin_text = has_dental_term(clean) or ("🦷" in (text or ""))
-    has_clin_desc = has_dental_term(desc_clean)
+    has_clin_desc = (media_modality in _DENTAL_MODALITIES) or (has_dental_term(desc_raw.lower()) if desc_raw else False)
 
     if has_media:
         # Ликвидация слепого спасения:
@@ -629,23 +653,31 @@ async def generate_clinical_rescue_text(candidate: Dict[str, Any], db_path: str,
         logger.warning("Clinical rescue aborted for msg_id=%s: no text, no vision description, and no images.", msg_id)
         return None
 
-    # Дополнительная проверка: если в описании есть не-клинические маркеры — сразу отбой и персистентная блокировка
-    if clean_d and is_explicitly_non_dental_media(clean_d):
-        logger.info("🛑 Media description explicitly non-dental for msg_id=%s ('%s'). Suppressing rescue forever.",
-                    msg_id, clean_d[:100])
-        await asyncio.to_thread(
-            mark_case_and_album_rescued,
-            db_path,
-            msg_id,
-            candidate.get("chat_id"),
-            candidate.get("sender_id"),
-            candidate.get("timestamp") or candidate.get("date"),
-            "suppressed",
-        )
-        return None
+    # Проверка модальности: приоритет VLM JSON modality, для legacy-прозы — Decisions API (noul)
+    clean_d_mod = _extract_media_modality(clean_d) if clean_d else ""
+    if clean_d:
+        try:
+            from question_lifeline import _is_non_dental_media_async
+            is_non_dental = await _is_non_dental_media_async(clean_d)
+        except Exception as dec_err:
+            logger.debug("Non-dental async check unavailable in clinical_rescue: %s", dec_err)
+            is_non_dental = clean_d_mod == "NON_DENTAL"
+        if is_non_dental:
+            logger.info("🛑 Media description classified non-dental for msg_id=%s ('%s'). Suppressing rescue forever.",
+                        msg_id, str(clean_d)[:100])
+            await asyncio.to_thread(
+                mark_case_and_album_rescued,
+                db_path,
+                msg_id,
+                candidate.get("chat_id"),
+                candidate.get("sender_id"),
+                candidate.get("timestamp") or candidate.get("date"),
+                "suppressed",
+            )
+            return None
 
-    if not has_text and clean_d and not has_dental_term(strip_vision_negations(clean_d)):
-        logger.info("🛑 Media description has no dental terms after stripping negations for msg_id=%s. Suppressing rescue forever.",
+    if not has_text and not has_imgs and clean_d and clean_d_mod not in _DENTAL_MODALITIES and not has_dental_term(str(clean_d)):
+        logger.info("🛑 Media description has no dental modality/terms for msg_id=%s. Suppressing rescue forever.",
                     msg_id)
         await asyncio.to_thread(
             mark_case_and_album_rescued,
@@ -739,10 +771,15 @@ async def generate_clinical_rescue_text(candidate: Dict[str, Any], db_path: str,
                 )
                 return None
 
-            # Дополнительный валидатор от галлюцинаций: если модель вернула "зуб по fdi: отсутствует" или аналогичное
+            # Дополнительный валидатор от шаблонных галлюцинаций только если VLM не подтвердил стомат. модальность.
+            # НЕ ловим подстроку «зуб отсутствует» (нормальная клиническая проза об адентии/удалённом зубе).
             lower_resp = clean_resp.lower()
-            if ("зуб по fdi: отсутствует" in lower_resp or "зуб по fdi: не визуализируется" in lower_resp or "зуб отсутствует" in lower_resp) and not has_text:
-                logger.warning("🛑 Model generated absent-tooth hallucination on non-text media for msg_id=%s. Suppressing rescue forever.", msg_id)
+            if (
+                not has_text
+                and clean_d_mod not in _DENTAL_MODALITIES
+                and ("зуб по fdi: отсутствует" in lower_resp or "зуб по fdi: не визуализируется" in lower_resp)
+            ):
+                logger.warning("🛑 Model generated absent-tooth template hallucination on unverified non-text media for msg_id=%s. Suppressing rescue forever.", msg_id)
                 await asyncio.to_thread(
                     mark_case_and_album_rescued,
                     db_path,
