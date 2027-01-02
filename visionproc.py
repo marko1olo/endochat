@@ -25,7 +25,12 @@ for _stream in (sys.stdout, sys.stderr):
 
 
 # === НАСТРОЙКИ ===
-ARCHIVE_DB_PATH = "stomat_archive.db"
+_BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+ARCHIVE_DB_PATH = (
+    "endo_archive.db"
+    if os.path.exists(os.path.join(_BASE_DIR, "endo_archive.db"))
+    else "stomat_archive.db"
+)
 SESSION_NAME = "vision_session"
 TEMP_DIR = "temp_media"
 UPLOADED_DIR = "uploaded_media"

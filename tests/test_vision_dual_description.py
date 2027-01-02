@@ -149,7 +149,17 @@ class TestVisionDualDescription(unittest.TestCase):
         self.assertNotIn("Тип изображения", short)
         self.assertEqual(meta.get("modality"), "CLINICAL_PHOTO")
         self.assertEqual(meta.get("target_tooth"), 36)
-        self.assertTrue(meta.get("has_clinical_doubt"))
+        # Анти-регулярный контракт: bullet-проза без явного JSON has_clinical_doubt: true остаётся False
+        self.assertFalse(meta.get("has_clinical_doubt"))
+
+        # Явный JSON с has_clinical_doubt: true включает флаг и автоподбор квадранта по doubt_subject
+        raw_json = """[МЕТАДАННЫЕ]
+{"modality":"PERIAPICAL_XRAY","has_clinical_doubt":true,"target_tooth":36,"doubt_subject":"периапикальный очаг деструкции"}"""
+        meta_json = vision.extract_vision_metadata(raw_json)
+        self.assertEqual(meta_json.get("modality"), "PERIAPICAL_XRAY")
+        self.assertEqual(meta_json.get("target_tooth"), 36)
+        self.assertTrue(meta_json.get("has_clinical_doubt"))
+        self.assertEqual(meta_json.get("recommended_quadrant"), 3)
 
     def test_classify_modality_fallback_photoprotocol(self):
         text = "Клинический фотопротокол демонстрирует этап ортопедической реабилитации зубов нижней челюсти"

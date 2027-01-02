@@ -156,19 +156,17 @@ class TestClinicalSuperpowers(unittest.TestCase):
             check(f"/{cmd} зарегистрирована в меню Telegram", cmd in menu_cmds)
 
         # 2. Пункты в /help
-        help_block = self.source.split("💡 <b>Доступные команды в ЛС:</b>", 1)[1].split("await bot_client", 1)[0]
+        help_block = self.source.split("💡 <b>Команды в ЛС:</b>", 1)[1].split("await bot_client", 1)[0]
         help_bullets = set(re.findall(r"• /(\w+)", help_block))
         for cmd in ("record", "rx", "concilium", "sos", "translate", "vs"):
             check(f"/{cmd} есть в буллетах /help", cmd in help_bullets)
 
-        # 3. Все клинические синонимы в /help
+        # 3. Основные клинические алиасы в /help (актуальная компактная справка)
         synonyms = [
-            "/043", "/дневник", "/карта",
-            "/риск", "/риски", "/соматика",
+            "/043", "/карта",
+            "/риски",
             "/консилиум", "/план",
-            "/осложнение", "/факап", "/спасите",
-            "/переводчик", "/пациент", "/сленг",
-            "/сравнить", "/материал", "/выбор"
+            "/неотложка",
         ]
         for syn in synonyms:
             check(f"Синоним {syn} описан в /help", syn in help_block)
@@ -179,7 +177,7 @@ class TestClinicalSuperpowers(unittest.TestCase):
             check(f"{cmd} упомянута в Rule 11", cmd in prompt_block)
 
     def test_02_main_menu_integration(self):
-        print("\n[2] Интеграция в Главное меню (кнопки и описание)")
+        print("\n[2] Интеграция в Главное меню (компактные кнопки chat-first и описание)")
         markup = assistant.build_main_menu_markup()
         callbacks = []
         for row in markup:
@@ -187,20 +185,16 @@ class TestClinicalSuperpowers(unittest.TestCase):
                 cb = btn.data.decode("utf-8") if isinstance(btn.data, bytes) else str(btn.data)
                 callbacks.append(cb)
 
-        check("Кнопка Карты 043/у (nav:record) есть в меню", "nav:record" in callbacks)
-        check("Кнопка Соматики (nav:rx) есть в меню", "nav:rx" in callbacks)
-        check("Кнопка Консилиума (nav:concilium) есть в меню", "nav:concilium" in callbacks)
-        check("Кнопка SOS-осложнений (nav:sos) есть в меню", "nav:sos" in callbacks)
-        check("Кнопка Переводчика (nav:translate) есть в меню", "nav:translate" in callbacks)
-        check("Кнопка Батла материалов (nav:vs) есть в меню", "nav:vs" in callbacks)
+        check("Компактное главное меню содержит 6 кнопок (3x2)", len(callbacks) == 6)
+        for expected_cb in ("nav:xray", "nav:calc", "fdi:menu", "chairside:hub", "nav:sos", "nav:settings"):
+            check(f"Кнопка {expected_cb} есть в главном меню", expected_cb in callbacks)
 
         menu_text = assistant.MAIN_MENU_TEXT
         check("Карта 043/у описана в MAIN_MENU_TEXT", "043/у" in menu_text)
         check("Соматика Rx-Check описана в MAIN_MENU_TEXT", "Rx-Check" in menu_text)
-        check("Консилиум описан в MAIN_MENU_TEXT", "Консилиум" in menu_text)
-        check("SOS-Спасение описано в MAIN_MENU_TEXT", "SOS-Спасение" in menu_text)
-        check("Пациентский переводчик описан в MAIN_MENU_TEXT", "Пациентский переводчик" in menu_text)
-        check("Батл материалов описан в MAIN_MENU_TEXT", "Батл материалов" in menu_text)
+        check("Консилиум описан в MAIN_MENU_TEXT", "консилиум" in menu_text.lower())
+        check("SOS описан в MAIN_MENU_TEXT", "SOS" in menu_text)
+        check("PubMed описан в MAIN_MENU_TEXT", "PubMed" in menu_text)
 
     def test_03_interactive_navigation_callbacks(self):
         print("\n[3] Интерактивные колбэки навигации (nav:*)")

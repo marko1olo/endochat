@@ -40,19 +40,19 @@ import database
 
 
 
+logger = logging.getLogger(__name__)
+
+
 def _is_endo_repo() -> bool:
     try:
         import config
         db_path = str(getattr(config, "DB_PATH", "") or "").lower()
         if "endo" in db_path:
             return True
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("_is_endo_repo config lookup failed: %s", exc)
     dirname = os.path.basename(os.path.dirname(os.path.abspath(__file__))).lower()
     return "endo" in dirname
-
-
-logger = logging.getLogger(__name__)
 
 
 
@@ -920,8 +920,8 @@ def _safe_html_text(val) -> str:
             s, unclosed = balance_html(s)
             if unclosed:
                 s = s + "".join(f"</{tag}>" for tag in reversed(unclosed))
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("balance_html unavailable in _safe_html_text: %s", exc)
     return s
 
 
@@ -982,8 +982,8 @@ def format_protocol_view(proto: dict) -> Tuple[str, list]:
 
                 steps = []
 
-        except Exception:
-
+        except Exception as exc:
+            logger.warning("Failed to parse protocol steps_json for %r: %s", title, exc)
             steps = []
 
 

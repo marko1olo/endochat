@@ -456,6 +456,23 @@ async def run_inflight_followup_triage(
             "reason": "Explicit user cancellation",
         }
 
+    # 1b. Мгновенный pre-LLM пропуск голых подтверждений, благодарностей и эмодзи (0 Decisions / 0 LLM)
+    _bare_ack_tokens = frozenset({
+        "ок", "окей", "ok", "okay", "спасибо", "благодарю", "спс",
+        "понял", "поняла", "понятно", "хорошо", "ладно", "да", "нет",
+        "ага", "угу", "дякую", "добре", "зрозумів", "зрозуміла",
+        "зрозуміло", "гаразд", "так", "ні",
+        "👍", "👌", "🙏", "❤️", "❤",
+    })
+    followup_has_media = any(bool(f.get("has_media")) for f in followups)
+    ack_candidate = combined_low.rstrip(".!?").strip()
+    if not followup_has_media and ack_candidate in _bare_ack_tokens:
+        return {
+            "action": "WAIT_FOR_ANSWER",
+            "merged_query": orig_clean,
+            "reason": "Bare acknowledgment/emoji without clinical content",
+        }
+
     impatience_patterns = [
         r"^[\?\! \.\,]+$",
         r"\b(?:ждем|ждём|жду|доктор ты где|ну что|ау|побыстрее|долго еще)\b",

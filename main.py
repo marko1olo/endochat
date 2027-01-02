@@ -46,8 +46,10 @@ from datetime import datetime
 from datetime import timedelta
 from datetime import timezone
 import summarizer
-from media_tools import (MEDIA_TEMP_DIR as media_temp_dir, clinical_media_kind,
-                         extract_first_frame_async, image_document, audio_document,
+from media_tools import (MEDIA_TEMP_DIR as media_temp_dir, PDF_MEDIA_CACHE_DIR,
+                         clinical_media_kind, extract_first_frame_async,
+                         image_document, audio_document,
+                         prune_pdf_media_cache, save_safe_pdf_image_copy,
                          upload_clinical_image_async)
 try:
     import psutil
@@ -56,6 +58,7 @@ except Exception:
 
 PROCESSED_MSG_IDS = deque()
 _PROCESSED_KEYS_SET = set()
+_LAST_PDF_CACHE_PRUNE_TS = 0.0
 
 
 def _mark_processed(chat_id, msg_id):
@@ -2131,6 +2134,77 @@ async def _handle_admin_backup_command(bot_client, event, raw_text: str):
         )
 
 
+_PROCESS_START_MONOTONIC = time.monotonic()
+
+
+def _format_uptime_compact(seconds: float) -> str:
+    total = max(0, int(seconds))
+    days, rem = divmod(total, 86400)
+    hours, rem = divmod(rem, 3600)
+    mins, secs = divmod(rem, 60)
+    if days:
+        return f"{days}d {hours}h {mins}m"
+    if hours:
+        return f"{hours}h {mins}m"
+    if mins:
+        return f"{mins}m {secs}s"
+    return f"{secs}s"
+
+
+async def _handle_admin_ops_command(bot_client, event, raw_text: str):
+    """Обработчик админ-команды /ops в ЛС бота (in-memory телеметрия без LLM и секретов)."""
+    chat_id = event.chat_id
+    if chat_id not in get_admin_user_ids():
+        await tg_safety.send_message(
+            bot_client,
+            chat_id,
+            "⛔ Команда /ops доступна только администраторам бота.",
+            op="send_message:ops_denied",
+        )
+        return
+
+    snap = runtime_guard.get_metrics_snapshot()
+    counts = snap.get("counts") or {}
+    recent = snap.get("recent") or []
+    validator_reject_total = sum(
+        int(v) for k, v in counts.items() if str(k).startswith("validator_reject:")
+    )
+    uptime_str = _format_uptime_compact(time.monotonic() - _PROCESS_START_MONOTONIC)
+    active_tasks = len(runtime_guard.get_active_tasks_report())
+
+    bans_count = "n/a"
+    cooldowns_count = "n/a"
+    try:
+        import gemini_client as _gc
+        bans_count = str(len(_gc.get_banned_models() or {}))
+        cooldowns_count = str(len(_gc.get_key_cooldowns() or {}))
+    except Exception as _ops_err:
+        logger.debug("ops cooldown summary failed: %s", _ops_err)
+
+    lines = [
+        f"<b>Ops ({html.escape(str(snap.get('day_msk', '')))} MSK)</b>",
+        f"PID: <code>{os.getpid()}</code> | Uptime: <code>{uptime_str}</code> | Tasks: <code>{active_tasks}</code>",
+        f"LLM: groq_tail=<code>{int(counts.get('groq_tail_hit', 0))}</code> | ar_timeout=<code>{int(counts.get('ar_timeout', 0))}</code>",
+        f"Val: unavail=<code>{int(counts.get('validator_unavailable', 0))}</code> | reject=<code>{validator_reject_total}</code> | verify=<code>{int(counts.get('verify_query_hits', 0))}</code>",
+        f"CDN: pii_skip=<code>{int(counts.get('cdn_skipped_pii', 0))}</code> | pdf_fb=<code>{int(counts.get('cdn_fail_to_pdf_cache', 0))}</code>",
+        f"PM: merge=<code>{int(counts.get('inflight_merge', 0))}</code> | cancel=<code>{int(counts.get('inflight_cancel', 0))}</code>",
+        f"State: bans=<code>{html.escape(bans_count)}</code> | cooldowns=<code>{html.escape(cooldowns_count)}</code>",
+    ]
+    if recent:
+        last_ev = recent[-1]
+        lines.append(
+            f"Last: <code>{html.escape(str(last_ev.get('ts', '')))} {html.escape(str(last_ev.get('name', '')))}</code>"
+        )
+
+    await tg_safety.send_message(
+        bot_client,
+        chat_id,
+        "\n".join(lines),
+        parse_mode="html",
+        op="send_message:ops_status",
+    )
+
+
 if hasattr(assistant, "register_admin_backup_handler"):
     assistant.register_admin_backup_handler(_handle_admin_backup_command)
 
@@ -2871,7 +2945,7 @@ async def recover_pending_media_analysis():
                     m_utc = msg_dt.replace(tzinfo=None)
                 else:
                     m_utc = msg_dt
-                age_m = (datetime.utcnow() - m_utc).total_seconds() / 60.0
+                age_m = (datetime.now(timezone.utc).replace(tzinfo=None) - m_utc).total_seconds() / 60.0
                 if age_m <= 45.0:
                     is_fresh = True
             except Exception:
@@ -3722,19 +3796,60 @@ async def process_media_message(messages, msg_id, text, media_type_hint=None, tr
                     except Exception as _ocr_err:
                         logger.warning("media_worker: anti_spam OCR check failed msg_id=%s: %s", msg_id, _ocr_err)
 
-                # Сохранение снимков на постоянный CDN для отображения в Telegraph-дайджестах
-                if _skip_cdn_upload:
+                # Сохранение снимков на постоянный CDN для Telegraph-дайджестов (EXIF/GPS/XMP вырезаются в upload_clinical_image_sync).
+                # При отключении CDN, pii_present=True или сбое загрузки — локальная копия без EXIF в pdf_media_cache для PDF.
+                _cdn_enabled = bool(getattr(config, "CLINICAL_IMAGE_PUBLIC_CDN", True))
+                _media_meta = getattr(media_description, "metadata", None)
+                _pii_present = isinstance(_media_meta, dict) and (_media_meta.get("pii_present") is True)
+                if not _cdn_enabled:
+                    logger.info("media_cdn_skipped msg_id=%s: CLINICAL_IMAGE_PUBLIC_CDN disabled", msg_id)
+                elif _pii_present:
+                    logger.info("media_cdn_skipped msg_id=%s: pii_present=true", msg_id)
+                    runtime_guard.record_metric("cdn_skipped_pii", "pii_present")
+                elif _skip_cdn_upload:
                     logger.info("media_cdn_skipped msg_id=%s: flagged by anti_spam", msg_id)
-                for analyzed_id, fpath in ({} if _skip_cdn_upload else msg_file_map).items():
-                    try:
-                        cdn_url = await upload_clinical_image_async(fpath)
-                        if cdn_url:
-                            await database.update_media_remote_url(analyzed_id, cdn_url)
-                            logger.info("media_cdn_saved msg_id=%s url=%s", analyzed_id, cdn_url)
-                        else:
-                            logger.warning("media_cdn_failed msg_id=%s: upload returned None for %s", analyzed_id, fpath)
-                    except Exception as cdn_err:
-                        logger.warning("media_cdn_failed msg_id=%s: %s", analyzed_id, cdn_err)
+                _allow_cdn_upload = _cdn_enabled and not _pii_present and not _skip_cdn_upload
+                _need_local_pdf_cache = {}
+                if _allow_cdn_upload:
+                    for analyzed_id, fpath in msg_file_map.items():
+                        try:
+                            cdn_url = await upload_clinical_image_async(fpath)
+                            if cdn_url:
+                                await database.update_media_remote_url(analyzed_id, cdn_url)
+                                logger.info("media_cdn_saved msg_id=%s url=%s", analyzed_id, cdn_url)
+                            else:
+                                logger.warning("media_cdn_failed msg_id=%s: upload returned None for %s; falling back to pdf_media_cache", analyzed_id, fpath)
+                                runtime_guard.record_metric("cdn_fail_to_pdf_cache", "upload_none")
+                                _need_local_pdf_cache[analyzed_id] = fpath
+                        except Exception as cdn_err:
+                            logger.warning("media_cdn_failed msg_id=%s: %s; falling back to pdf_media_cache", analyzed_id, cdn_err)
+                            runtime_guard.record_metric("cdn_fail_to_pdf_cache", "upload_exc")
+                            _need_local_pdf_cache[analyzed_id] = fpath
+                elif not _skip_cdn_upload and msg_file_map:
+                    _need_local_pdf_cache = dict(msg_file_map)
+                if _need_local_pdf_cache:
+                    global _LAST_PDF_CACHE_PRUNE_TS
+                    now_mono = time.monotonic()
+                    if _LAST_PDF_CACHE_PRUNE_TS == 0.0 or (now_mono - _LAST_PDF_CACHE_PRUNE_TS) >= 3600.0:
+                        _LAST_PDF_CACHE_PRUNE_TS = now_mono
+                        try:
+                            await asyncio.to_thread(prune_pdf_media_cache, PDF_MEDIA_CACHE_DIR, 14)
+                        except Exception as prune_err:
+                            logger.warning("pdf_media_cache prune failed: %s", prune_err)
+                    for analyzed_id, fpath in _need_local_pdf_cache.items():
+                        try:
+                            safe_id = str(int(analyzed_id))
+                            out_path = os.path.join(PDF_MEDIA_CACHE_DIR, f"{safe_id}.jpg")
+                            local_pdf_path = await asyncio.to_thread(
+                                save_safe_pdf_image_copy, fpath, out_path, 720, 70
+                            )
+                            if local_pdf_path:
+                                await database.update_media_remote_url(analyzed_id, local_pdf_path)
+                                logger.info("media_pdf_cache_saved msg_id=%s path=%s", analyzed_id, local_pdf_path)
+                            else:
+                                logger.warning("media_pdf_cache_failed msg_id=%s: save returned None for %s", analyzed_id, fpath)
+                        except Exception as cache_err:
+                            logger.warning("media_pdf_cache_failed msg_id=%s: %s", analyzed_id, cache_err)
 
                 # Запуск медиа-ассистента (только для свежих живых сообщений)
                 # [RACE-01 FIX]: Если на сообщения альбома или на реплай уже ответил /ask или прямой ассистент, не отвечаем повторно!
@@ -4523,15 +4638,15 @@ async def handle_new_message(event):
         async def run_group_features():
             try:
                 cmd = text.strip()
-                cmd_lower = strip_bot_mention(cmd)[1].strip().lower()
+                cmd_no_mention = strip_bot_mention(cmd)[1].strip()
+                cmd_lower = cmd_no_mention.lower()
 
                 # Перехват команд лички с перенаправлением в ЛС
                 if await assistant.handle_group_pm_redirect(bot_client, event, cmd):
                     return True
 
                 # Chairside tools in group (/chairside, /torque, /anes, /fdi, /aae, /sos, /pharma, /preserve)
-                import chairside_tools
-                if await chairside_tools.handle_if_chairside_command(bot_client, event, cmd):
+                if await chairside_tools.handle_if_chairside_command(bot_client, event, cmd_no_mention):
                     return True
 
                 # 0. Экстренное удаление сообщений (админское)
@@ -4661,10 +4776,7 @@ async def handle_new_message(event):
                     return True
 
                 # 5. Клинические калькуляторы и анестезия прямо в группе
-                cmd_no_mention = strip_bot_mention(cmd)[1].strip()
-                cmd_no_mention_lower = cmd_no_mention.lower()
-                if await chairside_tools.dispatch_chairside_group_command(bot_client, event, cmd_no_mention):
-                    return True
+                cmd_no_mention_lower = cmd_lower
 
                 if assistant.is_calc_command(cmd_no_mention_lower):
                     calc_arg = cmd_no_mention[len("/calc"):].strip()
@@ -4825,7 +4937,12 @@ async def handle_new_message(event):
                 or assistant._BOT_REFERENCE_RE.search(clean_text_for_bot_chk)
             )
             is_cmd = bool(text and text.strip().startswith("/"))
-            if event.chat_id == config.SOURCE_CHAT_ID and not is_direct_bot_call and not is_cmd:
+            if (
+                event.chat_id == config.SOURCE_CHAT_ID
+                and not is_direct_bot_call
+                and not is_cmd
+                and reaction_engine.is_passive_mode_enabled()
+            ):
                 runtime_guard.create_task(
                     reaction_engine.process_incoming_event(
                         event=event,
@@ -5109,23 +5226,219 @@ def _pm_user_lock(user_id):
     return lock
 
 
-_PM_PENDING_QUEUES = {}  # chat_id -> list of Telethon events
-_PM_BURST_WORKERS = {}   # chat_id -> asyncio.Task
-_PM_LAST_ARRIVAL = {}    # chat_id -> float timestamp of latest incoming message
+_PM_PENDING_QUEUES = {}      # chat_id -> list of Telethon events
+_PM_BURST_WORKERS = {}       # chat_id -> asyncio.Task
+_PM_LAST_ARRIVAL = {}        # chat_id -> float timestamp of latest incoming message
 _PM_ACTIVE_GENERATION = set()  # set of chat_ids currently generating LLM response
+_PM_ACTIVE_BURSTS = {}       # chat_id -> list of Telethon events in the active generation
+_PM_INFLIGHT_RESTARTS = {}   # chat_id -> int restart count during active crisis/follow-up chain
+_PM_INFLIGHT_MERGED_CHATS = set()  # chat_ids whose next queued burst came from an in-flight merge
+
+_PM_BARE_ABORT_TOKENS = frozenset({"стоп", "отмена", "stop", "cancel", "скасувати", "відміна"})
+_PM_UK_ABORT_TOKENS = frozenset({"скасувати", "відміна"})
+_PM_INFLIGHT_TRIAGE_TIMEOUT_SECONDS = 12.0
 
 
-def _cancel_active_pm_generation(chat_id, reason: str) -> bool:
+def _detect_pm_notice_lang(text: str, active_burst=None) -> str:
+    """Определяет язык служебного уведомления в ЛС ('uk' или 'ru') через штатный помощник."""
+    recent_turns = []
+    for ev in (active_burst or ()):
+        msg_txt = (getattr(getattr(ev, "message", None), "message", None) or "").strip()
+        if msg_txt:
+            recent_turns.append(msg_txt)
+    detect_fn = getattr(assistant, "detect_turn_language", None)
+    if callable(detect_fn):
+        try:
+            lang = detect_fn(text or "", recent_user_turns=recent_turns or None)
+            if lang in ("uk", "ru"):
+                return lang
+        except Exception as exc:
+            logger.debug("PM language detection failed: %s", exc)
+    return "ru"
+
+
+def _pm_event_has_media(ev) -> bool:
+    """Проверяет, содержит ли событие ЛС фото, видео, голос или документ."""
+    msg = getattr(ev, "message", None)
+    if msg is None:
+        return False
+    return any(
+        getattr(msg, attr, None) is not None and type(getattr(msg, attr)).__name__ != "MagicMock"
+        for attr in ("photo", "video", "voice", "audio", "video_note", "document")
+    )
+
+
+def _extract_pm_burst_text(events_list) -> str:
+    parts = []
+    for ev in (events_list or ()):
+        txt = (getattr(getattr(ev, "message", None), "message", None) or "").strip()
+        if txt:
+            parts.append(txt)
+    return "\n".join(parts).strip()
+
+
+def _build_inflight_merged_burst(active_burst, prev_pending, followup_event):
+    merged = []
+    seen_ids = set()
+    seen_obj_ids = set()
+    for ev in (*(active_burst or ()), *(prev_pending or ()), followup_event):
+        if ev is None:
+            continue
+        obj_id = id(ev)
+        msg = getattr(ev, "message", None)
+        mid = getattr(msg, "id", None)
+        if obj_id in seen_obj_ids or (isinstance(mid, int) and mid > 0 and mid in seen_ids):
+            continue
+        seen_obj_ids.add(obj_id)
+        if isinstance(mid, int) and mid > 0:
+            seen_ids.add(mid)
+        merged.append(ev)
+    return merged
+
+
+def _burst_exceeds_offline_gap(events_list) -> bool:
+    extract_dt = getattr(assistant, "_extract_msg_datetime_utc", None)
+    if not callable(extract_dt) or len(events_list) < 2:
+        return False
+    max_gap = float(getattr(assistant, "OFFLINE_CATCHUP_AGE_SECONDS", 90) or 90)
+    prev_dt = None
+    for ev in events_list:
+        curr_dt = extract_dt(ev)
+        if prev_dt is not None and curr_dt is not None and abs((curr_dt - prev_dt).total_seconds()) > max_gap:
+            return True
+        if curr_dt is not None:
+            prev_dt = curr_dt
+    return False
+
+
+def _cancel_active_pm_generation(chat_id, reason: str, preserve_queues: bool = False) -> bool:
     """Снимает активный воркер генерации ЛС и очищает очереди для указанного chat_id."""
     worker = _PM_BURST_WORKERS.pop(chat_id, None)
     had_active = bool((worker and not worker.done()) or chat_id in _PM_ACTIVE_GENERATION)
     if worker and not worker.done():
         logger.info("Cancelling active PM burst worker for chat_id=%s (%s)", chat_id, reason)
         worker.cancel()
-    _PM_PENDING_QUEUES.pop(chat_id, None)
-    _PM_LAST_ARRIVAL.pop(chat_id, None)
+    if not preserve_queues:
+        _PM_PENDING_QUEUES.pop(chat_id, None)
+        _PM_LAST_ARRIVAL.pop(chat_id, None)
+        _PM_INFLIGHT_RESTARTS.pop(chat_id, None)
+        _PM_INFLIGHT_MERGED_CHATS.discard(chat_id)
     _PM_ACTIVE_GENERATION.discard(chat_id)
+    _PM_ACTIVE_BURSTS.pop(chat_id, None)
     return had_active
+
+
+async def _run_pm_burst_worker(chat_id):
+    """Фоновый дебаунс-воркер ЛС с последовательной обработкой и защитой от гонок."""
+    try:
+        async with _pm_user_lock(chat_id):
+            start_wait = time.time()
+            max_debounce = 7.0
+            while True:
+                current_queue = _PM_PENDING_QUEUES.get(chat_id, [])
+                if not current_queue:
+                    break
+
+                has_media_without_text = any(getattr(assistant, "has_pm_media_no_text", lambda e: False)(ev) for ev in current_queue)
+                has_media_anticipating = any(getattr(assistant, "is_pm_media_anticipating_event", lambda e: False)(ev) for ev in current_queue)
+                eff_max_debounce = 15.0 if has_media_without_text else max_debounce
+                if (time.time() - start_wait) >= eff_max_debounce:
+                    break
+
+                if has_media_without_text:
+                    quiet_target = 8.0
+                elif has_media_anticipating:
+                    quiet_target = 3.5
+                elif len(current_queue) > 1:
+                    quiet_target = 2.5
+                else:
+                    # Одиночный текстовый вопрос без ожидания снимка — минимальная задержка (0.8с вместо 2.0с)
+                    quiet_target = 0.8
+
+                last_arr = _PM_LAST_ARRIVAL.get(chat_id, start_wait)
+                elapsed_since_last = time.time() - last_arr
+                if elapsed_since_last >= quiet_target:
+                    break
+
+                remaining_quiet = max(0.2, min(quiet_target - elapsed_since_last, 1.0))
+                await asyncio.sleep(remaining_quiet)
+
+            while True:
+                burst = _PM_PENDING_QUEUES.pop(chat_id, [])
+                if not burst:
+                    break
+                is_inflight_merged = chat_id in _PM_INFLIGHT_MERGED_CHATS
+                _PM_INFLIGHT_MERGED_CHATS.discard(chat_id)
+
+                _PM_ACTIVE_GENERATION.add(chat_id)
+                _PM_ACTIVE_BURSTS[chat_id] = list(burst)
+                try:
+                    pm_timeout = int(os.getenv("PM_BURST_ITEM_TIMEOUT_SECONDS", "800"))
+                    if len(burst) == 1:
+                        await asyncio.wait_for(assistant.handle_private_message(bot_client, burst[0]), timeout=pm_timeout)
+                    elif (
+                        is_inflight_merged
+                        and _burst_exceeds_offline_gap(burst)
+                        and callable(getattr(assistant, "_process_pm_sub_burst", None))
+                    ):
+                        await asyncio.wait_for(assistant._process_pm_sub_burst(bot_client, burst), timeout=pm_timeout)
+                    else:
+                        await asyncio.wait_for(assistant.handle_private_message_bundle(bot_client, burst), timeout=pm_timeout)
+                    if _BOT_RUNTIME_ACTIVE:
+                        for b_ev in burst:
+                            b_mid = getattr(getattr(b_ev, "message", None), "id", None)
+                            if isinstance(b_mid, int) and b_mid > 0:
+                                await database.mark_tg_update_processed(chat_id, b_mid, kind="pm")
+                except asyncio.TimeoutError:
+                    logger.error(f"PM burst item processing timed out (> {pm_timeout}s) for chat_id={chat_id}")
+                    _timeout_lang = _detect_pm_notice_lang(_extract_pm_burst_text(burst))
+                    timeout_notice = (
+                        "⏱ <i>Не вдалося вкластися у відведений час через пікове навантаження — запит зупинено. Повторіть повідомлення, будь ласка, і я розберу його заново.</i>"
+                        if _timeout_lang == "uk"
+                        else "⏱ <i>Не удалось уложиться в отведённое время из-за пиковой нагрузки — запрос остановлен. Повторите сообщение, пожалуйста, и я разберу его заново.</i>"
+                    )
+                    try:
+                        _to_out = await tg_safety.send_message(
+                            bot_client,
+                            chat_id,
+                            timeout_notice,
+                            parse_mode="html",
+                            timeout=min(25.0, TELEGRAM_REQUEST_TIMEOUT_SECONDS),
+                            op="send_message:pm_timeout_notice",
+                        )
+                        if getattr(_to_out, "ok", False):
+                            try:
+                                await database.save_pm_message(chat_id, "Assistant", timeout_notice)
+                            except Exception as save_err:
+                                logger.warning("Failed to persist PM timeout notice for chat_id=%s: %s", chat_id, save_err)
+                    except Exception as notify_err:
+                        logger.warning(f"Failed to notify user about timeout in chat_id={chat_id}: {notify_err}")
+                except Exception as item_err:
+                    logger.exception(f"Error processing PM burst item for chat_id={chat_id}: {item_err}")
+                finally:
+                    if _PM_BURST_WORKERS.get(chat_id) is asyncio.current_task():
+                        _PM_ACTIVE_GENERATION.discard(chat_id)
+                        _PM_ACTIVE_BURSTS.pop(chat_id, None)
+
+                if not _PM_PENDING_QUEUES.get(chat_id):
+                    break
+                await asyncio.sleep(0.5)
+    except Exception as e:
+        logger.exception(f"Unexpected error in PM burst worker: {e}")
+    finally:
+        current_t = asyncio.current_task()
+        if _PM_BURST_WORKERS.get(chat_id) is current_t:
+            _PM_ACTIVE_GENERATION.discard(chat_id)
+            _PM_ACTIVE_BURSTS.pop(chat_id, None)
+            _PM_LAST_ARRIVAL.pop(chat_id, None)
+            _PM_BURST_WORKERS.pop(chat_id, None)
+            _PM_INFLIGHT_RESTARTS.pop(chat_id, None)
+            _PM_INFLIGHT_MERGED_CHATS.discard(chat_id)
+        is_cancelled = current_t and (current_t.cancelled() or (hasattr(current_t, "cancelling") and current_t.cancelling() > 0))
+        if not is_cancelled and _PM_PENDING_QUEUES.get(chat_id):
+            import runtime_guard as _rg
+            task = _rg.create_task(_run_pm_burst_worker(chat_id), name=f"pm_burst_rearm_{chat_id}")
+            _PM_BURST_WORKERS[chat_id] = task
 
 
 def _annotate_forwarded_pm_event(event, chat_id) -> bool:
@@ -5200,11 +5513,18 @@ async def handle_private_message(event):
     text_lower = raw_text.lower()
     text_norm = text_lower.replace("\ufe0f", "").replace("\ufe0e", "").strip()
 
-    # Во время активной генерации обычное «стоп» / «отмена» (без слэша) немедленно останавливает ответ
+    # Во время активной генерации обычное «стоп» / «отмена» / «скасувати» / «відміна» (без слэша) немедленно останавливает ответ
     bare_abort_token = text_norm.strip("!.… ")
-    if chat_id in _PM_ACTIVE_GENERATION and bare_abort_token in ("стоп", "отмена", "stop", "cancel"):
+    if chat_id in _PM_ACTIVE_GENERATION and bare_abort_token in _PM_BARE_ABORT_TOKENS:
+        _abort_lang = "uk" if bare_abort_token in _PM_UK_ABORT_TOKENS else _detect_pm_notice_lang(
+            raw_text, _PM_ACTIVE_BURSTS.get(chat_id)
+        )
         _cancel_active_pm_generation(chat_id, f"bare abort text: {raw_text}")
-        cancel_notice = "⏹ <i>Текущий запрос остановлен. Можно отправить новый вопрос.</i>"
+        cancel_notice = (
+            "⏹ <i>Поточний запит зупинено. Можна надіслати нове питання.</i>"
+            if _abort_lang == "uk"
+            else "⏹ <i>Текущий запрос остановлен. Можно отправить новый вопрос.</i>"
+        )
         try:
             _cancel_out = await tg_safety.send_message(
                 bot_client,
@@ -5232,6 +5552,12 @@ async def handle_private_message(event):
     )
     is_fast_cmd = raw_text.startswith("/") or is_menu_cmd
     if is_fast_cmd:
+        if text_lower in ("/ops", "/ops@docendo_bot", "/ops@docendobot", "/ops@endohelp_bot"):
+            await _handle_admin_ops_command(bot_client, event, raw_text)
+            if _BOT_RUNTIME_ACTIVE and isinstance(pm_msg_id, int) and pm_msg_id > 0:
+                await database.mark_tg_update_processed(chat_id, pm_msg_id, kind="pm")
+            return
+
         # Если пришла команда отмены/сброса (/cancel, /wipe, /stop), немедленно снимаем зависший воркер
         if any(raw_text.startswith(pfx) for pfx in ("/cancel", "/wipe", "/stop")):
             _cancel_active_pm_generation(chat_id, f"abort command: {raw_text}")
@@ -5292,6 +5618,94 @@ async def handle_private_message(event):
         runtime_guard.create_task(run_pm_cmd(), name=f"pm_cmd_{chat_id}")
         return
 
+    # Обычные реплики, снимки и голосовые проверяем через быстрый in-flight триаж, если уже идёт генерация
+    existing_worker = _PM_BURST_WORKERS.get(chat_id)
+    if existing_worker and not existing_worker.done() and chat_id in _PM_ACTIVE_GENERATION:
+        active_burst = list(_PM_ACTIVE_BURSTS.get(chat_id) or ())
+        restarts = _PM_INFLIGHT_RESTARTS.get(chat_id, 0)
+        if active_burst and restarts < inflight_triage.MAX_INFLIGHT_RESTARTS:
+            orig_query = _extract_pm_burst_text(active_burst)
+            followup_item = {
+                "msg_id": pm_msg_id,
+                "text": raw_text,
+                "has_media": _pm_event_has_media(event),
+                "date": getattr(pm_msg, "date", None),
+            }
+            triage_res = None
+            try:
+                triage_res = await asyncio.wait_for(
+                    inflight_triage.run_inflight_followup_triage(
+                        orig_query,
+                        [followup_item],
+                        bot_name=getattr(config, "BOT_DISPLAY_NAME", "") or "StomChat",
+                        has_media=any(_pm_event_has_media(ev) for ev in active_burst),
+                    ),
+                    timeout=_PM_INFLIGHT_TRIAGE_TIMEOUT_SECONDS,
+                )
+            except asyncio.TimeoutError:
+                logger.warning(
+                    "PM in-flight triage timed out (>%ss) for chat_id=%s; keeping queue behavior",
+                    _PM_INFLIGHT_TRIAGE_TIMEOUT_SECONDS, chat_id,
+                )
+            except Exception as triage_err:
+                logger.warning(
+                    "PM in-flight triage failed for chat_id=%s: %s; keeping queue behavior",
+                    chat_id, triage_err,
+                )
+
+            action = str((triage_res or {}).get("action") or "").strip().upper() if isinstance(triage_res, dict) else ""
+            still_active = (
+                _PM_BURST_WORKERS.get(chat_id) is existing_worker
+                and not existing_worker.done()
+                and chat_id in _PM_ACTIVE_GENERATION
+            )
+            if action == "CANCEL":
+                if still_active:
+                    _cancel_lang = _detect_pm_notice_lang(raw_text, active_burst)
+                    _cancel_active_pm_generation(chat_id, f"inflight triage CANCEL: {raw_text[:80]}")
+                    runtime_guard.record_metric("inflight_cancel", "CANCEL")
+                    cancel_notice = (
+                        "⏹ <i>Поточний запит зупинено. Можна надіслати нове питання.</i>"
+                        if _cancel_lang == "uk"
+                        else "⏹ <i>Текущий запрос остановлен. Можно отправить новый вопрос.</i>"
+                    )
+                    try:
+                        _cancel_out = await tg_safety.send_message(
+                            bot_client,
+                            chat_id,
+                            cancel_notice,
+                            parse_mode="html",
+                            timeout=min(15.0, TELEGRAM_REQUEST_TIMEOUT_SECONDS),
+                            op="send_message:pm_inflight_cancel",
+                        )
+                        if getattr(_cancel_out, "ok", False):
+                            try:
+                                await database.save_pm_message(chat_id, "Assistant", cancel_notice)
+                            except Exception as _save_err:
+                                logger.debug("Failed to persist inflight cancel notice for chat_id=%s: %s", chat_id, _save_err)
+                    except Exception as _cancel_err:
+                        logger.warning("Failed to send inflight cancel notice for chat_id=%s: %s", chat_id, _cancel_err)
+                if _BOT_RUNTIME_ACTIVE and isinstance(pm_msg_id, int) and pm_msg_id > 0:
+                    await database.mark_tg_update_processed(chat_id, pm_msg_id, kind="pm")
+                return
+
+            if still_active and action in ("SUPPLEMENT", "REPLACE"):
+                prev_pending = list(_PM_PENDING_QUEUES.get(chat_id, []))
+                merged_burst = _build_inflight_merged_burst(active_burst, prev_pending, event)
+                _PM_INFLIGHT_RESTARTS[chat_id] = restarts + 1
+                logger.info(
+                    "PM in-flight triage %s for chat_id=%s (restart %d/%d): cancelling stale generation and merging %d events",
+                    action, chat_id, restarts + 1, inflight_triage.MAX_INFLIGHT_RESTARTS, len(merged_burst),
+                )
+                _cancel_active_pm_generation(chat_id, f"inflight triage {action}: {raw_text[:80]}", preserve_queues=True)
+                runtime_guard.record_metric("inflight_merge", action)
+                _PM_PENDING_QUEUES[chat_id] = merged_burst
+                _PM_LAST_ARRIVAL[chat_id] = time.time()
+                _PM_INFLIGHT_MERGED_CHATS.add(chat_id)
+                new_task = runtime_guard.create_task(_run_pm_burst_worker(chat_id), name=f"pm_burst_inflight_{chat_id}")
+                _PM_BURST_WORKERS[chat_id] = new_task
+                return
+
     # Обычные реплики, снимки и голосовые собираем в очередь для склейки быстрых сообщений
     queue = _PM_PENDING_QUEUES.setdefault(chat_id, [])
     if len(queue) > 25:
@@ -5323,114 +5737,7 @@ async def handle_private_message(event):
             runtime_guard.create_task(send_busy_hint(), name=f"pm_busy_hint_{chat_id}")
         return
 
-    async def run_burst_worker():
-        try:
-            async with _pm_user_lock(chat_id):
-                # Интеллектуальный debounce-сборщик сообщений ЛС:
-                # - Если в очереди есть снимок без текста или реплика, ожидающая снимок
-                #   («Оцени пломбировку», «Посмотри снимок», «Вот фото», «Скинул КТ»),
-                #   даем врачу 3.5 секунды тишины с момента ПОСЛЕДНЕГО сообщения на прикрепление медиафайла.
-                # - Если идет пачка быстрых сообщений от врача — ждем 2.5 секунды.
-                # - Одиночный текстовый вопрос — 2.0 секунды.
-                # Верхняя граница окна — 7.0 секунд от начала ожидания.
-                start_wait = time.time()
-                max_debounce = 7.0
-                while True:
-                    current_queue = _PM_PENDING_QUEUES.get(chat_id, [])
-                    if not current_queue:
-                        break
-
-                    has_media_without_text = any(getattr(assistant, "has_pm_media_no_text", lambda e: False)(ev) for ev in current_queue)
-                    has_media_anticipating = any(getattr(assistant, "is_pm_media_anticipating_event", lambda e: False)(ev) for ev in current_queue)
-                    eff_max_debounce = 15.0 if has_media_without_text else max_debounce
-                    if (time.time() - start_wait) >= eff_max_debounce:
-                        break
-
-                    if has_media_without_text:
-                        quiet_target = 8.0
-                    elif has_media_anticipating:
-                        quiet_target = 3.5
-                    elif len(current_queue) > 1:
-                        quiet_target = 2.5
-                    else:
-                        # Одиночный текстовый вопрос без ожидания снимка — минимальная задержка (0.8с вместо 2.0с)
-                        quiet_target = 0.8
-
-                    last_arr = _PM_LAST_ARRIVAL.get(chat_id, start_wait)
-                    elapsed_since_last = time.time() - last_arr
-                    if elapsed_since_last >= quiet_target:
-                        break
-
-                    remaining_quiet = max(0.2, min(quiet_target - elapsed_since_last, 1.0))
-                    await asyncio.sleep(remaining_quiet)
-
-                # [SYS-01 FIX] Loop drains queue after each generation.
-                # Previously: worker popped queue once, then started LLM (5-15s).
-                # Any message arriving during generation was left in queue forever
-                # because worker finished and removed itself without re-checking.
-                while True:
-                    burst = _PM_PENDING_QUEUES.pop(chat_id, [])
-                    if not burst:
-                        break
-
-                    _PM_ACTIVE_GENERATION.add(chat_id)
-                    try:
-                        pm_timeout = int(os.getenv("PM_BURST_ITEM_TIMEOUT_SECONDS", "800"))
-                        if len(burst) == 1:
-                            await asyncio.wait_for(assistant.handle_private_message(bot_client, burst[0]), timeout=pm_timeout)
-                        else:
-                            await asyncio.wait_for(assistant.handle_private_message_bundle(bot_client, burst), timeout=pm_timeout)
-                        if _BOT_RUNTIME_ACTIVE:
-                            for b_ev in burst:
-                                b_mid = getattr(getattr(b_ev, "message", None), "id", None)
-                                if isinstance(b_mid, int) and b_mid > 0:
-                                    await database.mark_tg_update_processed(chat_id, b_mid, kind="pm")
-                    except asyncio.TimeoutError:
-                        logger.error(f"PM burst item processing timed out (> {pm_timeout}s) for chat_id={chat_id}")
-                        timeout_notice = "⏱ <i>Не удалось уложиться в отведённое время из-за пиковой нагрузки — запрос остановлен. Повторите сообщение, пожалуйста, и я разберу его заново.</i>"
-                        try:
-                            _to_out = await tg_safety.send_message(
-                                bot_client,
-                                chat_id,
-                                timeout_notice,
-                                parse_mode="html",
-                                timeout=min(25.0, TELEGRAM_REQUEST_TIMEOUT_SECONDS),
-                                op="send_message:pm_timeout_notice",
-                            )
-                            if getattr(_to_out, "ok", False):
-                                try:
-                                    await database.save_pm_message(chat_id, "Assistant", timeout_notice)
-                                except Exception as save_err:
-                                    logger.warning("Failed to persist PM timeout notice for chat_id=%s: %s", chat_id, save_err)
-                        except Exception as notify_err:
-                            logger.warning(f"Failed to notify user about timeout in chat_id={chat_id}: {notify_err}")
-                    except Exception as item_err:
-                        logger.exception(f"Error processing PM burst item for chat_id={chat_id}: {item_err}")
-                    finally:
-                        if _PM_BURST_WORKERS.get(chat_id) is asyncio.current_task():
-                            _PM_ACTIVE_GENERATION.discard(chat_id)
-
-                    # Check if new messages arrived during generation
-                    if not _PM_PENDING_QUEUES.get(chat_id):
-                        break
-                    # Small debounce if user is still typing
-                    await asyncio.sleep(0.5)
-        except Exception as e:
-            logger.exception(f"Unexpected error in PM burst worker: {e}")
-        finally:
-            current_t = asyncio.current_task()
-            if _PM_BURST_WORKERS.get(chat_id) is current_t:
-                _PM_ACTIVE_GENERATION.discard(chat_id)
-                _PM_LAST_ARRIVAL.pop(chat_id, None)
-                _PM_BURST_WORKERS.pop(chat_id, None)
-            # Race guard: rearm worker only if task was not cancelled/cancelling and process is still running
-            is_cancelled = current_t and (current_t.cancelled() or (hasattr(current_t, "cancelling") and current_t.cancelling() > 0))
-            if not is_cancelled and _PM_PENDING_QUEUES.get(chat_id):
-                import runtime_guard as _rg
-                task = _rg.create_task(run_burst_worker(), name=f"pm_burst_rearm_{chat_id}")
-                _PM_BURST_WORKERS[chat_id] = task
-
-    task = runtime_guard.create_task(run_burst_worker(), name=f"pm_burst_{chat_id}")
+    task = runtime_guard.create_task(_run_pm_burst_worker(chat_id), name=f"pm_burst_{chat_id}")
     _PM_BURST_WORKERS[chat_id] = task
 
 # Обработанные нажатия кнопок. Дедупликации не было: двойной тап по варианту
@@ -5465,7 +5772,6 @@ DEFERRED_ALERT_PREFIXES = (
     "style:",            # Переключение стиля общения с тостом
     "proto:view:",       # Просмотр протокола (может показать alert)
     "fdi:",              # Интерактивная карта FDI / анатомия (может показать alert)
-    "bm:export_pdf",     # Формирование PDF
     "quiz:ans:",         # Тост 'Ответ зафиксирован в профиле!' или 'Разбор открыт!'
     "quiz_pm:",          # Тост ответа на утренний квиз из ЛС
     "nba:",              # Next Best Action уведомления/сохранение в закладки
@@ -5475,7 +5781,6 @@ DEFERRED_ALERT_PREFIXES = (
     "case:start",        # Старт клинического кейса с тостом/уведомлением
     "case:opt:",         # Тост о выборе варианта в симуляторе
     "case:stale",        # Alert о завершённом/устаревшем кейсе
-    "bm:save:",          # Тост о сохранении в закладки
     "mod:",              # Инлайн-кнопки антиспама/модерации с alert
 )
 
@@ -5692,16 +5997,35 @@ async def handle_poll_update(event):
                         poll_type=poll_data.get("poll_type")
                     )
                     reply_to = poll_data.get("poll_msg_id") or poll_data.get("case_msg_id")
-                    res_out = await tg_safety.send_message(
-                        bot_client,
-                        poll_data["chat_id"],
-                        debrief_text,
-                        reply_to=reply_to,
-                        parse_mode='html',
-                        timeout=TELEGRAM_REQUEST_TIMEOUT_SECONDS,
-                        op="send_message:poll_manual_close_debrief",
+                    debrief_chunks = (
+                        html_safe.split_html(debrief_text, limit=4000)
+                        if (isinstance(debrief_text, str) and html_safe.tg_utf16_len(debrief_text) > 4000)
+                        else [debrief_text]
                     )
-                    res_msg = res_out.value if res_out.ok else None
+                    if not debrief_chunks:
+                        debrief_chunks = [debrief_text]
+                    res_msg = None
+                    for d_idx, d_chunk in enumerate(debrief_chunks):
+                        res_out = await tg_safety.send_message(
+                            bot_client,
+                            poll_data["chat_id"],
+                            d_chunk,
+                            reply_to=(reply_to if d_idx == 0 else None),
+                            parse_mode='html',
+                            timeout=TELEGRAM_REQUEST_TIMEOUT_SECONDS,
+                            op="send_message:poll_manual_close_debrief",
+                        )
+                        if not res_out.ok:
+                            if res_out.flooded:
+                                logger.warning("FloodWait aborted manual poll debrief for %s: %s", poll_data["chat_id"], res_out.error)
+                                break
+                            logger.warning(
+                                "Manual poll debrief chunk %d/%d failed for poll #%s: %s",
+                                d_idx + 1, len(debrief_chunks), poll_id, res_out.error or res_out.reason,
+                            )
+                            break
+                        if d_idx == 0:
+                            res_msg = res_out.value
                     if res_msg and hasattr(res_msg, 'id'):
                         await asyncio.wait_for(poll_storage.save_poll_resolution(poll_id, res_msg.id), timeout=30.0)
             except Exception as debrief_err:

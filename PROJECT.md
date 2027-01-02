@@ -1,10 +1,10 @@
-# Project: StomChat Weekend Telemetry Audit, Red Teaming & Production Hardening
+# Project: EndoChat Weekend Telemetry Audit, Red Teaming & Production Hardening
 
 ## Architecture
 - `assistant.py`: Core Telegram bot handler for group and private messages. Implements dialogue thread tracking, cooldown checks, triage, prompt formatting, clinical safety rules (Rule 12.1, Rule 14.1), and message dispatch.
 - `gemini_client.py`: Multi-model cascade orchestration (Gemini 2.5 Flash, 2.5 Flash-Lite, etc.) with exponential backoff, rate limiting, and 503 fallback handling.
 - `config.py`: Global configuration parameters, cooldown constants, model cascade definitions, and timeouts.
-- `database.py`: Thread-safe SQLite executor (`_run_db`) with WAL mode for `stomat_bot.db`.
+- `database.py`: Thread-safe SQLite executor (`_run_db`) with WAL mode for `endo_bot.db`.
 - `user_memory.py`: Persistent clinical memory and doctor dossier tracking (422+ doctor profiles).
 
 ## Feature Inventory

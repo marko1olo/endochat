@@ -758,6 +758,136 @@ async def run_callback_tests():
     chunks = html_safe.split_html('<a href="https://t.me/test">' + ("A" * 50) + "</a>", limit=35)
     check("split_html не создает голый <a> без href во втором чанке", all("<a>" not in c for c in chunks))
 
+    # --- Batch 9 Lane A regression checks ---
+    from unittest.mock import patch as _patch
+    import protocol_extractor as _pe
+    import anesthesia_calc as _ac
+
+    # 1. Invalid pharma weights return explicit parse error instead of silent 20/35/70/75 kg
+    for bad_pharma in (
+        "pharma:kid:12,5к",
+        "pharma:teen:1.2 кг",
+        "pharma:adult:abc",
+        "pharma:adult",
+        "pharma:allergy:0",
+        "pharma:severe:-10",
+        "pharma:prophylaxis:999",
+        "pharma:prophylaxis_all:nan",
+    ):
+        ev_bp = MockCallbackEvent(bad_pharma)
+        ok_bp = await ct.dispatch_chairside_callback(bot, ev_bp, bad_pharma)
+        bp_text = ev_bp.edit.call_args[0][0] if ev_bp.edit.called else ""
+        check(
+            f"{bad_pharma} отклоняет некорректный вес без подстановки по умолчанию",
+            ok_bp and ev_bp.edit.called and "по умолчанию не подставлялись" in bp_text
+            and "Амоксиклав" not in bp_text and "Кларитромицин" not in bp_text and "Азитромицин" not in bp_text,
+            bp_text[:120],
+        )
+
+    # Valid fractional weight still works cleanly
+    ev_kid_frac = MockCallbackEvent("pharma:kid:12,5")
+    ok_kf = await ct.dispatch_chairside_callback(bot, ev_kid_frac, "pharma:kid:12,5")
+    kf_text = ev_kid_frac.edit.call_args[0][0] if ev_kid_frac.edit.called else ""
+    check(
+        "pharma:kid:12,5 корректно рассчитывается с весом 12.5 кг",
+        ok_kf and "12.5 кг" in kf_text and "Амоксиклав" in kf_text,
+        kf_text[:120],
+    )
+
+    # 2. Invalid pres_st / pres_eval return explicit parse error instead of silent ferrule=2.0 / bone=80
+    for bad_pres in (
+        "pres_st:corrupted",
+        "pres_st:abc:0:80:0",
+        "pres_st:2.0:2:80:0",
+        "pres_st:2.0:0:150:0",
+        "pres_st:nan:0:80:0",
+        "pres_eval:invalid:data",
+        "pres_eval:2.0:0:bad:0",
+    ):
+        ev_pr = MockCallbackEvent(bad_pres)
+        ok_pr = await ct.dispatch_chairside_callback(bot, ev_pr, bad_pres)
+        pr_text = ev_pr.edit.call_args[0][0] if ev_pr.edit.called else ""
+        check(
+            f"{bad_pres} отклоняет битые параметры без подстановки ferrule=2.0/bone=80",
+            ok_pr and ev_pr.edit.called and "Значения по умолчанию не подставлялись" in pr_text
+            and "ВЕРДИКТ КОНСИЛИУМА" not in pr_text and "100 / 100" not in pr_text,
+            pr_text[:120],
+        )
+
+    # 3. /sos fast-card interception restricted to exact <=2-word triggers; narratives & bare /sos fall through
+    for narrative_sos in (
+        "/sos беременная 24 нед отек щеки",
+        "/sos боль после пломбировки 36",
+        "/sos сахар упал после инъекции",
+        "/sos кровотечение",
+        "/sos",
+    ):
+        bot.send_message = AsyncMock()
+        ok_ns = await ct.handle_if_chairside_command(bot, mock_cmd_ev, narrative_sos)
+        check(
+            f"'{narrative_sos}' не перехватывается chairside /sos",
+            (not ok_ns) and (not bot.send_message.called),
+        )
+
+    for fast_sos, expected_marker in (
+        ("/sos naocl", "Гипохлоритовая авария"),
+        ("/sos анафилаксия", "Анафилактический шок"),
+        ("/sos обморок", "обморок"),
+        ("/sos гипертонический криз", "Гипертонический криз"),
+    ):
+        bot.send_message = AsyncMock()
+        ok_fs = await ct.handle_if_chairside_command(bot, mock_cmd_ev, fast_sos)
+        fs_text = bot.send_message.call_args[0][1] if bot.send_message.called else ""
+        check(
+            f"'{fast_sos}' мгновенно открывает быструю SOS-карточку",
+            ok_fs and bot.send_message.called and expected_marker.lower() in fs_text.lower(),
+            fs_text[:120],
+        )
+
+    # 4. _safe_send_chairside logs warning on chunk retry
+    retry_bot = MagicMock()
+    retry_calls = {"n": 0}
+
+    async def _flaky_send(*args, **kwargs):
+        retry_calls["n"] += 1
+        if retry_calls["n"] == 1:
+            raise Exception("MessageTooLongError: too long")
+        if retry_calls["n"] == 2:
+            raise Exception("ReplyMessagesInvalidError: deleted")
+        return MagicMock()
+
+    retry_bot.send_message = AsyncMock(side_effect=_flaky_send)
+    retry_ev = MagicMock()
+    retry_ev.chat_id = 123
+    retry_ev.message = MagicMock(id=55)
+    with _patch.object(ct.logger, "warning") as mock_warn:
+        await ct._safe_send_chairside(retry_bot, retry_ev, "A" * 4200)
+        check(
+            "_safe_send_chairside логирует warning при повторе отправки чанка",
+            mock_warn.called and any("chunk" in str(c).lower() for c in mock_warn.call_args_list),
+        )
+
+    # 5. protocol_extractor.format_protocol_view logs warning on malformed steps_json
+    with _patch.object(_pe.logger, "warning") as mock_pe_warn:
+        pv_text, _ = _pe.format_protocol_view({"title": "Тест", "steps_json": "{broken json"})
+        check(
+            "format_protocol_view логирует warning при битом steps_json",
+            mock_pe_warn.called and "ТЕСТ" in pv_text,
+            pv_text[:80],
+        )
+
+    # 6. anesthesia_calc BP single-number parsing preserves cardiac/crisis flags
+    bp_crisis = _ac.parse_clinical_query_params("давление 180")
+    bp_high = _ac.parse_clinical_query_params("АД 160/100")
+    bp_norm = _ac.parse_clinical_query_params("артикаин 70 кг")
+    check(
+        "parse_clinical_query_params корректно классифицирует АД 180 / 160/100 / норму без АД",
+        bp_crisis["is_hypertensive_crisis"] and bp_crisis["is_cardiac"]
+        and bp_high["is_cardiac"] and not bp_high["is_hypertensive_crisis"]
+        and not bp_norm["is_cardiac"] and not bp_norm["is_hypertensive_crisis"]
+        and bp_norm["weight"] == 70.0,
+    )
+
 
 def test_all_chairside_tools():
     asyncio.run(run_callback_tests())

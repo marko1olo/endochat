@@ -318,6 +318,7 @@ ENV_STUB = {
     "AGENTROUTER_BASE_URL": "ENVSTUB_AGENTROUTER_BASE_URL",
     "AGENTROUTER_MODEL": "ENVSTUB_AGENTROUTER_MODEL",
     "ANTISPAM_MODE": "enforce",
+    "CATBOX_USER_HASH": "ENVSTUB_CATBOX_USER_HASH",
 }
 # Переменные, без которых шаблон обязан отказаться стартовать (required=True).
 MUST_HAVE_ENV = ("TG_BOT_TOKEN", "TG_API_ID", "TG_API_HASH")

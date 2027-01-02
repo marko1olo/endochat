@@ -297,7 +297,7 @@ def test_acquire_single_instance_lock_exits_75_and_start_bat_handles_75(tmp_path
         assert runs == ["0", "78", "75"]
         sup_log = (sim_dir / "bot_supervisor.log").read_text(encoding="utf-8", errors="replace")
         assert "Bot stopped with code 0. Restart in 5 seconds..." in sup_log
-        assert "Bot stopped with code 78. Restart in 5 seconds..." in sup_log
+        assert "[WATCHDOG] Bot exited with code 78 (1/3). Restart in 30 seconds..." in sup_log
         assert "Another bot instance is already running (code 75). Supervisor exiting cleanly." in sup_log
 
 
@@ -522,7 +522,10 @@ def test_db_worker_timeout_and_passive_wal_checkpoint(isolated_env):
             attempts.append(sql)
             return type("Cur", (), {"fetchone": lambda self: (1, 10, 0)})()
 
-    with patch("database._connection", return_value=FakeBusyConn()), \
+        def close(self):
+            pass
+
+    with patch("database.db_worker.connect_db", return_value=FakeBusyConn()), \
          patch("database.time.sleep") as mock_sleep:
         ok = database.checkpoint_wal(mode="PASSIVE", max_retries=5)
     assert ok is False

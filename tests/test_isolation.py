@@ -68,6 +68,205 @@ def _read_text(path: str) -> str:
         return fh.read()
 
 
+def _parse_str_list_assigns(path: str, names: set[str]) -> set[str]:
+    result: set[str] = set()
+    if not os.path.exists(path):
+        return result
+    tree = ast.parse(_read_text(path), filename=path)
+    for node in tree.body:
+        if not isinstance(node, ast.Assign):
+            continue
+        if not isinstance(node.value, (ast.List, ast.Tuple, ast.Set)):
+            continue
+        for tgt in node.targets:
+            if isinstance(tgt, ast.Name) and tgt.id in names:
+                for elt in node.value.elts:
+                    if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                        result.add(elt.value.replace("\\", "/"))
+    return result
+
+
+def _conftest_autouse_patched_attrs(path: str) -> set[tuple[str, str]]:
+    """Return {(module_name, attr_name)} patched by autouse fixtures in tests/conftest.py."""
+    patched: set[tuple[str, str]] = set()
+    if not os.path.exists(path):
+        return patched
+    tree = ast.parse(_read_text(path), filename=path)
+    for node in tree.body:
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        is_autouse = any(
+            isinstance(dec, ast.Call)
+            and isinstance(dec.func, ast.Attribute)
+            and isinstance(dec.func.value, ast.Name)
+            and dec.func.value.id == "pytest"
+            and dec.func.attr == "fixture"
+            and any(kw.arg == "autouse" and isinstance(kw.value, ast.Constant) and kw.value.value is True for kw in dec.keywords)
+            for dec in node.decorator_list
+        )
+        if not is_autouse:
+            continue
+        for sub in ast.walk(node):
+            if (
+                isinstance(sub, ast.Call)
+                and isinstance(sub.func, ast.Attribute)
+                and isinstance(sub.func.value, ast.Name)
+                and sub.func.value.id == "monkeypatch"
+                and sub.func.attr == "setattr"
+                and len(sub.args) >= 3
+                and isinstance(sub.args[0], ast.Name)
+                and isinstance(sub.args[1], ast.Constant)
+                and isinstance(sub.args[1].value, str)
+            ):
+                patched.add((sub.args[0].id, sub.args[1].value))
+    return patched
+
+
+def _has_main_guard(tree: ast.Module) -> bool:
+    for node in ast.walk(tree):
+        if isinstance(node, ast.If) and isinstance(node.test, ast.Compare):
+            t = node.test
+            if (
+                isinstance(t.left, ast.Name)
+                and t.left.id == "__name__"
+                and len(t.ops) == 1
+                and isinstance(t.ops[0], ast.Eq)
+                and len(t.comparators) == 1
+                and isinstance(t.comparators[0], ast.Constant)
+                and t.comparators[0].value == "__main__"
+            ):
+                return True
+    return False
+
+
+def _has_module_exit(node: ast.AST) -> bool:
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        return False
+    if isinstance(node, ast.Raise):
+        exc = node.exc
+        if (isinstance(exc, ast.Name) and exc.id == "SystemExit") or (
+            isinstance(exc, ast.Call) and isinstance(exc.func, ast.Name) and exc.func.id == "SystemExit"
+        ):
+            return True
+    if isinstance(node, ast.Call):
+        f = node.func
+        if (isinstance(f, ast.Attribute) and isinstance(f.value, ast.Name) and f.value.id == "sys" and f.attr == "exit") or (
+            isinstance(f, ast.Name) and f.id == "exit"
+        ):
+            return True
+    return any(_has_module_exit(ch) for ch in ast.iter_child_nodes(node))
+
+
+def _is_pytest_only_file(name: str, code: str, collect_ignore: set[str], direct_suites: set[str]) -> bool:
+    rel = f"tests/{name}"
+    if rel in collect_ignore or rel in direct_suites:
+        return False
+    try:
+        tree = ast.parse(code, filename=name)
+    except SyntaxError:
+        return False
+    if _has_main_guard(tree) or any(_has_module_exit(n) for n in tree.body):
+        return False
+    return any(
+        (isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name.startswith("test_"))
+        or (isinstance(n, ast.ClassDef) and n.name.startswith("Test"))
+        for n in tree.body
+    )
+
+
+def _func_mocks_main_assistant_pm(fn_node: ast.AST) -> bool:
+    for sub in ast.walk(fn_node):
+        if not isinstance(sub, ast.Call):
+            continue
+        if (
+            isinstance(sub.func, ast.Attribute)
+            and sub.func.attr == "setattr"
+            and len(sub.args) >= 3
+            and isinstance(sub.args[0], ast.Attribute)
+            and isinstance(sub.args[0].value, ast.Name)
+            and sub.args[0].value.id == "main"
+            and sub.args[0].attr == "assistant"
+            and isinstance(sub.args[1], ast.Constant)
+            and sub.args[1].value == "handle_private_message"
+        ):
+            return True
+        if (
+            isinstance(sub.func, ast.Attribute)
+            and sub.func.attr == "object"
+            and len(sub.args) >= 2
+            and isinstance(sub.args[0], ast.Attribute)
+            and isinstance(sub.args[0].value, ast.Name)
+            and sub.args[0].value.id == "main"
+            and sub.args[0].attr == "assistant"
+            and isinstance(sub.args[1], ast.Constant)
+            and sub.args[1].value == "handle_private_message"
+        ):
+            return True
+        if (
+            isinstance(sub.func, ast.Name)
+            and sub.func.id == "patch"
+            and sub.args
+            and isinstance(sub.args[0], ast.Constant)
+            and sub.args[0].value in ("main.assistant.handle_private_message", "assistant.handle_private_message")
+        ):
+            return True
+    return False
+
+
+def _find_state_writer_calls(code: str) -> list[str]:
+    """Find STATE_WRITERS attribute calls, excluding main.handle_private_message when mocked."""
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return [fn for fn in STATE_WRITERS if re.search(rf"\.{re.escape(fn)}\s*\(", code)]
+    found: list[str] = []
+    parents: dict[ast.AST, ast.AST] = {}
+    for parent in ast.walk(tree):
+        for child in ast.iter_child_nodes(parent):
+            parents[child] = parent
+    for node in ast.walk(tree):
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)):
+            continue
+        fn = node.func.attr
+        if fn not in STATE_WRITERS:
+            continue
+        if fn == "handle_private_message" and isinstance(node.func.value, ast.Name) and node.func.value.id == "main":
+            cur: ast.AST | None = node
+            enclosing = None
+            while cur is not None:
+                if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    enclosing = cur
+                    break
+                cur = parents.get(cur)
+            if enclosing is not None and _func_mocks_main_assistant_pm(enclosing):
+                continue
+        if fn not in found:
+            found.append(fn)
+    return found
+
+
+_COLLECT_IGNORE = _parse_str_list_assigns(os.path.join(_REPO_ROOT, "conftest.py"), {"collect_ignore"})
+_DIRECT_SCRIPT_SUITES = _parse_str_list_assigns(
+    os.path.join(_REPO_ROOT, "run_all_suites.py"),
+    {"SENTINEL", "INQUISITORS", "EXTENDED"},
+)
+_CONFTEST_PATCHED = _conftest_autouse_patched_attrs(os.path.join(_TESTS_DIR, "conftest.py"))
+_CONFTEST_STATE_OK = all(
+    ("assistant", attr) in _CONFTEST_PATCHED
+    for attr in ("STATE_PATH", "STATE_TMP_PATH", "STATE_BAK_PATH")
+)
+_CONFTEST_STATUS_OK = ("runtime_guard", "SUMMARY_STATUS_PATH") in _CONFTEST_PATCHED
+
+print("\n[0] tests/conftest.py действительно изолирует боевые пути в autouse-фикстуре")
+for _mod, _attr in (
+    ("assistant", "STATE_PATH"),
+    ("assistant", "STATE_TMP_PATH"),
+    ("assistant", "STATE_BAK_PATH"),
+    ("runtime_guard", "SUMMARY_STATUS_PATH"),
+):
+    check(f"tests/conftest.py патчит {_mod}.{_attr}", (_mod, _attr) in _CONFTEST_PATCHED,
+          f"не найден monkeypatch.setattr({_mod}, {_attr!r}, ...) в autouse-фикстуре")
+
 print("\n[1] Тесты, пишущие состояние, уводят STATE_PATH во временный каталог")
 check("тесты вообще найдены", len(TESTS) >= 20, f"got {len(TESTS)}")
 
@@ -79,13 +278,16 @@ for name in TESTS:
     code = strip_comments(source)
     if "import assistant" not in code:
         continue
-    calls = [fn for fn in STATE_WRITERS if re.search(rf"\.{re.escape(fn)}\s*\(", code)]
+    calls = _find_state_writer_calls(code)
     if not calls:
         continue
-    isolated = "STATE_PATH" in code
+    isolated_explicit = "STATE_PATH" in code
+    isolated_conftest = _CONFTEST_STATE_OK and _is_pytest_only_file(name, code, _COLLECT_IGNORE, _DIRECT_SCRIPT_SUITES)
+    isolated = isolated_explicit or isolated_conftest
     if not isolated:
         offenders.append((name, calls))
-    check(f"{name} изолирует состояние", isolated,
+    label = f"{name} изолирует состояние" + (" (conftest)" if isolated_conftest and not isolated_explicit else "")
+    check(label, isolated,
           f"вызывает {calls}, но пишет в боевой файл")
 
 check("нарушителей нет", not offenders, f"got {[n for n, _ in offenders]}")
@@ -194,10 +396,13 @@ for name in TESTS:
     hits = [p for p in STATUS_WRITERS if re.search(p, code)]
     if not hits:
         continue
-    isolated = "SUMMARY_STATUS_PATH" in code
+    isolated_explicit = "SUMMARY_STATUS_PATH" in code
+    isolated_conftest = _CONFTEST_STATUS_OK and _is_pytest_only_file(name, code, _COLLECT_IGNORE, _DIRECT_SCRIPT_SUITES)
+    isolated = isolated_explicit or isolated_conftest
     if not isolated:
         status_offenders.append(name)
-    check(f"{name} изолирует файл статуса", isolated,
+    label = f"{name} изолирует файл статуса" + (" (conftest)" if isolated_conftest and not isolated_explicit else "")
+    check(label, isolated,
           "доходит до записи флага, но пишет в боевой bot_summary_status.json")
 check("нарушителей по файлу статуса нет", not status_offenders, f"got {status_offenders}")
 

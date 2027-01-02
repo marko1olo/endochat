@@ -1,4 +1,4 @@
-# StomChat Dental Messenger Commercial License
+# EndoChat Dental Messenger Commercial License
 
 **Copyright (c) 2026 Адольф Петушков / Adolf Petushkov**
 

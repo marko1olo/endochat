@@ -535,6 +535,45 @@ async def test_redteam_safeguards() -> None:
     check(f"build_poll_media guardrail: solution <= 200 ({len(media_safe.solution)})", len(media_safe.solution) <= 200)
 
 
+async def test_cognitive_core_compact_routing() -> None:
+    print("\n--- 10. Проверка компактного когнитивного ядра в poll_engine ---")
+    import clinical_cognitive_core as ccc
+    from poll_engine import generate_poll_content, synthesize_dynamic_evening_poll_debrief, TriageResult
+
+    captured_prompts = []
+
+    async def spy_llm(prompt, status_ctx=None, timeout=None):
+        captured_prompts.append((status_ctx.get("kind") if status_ctx else None, prompt))
+        if status_ctx and status_ctx.get("kind") == "poll_content_gen":
+            return FakeLLMResponse(json.dumps({
+                "question": "Тактика при перфорации фуркации 4.6?",
+                "options": ["MTA", "Biodentine", "СИЦ", "Удаление"],
+                "correct_option_id": 0,
+                "explanation_brief": "Биокерамика обеспечивает герметизм.",
+                "explanation_deep": "Биокерамика формирует гидроксиапатитную связь и снижает микроподтекание.",
+            }, ensure_ascii=False)), None
+        return FakeLLMResponse("<b>Итог:</b> 60% выбрали герметичное закрытие биокерамикой. Это защищает фуркацию от реинфекции."), None
+
+    triage = TriageResult(
+        topic="Перфорация фуркации 4.6",
+        category="endo",
+        format_type=PollType.QUIZ,
+        is_from_chat=False,
+        needs_case_intro=False,
+        rationale="test",
+    )
+    payload = await generate_poll_content(triage, spy_llm)
+    check("generate_poll_content вернул payload", payload is not None)
+    await synthesize_dynamic_evening_poll_debrief(payload, {"total_votes": 10}, spy_llm)
+    check("захвачено 2 промпта (content_gen + debrief)", len(captured_prompts) == 2, f"got {len(captured_prompts)}")
+    for kind, pr in captured_prompts:
+        check(f"{kind}: использует RUNTIME_COGNITIVE_CORE", "БОЕВОЕ КЛИНИЧЕСКОЕ ЯДРО" in pr)
+        check(f"{kind}: использует POLL_DEBRIEF_ARCHITECTURE", "POLL DEBRIEF CORE" in pr)
+        check(f"{kind}: не использует тяжелый MASTER_COGNITIVE_ARCHITECTURE", "УНИВЕРСАЛЬНАЯ КОГНИТИВНАЯ АРХИТЕКТУРА И ПРОТОКОЛЫ МЫШЛЕНИЯ" not in pr)
+        if ccc.ANATOMY_ORIENTATION_GUARD_PROMPT:
+            check(f"{kind}: содержит ANATOMY_ORIENTATION_GUARD_PROMPT", ccc.ANATOMY_ORIENTATION_GUARD_PROMPT[:40] in pr)
+
+
 async def main() -> None:
     print("=" * 70)
     print("СТАРТ ПОЛНОГО ТЕСТИРОВАНИЯ POLL_ENGINE.PY ДЛЯ STOMCHAT")
@@ -549,6 +588,7 @@ async def main() -> None:
     await test_telethon_builder()
     await test_end_to_end_pipeline()
     await test_redteam_safeguards()
+    await test_cognitive_core_compact_routing()
 
     print("\n" + "=" * 70)
     print(f"ИТОГИ ТЕСТОВ: PASSED: {len(PASS)}   FAILED: {len(FAIL)}")

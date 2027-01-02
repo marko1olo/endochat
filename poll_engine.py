@@ -1945,10 +1945,15 @@ async def synthesize_dynamic_evening_poll_debrief(
     if not llm_caller or not payload:
         return static_fallback
 
-    cognitive_arch = (
-        f"{clinical_cognitive_core.MASTER_COGNITIVE_ARCHITECTURE}\n{clinical_cognitive_core.POLL_DEBRIEF_ARCHITECTURE}"
-        if clinical_cognitive_core else ""
-    )
+    if clinical_cognitive_core:
+        _anat_guard = getattr(clinical_cognitive_core, "ANATOMY_ORIENTATION_GUARD_PROMPT", "")
+        cognitive_arch = (
+            f"{clinical_cognitive_core.RUNTIME_COGNITIVE_CORE}\n"
+            f"{clinical_cognitive_core.POLL_DEBRIEF_ARCHITECTURE}\n"
+            f"{_anat_guard}\n"
+        )
+    else:
+        cognitive_arch = ""
     correct_text = "Опрос мнений"
     if payload.correct_option_id is not None and 0 <= payload.correct_option_id < len(payload.options):
         correct_text = payload.options[payload.correct_option_id]
@@ -2563,7 +2568,7 @@ async def generate_poll_content(
     if clinical_cognitive_core:
         _anat_guard = getattr(clinical_cognitive_core, "ANATOMY_ORIENTATION_GUARD_PROMPT", "")
         cognitive_arch = (
-            f"{clinical_cognitive_core.MASTER_COGNITIVE_ARCHITECTURE}\n"
+            f"{clinical_cognitive_core.RUNTIME_COGNITIVE_CORE}\n"
             f"{clinical_cognitive_core.POLL_DEBRIEF_ARCHITECTURE}\n"
             f"{_anat_guard}\n"
         )

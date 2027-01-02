@@ -15,8 +15,17 @@ from datetime import datetime
 
 # Имя файла с твоим текстом (проверь, что он так называется!)
 INPUT_FILE = "videos.txt"
-DB_PATH = "stomat_wiki.db"
-ARCHIVE_PATH = "stomat_archive.db"
+_BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DB_PATH = (
+    "endo_wiki.db"
+    if os.path.exists(os.path.join(_BASE_DIR, "endo_wiki.db"))
+    else "stomat_wiki.db"
+)
+ARCHIVE_PATH = (
+    "endo_archive.db"
+    if os.path.exists(os.path.join(_BASE_DIR, "endo_archive.db"))
+    else "stomat_archive.db"
+)
 MODEL_ID = "models/gemma-4-31b-it"
 # Начало каждого видео-факта. Байт-в-байт как у 53 записей, уже лежащих в базе
 # (U+1F3A5 = 🎥): по нему и опознаётся «этот протокол уже импортирован». Стоит

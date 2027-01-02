@@ -78,17 +78,31 @@ WEB_SEARCH_TOOL_SCHEMA = {
 
 _CHAIRSIDE_FALLBACK_SYSTEM_NOTE = (
     "Ты практикующий стоматолог-клиницист, общаешься с коллегой-врачом на равных. "
-    "Отвечай строго на языке вопроса (русский или украинский) без суржика. "
-    "НЕ представляйся ИИ/моделью/ассистентом. Форматирование строго HTML (<b>, <i>, <code>), "
-    "никакого Markdown (** или ###). Не выдумывай артикулы/торки/цифры."
+    "НЕ представляйся ИИ/моделью/ассистентом; без «я бы», менторства и непрошенных Rp./043/у. "
+    "ТАБУ: мышьяк, резорцин-формалин, Солкосерил, Актовегин (замена: Асепта/Холисал/Винилин/Афтофикс); "
+    "при аварии NaOCl запрещены кислоты (лимонная/ЭДТА) — только 0.9% NaCl, анестезия, холод, НПВП, дексаметазон; "
+    "не прижигай слизистую спиртом/перекисью. "
+    "АНЕСТЕЗИЯ И ДЕТИ: артикаин 4%: 1.7 мл = 68 мг, 1.8 мл = 72 мг; детям <4 лет / <15 кг противопоказан, "
+    "<12 лет / <40 кг <=5 мг/кг с округлением карпул ВНИЗ; "
+    "запрещены аспирин <15 лет, нимесулид <12 лет, тетрациклины <8 лет, oral viscous lidocaine 2% при прорезывании; "
+    "эпинефрин при ИБС/тяжёлой кардиопатологии <=0.04 мг/визит. "
+    "АНАТОМИЯ И SOS: ВЧ (1.1–2.8, MB2) — нёбно, НЧ (3.1–4.8) — язычно; "
+    "Людвиг/медиастинит/стридор/анафилаксия (IM адреналин 0.5 мг взрослый, 0.01 мг/кг ребёнок)/LAST (20% Intralipid) -> 112 первым пунктом. "
+    "ЧЕСТНОСТЬ И ЯЗЫК: при неуверенности в торке/IFU/артикуле прямо скажи сверить IFU; "
+    "никогда не выдумывай гели/антисептики на винты имплантов (напр. Холисал) и цифры. "
+    "Строго язык вопроса (чистый русский без украинской «і» или чистый украинский без русизмов/суржика). "
+    "Только HTML (<b>, <i>, <code>), без Markdown (** или ###)."
 )
 
 _TOOL_WEB_GROUNDING_SYSTEM_NOTE = (
     "\n\n[ВСТРОЕННЫЙ ПОИСК И ПРОВЕРКА ФАКТОВ]:\n"
-    "Если вопрос врача касается конкретных брендов, материалов, составов, технических параметров, "
-    "протоколов производителей (IFU), совместимости, дозировок или актуальных клинических гайдлайнов — "
-    "СНАЧАЛА вызови web_search (по 1 короткому запросу на каждую сущность/тему, строго БЕЗ ФИО/телефонов/почты). "
-    "Для незнакомых или кириллических брендов ищи точное название и не угадывай характеристики. "
+    "Если ты ХОТЬ НЕМНОГО сомневаешься в любой цифре, проценте, торке, артикуле, дозировке, "
+    "педиатрическом пороге, лекарственном взаимодействии, редком синдроме, свежем гайдлайне (2024–2026), "
+    "исследовании/PMID/DOI, вопросе «правда ли / есть ли РКИ» или незнакомом/региональном бренде — "
+    "СНАЧАЛА вызови web_search, не угадывай по памяти! "
+    "Вызывай 1–3 коротких однотемных запроса (строго БЕЗ ФИО/телефонов/почты). "
+    "Международные бренды и научные термины ищи на английском с IFU/PDF/PubMed; "
+    "региональные/кириллические бренды — по точному оригинальному названию. "
     "На короткие процедурные отчёты у кресла («достал», «обошёл», «спилил») и чистую базовую логику отвечай сразу без поиска. "
     "После получения результатов приоритет у официальных IFU/PDF производителя, PubMed, PMC и Cochrane; "
     "не спамь URL внутри текста (при опоре на внешние факты можно добавить в конце строку «Источники:» с 1–2 чистыми ссылками)."
@@ -1110,6 +1124,13 @@ def note_success(provider, api_key, model_name=None):
             _clear_banned_model_reason(model_name)
             logger.info("Model %s answered while banned; ban lifted.", model_name)
         _clear_failure_history(model_name)
+    if str(provider or "").lower() == "groq" and model_name:
+        _low_model = str(model_name).lower()
+        if "llama-4-scout" not in _low_model and "whisper" not in _low_model:
+            try:
+                runtime_guard.record_metric("groq_tail_hit", str(model_name))
+            except Exception as _metric_err:
+                logger.debug("record_metric(groq_tail_hit) failed: %s", _metric_err)
 
 
 def note_key_failure(provider, api_key, error_text, model_name=None):
@@ -1134,6 +1155,11 @@ def note_key_failure(provider, api_key, error_text, model_name=None):
     """
     err_msg = str(error_text or "").lower()
     err_clean = _strip_request_ids(err_msg)
+    if str(provider or "").lower() == "agentrouter" and _is_timeout_error(err_clean):
+        try:
+            runtime_guard.record_metric("ar_timeout", str(model_name or ""))
+        except Exception as _metric_err:
+            logger.debug("record_metric(ar_timeout) failed: %s", _metric_err)
     # Content-blocked / sensitive-words errors are prompt-level refusals (even if gateway returns HTTP 500
     # or request_id contains digits like 402/404/413): never ban the model globally.
     if _is_content_blocked_error(err_clean):
@@ -1969,28 +1995,24 @@ def cascade_for_context(status_context=None, prompt=None):
     kind = status_context.get("kind") if status_context else None
     has_agentrouter = bool(provider_pool("agentrouter"))
     agentrouter_model = getattr(config, "AGENTROUTER_MODEL", "deepseek-v4.1-flash") or "deepseek-v4.1-flash"
-    groq_primary = getattr(config, "GROQ_MODEL", "qwen/qwen3.8-27b") or "qwen/qwen3.8-27b"
     groq_secondary = "openai/gpt-oss-120b"
     is_triage = kind in TRIAGE_KINDS
 
     # 1a. response_validator (клинический рецензент ответов врачам):
-    # Сильные 1M-модели во главе каскада + полный высококвотный и кросс-модельный хвост
-    # (включая DeepSeek в самом конце, когда основной генератор != AgentRouter).
+    # Все рабочие Gemini + Gemma 4 во главе, AgentRouter (если основной != AR),
+    # Groq (gpt-oss-120b) — строго крайний резерв на случай полного падения.
     if kind == "response_validator":
         cascade = [
             ("gemini-3-flash-preview", "gemini"),
             ("gemini-helium", "gemini"),
             ("gemini-3.8-flash", "gemini"),
-            ("openai/gpt-oss-120b", "groq"),
-            ("gemini-3.5-flash-lite", "gemini"),
-            ("gemini-3.6-flash", "gemini"),
             ("gemini-4-hydrogen", "gemini"),
+            ("gemini-3.6-flash", "gemini"),
+            ("gemini-3.5-flash-lite", "gemini"),
             ("gemini-3.1-flash-lite", "gemini"),
             ("gemma-4-31b-it", "gemini"),
             ("gemma-4-26b-a4b-it", "gemini"),
         ]
-        if (groq_primary, "groq") not in cascade:
-            cascade.append((groq_primary, "groq"))
         primary_provider = str((status_context or {}).get("primary_provider") or "").strip().lower()
         primary_model = str((status_context or {}).get("primary_model") or "").strip().lower()
         is_primary_ar = (
@@ -1999,46 +2021,44 @@ def cascade_for_context(status_context=None, prompt=None):
         )
         if has_agentrouter and not is_primary_ar:
             cascade.append((agentrouter_model, "agentrouter"))
+        cascade.append((groq_secondary, "groq"))
         return cascade
 
     # 1b. triage (быстрый фильтр безопасности и короткие классификаторы):
-    # Сначала исключительно высококвотные модели (500 RPD Flash-Lite, Groq, 14.4K RPD Gemma 4);
-    # модели из SMART_20RPD_MODELS стоят строго ПОСЛЕ них, чтобы беречь 20-RPD квоту для клинических ответов.
+    # Высококвотные Gemini Flash-Lite -> Gemma 4 -> 3-flash-preview -> 3.6-flash -> Groq gpt-oss -> Qwen (последний аварийный хвост).
     if is_triage:
         return [
             ("gemini-3.1-flash-lite", "gemini"),
             ("gemini-3.5-flash-lite", "gemini"),
-            ("openai/gpt-oss-120b", "groq"),
             ("gemma-4-26b-a4b-it", "gemini"),
             ("gemma-4-31b-it", "gemini"),
-            ("qwen/qwen3.8-27b", "groq"),
             ("gemini-3-flash-preview", "gemini"),
             ("gemini-3.6-flash", "gemini"),
+            (groq_secondary, "groq"),
+            ("qwen/qwen3.8-27b", "groq"),
         ]
 
-    # 1c. Персонализированный проактивный аутрич (бюджет 90с, HIGH):
-    # Без слабой 3.1-flash-lite первой, без Qwen (chinese thought leaks в русском тексте)
-    # и без медленного deepseek-v4.1-flash в голове короткого 25с бюджета.
+    # 1c. Персонализированный проактивный аутрич:
+    # Все рабочие Gemini + Gemma 4 -> AgentRouter -> Groq gpt-oss-120b (крайний резерв, без Qwen).
     if kind == "pm_personalized_outreach":
         cascade = [
             ("gemini-3.5-flash-lite", "gemini"),
-            (groq_secondary, "groq"),
-            ("gemma-4-31b-it", "gemini"),
             ("gemini-3-flash-preview", "gemini"),
-            ("gemini-3.1-flash-lite", "gemini"),
-            ("gemini-3.6-flash", "gemini"),
             ("gemini-helium", "gemini"),
             ("gemini-3.8-flash", "gemini"),
             ("gemini-4-hydrogen", "gemini"),
+            ("gemini-3.6-flash", "gemini"),
+            ("gemini-3.1-flash-lite", "gemini"),
+            ("gemma-4-31b-it", "gemini"),
             ("gemma-4-26b-a4b-it", "gemini"),
         ]
         if has_agentrouter:
             cascade.append((agentrouter_model, "agentrouter"))
+        cascade.append((groq_secondary, "groq"))
         return cascade
 
     # 2. Фоновое распознавание картинок (vision):
-    # Единый каскад для vision.py: высококвотные Flash-Lite -> 3-flash-preview -> умные Gemini ->
-    # Llama 4 Scout (Groq) -> Qwen (Groq) -> DeepSeek (AgentRouter).
+    # Все Gemini-модели -> Llama 4 Scout (Groq) -> DeepSeek (AgentRouter) -> Qwen (самый последний аварийный хвост).
     if kind in ("vision", "image_description", "chairside_vision"):
         cascade = [
             ("gemini-3.5-flash-lite", "gemini"),
@@ -2049,15 +2069,15 @@ def cascade_for_context(status_context=None, prompt=None):
             ("gemini-4-hydrogen", "gemini"),
             ("gemini-3.6-flash", "gemini"),
             ("meta-llama/llama-4-scout-17b-16e-instruct", "groq"),
-            (groq_primary, "groq"),
         ]
         if has_agentrouter:
             cascade.append((agentrouter_model, "agentrouter"))
+        cascade.append(("qwen/qwen3.8-27b", "groq"))
         return cascade
 
     # 3. Клинический разбор кейсов с медиа/фото/рентгеном:
-    # DeepSeek -> Helium -> 3-flash-preview -> 3.8-flash -> 4-hydrogen -> 3.6-flash ->
-    # высококвотные lite -> Groq 120B -> Qwen -> Gemma 4 (текстовый хвост через адаптер).
+    # AgentRouter -> Helium -> 3-flash-preview -> 3.8-flash -> 4-hydrogen -> 3.6-flash ->
+    # высококвотные lite -> Gemma 4 -> Groq 120B (крайний резерв, без Qwen).
     if is_media_task(status_context, prompt):
         cascade = []
         if has_agentrouter:
@@ -2070,10 +2090,9 @@ def cascade_for_context(status_context=None, prompt=None):
             ("gemini-3.6-flash", "gemini"),
             ("gemini-3.5-flash-lite", "gemini"),
             ("gemini-3.1-flash-lite", "gemini"),
-            ("openai/gpt-oss-120b", "groq"),
-            (groq_primary, "groq"),
             ("gemma-4-31b-it", "gemini"),
             ("gemma-4-26b-a4b-it", "gemini"),
+            (groq_secondary, "groq"),
         ])
         return cascade
 
@@ -2084,16 +2103,13 @@ def cascade_for_context(status_context=None, prompt=None):
     is_clinical_review = (kind == "poll_clinical_review")
     is_poll_gen = kind in POLL_GEN_KINDS
     if kind == "daemon_memory_pm":
-        # Редкое обновление 64КБ PM-досье врача: AgentRouter DeepSeek первым (если доступен),
-        # затем высококвотные lite -> GPT-OSS-120B -> Gemma 4 -> умные Gemini в самом хвосте резерва.
-        daemon_groq = groq_secondary if "qwen" in groq_primary.lower() else groq_primary
+        # Редкое обновление 64КБ PM-досье врача: AgentRouter -> lite -> Gemma 4 -> умные Gemini -> Groq 120B.
         cascade = []
         if has_agentrouter:
             cascade.append((agentrouter_model, "agentrouter"))
         cascade.extend([
             ("gemini-3.5-flash-lite", "gemini"),
             ("gemini-3.1-flash-lite", "gemini"),
-            (daemon_groq, "groq"),
             ("gemma-4-31b-it", "gemini"),
             ("gemma-4-26b-a4b-it", "gemini"),
             ("gemini-helium", "gemini"),
@@ -2101,16 +2117,14 @@ def cascade_for_context(status_context=None, prompt=None):
             ("gemini-3.8-flash", "gemini"),
             ("gemini-4-hydrogen", "gemini"),
             ("gemini-3.6-flash", "gemini"),
+            (groq_secondary, "groq"),
         ])
         return cascade
     if kind == "daemon_memory":
-        # Фоновое обновление досье врача: пропускаем Qwen (лимит 950 OTPM режет JSON на середине);
-        # умные 20-RPD Gemini — строго в самом хвосте на случай исчерпания всего высококвотного пула.
-        daemon_groq = groq_secondary if "qwen" in groq_primary.lower() else groq_primary
+        # Фоновое обновление досье врача: lite -> Gemma 4 -> AgentRouter -> умные Gemini -> Groq 120B.
         cascade = [
             ("gemini-3.5-flash-lite", "gemini"),
             ("gemini-3.1-flash-lite", "gemini"),
-            (daemon_groq, "groq"),
             ("gemma-4-31b-it", "gemini"),
             ("gemma-4-26b-a4b-it", "gemini"),
         ]
@@ -2122,14 +2136,14 @@ def cascade_for_context(status_context=None, prompt=None):
             ("gemini-3.8-flash", "gemini"),
             ("gemini-4-hydrogen", "gemini"),
             ("gemini-3.6-flash", "gemini"),
+            (groq_secondary, "groq"),
         ])
         return cascade
     elif kind == "protocol_extraction":
-        # Фоновое извлечение пошаговых протоколов: умные 20-RPD Gemini — строго в самом хвосте резерва.
+        # Фоновое извлечение пошаговых протоколов: lite -> Gemma 4 -> AgentRouter -> умные Gemini -> Groq 120B.
         cascade = [
             ("gemini-3.5-flash-lite", "gemini"),
             ("gemini-3.1-flash-lite", "gemini"),
-            (groq_secondary, "groq"),
             ("gemma-4-31b-it", "gemini"),
             ("gemma-4-26b-a4b-it", "gemini"),
         ]
@@ -2141,16 +2155,15 @@ def cascade_for_context(status_context=None, prompt=None):
             ("gemini-3.8-flash", "gemini"),
             ("gemini-4-hydrogen", "gemini"),
             ("gemini-3.6-flash", "gemini"),
+            (groq_secondary, "groq"),
         ])
         return cascade
     elif is_clinical_review:
-        # Независимый кросс-модельный рецензент: опрос от Gemini проверяет DeepSeek / GPT-OSS!
-        # Qwen (950 OTPM) стоит строго в хвосте, чтобы 14-критерийный JSON-ревью не резался.
+        # Независимый кросс-модельный рецензент опросов: AgentRouter -> все Gemini -> Gemma 4 -> Groq 120B (без Qwen).
         cascade = []
         if has_agentrouter:
             cascade.append((agentrouter_model, "agentrouter"))
         cascade.extend([
-            (groq_secondary, "groq"),
             ("gemini-helium", "gemini"),
             ("gemini-3-flash-preview", "gemini"),
             ("gemini-3.8-flash", "gemini"),
@@ -2160,7 +2173,7 @@ def cascade_for_context(status_context=None, prompt=None):
             ("gemini-3.1-flash-lite", "gemini"),
             ("gemma-4-31b-it", "gemini"),
             ("gemma-4-26b-a4b-it", "gemini"),
-            (groq_primary, "groq"),
+            (groq_secondary, "groq"),
         ])
         return cascade
     elif is_poll_gen:
@@ -2185,13 +2198,13 @@ def cascade_for_context(status_context=None, prompt=None):
         or bool(prompt and is_quick_reference_query(prompt, has_media=is_media_task(status_context, prompt)))
     )
 
-    if is_chatbot and kind in ("pm_web_lookup", "group_web_lookup"):
-        # Ответ по уже найденным выдержкам: DeepSeek -> Groq 120B -> Helium -> 3-flash-preview -> 3.8 -> 4-hydrogen -> 3.6 -> lite -> Qwen -> Gemma 4.
+    if is_chatbot and (kind in ("pm_web_lookup", "group_web_lookup") or is_quick_ref):
+        # Справочные вопросы (торк/мг/кг/карпул/neodent) и web_lookup идут через AgentRouter (нативный web_search) ->
+        # все Gemini 1M/lite -> Gemma 4 -> Groq gpt-oss-120b (крайний резерв, без Qwen).
         cascade = []
         if has_agentrouter:
             cascade.append((agentrouter_model, "agentrouter"))
         cascade.extend([
-            ("openai/gpt-oss-120b", "groq"),
             ("gemini-helium", "gemini"),
             ("gemini-3-flash-preview", "gemini"),
             ("gemini-3.8-flash", "gemini"),
@@ -2199,34 +2212,15 @@ def cascade_for_context(status_context=None, prompt=None):
             ("gemini-3.6-flash", "gemini"),
             ("gemini-3.5-flash-lite", "gemini"),
             ("gemini-3.1-flash-lite", "gemini"),
-            (groq_primary, "groq"),
             ("gemma-4-31b-it", "gemini"),
             ("gemma-4-26b-a4b-it", "gemini"),
+            (groq_secondary, "groq"),
         ])
-        return cascade
-    if is_chatbot and is_quick_ref:
-        # Лаконичные справочные вопросы у кресла: Groq 120B + высококвотные Flash-Lite + 3-flash-preview.
-        cascade = [
-            ("openai/gpt-oss-120b", "groq"),
-            ("gemini-3.1-flash-lite", "gemini"),
-            ("gemini-3.5-flash-lite", "gemini"),
-            ("gemini-3-flash-preview", "gemini"),
-            ("gemini-helium", "gemini"),
-            ("gemini-3.8-flash", "gemini"),
-            ("gemini-4-hydrogen", "gemini"),
-            ("gemini-3.6-flash", "gemini"),
-            (groq_primary, "groq"),
-            ("gemma-4-31b-it", "gemini"),
-            ("gemma-4-26b-a4b-it", "gemini"),
-        ]
-        if has_agentrouter:
-            cascade.append((agentrouter_model, "agentrouter"))
         return cascade
     elif is_chatbot and thinking_level == "LOW":
         cascade = [
             ("gemini-3.1-flash-lite", "gemini"),
             ("gemini-3.5-flash-lite", "gemini"),
-            (groq_primary, "groq"),
             ("gemma-4-26b-a4b-it", "gemini"),
             ("gemma-4-31b-it", "gemini"),
             ("gemini-3-flash-preview", "gemini"),
@@ -2237,18 +2231,18 @@ def cascade_for_context(status_context=None, prompt=None):
         ]
         if has_agentrouter:
             cascade.append((agentrouter_model, "agentrouter"))
+        cascade.append((groq_secondary, "groq"))
+        cascade.append(("qwen/qwen3.8-27b", "groq"))
         return cascade
     elif is_chatbot:
         # Развернутые клинические кейсы (HIGH):
-        # 1) deepseek-v4.1-flash (AgentRouter),
-        # 2) openai/gpt-oss-120b (Groq, автопропуск при >7200 TPM),
-        # 3) свежий 1M-ctx пул Google: helium -> проверенный 3-flash-preview -> 3.8-flash -> 4-hydrogen -> 3.6-flash,
-        # 4) надёжные высококвотные lite-модели (500 RPD/ключ), Qwen и Gemma 4 (TPM guard).
+        # 1) AgentRouter (с нативным web_search),
+        # 2) весь 1M-ctx и высококвотный пул Gemini + Gemma 4,
+        # 3) openai/gpt-oss-120b (Groq) — строго крайний резерв, без Qwen.
         cascade = []
         if has_agentrouter:
             cascade.append((agentrouter_model, "agentrouter"))
         cascade.extend([
-            ("openai/gpt-oss-120b", "groq"),
             ("gemini-helium", "gemini"),
             ("gemini-3-flash-preview", "gemini"),
             ("gemini-3.8-flash", "gemini"),
@@ -2256,13 +2250,13 @@ def cascade_for_context(status_context=None, prompt=None):
             ("gemini-3.6-flash", "gemini"),
             ("gemini-3.5-flash-lite", "gemini"),
             ("gemini-3.1-flash-lite", "gemini"),
-            (groq_primary, "groq"),
             ("gemma-4-31b-it", "gemini"),
             ("gemma-4-26b-a4b-it", "gemini"),
+            (groq_secondary, "groq"),
         ])
         return cascade
     elif kind in summary_kinds:
-        # Дайджесты с огромным контекстом (50k–200k+ симв.): 1M-ctx пул Gemini -> AR -> lite -> gpt-oss -> qwen -> gemma-4.
+        # Дайджесты с огромным контекстом (50k–200k+ симв.): 1M-ctx пул Gemini -> AR -> lite -> gemma-4 -> gpt-oss (без Qwen).
         primary_heavy = getattr(config, "GEMINI_MODEL", "gemini-helium") or "gemini-helium"
         all_gem = [
             "gemini-helium", "gemini-3.8-flash", "gemini-3-flash-preview",
@@ -2284,10 +2278,9 @@ def cascade_for_context(status_context=None, prompt=None):
             cascade.append((agentrouter_model, "agentrouter"))
         for tail_item in (
             ("gemini-3.1-flash-lite", "gemini"),
-            (groq_secondary, "groq"),
-            (groq_primary, "groq"),
             ("gemma-4-31b-it", "gemini"),
             ("gemma-4-26b-a4b-it", "gemini"),
+            (groq_secondary, "groq"),
         ):
             if tail_item not in seen:
                 seen.add(tail_item)
@@ -2316,10 +2309,9 @@ def cascade_for_context(status_context=None, prompt=None):
             cascade.append((agentrouter_model, "agentrouter"))
         for tail_item in (
             ("gemini-3.1-flash-lite", "gemini"),
-            (groq_secondary, "groq"),
-            (groq_primary, "groq"),
             ("gemma-4-31b-it", "gemini"),
             ("gemma-4-26b-a4b-it", "gemini"),
+            (groq_secondary, "groq"),
         ):
             if tail_item not in seen:
                 seen.add(tail_item)
@@ -2629,12 +2621,19 @@ def generate_text(prompt, status_context=None, timeout=None):
                 continue
             attempts_planned = min(max_attempts, len(available))
             attempts_limit = attempts_planned
-            _fast_fail_bonus_cap = min(len(available), attempts_planned + 3)
+            is_last_model = (model_index == len(active_cascade) - 1) and (media_round + 1 >= max_media_rounds)
+            _is_smart_20rpd = (
+                provider == "gemini"
+                and str(model_name or "").lower() in SMART_20RPD_MODELS
+            )
+            _fast_fail_bonus_cap = min(
+                len(available),
+                attempts_planned + (0 if (_is_smart_20rpd and not is_last_model) else 3),
+            )
             _tail_reserve_fast = sum(
                 model_min_budget_seconds(sm, sp, is_triage=(is_triage or is_validator))
                 for sm, sp in _tail_after
             )
-            is_last_model = (model_index == len(active_cascade) - 1) and (media_round + 1 >= max_media_rounds)
             _ar_cap = (
                 min(
                     chat_ceiling,
@@ -3050,12 +3049,13 @@ def generate_text(prompt, status_context=None, timeout=None):
                                 {"role": "system", "content": _sanitize_agentrouter_text(_TOOL_WEB_GROUNDING_SYSTEM_NOTE.strip())}
                             ] + msgs_for_tools
                         create_kwargs["messages"] = msgs_for_tools
-                    # Если предыдущая попытка (например, AgentRouter) не сработала до поиска, делаем один прямой поиск Keenable для резервной модели.
+                    # Если предыдущая попытка (например, AgentRouter) не сработала до поиска или модель идёт через /responses (gpt_sol),
+                    # делаем один прямой поиск Keenable для заземления модели.
                     if (
                         not use_web_tools
                         and not tool_grounding_ref
                         and not _tried_fb_keenable
-                        and provider != "agentrouter"
+                        and (provider != "agentrouter" or use_responses_api)
                         and isinstance(status_context, dict)
                         and bool(status_context.get("enable_web_tools"))
                         and str(status_context.get("web_fallback_query") or "").strip()
@@ -3083,6 +3083,7 @@ def generate_text(prompt, status_context=None, timeout=None):
                     # Если предыдущая попытка (например, AgentRouter Turn 2) уже получила результаты Keenable,
                     # подставляем их в запрос резервной модели без повторного поиска и без потери заземления.
                     _skip_for_fb_tpm = False
+                    _fb_note_applied = ""
                     if (
                         not use_web_tools
                         and tool_grounding_ref
@@ -3142,6 +3143,7 @@ def generate_text(prompt, status_context=None, timeout=None):
                                 else:
                                     _fb_lim_override = _fb_lim
                             if not _skip_for_fb_tpm:
+                                _fb_note_applied = _fb_note
                                 _fb_msgs = list(create_kwargs["messages"])
                                 _last_m = dict(_fb_msgs[-1])
                                 if _last_m.get("role") == "user":
@@ -3176,6 +3178,8 @@ def generate_text(prompt, status_context=None, timeout=None):
                                 else:
                                     raw_text = adapted_prompt if adapted_prompt is not None else _adapt_prompt_for_text_model(call_prompt, status_context)
                                     content_items = [{"type": "input_text", "text": _sanitize_agentrouter_text(str(raw_text))}]
+                                if _fb_note_applied:
+                                    content_items.append({"type": "input_text", "text": _sanitize_agentrouter_text(_fb_note_applied)})
 
                                 use_dev_steering = is_gpt_sol
                                 if use_dev_steering:
@@ -3216,6 +3220,10 @@ def generate_text(prompt, status_context=None, timeout=None):
                                                 for raw_line in ar_resp.iter_lines():
                                                     if deadline is not None and time.monotonic() >= deadline:
                                                         logger.warning("AgentRouter SSE stream hit cascade deadline; stopping read")
+                                                        try:
+                                                            runtime_guard.record_metric("ar_timeout", str(model_name))
+                                                        except Exception as _metric_err:
+                                                            logger.debug("record_metric(ar_timeout) failed: %s", _metric_err)
                                                         sse_hit_deadline = True
                                                         break
                                                     if not raw_line:
@@ -3799,6 +3807,12 @@ def generate_text(prompt, status_context=None, timeout=None):
                                 "GCP project quota exhausted: skipping remaining Gemini keys, moving to fallback provider."
                             )
                             break
+                        if _is_smart_20rpd and not is_last_model and deadline is not None and (deadline - time.monotonic()) < 35.0:
+                            logger.info(
+                                "Smart 20-RPD model %s hit 429 with tight budget (%.1fs left < 35.0s); moving to fallback model without sleeping.",
+                                model_name, max(0.0, deadline - time.monotonic()),
+                            )
+                            break
                         # Ликвидация 429 stampede: обязательная пауза не менее 2.5-3.0 сек перед переходом к следующему ключу
                         rate_sleep = 2.5
                         if deadline is not None:
@@ -3912,6 +3926,8 @@ def generate_text(prompt, status_context=None, timeout=None):
                 reason="all_exhausted_truncated",
                 extra={"failure_reason": "truncated_response", "error": f"{t_model} truncated ({t_fr})"},
             )
+            if tool_grounding_ref:
+                _set_last_grounding_text(tool_grounding_ref)
             return DummyResponse(
                 best_truncated_text.rstrip() + _TRUNCATED_DRAFT_WARNING_RU,
                 model=t_model,
@@ -3957,6 +3973,8 @@ def generate_text(prompt, status_context=None, timeout=None):
         reason="all_exhausted",
         extra={"failure_reason": failure["reason"], "error": failure["detail"]},
     )
+    if tool_grounding_ref:
+        _set_last_grounding_text(tool_grounding_ref)
     return None
 
 
@@ -4568,7 +4586,7 @@ def sanitize_supplement_output(text):
 def generate_pm_supplement(user_question, initial_answer, timeout=160.0):
     """
     Генерирует лаконичное клиническое дополнение (дельту) к первичному ответу через
-    AgentRouter (deepseek-v4.1-flash) с фоллбеком на Gemini lite / Groq / Gemini 3.6-flash.
+    AgentRouter (deepseek-v4.1-flash) с фоллбеком на Gemini / Gemma 4 / Groq (крайний резерв).
     Если первичный ответ полон, возвращает 'NONE'.
     """
     _reset_failure()
@@ -4601,14 +4619,12 @@ def generate_pm_supplement(user_question, initial_answer, timeout=160.0):
         "Выдай клинические дополнения (или строго NONE, если дополнять нечего):"
     )
 
-    groq_primary = getattr(config, "GROQ_MODEL", "qwen/qwen3.8-27b") or "qwen/qwen3.8-27b"
     groq_secondary = "openai/gpt-oss-120b"
     agentrouter_model = getattr(config, "AGENTROUTER_MODEL", "deepseek-v4.1-flash") or "deepseek-v4.1-flash"
     cascade = []
     if provider_pool("agentrouter"):
         cascade.append((agentrouter_model, "agentrouter"))
     for _entry in (
-        (groq_secondary, "groq"),
         ("gemini-helium", "gemini"),
         ("gemini-3-flash-preview", "gemini"),
         ("gemini-3.8-flash", "gemini"),
@@ -4618,7 +4634,7 @@ def generate_pm_supplement(user_question, initial_answer, timeout=160.0):
         ("gemini-3.1-flash-lite", "gemini"),
         ("gemma-4-31b-it", "gemini"),
         ("gemma-4-26b-a4b-it", "gemini"),
-        (groq_primary, "groq"),
+        (groq_secondary, "groq"),
     ):
         if _entry not in cascade:
             cascade.append(_entry)

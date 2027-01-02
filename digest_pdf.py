@@ -17,7 +17,10 @@ import logging
 import os
 import re
 import sys
+import tempfile
 import time
+import urllib.parse
+import urllib.request
 from datetime import datetime
 from typing import Optional, Dict
 
@@ -249,17 +252,166 @@ def cleanup_old_digests(output_dir: str = PDF_OUTPUT_DIR, max_age_days: int = 3,
     return removed_count
 
 
-def _get_logo_base64() -> str:
-    """Возвращает base64-строку официального логотипа, если файл существует."""
-    for cand in ("docendo_logo.png", "docendo_bot_avatar.png"):
-        p = os.path.abspath(os.path.join(os.path.dirname(__file__), "assets", cand))
-        if os.path.exists(p):
+_ALLOWED_LOCAL_IMAGE_EXTS = frozenset({
+    ".jpg", ".jpeg", ".png", ".webp", ".bmp", ".heic", ".heif", ".tif", ".tiff",
+})
+
+_LOGO_MIME_BY_EXT = {
+    ".png": "image/png",
+    ".svg": "image/svg+xml",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+}
+
+_IMG_TAG_RE = re.compile(r"<img\b[^>]*>", re.IGNORECASE)
+_IMG_SRC_ATTR_RE = re.compile(r"""(\bsrc\s*=\s*)(["'])([^"']*)\2""", re.IGNORECASE)
+
+
+def _get_logo_data_uri(assets_dir: Optional[str] = None) -> tuple[str, str]:
+    """Возвращает (data_uri, alt_text) логотипа с поддержкой EndoChat/StomChat и banner.svg."""
+    is_endo = _is_endo_environment()
+    base_assets = assets_dir or os.path.join(os.path.dirname(__file__), "assets")
+    candidates = (
+        ("endohelp_logo.png", "docendo_logo.png", "docendo_bot_avatar.png", "banner.svg")
+        if is_endo
+        else ("docendo_logo.png", "docendo_bot_avatar.png", "banner.svg")
+    )
+    alt_text = "EndoChat" if is_endo else "Docendo Discimus"
+    for cand in candidates:
+        p = os.path.abspath(os.path.join(base_assets, cand))
+        if os.path.isfile(p):
             try:
+                ext = os.path.splitext(cand)[1].lower()
+                mime = _LOGO_MIME_BY_EXT.get(ext, "image/png")
                 with open(p, "rb") as f:
-                    return base64.b64encode(f.read()).decode("utf-8")
+                    b64 = base64.b64encode(f.read()).decode("ascii")
+                return f"data:{mime};base64,{b64}", alt_text
             except Exception as e:
                 logger.warning("Could not read logo image %s: %s", p, e)
+    return "", alt_text
+
+
+def _get_logo_base64() -> str:
+    """Возвращает base64-строку официального логотипа (без префикса data:), если файл существует."""
+    data_uri, _ = _get_logo_data_uri()
+    if "," in data_uri:
+        return data_uri.split(",", 1)[1]
     return ""
+
+
+def _get_allowed_local_image_roots() -> list[str]:
+    """Возвращает список разрешённых корневых каталогов для оффлайн-встраивания локальных снимков."""
+    repo_root = os.path.dirname(os.path.abspath(__file__))
+    raw_roots = [
+        os.path.join(repo_root, "assets"),
+        os.path.join(repo_root, "temp_media"),
+        os.path.join(repo_root, "pdf_media_cache"),
+        os.path.join(repo_root, "pdf_digests"),
+        os.path.join(repo_root, "media"),
+        os.path.join(repo_root, "_archive", "media"),
+        os.path.join(repo_root, "archive", "media"),
+        PDF_OUTPUT_DIR,
+        tempfile.gettempdir(),
+    ]
+    try:
+        import media_tools
+        for attr in ("MEDIA_TEMP_DIR", "PDF_MEDIA_CACHE_DIR"):
+            mt_dir = getattr(media_tools, attr, None)
+            if mt_dir:
+                raw_roots.append(str(mt_dir))
+    except Exception as mt_err:
+        logger.debug("_get_allowed_local_image_roots media_tools lookup skipped: %s", mt_err)
+
+    roots: list[str] = []
+    seen = set()
+    for r in raw_roots:
+        try:
+            norm = os.path.normcase(os.path.realpath(r))
+            if norm not in seen:
+                seen.add(norm)
+                roots.append(norm)
+        except OSError as norm_err:
+            logger.debug("Skipping invalid image root %s: %s", r, norm_err)
+    return roots
+
+
+def _is_path_within_roots(real_path: str, allowed_roots: list[str]) -> bool:
+    norm_target = os.path.normcase(os.path.realpath(real_path))
+    for root in allowed_roots:
+        try:
+            if os.path.commonpath([root, norm_target]) == root:
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def _embed_local_images_as_data_uris(html_body: str) -> str:
+    """Конвертирует локальные <img src=...> из разрешённых папок в EXIF-очищенные data URI."""
+    if not html_body or "<img" not in html_body.lower():
+        return html_body
+
+    import media_tools
+
+    repo_root = os.path.dirname(os.path.abspath(__file__))
+    allowed_roots = _get_allowed_local_image_roots()
+
+    def _replace_img_tag(tag_match: re.Match) -> str:
+        tag = tag_match.group(0)
+        src_match = _IMG_SRC_ATTR_RE.search(tag)
+        if not src_match:
+            return tag
+        prefix, quote, raw_val = src_match.groups()
+        val = html.unescape(raw_val).strip()
+        if not val:
+            return tag
+        val_low = val.lower()
+        if val_low.startswith(("data:", "http://", "https://", "blob:", "about:", "//")):
+            return tag
+
+        candidate_path = None
+        if val_low.startswith("file:"):
+            parsed = urllib.parse.urlparse(val)
+            netloc = (parsed.netloc or "").strip()
+            if netloc and netloc.lower() != "localhost":
+                if len(netloc) == 2 and netloc[1] == ":":
+                    candidate_path = urllib.request.url2pathname(f"/{netloc}{parsed.path}")
+                else:
+                    logger.warning("digest_pdf blocked non-local file:// image host: %s", val[:120])
+                    return tag[:src_match.start()] + f'{prefix}{quote}{quote}' + tag[src_match.end():]
+            else:
+                candidate_path = urllib.request.url2pathname(parsed.path)
+        else:
+            candidate_path = val if os.path.isabs(val) else os.path.join(repo_root, val)
+
+        try:
+            real_path = os.path.realpath(candidate_path)
+        except OSError as path_err:
+            logger.warning("digest_pdf invalid local image path %s: %s", val[:120], path_err)
+            return tag[:src_match.start()] + f'{prefix}{quote}{quote}' + tag[src_match.end():]
+
+        if not _is_path_within_roots(real_path, allowed_roots):
+            logger.warning("digest_pdf blocked local image outside allowed directories: %s", val[:120])
+            return tag[:src_match.start()] + f'{prefix}{quote}{quote}' + tag[src_match.end():]
+
+        ext = os.path.splitext(real_path)[1].lower()
+        if ext not in _ALLOWED_LOCAL_IMAGE_EXTS:
+            logger.warning("digest_pdf blocked disallowed local image extension: %s", val[:120])
+            return tag[:src_match.start()] + f'{prefix}{quote}{quote}' + tag[src_match.end():]
+
+        if not os.path.isfile(real_path):
+            logger.warning("digest_pdf local image file not found: %s", real_path)
+            return tag[:src_match.start()] + f'{prefix}{quote}{quote}' + tag[src_match.end():]
+
+        data_uri = media_tools.build_safe_pdf_image_data_uri(real_path, max_dim=720, quality=70)
+        if not data_uri:
+            logger.warning("digest_pdf could not convert local image to safe data URI: %s", real_path)
+            return tag[:src_match.start()] + f'{prefix}{quote}{quote}' + tag[src_match.end():]
+
+        return tag[:src_match.start()] + f"{prefix}{quote}{data_uri}{quote}" + tag[src_match.end():]
+
+    return _IMG_TAG_RE.sub(_replace_img_tag, html_body)
 
 
 _PDF_CHAR_TRANSLATION = str.maketrans({
@@ -300,12 +452,14 @@ def _build_journal_html(
     clean_title = html.escape(_sanitize_utf8_text(title or branding["journal_title"]))
     bot_username = _get_bot_username()
     clean_subtitle = html.escape(_sanitize_utf8_text(subtitle or f"{branding['subtitle_default']} (@{bot_username})"))
-    logo_b64 = _get_logo_base64()
+    logo_uri, logo_alt = _get_logo_data_uri()
 
     html_body = _sanitize_utf8_text(html_body)
     # Защита от инъекций/зависания скриптов и фреймов при рендере в headless Chromium
     html_body = re.sub(r'(?is)<(script|iframe|object|embed)\b[^>]*>[\s\S]*?</\1>', '', html_body)
     html_body = re.sub(r'(?is)<(script|iframe|object|embed)\b[^>]*>', '', html_body)
+    # Оффлайн-встраивание разрешённых локальных изображений с удалением EXIF/GPS/XMP
+    html_body = _embed_local_images_as_data_uris(html_body)
 
     # 1. Если во входящем HTML уже присутствует текстовый CTA ассистента (из Telegraph),
     # срезаем его только в хвосте документа (последние 1200 символов), чтобы упоминание
@@ -1233,7 +1387,7 @@ def _build_journal_html(
 <body>
     <div class="journal-header">
         <div class="journal-header-left">
-            {f'<img class="journal-emblem" src="data:image/png;base64,{logo_b64}" alt="Docendo Discimus">' if logo_b64 else ''}
+            {f'<img class="journal-emblem" src="{logo_uri}" alt="{html.escape(logo_alt)}">' if logo_uri else ''}
             <div class="journal-brand">
                 <div class="journal-logo">{branding["journal_title_upper"]}</div>
                 <div class="journal-subtitle">{clean_subtitle}</div>
@@ -1377,8 +1531,11 @@ async def generate_digest_pdf(
                     async def _pdf_route_filter(route):
                         req = route.request
                         url = (req.url or "").lower()
-                        if url.startswith(("data:", "blob:", "about:", "file:")):
+                        if url.startswith(("data:", "blob:", "about:")):
                             await route.continue_()
+                            return
+                        if url.startswith("file:"):
+                            await route.abort()
                             return
                         if req.resource_type == "image":
                             await route.continue_()
@@ -1388,24 +1545,49 @@ async def generate_digest_pdf(
                     page = await browser.new_page()
                     await page.route("**/*", _pdf_route_filter)
 
-                    # Устанавливаем контент: штатно ждем события 'load' (DOM + синхронные ресурсы)
-                    # Избегаем 'networkidle', который искусственно сжигает 12 секунд из-за keep-alive соединений
+                    # Ставим DOM сразу по domcontentloaded и явно ждём document.images в той же странице
+                    # с потолком ~3с на каждое изображение (без открытия новой страницы и asyncio.sleep(0.5)).
+                    await page.set_content(full_html, wait_until="domcontentloaded", timeout=15000)
                     try:
-                        await page.set_content(full_html, wait_until="load", timeout=15000)
-                    except Exception as load_err:
-                        # Фоллбэк: если внешние CDN-картинки или шрифты зависли, рендерим по domcontentloaded
-                        logger.warning("page.set_content(load) timed out or failed (%s), falling back to domcontentloaded", load_err)
-                        try:
-                            try:
-                                await page.close()
-                            except Exception as pclose_err:
-                                logger.debug("page.close() before domcontentloaded fallback failed: %s", pclose_err)
-                            page = await browser.new_page()
-                            await page.route("**/*", _pdf_route_filter)
-                            await page.set_content(full_html, wait_until="domcontentloaded", timeout=10000)
-                            await asyncio.sleep(0.5)
-                        except Exception as dcl_err:
-                            logger.warning("page.set_content(domcontentloaded) fallback error: %s", dcl_err)
+                        await page.evaluate(
+                            """async () => {
+                                const imgs = Array.from(document.images || []);
+                                await Promise.all(imgs.map((img) => {
+                                    if (img.complete) {
+                                        if (img.naturalWidth > 0 && typeof img.decode === 'function') {
+                                            return new Promise((resolve) => {
+                                                let done = false;
+                                                const finish = () => {
+                                                    if (done) return;
+                                                    done = true;
+                                                    clearTimeout(timer);
+                                                    resolve();
+                                                };
+                                                const timer = setTimeout(finish, 3000);
+                                                img.decode().then(finish, finish);
+                                            });
+                                        }
+                                        return Promise.resolve();
+                                    }
+                                    return new Promise((resolve) => {
+                                        let done = false;
+                                        const finish = () => {
+                                            if (done) return;
+                                            done = true;
+                                            clearTimeout(timer);
+                                            img.removeEventListener('load', finish);
+                                            img.removeEventListener('error', finish);
+                                            resolve();
+                                        };
+                                        const timer = setTimeout(finish, 3000);
+                                        img.addEventListener('load', finish, { once: true });
+                                        img.addEventListener('error', finish, { once: true });
+                                    });
+                                }));
+                            }"""
+                        )
+                    except Exception as img_wait_err:
+                        logger.warning("Explicit document.images wait failed: %s", img_wait_err)
 
                     # Рендерим в PDF с точными настройками печати и жёстким таймаутом
                     await asyncio.wait_for(

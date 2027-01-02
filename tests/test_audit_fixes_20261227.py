@@ -326,8 +326,9 @@ async def test_async_pm_supplement_job_metadata_and_fail_closed(tmp_path, monkey
     send_mock.assert_not_awaited()
 
     # 5. Weak fallback model (flash-lite) is rejected inside generate_fast_pm_supplement_async
+    import blocking_tools as _bt_mod
     with (
-        patch.object(assistant, "_query_groq_supplement_sync", return_value=None),
+        patch.object(_bt_mod, "generate_pm_supplement_async", AsyncMock(return_value=(None, "subprocess_unavailable"))),
         patch.object(
             assistant,
             "generate_gemini_text_async",
@@ -412,7 +413,7 @@ async def test_pm_prompt_framing_vision_uncertainty_memory_and_short_query_anti_
     assert "НЕ факт" in media_prompt
     assert "муар" in media_prompt and "lamina dura" in media_prompt
     assert "исторический фон из прошлых бесед" in media_prompt
-    for zone_label in ("Зона 1", "Зона 2", "Зона 3", "Зона 4"):
+    for zone_label in ("1 — коронка и пульпа", "2 — каналы", "3 — периапикаль", "4 — смежная анатомия"):
         assert zone_label in media_prompt
 
 
@@ -428,7 +429,8 @@ def test_pm_prompt_caps_and_history_budget():
 
 def test_restored_critical_rules_present_in_prompts():
     src_text = open(assistant.__file__, "r", encoding="utf-8").read()
-    assert "прижигание спиртом/перекисью/марганцовкой" in src_text
+    ccc_text = open("clinical_cognitive_core.py", "r", encoding="utf-8").read()
+    assert "марганцовкой" in ccc_text and "перекисью" in ccc_text
     assert "«расшифровка», «транскрибация», STT, LLM" in src_text
-    assert "Запрещено оборачивать в <b> всё предложение целиком" in src_text
-    assert "свяжи с врачебными буднями" in src_text
+    assert "не оборачивай целое предложение в <b>" in src_text
+    assert "привяжи это к стоматологическим будням" in src_text

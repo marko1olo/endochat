@@ -218,10 +218,10 @@ for kind, budget in (("assistant", 90), ("pm_chat", 90), ("bot_mention_reply", 6
 print("\n[2] Резервный провайдер теперь достижим (за ним каскад и написан)")
 # Быстрый отказ: 429/400 приходят мгновенно, а не по таймауту.
 reset({m: Exception("400 invalid argument") for m in (
-    "openai/gpt-oss-120b", "gemini-helium", "gemini-4-hydrogen", "gemini-3.6-flash", "gemini-3-flash-preview",
+    "gemini-helium", "gemini-4-hydrogen", "gemini-3.6-flash", "gemini-3-flash-preview",
     "gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite",
     "gemma-4-26b-a4b-it", "gemma-4-31b-it")}, spend_full_timeout=False)
-_behaviour["qwen/qwen3.8-27b"] = "ответ резервного провайдера"
+_behaviour["openai/gpt-oss-120b"] = "ответ резервного провайдера"
 res = gc.generate_text("вопрос", {"kind": "assistant", "thinking_level": "HIGH"}, timeout=90)
 check("ответ получен от groq после провала gemini",
       res is not None and res.text == "ответ резервного провайдера", f"got {res}")
@@ -259,9 +259,9 @@ check("виды работ найдены в вызывающих файлах",
 HEAVY_ALLOWED = {"daily", "weekly", "group_summary"}
 TRIAGE_FIRST = "gemini-3.1-flash-lite"
 VALIDATOR_FIRST = "gemini-3-flash-preview"
-CHAT_FIRST = "openai/gpt-oss-120b"
+CHAT_FIRST = "gemini-helium"
 MEDIA_FIRST = "gemini-helium"
-WEB_LOOKUP_FIRST = "openai/gpt-oss-120b"
+WEB_LOOKUP_FIRST = "gemini-helium"
 VISION_FIRST = "gemini-3.5-flash-lite"
 
 
@@ -481,17 +481,23 @@ print("\n[9] AgentRouter (deepseek-v4.1-flash) и Response Validator: новая
 config.AGENTROUTER_KEYS = ["ar-01-secretpart", "ar-02-secretpart"]
 ar_model = getattr(config, "AGENTROUTER_MODEL", "deepseek-v4.1-flash") or "deepseek-v4.1-flash"
 
-# 1. Валидатор ответов и триаж: ТОЛЬКО быстрые модели, AgentRouter и тяжёлые модели строго запрещены
+# 1. Валидатор ответов и триаж: все рабочие Gemini + Gemma 4, Groq строго последним, AR при primary=agentrouter запрещён
 val_cascade = gc.cascade_for_context({"kind": "response_validator", "primary_provider": "agentrouter"})
 check("«response_validator» содержит полный резервный пул (>=10 моделей) с сильной 1M-ctx головой", len(val_cascade) >= 10, f"got {val_cascade}")
 check("«response_validator» 1-я модель gemini-3-flash-preview", val_cascade[0] == ("gemini-3-flash-preview", "gemini"))
 check("«response_validator» 2-я модель gemini-helium", val_cascade[1] == ("gemini-helium", "gemini"))
 check("«response_validator» 3-я модель gemini-3.8-flash", val_cascade[2] == ("gemini-3.8-flash", "gemini"))
-check("«response_validator» 4-я модель openai/gpt-oss-120b", val_cascade[3] == ("openai/gpt-oss-120b", "groq"))
-check("«response_validator» ядро 3.5-flash-lite -> 3.6-flash -> 4-hydrogen перед хвостом",
-      val_cascade[4:7] == [("gemini-3.5-flash-lite", "gemini"), ("gemini-3.6-flash", "gemini"), ("gemini-4-hydrogen", "gemini")],
-      f"got {val_cascade}")
-check("«response_validator» gemini-3.1-flash-lite стоит только в резервном хвосте", val_cascade.index(("gemini-3.1-flash-lite", "gemini")) >= 7, f"got {val_cascade}")
+check("«response_validator» ядро 4-hydrogen -> 3.6-flash -> 3.5-flash-lite -> 3.1-flash-lite -> gemma-4 -> gpt-oss-120b",
+      val_cascade[3:] == [
+          ("gemini-4-hydrogen", "gemini"),
+          ("gemini-3.6-flash", "gemini"),
+          ("gemini-3.5-flash-lite", "gemini"),
+          ("gemini-3.1-flash-lite", "gemini"),
+          ("gemma-4-31b-it", "gemini"),
+          ("gemma-4-26b-a4b-it", "gemini"),
+          ("openai/gpt-oss-120b", "groq"),
+      ], f"got {val_cascade}")
+check("«response_validator» при primary=agentrouter НЕ содержит qwen", all("qwen" not in m.lower() for m, _ in val_cascade))
 check("«response_validator» при primary=agentrouter НЕ содержит agentrouter", not any(p == "agentrouter" for _, p in val_cascade))
 check(f"«response_validator» при primary=agentrouter НЕ содержит {ar_model}", not any(m == ar_model for m, _ in val_cascade))
 
@@ -503,28 +509,11 @@ check("«llama_triage» включает резерв gemma-4-26b-a4b-it", ("gem
 check("«llama_triage» НЕ содержит устаревший gemini-3.7-flash", not any(m == "gemini-3.7-flash" for m, _ in triage_cascade))
 
 # 2. Клинические ответы врачам (чат, ЛС, медиа): AgentRouter идет ПЕРВЫМ,
-# затем сильные резервы (gpt-oss-120b для текста / gemini-helium и 4-hydrogen для медиа и 1M контекста),
-# далее 3.6-flash / 3-flash-preview / высококвотные lite-модели Gemini и 3.8-flash (без 3.7-flash).
+# далее все рабочие Gemini + Gemma 4, Groq openai/gpt-oss-120b — строго крайний резерв (без Qwen).
 chat_cascade = gc.cascade_for_context({"kind": "pm_chat", "thinking_level": "HIGH"})
 check(f"«pm_chat» начинает с {ar_model} (agentrouter)", chat_cascade[0] == (ar_model, "agentrouter"))
-check("«pm_chat» 2-я модель openai/gpt-oss-120b", chat_cascade[1] == ("openai/gpt-oss-120b", "groq"))
-check("«pm_chat» 3-я модель gemini-helium", chat_cascade[2] == ("gemini-helium", "gemini"))
-check("«pm_chat» 4-я модель gemini-3-flash-preview", chat_cascade[3] == ("gemini-3-flash-preview", "gemini"))
-check("«pm_chat» 5-я модель gemini-3.8-flash", chat_cascade[4] == ("gemini-3.8-flash", "gemini"))
-check("«pm_chat» 6-я модель gemini-4-hydrogen", chat_cascade[5] == ("gemini-4-hydrogen", "gemini"))
-check("«pm_chat» 7-я модель gemini-3.6-flash", chat_cascade[6] == ("gemini-3.6-flash", "gemini"))
-check("«pm_chat» 8-я модель gemini-3.5-flash-lite", chat_cascade[7] == ("gemini-3.5-flash-lite", "gemini"))
-check("«pm_chat» 9-я модель gemini-3.1-flash-lite", chat_cascade[8] == ("gemini-3.1-flash-lite", "gemini"))
-check("«pm_chat» НЕ содержит устаревший gemini-3.7-flash", not any(m == "gemini-3.7-flash" for m, _ in chat_cascade))
-
-asst_cascade = gc.cascade_for_context({"kind": "assistant", "thinking_level": "HIGH"})
-check(f"«assistant» начинает с {ar_model} (agentrouter)", asst_cascade[0] == (ar_model, "agentrouter"))
-
-web_cascade = gc.cascade_for_context({"kind": "pm_web_lookup", "thinking_level": "MEDIUM"})
-check(f"«pm_web_lookup» начинает с {ar_model} (agentrouter)", web_cascade[0] == (ar_model, "agentrouter"))
-check("«pm_web_lookup» порядок фолбэков: gpt-oss-120b -> helium -> 3-flash-preview -> 3.8 -> 4-hydrogen -> 3.6 -> 3.5-lite -> 3.1-lite",
-      web_cascade[1:9] == [
-          ("openai/gpt-oss-120b", "groq"),
+check("«pm_chat» порядок фолбэков: helium -> 3-flash-preview -> 3.8 -> 4-hydrogen -> 3.6 -> 3.5-lite -> 3.1-lite -> gemma-4 -> gpt-oss-120b",
+      chat_cascade[1:] == [
           ("gemini-helium", "gemini"),
           ("gemini-3-flash-preview", "gemini"),
           ("gemini-3.8-flash", "gemini"),
@@ -532,21 +521,49 @@ check("«pm_web_lookup» порядок фолбэков: gpt-oss-120b -> helium
           ("gemini-3.6-flash", "gemini"),
           ("gemini-3.5-flash-lite", "gemini"),
           ("gemini-3.1-flash-lite", "gemini"),
+          ("gemma-4-31b-it", "gemini"),
+          ("gemma-4-26b-a4b-it", "gemini"),
+          ("openai/gpt-oss-120b", "groq"),
+      ], f"got {chat_cascade}")
+check("«pm_chat» НЕ содержит qwen", all("qwen" not in m.lower() for m, _ in chat_cascade))
+check("«pm_chat» НЕ содержит устаревший gemini-3.7-flash", not any(m == "gemini-3.7-flash" for m, _ in chat_cascade))
+
+asst_cascade = gc.cascade_for_context({"kind": "assistant", "thinking_level": "HIGH"})
+check(f"«assistant» начинает с {ar_model} (agentrouter)", asst_cascade[0] == (ar_model, "agentrouter"))
+
+web_cascade = gc.cascade_for_context({"kind": "pm_web_lookup", "thinking_level": "MEDIUM"})
+check(f"«pm_web_lookup» начинает с {ar_model} (agentrouter)", web_cascade[0] == (ar_model, "agentrouter"))
+check("«pm_web_lookup» порядок фолбэков: helium -> 3-flash-preview -> 3.8 -> 4-hydrogen -> 3.6 -> 3.5-lite -> 3.1-lite -> gemma-4 -> gpt-oss-120b",
+      web_cascade[1:] == [
+          ("gemini-helium", "gemini"),
+          ("gemini-3-flash-preview", "gemini"),
+          ("gemini-3.8-flash", "gemini"),
+          ("gemini-4-hydrogen", "gemini"),
+          ("gemini-3.6-flash", "gemini"),
+          ("gemini-3.5-flash-lite", "gemini"),
+          ("gemini-3.1-flash-lite", "gemini"),
+          ("gemma-4-31b-it", "gemini"),
+          ("gemma-4-26b-a4b-it", "gemini"),
+          ("openai/gpt-oss-120b", "groq"),
       ], f"got {web_cascade}")
 check("«protocol_extraction» находится в CHAT_KINDS, а не в TRIAGE_KINDS",
       "protocol_extraction" in gc.CHAT_KINDS and "protocol_extraction" not in gc.TRIAGE_KINDS)
 
 media_cascade = gc.cascade_for_context({"kind": "assistant_media", "has_media": True})
 check(f"«assistant_media» с has_media начинает с {ar_model} (agentrouter)", media_cascade[0] == (ar_model, "agentrouter"))
-check("«assistant_media» 2-я модель gemini-helium", media_cascade[1] == ("gemini-helium", "gemini"))
-check("«assistant_media» 3-я модель gemini-3-flash-preview", media_cascade[2] == ("gemini-3-flash-preview", "gemini"))
-check("«assistant_media» 4-я модель gemini-3.8-flash", media_cascade[3] == ("gemini-3.8-flash", "gemini"))
-check("«assistant_media» 5-я модель gemini-4-hydrogen", media_cascade[4] == ("gemini-4-hydrogen", "gemini"))
-check("«assistant_media» 6-я модель gemini-3.6-flash", media_cascade[5] == ("gemini-3.6-flash", "gemini"))
-check("«assistant_media» 7-я модель gemini-3.5-flash-lite", media_cascade[6] == ("gemini-3.5-flash-lite", "gemini"))
-check("«assistant_media» 8-я модель gemini-3.1-flash-lite", media_cascade[7] == ("gemini-3.1-flash-lite", "gemini"))
-check("«assistant_media» 9-я модель openai/gpt-oss-120b", media_cascade[8] == ("openai/gpt-oss-120b", "groq"))
-check("«assistant_media» 10-я модель qwen/qwen3.8-27b", media_cascade[9] == (config.GROQ_MODEL, "groq"))
+check("«assistant_media» порядок фолбэков: helium -> 3-flash-preview -> 3.8 -> 4-hydrogen -> 3.6 -> 3.5-lite -> 3.1-lite -> gemma-4 -> gpt-oss-120b (без Qwen)",
+      media_cascade[1:] == [
+          ("gemini-helium", "gemini"),
+          ("gemini-3-flash-preview", "gemini"),
+          ("gemini-3.8-flash", "gemini"),
+          ("gemini-4-hydrogen", "gemini"),
+          ("gemini-3.6-flash", "gemini"),
+          ("gemini-3.5-flash-lite", "gemini"),
+          ("gemini-3.1-flash-lite", "gemini"),
+          ("gemma-4-31b-it", "gemini"),
+          ("gemma-4-26b-a4b-it", "gemini"),
+          ("openai/gpt-oss-120b", "groq"),
+      ], f"got {media_cascade}")
 
 prompt_media_cascade = gc.cascade_for_context({"kind": "pm_chat"}, prompt="[МУЛЬТИМОДАЛЬНОЕ ЗРЕНИЕ: снимок зуба 3.6]")
 check(f"Авто-детект медиа начинает с {ar_model} (agentrouter)", prompt_media_cascade[0] == (ar_model, "agentrouter"))
@@ -581,14 +598,13 @@ class Err413(Exception):
         return "Error code: 413 - {'error': {'message': 'Request too large for model openai/gpt-oss-120b limit 8000'}}"
 
 # 5.1. 413 не крутит ключи, а сразу переходит к следующей модели
-reset({
-    "gemini-3.1-flash-lite": Exception("400 bad request"),
-    "gemini-3.5-flash-lite": Exception("400 bad request"),
-    "gemini-helium": Exception("400 bad request"),
-    "gemini-4-hydrogen": Exception("400 bad request"),
-    "openai/gpt-oss-120b": Err413(),
-}, spend_full_timeout=False)
-gc.generate_text("клинический вопрос", {"kind": "pm_chat"}, timeout=90)
+reset({"openai/gpt-oss-120b": Err413()}, spend_full_timeout=False)
+_orig_cfc_413 = gc.cascade_for_context
+gc.cascade_for_context = lambda ctx, prompt=None: [("openai/gpt-oss-120b", "groq"), ("gemini-3-flash-preview", "gemini")]
+try:
+    gc.generate_text("клинический вопрос", {"kind": "pm_chat"}, timeout=90)
+finally:
+    gc.cascade_for_context = _orig_cfc_413
 groq_120b_reqs = [m for m in models_used() if m == "openai/gpt-oss-120b"]
 check("413 на Groq вызывает break сразу без ретрая по остальным ключам", len(groq_120b_reqs) == 1, f"got {len(groq_120b_reqs)} reqs")
 check("после 413 каскад перешел на fallback (gemini-3-flash-preview)", "gemini-3-flash-preview" in models_used(), f"got {models_used()}")

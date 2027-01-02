@@ -72,7 +72,7 @@ cascade_validator = gc.cascade_for_context({"kind": "response_validator", "prima
 check(f"В response_validator при primary=agentrouter {ar_model} КАТЕГОРИЧЕСКИ отсутствует", (ar_model, "agentrouter") not in cascade_validator)
 check("В response_validator сильная 1M-модель впереди (без sol и того же провайдера)", cascade_validator[0] == ("gemini-3-flash-preview", "gemini") and all("sol" not in m for m, _ in cascade_validator))
 cascade_validator_gemini = gc.cascade_for_context({"kind": "response_validator", "primary_provider": "gemini"})
-check(f"В response_validator при primary=gemini {ar_model} доступен последним кросс-модельным резервом", cascade_validator_gemini[-1] == (ar_model, "agentrouter"))
+check(f"В response_validator при primary=gemini {ar_model} стоит после Gemini/Gemma 4 и перед крайним Groq", cascade_validator_gemini[-2:] == [(ar_model, "agentrouter"), ("openai/gpt-oss-120b", "groq")], f"got {cascade_validator_gemini}")
 
 # При отсутствии ключей каскад откатывается на Gemini
 config.AGENTROUTER_KEYS = []
@@ -465,10 +465,9 @@ check(
 config.AGENTROUTER_KEYS = ["sk-test-agentrouter-key-12345"]
 pm_web_c = gc.cascade_for_context({"kind": "pm_web_lookup", "thinking_level": "MEDIUM"})
 check(
-    "pm_web_lookup ставит AgentRouter первым, затем Groq 120B и актуальный пул Gemini",
+    "pm_web_lookup ставит AgentRouter первым, затем все Gemini + Gemma 4 и Groq 120B последним",
     pm_web_c[0] == (ar_model, "agentrouter")
-    and pm_web_c[1:9] == [
-        ("openai/gpt-oss-120b", "groq"),
+    and pm_web_c[1:] == [
         ("gemini-helium", "gemini"),
         ("gemini-3-flash-preview", "gemini"),
         ("gemini-3.8-flash", "gemini"),
@@ -476,6 +475,9 @@ check(
         ("gemini-3.6-flash", "gemini"),
         ("gemini-3.5-flash-lite", "gemini"),
         ("gemini-3.1-flash-lite", "gemini"),
+        ("gemma-4-31b-it", "gemini"),
+        ("gemma-4-26b-a4b-it", "gemini"),
+        ("openai/gpt-oss-120b", "groq"),
     ],
     repr(pm_web_c),
 )
@@ -525,12 +527,12 @@ finally:
     gc.active_models = _orig_am
     gc.get_provider_client = _orig_get_pc
 check(
-    "generate_pm_supplement: AR timeout=130s, затем Groq openai/gpt-oss-120b с динамическим max_tokens>=2048",
+    "generate_pm_supplement: AR timeout=130s, затем Gemini (helium timeout=90s) до Groq",
     len(supp_seen) >= 2
     and supp_seen[0][0] == ar_model
     and abs(supp_seen[0][1] - 130.0) < 0.05
-    and supp_seen[1][0] == "openai/gpt-oss-120b"
-    and (supp_seen[1][2] or 0) >= 2048,
+    and supp_seen[1][0] == "gemini-helium"
+    and abs(supp_seen[1][1] - 90.0) < 0.05,
     repr(supp_seen),
 )
 

@@ -99,14 +99,11 @@ class TestVisionSystematicDrilldown(unittest.TestCase):
     def test_assistant_prompts_mandate_4_zone_systematic_drilldown(self):
         """Проверка, что assistant.py транслирует 4-зонный алгоритм в директивах разбора снимка."""
         src = inspect.getsource(assistant.handle_private_message)
-        self.assertIn("Зона 1", src)
-        self.assertIn("Коронка и пульпарная камера", src)
-        self.assertIn("Зона 2", src)
-        self.assertIn("Корневая система и каналы", src)
-        self.assertIn("Зона 3", src)
-        self.assertIn("Периапикальный периодонт", src)
-        self.assertIn("Зона 4", src)
-        self.assertIn("Смежные анатомические ориентиры", src)
+        self.assertIn("4 зоны:", src)
+        self.assertIn("1 — коронка и пульпа", src)
+        self.assertIn("2 — каналы", src)
+        self.assertIn("3 — периапикаль", src)
+        self.assertIn("4 — смежная анатомия", src)
 
         # Проверка группового медиа-ассистента
         src_media = inspect.getsource(assistant.check_and_trigger_assistant_media)

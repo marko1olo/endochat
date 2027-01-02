@@ -2292,6 +2292,65 @@ async def _safe_edit_chairside(event, text: str, buttons=None, parse_mode="html"
         return False
 
 
+def _parse_preservation_callback_args(data_str: str) -> Optional[Tuple[float, bool, int, bool]]:
+    """Строгий разбор pres_st:/pres_eval: без тихой подстановки клинических значений по умолчанию."""
+    parts = data_str.split(":")
+    if len(parts) < 5:
+        logger.warning("Invalid preservation callback %r: expected >=5 fields, got %d", data_str, len(parts))
+        return None
+    try:
+        ferrule = float(parts[1].strip().replace(",", "."))
+        bone = int(parts[3].strip())
+    except (ValueError, TypeError) as exc:
+        logger.warning("Invalid preservation callback %r: %s", data_str, exc)
+        return None
+    if not math.isfinite(ferrule) or not (0.0 <= ferrule <= 10.0):
+        logger.warning("Invalid preservation ferrule in callback %r: %r", data_str, parts[1])
+        return None
+    if parts[2].strip() not in ("0", "1") or parts[4].strip() not in ("0", "1"):
+        logger.warning("Invalid preservation flags in callback %r", data_str)
+        return None
+    if not (0 <= bone <= 100):
+        logger.warning("Invalid preservation bone support in callback %r: %r", data_str, parts[3])
+        return None
+    return ferrule, parts[2].strip() == "1", bone, parts[4].strip() == "1"
+
+
+def _parse_pharma_weight(parts: List[str], data_str: str) -> Optional[float]:
+    """Строгий разбор веса (кг) из pharma:* без тихой подстановки 20/35/70/75 кг."""
+    if len(parts) < 3 or not parts[2].strip():
+        logger.warning("Missing weight in pharma callback %r", data_str)
+        return None
+    raw = parts[2].strip()
+    try:
+        w = float(raw.replace(",", "."))
+    except (ValueError, TypeError) as exc:
+        logger.warning("Unparseable weight in pharma callback %r: %s", data_str, exc)
+        return None
+    if not math.isfinite(w) or not (3.0 <= w <= 300.0):
+        logger.warning("Out-of-range weight in pharma callback %r: %r", data_str, raw)
+        return None
+    return w
+
+
+_FAST_SOS_EXACT_TRIGGERS = frozenset({
+    "file", "обломок", "обломок файла", "обломок инструмента",
+    "сепарация", "сепарация файла", "поломка", "поломка файла", "поломка инструмента",
+    "naocl", "hypo", "гипохлорит", "гипохлоритовая авария", "авария", "авария naocl",
+    "anes", "анестезия", "не берет", "горячий пульпит", "пульпит", "боль",
+    "anaphylaxis", "анафилаксия", "анафилактический шок", "шок",
+    "last", "ласт", "интралипид", "токсичность",
+    "syncope", "collapse", "коллапс", "обморок", "синкопе",
+    "needle", "игла", "перелом иглы",
+    "emphysema", "эмфизема", "подкожная эмфизема",
+    "oac", "sinus", "пазуха", "соустье", "гайморова пазуха", "перфорация пазухи", "синус",
+    "hypoglycemia", "гипогликемия", "гипогликемический криз", "сахар", "диабет",
+    "hypertension", "hypertensive", "crisis", "криз", "гипертонический криз", "давление",
+    "adrenaline", "адреналин", "адреналиновая реакция",
+    "pregnancy", "беременность", "беременная", "лактация", "триместр", "гв",
+})
+
+
 async def dispatch_chairside_callback(bot_client, event, data_str: str) -> bool:
     """
     Центральный обработчик Chairside интерактивных действий.
@@ -2769,14 +2828,19 @@ async def dispatch_chairside_callback(bot_client, event, data_str: str) -> bool:
             return True
 
         elif data_str.startswith("pres_st:"):
-            try:
-                parts = data_str.split(":")
-                ferrule = float(parts[1]) if len(parts) > 1 else 2.0
-                fracture = bool(int(parts[2])) if len(parts) > 2 else False
-                bone = int(parts[3]) if len(parts) > 3 else 80
-                perio = bool(int(parts[4])) if len(parts) > 4 else False
-            except Exception:
-                ferrule, fracture, bone, perio = 2.0, False, 80, False
+            parsed_pres = _parse_preservation_callback_args(data_str)
+            if parsed_pres is None:
+                err_text = (
+                    "⚠️ <b>Не удалось разобрать параметры оценки зуба.</b>\n"
+                    "Значения по умолчанию не подставлялись — откройте калькулятор заново и выберите феррул, трещину, кость и эндо-перио вручную."
+                )
+                buttons = [[
+                    Button.inline("🔄 Открыть калькулятор заново", data="preserve:ferrule"),
+                    Button.inline("🏠 Chairside Hub", data="chairside:hub"),
+                ]]
+                await _safe_edit_chairside(event, err_text, buttons=buttons)
+                return True
+            ferrule, fracture, bone, perio = parsed_pres
             state = {"ferrule": ferrule, "fracture": fracture, "bone": bone, "perio": perio}
 
             text = (
@@ -2792,14 +2856,19 @@ async def dispatch_chairside_callback(bot_client, event, data_str: str) -> bool:
             return True
 
         elif data_str.startswith("pres_eval:"):
-            try:
-                parts = data_str.split(":")
-                f_val = float(parts[1]) if len(parts) > 1 else 2.0
-                fr_val = bool(int(parts[2])) if len(parts) > 2 else False
-                b_val = int(parts[3]) if len(parts) > 3 else 80
-                p_val = bool(int(parts[4])) if len(parts) > 4 else False
-            except Exception:
-                f_val, fr_val, b_val, p_val = 2.0, False, 80, False
+            parsed_eval = _parse_preservation_callback_args(data_str)
+            if parsed_eval is None:
+                err_text = (
+                    "⚠️ <b>Не удалось разобрать параметры оценки зуба.</b>\n"
+                    "Значения по умолчанию не подставлялись — откройте калькулятор заново и задайте параметры вручную."
+                )
+                buttons = [[
+                    Button.inline("🔄 Открыть калькулятор заново", data="preserve:ferrule"),
+                    Button.inline("🏠 Chairside Hub", data="chairside:hub"),
+                ]]
+                await _safe_edit_chairside(event, err_text, buttons=buttons)
+                return True
+            f_val, fr_val, b_val, p_val = parsed_eval
 
             res = evaluate_tooth_preservation(
                 ferrule_mm=f_val,
@@ -3039,13 +3108,21 @@ async def dispatch_chairside_callback(bot_client, event, data_str: str) -> bool:
             return True
 
         elif sub in ("kid", "teen"):
-            try:
-                w = float(parts[2]) if len(parts) > 2 else (20.0 if sub == "kid" else 35.0)
-            except Exception:
-                w = 20.0 if sub == "kid" else 35.0
+            w = _parse_pharma_weight(parts, data_str)
+            if w is None:
+                err_text = (
+                    "⚠️ <b>Не разобрал вес пациента</b> — значения по умолчанию не подставлялись.\n"
+                    "Напишите вес числом в кг (от 3 до 300), например: <code>/pharma 12.5</code>."
+                )
+                buttons = [[
+                    Button.inline("⬅️ К фармакотерапии", data="pharma:menu"),
+                    Button.inline("🏠 Chairside Hub", data="chairside:hub"),
+                ]]
+                await _safe_edit_chairside(event, err_text, buttons=buttons)
+                return True
             res = calculate_antibiotic(w, is_child=True)
             msg = (
-                f"👶 <b>Калькулятор антибиотика: Ребенок {int(w)} кг</b>\n"
+                f"👶 <b>Калькулятор антибиотика: Ребенок {w:g} кг</b>\n"
                 f"━━━━━━━━━━━━━━━━━━━━━\n"
                 f"• Препарат: <b>{res.drug_name}</b>\n"
                 f"• Разовая доза: <b>{res.dosage}</b>\n"
@@ -3064,10 +3141,18 @@ async def dispatch_chairside_callback(bot_client, event, data_str: str) -> bool:
             return True
 
         elif sub == "prophylaxis":
-            try:
-                w = float(parts[2]) if len(parts) > 2 else 70.0
-            except Exception:
-                w = 70.0
+            w = _parse_pharma_weight(parts, data_str)
+            if w is None:
+                err_text = (
+                    "⚠️ <b>Не разобрал вес пациента</b> — значения по умолчанию не подставлялись.\n"
+                    "Напишите вес числом в кг (от 3 до 300), например: <code>/pharma 70</code>."
+                )
+                buttons = [[
+                    Button.inline("⬅️ К фармакотерапии", data="pharma:menu"),
+                    Button.inline("🏠 Chairside Hub", data="chairside:hub"),
+                ]]
+                await _safe_edit_chairside(event, err_text, buttons=buttons)
+                return True
             res = calculate_antibiotic(w, is_child=False, is_prophylaxis=True)
             msg = (
                 f"🛡 <b>Антибиотикопрофилактика инфекционного эндокардита (AHA / ESE / ADA)</b>\n"
@@ -3079,7 +3164,7 @@ async def dispatch_chairside_callback(bot_client, event, data_str: str) -> bool:
                 f"{res.patient_message_text}"
             )
             buttons = [
-                [Button.inline("⚠️ При аллергии на пенициллин", data=f"pharma:prophylaxis_all:{int(w)}")],
+                [Button.inline("⚠️ При аллергии на пенициллин", data=f"pharma:prophylaxis_all:{w:g}")],
                 [
                     Button.inline("⬅️ К фармакотерапии", data="pharma:menu"),
                     Button.inline("🏠 Chairside Hub", data="chairside:hub")
@@ -3089,10 +3174,18 @@ async def dispatch_chairside_callback(bot_client, event, data_str: str) -> bool:
             return True
 
         elif sub == "prophylaxis_all":
-            try:
-                w = float(parts[2]) if len(parts) > 2 else 70.0
-            except Exception:
-                w = 70.0
+            w = _parse_pharma_weight(parts, data_str)
+            if w is None:
+                err_text = (
+                    "⚠️ <b>Не разобрал вес пациента</b> — значения по умолчанию не подставлялись.\n"
+                    "Напишите вес числом в кг (от 3 до 300), например: <code>/pharma 70</code>."
+                )
+                buttons = [[
+                    Button.inline("⬅️ К фармакотерапии", data="pharma:menu"),
+                    Button.inline("🏠 Chairside Hub", data="chairside:hub"),
+                ]]
+                await _safe_edit_chairside(event, err_text, buttons=buttons)
+                return True
             res = calculate_antibiotic(w, is_child=False, allergy_penicillin=True, is_prophylaxis=True)
             msg = (
                 f"🛡 <b>Профилактика эндокардита при АЛЛЕРГИИ на пенициллин</b>\n"
@@ -3112,13 +3205,21 @@ async def dispatch_chairside_callback(bot_client, event, data_str: str) -> bool:
             return True
 
         elif sub == "adult":
-            try:
-                w = float(parts[2]) if len(parts) > 2 else 70.0
-            except Exception:
-                w = 70.0
+            w = _parse_pharma_weight(parts, data_str)
+            if w is None:
+                err_text = (
+                    "⚠️ <b>Не разобрал вес пациента</b> — значения по умолчанию не подставлялись.\n"
+                    "Напишите вес числом в кг (от 3 до 300), например: <code>/pharma 70</code>."
+                )
+                buttons = [[
+                    Button.inline("⬅️ К фармакотерапии", data="pharma:menu"),
+                    Button.inline("🏠 Chairside Hub", data="chairside:hub"),
+                ]]
+                await _safe_edit_chairside(event, err_text, buttons=buttons)
+                return True
             res = calculate_antibiotic(w, is_child=False)
             msg = (
-                f"👨 <b>Калькулятор антибиотика: Взрослый ({int(w)} кг)</b>\n"
+                f"👨 <b>Калькулятор антибиотика: Взрослый ({w:g} кг)</b>\n"
                 f"━━━━━━━━━━━━━━━━━━━━━\n"
                 f"• Препарат: <b>{res.drug_name}</b>\n"
                 f"• Режим: {res.regimen}\n\n"
@@ -3136,13 +3237,21 @@ async def dispatch_chairside_callback(bot_client, event, data_str: str) -> bool:
             return True
 
         elif sub == "allergy":
-            try:
-                w = float(parts[2]) if len(parts) > 2 else 70.0
-            except Exception:
-                w = 70.0
+            w = _parse_pharma_weight(parts, data_str)
+            if w is None:
+                err_text = (
+                    "⚠️ <b>Не разобрал вес пациента</b> — значения по умолчанию не подставлялись.\n"
+                    "Напишите вес числом в кг (от 3 до 300), например: <code>/pharma 70</code>."
+                )
+                buttons = [[
+                    Button.inline("⬅️ К фармакотерапии", data="pharma:menu"),
+                    Button.inline("🏠 Chairside Hub", data="chairside:hub"),
+                ]]
+                await _safe_edit_chairside(event, err_text, buttons=buttons)
+                return True
             res = calculate_antibiotic(w, is_child=False, allergy_penicillin=True)
             msg = (
-                f"⚠️ <b>Антибиотик при АЛЛЕРГИИ на пенициллин ({int(w)} кг)</b>\n"
+                f"⚠️ <b>Антибиотик при АЛЛЕРГИИ на пенициллин ({w:g} кг)</b>\n"
                 f"━━━━━━━━━━━━━━━━━━━━━\n"
                 f"• Препарат выбора: <b>{res.drug_name}</b>\n"
                 f"• Режим: {res.regimen}\n\n"
@@ -3160,13 +3269,21 @@ async def dispatch_chairside_callback(bot_client, event, data_str: str) -> bool:
             return True
 
         elif sub == "severe":
-            try:
-                w = float(parts[2]) if len(parts) > 2 else 75.0
-            except Exception:
-                w = 75.0
+            w = _parse_pharma_weight(parts, data_str)
+            if w is None:
+                err_text = (
+                    "⚠️ <b>Не разобрал вес пациента</b> — значения по умолчанию не подставлялись.\n"
+                    "Напишите вес числом в кг (от 3 до 300), например: <code>/pharma 75</code>."
+                )
+                buttons = [[
+                    Button.inline("⬅️ К фармакотерапии", data="pharma:menu"),
+                    Button.inline("🏠 Chairside Hub", data="chairside:hub"),
+                ]]
+                await _safe_edit_chairside(event, err_text, buttons=buttons)
+                return True
             res = calculate_antibiotic(w, is_child=False, severe_infection=True)
             msg = (
-                f"🔥 <b>Усиленная схема: Периостит / Флегмона ({int(w)} кг)</b>\n"
+                f"🔥 <b>Усиленная схема: Периостит / Флегмона ({w:g} кг)</b>\n"
                 f"━━━━━━━━━━━━━━━━━━━━━\n"
                 f"• Комбинация: <b>{res.drug_name}</b>\n\n"
                 f"📋 <b>ГОТОВЫЙ ТЕКСТ ДЛЯ ПАЦИЕНТА:</b>\n"
@@ -3448,7 +3565,11 @@ async def _safe_send_chairside(bot_client, event, text: str, buttons=None):
                         last_sent = await bot_client.send_message(chat_id, chunk, buttons=ch_btns, reply_to=reply_target, parse_mode="html")
                     else:
                         last_sent = await bot_client.send_message(chat_id, chunk, buttons=ch_btns, parse_mode="html")
-                except Exception:
+                except Exception as retry_err:
+                    logger.warning(
+                        "Failed to send chairside chunk %d/%d with reply_to=%s: %s. Retrying without reply_to.",
+                        idx + 1, len(chunks), reply_target, retry_err,
+                    )
                     last_sent = await bot_client.send_message(chat_id, chunk, buttons=ch_btns, parse_mode="html")
             return last_sent
         logger.warning(f"Failed to send chairside with reply_to={msg_id}: {e}. Retrying directly without reply_to.")
@@ -3895,7 +4016,7 @@ async def handle_sos_command(bot_client, event, arg: str = ""):
             await _safe_send_chairside(bot_client, event, text, buttons=buttons)
             return
 
-        if any(k in clean_arg for k in ["hypo", "гипохлорит", "авари"]):
+        if any(k in clean_arg for k in ["hypo", "гипохлорит", "авари", "naocl"]):
             text = format_naocl_accident_card()
             buttons = [
                 [Button.inline("💔 Обломок инструмента", data="sos:file_matrix")],
@@ -3922,7 +4043,7 @@ async def handle_sos_command(bot_client, event, arg: str = ""):
             await _safe_send_chairside(bot_client, event, text, buttons=buttons)
             return
 
-        if any(k in clean_arg for k in ["anes", "анестези", "пульпит", "боль"]):
+        if any(k in clean_arg for k in ["anes", "анестези", "пульпит", "боль", "не берет"]):
             card_info = CHAIRSIDE_ANESTHESIA_RESCUE["buffering"]
             text = f"{card_info['title']}\n━━━━━━━━━━━━━━━━━━━━━\n\n{card_info['recipe']}"
             buttons = build_anesthesia_sos_markup()
@@ -3949,7 +4070,7 @@ async def handle_sos_command(bot_client, event, arg: str = ""):
                 await _safe_send_chairside(bot_client, event, proto.card_text, buttons=buttons)
                 return
 
-        if any(k in clean_arg for k in ["коллапс", "обморок", "синкопе", "syncope"]):
+        if any(k in clean_arg for k in ["коллапс", "обморок", "синкопе", "syncope", "collapse"]):
             proto = ac.get_emergency_protocol("syncope_collapse")
             if proto:
                 buttons = [[Button.inline("⬅️ В меню реанимации", data="sos:resuscitation_menu")]]
@@ -3963,28 +4084,28 @@ async def handle_sos_command(bot_client, event, arg: str = ""):
                 await _safe_send_chairside(bot_client, event, proto.card_text, buttons=buttons)
                 return
 
-        if any(k in clean_arg for k in ["адреналин", "дифдиагност", "паник", "тахикарди"]):
+        if any(k in clean_arg for k in ["адреналин", "adrenaline", "дифдиагност", "паник", "тахикарди"]):
             proto = ac.get_emergency_protocol("adrenaline_reaction")
             if proto:
                 buttons = [[Button.inline("⬅️ В меню реанимации", data="sos:resuscitation_menu")]]
                 await _safe_send_chairside(bot_client, event, proto.card_text, buttons=buttons)
                 return
 
-        if any(k in clean_arg for k in ["беременн", "лактац", "триместр", "гв"]):
+        if any(k in clean_arg for k in ["беременн", "pregnancy", "лактац", "триместр", "гв"]):
             proto = ac.get_emergency_protocol("pregnancy_protocol")
             if proto:
                 buttons = [[Button.inline("⬅️ В меню реанимации", data="sos:resuscitation_menu")]]
                 await _safe_send_chairside(bot_client, event, proto.card_text, buttons=buttons)
                 return
 
-        if any(k in clean_arg for k in ["гипогликеми", "сахар", "диабет"]):
+        if any(k in clean_arg for k in ["гипогликеми", "hypoglycemia", "сахар", "диабет"]):
             proto = ac.get_emergency_protocol("hypoglycemia")
             if proto:
                 buttons = [[Button.inline("⬅️ В меню реанимации", data="sos:resuscitation_menu")]]
                 await _safe_send_chairside(bot_client, event, proto.card_text, buttons=buttons)
                 return
 
-        if any(k in clean_arg for k in ["криз", "гипертон", "давлен"]):
+        if any(k in clean_arg for k in ["криз", "гипертон", "давлен", "hypertension", "hypertensive", "crisis"]):
             proto = ac.get_emergency_protocol("hypertensive_crisis")
             if proto:
                 buttons = [[Button.inline("⬅️ В меню реанимации", data="sos:resuscitation_menu")]]
@@ -4176,16 +4297,8 @@ async def handle_if_chairside_command(bot_client, event, cmd: str) -> bool:
         await handle_sos_command(bot_client, event, arg)
         return True
     elif cmd_name == "/sos":
-        clean_lower = arg.strip().lower()
-        fast_sos_keywords = (
-            "file", "обломок", "сепарац", "поломк", "hypo", "гипохлорит", "авари",
-            "anes", "анестези", "пульпит", "боль",
-            "анафилак", "шок", "anaphylaxis", "last", "ласт", "интралипид", "токсич",
-            "коллапс", "обморок", "синкопе", "syncope", "игл", "needle",
-            "эмфизем", "emphysema", "пазух", "соусть", "oac", "гаймор", "синус",
-            "гипогликеми", "сахар", "криз", "гипертон", "адреналин", "беременн",
-        )
-        if clean_lower and any(k in clean_lower for k in fast_sos_keywords):
+        clean_lower = " ".join(arg.strip().lower().split()).strip("!?.,;:")
+        if clean_lower and len(clean_lower.split()) <= 2 and clean_lower in _FAST_SOS_EXACT_TRIGGERS:
             await handle_sos_command(bot_client, event, arg)
             return True
         return False

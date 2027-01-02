@@ -522,6 +522,34 @@ class TestQuestionLifeline(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(res_rej)
         self.assertEqual(status_out.get("reason"), "validator_rejected")
 
+        # 8. generate_lifeline_response fails closed on check_response_quality exception,
+        #    passes target_lang, reference, and preserves media_desc up to 4000 chars.
+        status_err = {}
+        with patch("assistant.check_response_quality", AsyncMock(side_effect=RuntimeError("validator down"))):
+            res_exc = await generate_lifeline_response("Перфорация 4.6?", "Иван", llm_caller=ok_llm, status_out=status_err)
+        self.assertIsNone(res_exc)
+        self.assertEqual(status_err.get("reason"), "validator_error")
+
+        val_mock = AsyncMock(return_value=(True, "ok"))
+        long_desc = ("А" * 2600) + " КЛКТ зуба 4.6"
+        status_ok = {}
+        with patch("assistant.check_response_quality", val_mock):
+            res_ok = await generate_lifeline_response(
+                "Яка тактика при перфорації 4.6?",
+                "Олег",
+                media_desc=long_desc,
+                llm_caller=ok_llm,
+                status_out=status_ok,
+                reference="RefDoc-4.6",
+            )
+        self.assertIsNotNone(res_ok)
+        self.assertEqual(status_ok.get("reason"), "ok")
+        val_call_args, val_call_kwargs = val_mock.call_args
+        self.assertEqual(val_call_kwargs.get("target_lang"), "uk")
+        self.assertEqual(val_call_kwargs.get("reference"), "RefDoc-4.6")
+        self.assertIn("КЛКТ зуба 4.6", val_call_args[0][1])
+        self.assertIn("А" * 2600, val_call_args[0][1])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -22,6 +22,7 @@ logger = logging.getLogger(__name__)
 # Место выбрано здесь, а не в main.py: media_tools импортируют и main, и
 # assistant, а обратный импорт был бы круговым.
 MEDIA_TEMP_DIR = os.getenv("STOMCHAT_MEDIA_TEMP_DIR", "temp_media")
+PDF_MEDIA_CACHE_DIR = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "pdf_media_cache"))
 MEDIA_DOWNLOAD_TIMEOUT_SECONDS = float(os.getenv("MEDIA_DOWNLOAD_TIMEOUT_SECONDS", "35.0"))
 
 
@@ -963,11 +964,174 @@ def _validate_image_url(url, timeout=5):
     return False
 
 
+def _strip_image_metadata_bytes_sync(raw_bytes: bytes, ext: str = ".jpg") -> tuple[bytes | None, str | None, str | None]:
+    """Re-encodes image bytes via PIL into a metadata-free JPEG/PNG (strips EXIF, GPS, XMP, ICC, text chunks)."""
+    if not raw_bytes:
+        return None, None, None
+    from PIL import Image
+
+    rgb_img = None
+    clean_img = None
+    try:
+        _register_heif_if_available()
+        Image.MAX_IMAGE_PIXELS = 24_000_000
+        with Image.open(io.BytesIO(raw_bytes)) as source:
+            source.load()
+            rgb_img = _pil_to_rgb_normalized(source)
+        clean_img = Image.new("RGB", rgb_img.size)
+        clean_img.paste(rgb_img)
+
+        norm_ext = (ext or ".jpg").lower()
+        with io.BytesIO() as buffer:
+            if norm_ext == ".png":
+                clean_img.save(buffer, format="PNG", optimize=True)
+                return buffer.getvalue(), "image/png", ".png"
+            clean_img.save(buffer, format="JPEG", quality=92, optimize=True)
+            return buffer.getvalue(), "image/jpeg", ".jpg"
+    except Exception as exc:
+        logger.warning("Failed to strip image metadata: %s", exc)
+        return None, None, None
+    finally:
+        for obj in (clean_img, rgb_img):
+            if obj is not None:
+                try:
+                    obj.close()
+                except Exception as close_exc:
+                    logger.debug("image close error in _strip_image_metadata_bytes_sync: %s", close_exc)
+
+
+def _render_safe_pdf_jpeg_bytes(
+    local_path: str,
+    max_dim: int = 720,
+    quality: int = 70,
+    caller_name: str = "build_safe_pdf_image_data_uri",
+) -> bytes | None:
+    """Opens a local image, normalizes EXIF orientation, strips all metadata via pixel copy, resizes <= max_dim, returns JPEG bytes."""
+    if not local_path or not isinstance(local_path, (str, os.PathLike)):
+        return None
+    path_str = os.fspath(local_path)
+    _MAX_PDF_IMAGE_BYTES = 25 * 1024 * 1024
+    try:
+        if not os.path.isfile(path_str):
+            logger.warning("%s: file not found: %s", caller_name, path_str)
+            return None
+        file_size = os.path.getsize(path_str)
+        if file_size <= 0 or file_size > _MAX_PDF_IMAGE_BYTES:
+            logger.warning(
+                "%s: invalid file size %d for %s (limit %d)",
+                caller_name, file_size, path_str, _MAX_PDF_IMAGE_BYTES,
+            )
+            return None
+    except OSError as os_err:
+        logger.warning("%s: stat failed for %s: %s", caller_name, path_str, os_err)
+        return None
+
+    from PIL import Image
+
+    rgb_img = None
+    clean_img = None
+    try:
+        safe_max_dim = max(1, int(max_dim))
+        safe_quality = max(1, min(95, int(quality)))
+        _register_heif_if_available()
+        Image.MAX_IMAGE_PIXELS = 24_000_000
+        with Image.open(path_str) as source:
+            source.load()
+            rgb_img = _pil_to_rgb_normalized(source)
+        clean_img = Image.new("RGB", rgb_img.size)
+        clean_img.paste(rgb_img)
+        if max(clean_img.size) > safe_max_dim:
+            clean_img.thumbnail((safe_max_dim, safe_max_dim), Image.Resampling.LANCZOS)
+        with io.BytesIO() as buffer:
+            clean_img.save(buffer, format="JPEG", quality=safe_quality, optimize=True)
+            return buffer.getvalue()
+    except Exception as exc:
+        logger.warning("%s failed for %s: %s", caller_name, path_str, exc)
+        return None
+    finally:
+        for obj in (clean_img, rgb_img):
+            if obj is not None:
+                try:
+                    obj.close()
+                except Exception as close_exc:
+                    logger.debug("image close error in %s: %s", caller_name, close_exc)
+
+
+def build_safe_pdf_image_data_uri(local_path: str, max_dim: int = 720, quality: int = 70) -> str | None:
+    """Opens a local image, applies EXIF orientation, strips all EXIF/GPS/XMP metadata, resizes <= max_dim, returns JPEG data URI."""
+    jpeg_bytes = _render_safe_pdf_jpeg_bytes(
+        local_path, max_dim=max_dim, quality=quality, caller_name="build_safe_pdf_image_data_uri"
+    )
+    if not jpeg_bytes:
+        return None
+    return f"data:image/jpeg;base64,{base64.b64encode(jpeg_bytes).decode('ascii')}"
+
+
+def save_safe_pdf_image_copy(local_path: str, out_path: str, max_dim: int = 720, quality: int = 70) -> str | None:
+    """Saves an EXIF/GPS/XMP-stripped JPEG copy atomically via .tmp + os.replace; returns out_path or None."""
+    if not out_path or not isinstance(out_path, (str, os.PathLike)):
+        logger.warning("save_safe_pdf_image_copy: invalid out_path: %r", out_path)
+        return None
+    out_str = os.fspath(out_path)
+    jpeg_bytes = _render_safe_pdf_jpeg_bytes(
+        local_path, max_dim=max_dim, quality=quality, caller_name="save_safe_pdf_image_copy"
+    )
+    if not jpeg_bytes:
+        return None
+
+    import time
+
+    tmp_path = f"{out_str}.{os.getpid()}.{time.time_ns()}.tmp"
+    try:
+        parent_dir = os.path.dirname(os.path.abspath(out_str))
+        if parent_dir:
+            os.makedirs(parent_dir, exist_ok=True)
+        with open(tmp_path, "wb") as out_f:
+            out_f.write(jpeg_bytes)
+            out_f.flush()
+            os.fsync(out_f.fileno())
+        os.replace(tmp_path, out_str)
+        return out_str
+    except Exception as exc:
+        logger.warning("save_safe_pdf_image_copy atomic write failed for %s -> %s: %s", local_path, out_str, exc)
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError as rm_err:
+                logger.debug("save_safe_pdf_image_copy tmp cleanup failed %s: %s", tmp_path, rm_err)
+        return None
+
+
+def prune_pdf_media_cache(cache_dir: str, max_age_days: int = 14) -> int:
+    """Deletes regular cache files older than max_age_days from cache_dir; returns count removed."""
+    if not cache_dir or not os.path.isdir(cache_dir):
+        return 0
+    import time
+
+    cutoff = time.time() - (max(0, int(max_age_days)) * 86400)
+    removed = 0
+    try:
+        for fname in os.listdir(cache_dir):
+            full_path = os.path.join(cache_dir, fname)
+            try:
+                if not os.path.isfile(full_path):
+                    continue
+                if os.path.getmtime(full_path) < cutoff:
+                    os.remove(full_path)
+                    removed += 1
+            except OSError as file_err:
+                logger.debug("prune_pdf_media_cache remove error %s: %s", full_path, file_err)
+    except OSError as dir_err:
+        logger.warning("prune_pdf_media_cache listdir error %s: %s", cache_dir, dir_err)
+    return removed
+
+
 def upload_clinical_image_sync(file_path):
     """
     Загружает клиническое изображение на постоянный надежный CDN (Pixhost.to с fallback),
     не блокирующий медицинские снимки, не требующий регистрации и отдающий
     прямой URL image/jpeg без цензуры, хотлинк-блокировки и срока сгорания.
+    Перед отправкой строго перекодирует изображение через PIL, удаляя EXIF/GPS/XMP.
     """
     if not file_path or not os.path.exists(file_path):
         return None
@@ -981,17 +1145,27 @@ def upload_clinical_image_sync(file_path):
             )
             return None
         with open(file_path, "rb") as f:
-            img_bytes = f.read()
-        if not img_bytes:
+            raw_img_bytes = f.read()
+        if not raw_img_bytes:
             return None
-
-        import requests
 
         fname = os.path.basename(file_path) or "clinical_case.jpg"
         if not (fname.lower().endswith((".jpg", ".jpeg", ".png", ".webp"))):
             fname = f"{fname}.jpg"
         ext = os.path.splitext(fname)[1].lower()
-        mime_type = {".png": "image/png", ".webp": "image/webp"}.get(ext, "image/jpeg")
+
+        img_bytes, mime_type, clean_ext = _strip_image_metadata_bytes_sync(raw_img_bytes, ext)
+        if not img_bytes or not mime_type or not clean_ext:
+            logger.warning(
+                "Skipping clinical image upload for %s: metadata stripping failed (corrupt or unreadable image)",
+                file_path,
+            )
+            return None
+        if clean_ext != ext:
+            stem = os.path.splitext(fname)[0] or "clinical_case"
+            fname = f"{stem}{clean_ext}"
+
+        import requests
 
         headers = {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
@@ -1054,8 +1228,8 @@ def upload_clinical_image_sync(file_path):
                             finally:
                                 try:
                                     page_resp.close()
-                                except Exception:
-                                    pass
+                                except Exception as pclose_err:
+                                    logger.debug("Pixhost page_resp.close() failed: %s", pclose_err)
                     except Exception as page_err:
                         logger.debug("Pixhost page parsing failed: %s", page_err)
 
@@ -1084,7 +1258,7 @@ def upload_clinical_image_sync(file_path):
                 cb_resp = requests.post(
                     "https://catbox.moe/user/api.php",
                     data={"reqtype": "fileupload", "userhash": catbox_hash},
-                    files={"fileToUpload": (fname, img_bytes)},
+                    files={"fileToUpload": (fname, img_bytes, mime_type)},
                     headers=headers,
                     timeout=20,
                 )

@@ -1,4 +1,4 @@
-# StomChat Bot — Гайд по архитектуре: промпты, триажи, потоки
+# EndoChat Bot — Гайд по архитектуре: промпты, триажи, потоки
 
 > Актуально для коммита `81a244f` (2026-09-24). Все номера строк ориентировочные — файл живёт и меняется.
 
@@ -7,13 +7,13 @@
 ## 1. Файловая карта
 
 ```
-stomchat/
+endochat/
 ├── main.py           # Точка входа. Event-loop, Telethon-хендлеры, PM burst workers.
 ├── assistant.py      # Монолит 13 500+ строк. Вся клиническая логика, промпты, триажи.
 ├── blocking_tools.py # Всё что блокирует event loop. generate_gemini_text_async() живёт здесь.
 ├── gemini_client.py  # Каскад Gemini API + Groq fallback. Ротация ключей, rate limiting.
 ├── user_memory.py    # Персистентная память врача. SQLite. PM история, портрет, закладки.
-├── database.py       # Низкоуровневые SQLite-операции. WAL mode. stomat_bot.db.
+├── database.py       # Низкоуровневые SQLite-операции. WAL mode. endo_bot.db.
 ├── runtime_guard.py  # Регистрация фоновых задач (runtime_guard.create_task). Watchdog.
 ├── config.py         # API ключи, токены, chat_id, флаги. НЕ коммитится.
 └── config.example.py # Шаблон конфига для новых инстансов.
@@ -192,7 +192,7 @@ handle_private_message()
 
 | Что | Где хранится | TTL/Ёмкость |
 |---|---|---|
-| История PM-диалога | SQLite `stomat_bot.db` | 50 последних сообщений |
+| История PM-диалога | SQLite `endo_bot.db` | 50 последних сообщений |
 | Портрет врача (AI-резюме) | SQLite | Пересчитывается раз в 4ч |
 | Выбранный стиль `/style` | SQLite | Бессрочно |
 | Закладки `/save` | SQLite | Бессрочно |

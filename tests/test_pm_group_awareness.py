@@ -485,12 +485,13 @@ class TestPmGroupAwareness(unittest.IsolatedAsyncioTestCase):
             main._STARTUP_READY_EVENT = saved_ready
 
     def test_poll_storage_autodetects_repo_db_when_config_empty(self):
+        from pathlib import Path
         import poll_storage
 
         with patch.object(config, "DB_PATH", ""):
             detected = poll_storage._resolve_db_path()
         expected_db = "endo_bot.db" if os.path.exists(os.path.join(_ROOT, "endo_bot.db")) else "stomat_bot.db"
-        self.assertEqual(detected, expected_db)
+        self.assertEqual(detected, str((Path(_ROOT) / expected_db).resolve()))
 
     async def test_user_memory_group_daemon_resolves_repo_bot_id(self):
         import user_memory

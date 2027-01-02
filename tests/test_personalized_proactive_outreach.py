@@ -540,8 +540,6 @@ class TestPersonalizedProactiveOutreach(unittest.IsolatedAsyncioTestCase):
             "отключить напоминания",
             "хватит напоминаний",
             "без напоминаний",
-            "стоп",
-            "stop",
             "хватит",
             "не пиши",
             "не пиши мне",
@@ -555,6 +553,8 @@ class TestPersonalizedProactiveOutreach(unittest.IsolatedAsyncioTestCase):
             )
 
         clinical_phrases = [
+            "стоп",
+            "stop",
             "какой протокол ирригации?",
             "коронка на 46 зуб",
             "хватит ли 2% раствора гипохлорита для растворения некротизированной пульпы?",

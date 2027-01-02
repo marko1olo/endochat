@@ -157,14 +157,16 @@ class TestPromptUniversalPrinciples(unittest.TestCase):
         self.assertIn("НЕМЕДИЦИНСКИЕ", code)
         self.assertIn("не выдумывай зубы", code)
 
-        # Иерархия Macro + Micro
-        self.assertIn("Macro + Micro", code)
-        self.assertIn("Архитектура и прикус", code)
+        # Иерархия Macro+Micro и правила достоверности
+        self.assertIn("Macro+Micro", code)
+        self.assertIn("прикус", code)
         self.assertIn("ПРАВИЛА ДОСТОВЕРНОСТИ", code)
 
-        # Старшие модели присутствуют в пуле
-        self.assertIn("gemini-3.8-flash", code)
-        self.assertIn("gemini-3.7-flash", code)
+        # Единый пул моделей берётся из gemini_client (актуальный gemini-3.8-flash, без устаревшего gemini-3.7-flash)
+        import gemini_client
+        vision_models = [m for m, _prov in gemini_client.cascade_for_context({"kind": "vision"})]
+        self.assertIn("gemini-3.8-flash", vision_models)
+        self.assertNotIn("gemini-3.7-flash", vision_models)
 
 
 if __name__ == "__main__":

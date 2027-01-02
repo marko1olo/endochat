@@ -30,6 +30,13 @@ def get_env(key, default=None, required=False):
         sys.exit(1)
     return value
 
+
+def get_env_bool(key, default=False):
+    value = os.getenv(key)
+    if value is None or not str(value).strip():
+        return bool(default)
+    return str(value).strip().lower() in ("1", "true", "yes", "on")
+
 # --- ЗАГРУЗКА И ВАЛИДАЦИЯ ---
 BOT_TOKEN = get_env("TG_BOT_TOKEN", required=True)
 # 1. Telegram Credentials
@@ -159,10 +166,16 @@ SUMMON_ONLY_GROUP_MODE = True
 # Модульные переключатели:
 ENABLE_PASSIVE_TEXT = False
 ENABLE_PASSIVE_MEDIA = False
+ENABLE_PASSIVE_REACTIONS = get_env_bool("ENABLE_PASSIVE_REACTIONS", False)
 ENABLE_CLINICAL_RESCUE = False
 ENABLE_QUESTION_LIFELINE = False
 POLL_PROD_ENABLED = False
 ENABLE_DAILY_POLLS = True
+
+# Публичная загрузка клинических изображений на внешний CDN (Pixhost / Catbox) с вырезанием EXIF/GPS/XMP.
+# По умолчанию включено для Telegraph-дайджестов; при pii_present=True или сбое CDN сохраняется локально в pdf_media_cache для PDF.
+CLINICAL_IMAGE_PUBLIC_CDN = get_env_bool("CLINICAL_IMAGE_PUBLIC_CDN", True)
+CATBOX_USER_HASH = get_env("CATBOX_USER_HASH", "")
 
 PASSIVE_TEXT_PROBABILITY = 0.0
 PASSIVE_MEDIA_PROBABILITY = 0.0

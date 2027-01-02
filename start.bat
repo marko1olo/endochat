@@ -5,6 +5,8 @@ cd /d "%~dp0" || exit /b 1
 
 set "PYTHONUTF8=1"
 set "PYTHONIOENCODING=utf-8"
+set "ENDOCHAT_CONSOLE_LOG=1"
+rem Keep STOMCHAT_CONSOLE_LOG for runtime_guard.py compatibility
 set "STOMCHAT_CONSOLE_LOG=1"
 set "PYTHON_CMD=python"
 set "PYTHON_EXE=python"
@@ -15,6 +17,8 @@ if errorlevel 1 (
     set "PYTHON_EXE=py"
 )
 
+if defined ENDOCHAT_DRY_RUN set "ENDOCHAT_DRY_RUN=%ENDOCHAT_DRY_RUN: =%"
+if /I "%ENDOCHAT_DRY_RUN%"=="1" goto dry_run_ok
 if defined STOMCHAT_DRY_RUN set "STOMCHAT_DRY_RUN=%STOMCHAT_DRY_RUN: =%"
 if /I "%STOMCHAT_DRY_RUN%"=="1" goto dry_run_ok
 
@@ -32,8 +36,8 @@ set "MAX_WATCHDOG_EXITS=3"
 
 :loop
 %PYTHON_CMD% -X utf8 -c "import runtime_guard; runtime_guard.disable_console_quick_edit()" >nul 2>nul
-echo %DATE% %TIME% - Starting stomat bot...
->> "%SUPERVISOR_LOG%" echo %DATE% %TIME% - Starting stomat bot...
+echo %DATE% %TIME% - Starting endochat bot...
+>> "%SUPERVISOR_LOG%" echo %DATE% %TIME% - Starting endochat bot...
 %PYTHON_CMD% -X utf8 -u "%~dp0main.py"
 set "BOT_EXIT=%ERRORLEVEL%"
 if "%BOT_EXIT%"=="75" goto already_running

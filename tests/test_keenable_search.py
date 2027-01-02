@@ -626,7 +626,7 @@ def test_keenable_multi_search_defaults_fetch3_5900_and_fallback_4_4000(tmp_path
     with patch.dict("sys.modules", {"config": _fake_config(KEENABLE_API_KEYS=["keen_lim_1"])}), \
          patch("httpx.Client", _FakeClient):
         txt, urls = bt.keenable_multi_search_sync(["articaine pediatric dose"], timeout=20.0)
-        assert len(fetched_urls) == 3 and all(len(u) == 1 for u in fetched_urls)
+        assert len(fetched_urls) == 1 and len(fetched_urls[0]) == 3
         assert len(urls) == 3
         assert len(long_body) > 5000 and long_body in txt
 

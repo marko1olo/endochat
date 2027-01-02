@@ -1,8 +1,8 @@
-# 🔒 Security Policy — marko1olo/stomchat
+# 🔒 Security Policy — marko1olo/endochat
 
 > **Vulnerability Disclosure, Threat Modeling & Defensive Architecture**  
 > Maintained by the **Жирняк & Адольф Петушков** Engineering Syndicate  
-> Project Scope: `StomChat Omnichannel Clinical Knowledge & Telemedicine Triage`
+> Project Scope: `EndoChat Omnichannel Clinical Knowledge & Telemedicine Triage`
 
 ---
 
@@ -19,7 +19,7 @@
 
 ## 🛡️ 1. Supported Versions & Patch Lifecycle
 
-We actively maintain and provide critical security updates for the following release lines of **marko1olo/stomchat**:
+We actively maintain and provide critical security updates for the following release lines of **marko1olo/endochat**:
 
 | Branch / Release | Supported | Patch Cadence | Notes |
 | :--- | :--- | :--- | :--- |
@@ -31,7 +31,7 @@ We actively maintain and provide critical security updates for the following rel
 
 ## 🎯 2. Domain Threat Model & Attack Surfaces
 
-Security engineering in marko1olo/stomchat is guided by the following domain-specific threat vector analyses:
+Security engineering in marko1olo/endochat is guided by the following domain-specific threat vector analyses:
 
 ### 1. Medical Misinformation Injection
 * **Description**: Poisoning RAG vector store with inaccurate dental guidance.
@@ -50,7 +50,7 @@ Security engineering in marko1olo/stomchat is guided by the following domain-spe
 
 ## 🚨 3. Vulnerability Reporting & Disclosure Protocol
 
-If you discover a security flaw or exploit vector in **marko1olo/stomchat**, do **NOT** post it publicly in open issues or discussions.
+If you discover a security flaw or exploit vector in **marko1olo/endochat**, do **NOT** post it publicly in open issues or discussions.
 
 ### 3.1 Submission Workflow
 1. Navigate to the **Security** tab on GitHub -> **Advisories** -> **Report a vulnerability**.

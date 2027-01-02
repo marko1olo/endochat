@@ -464,7 +464,7 @@ class TestInFlightFollowupTriageRedTeam(unittest.IsolatedAsyncioTestCase):
                 res = await run_inflight_followup_triage(
                     original_query="Пациент 65 лет на алендронате",
                     followups=[{"msg_id": 800, "text": text, "has_media": False}],
-                    bot_name="StomChat",
+                    bot_name="EndoChat",
                 )
             self.assertNotEqual(res["action"], "CANCEL", f"False CANCEL on: {text}")
             self.assertEqual(res["action"], fake_supp["action"])
@@ -474,7 +474,7 @@ class TestInFlightFollowupTriageRedTeam(unittest.IsolatedAsyncioTestCase):
             res = await run_inflight_followup_triage(
                 original_query="Вопрос 36",
                 followups=[{"msg_id": 801, "text": cancel_txt, "has_media": False}],
-                bot_name="StomChat",
+                bot_name="EndoChat",
             )
             self.assertEqual(res["action"], "CANCEL", f"Missed explicit CANCEL on: {cancel_txt}")
 
@@ -506,13 +506,40 @@ class TestInFlightFollowupTriageRedTeam(unittest.IsolatedAsyncioTestCase):
             res = await run_inflight_followup_triage(
                 original_query="Зуб 36 с кистой",
                 followups=[{"msg_id": 910, "text": "Ну что с моим зубом 36, жду", "has_media": False}],
-                bot_name="StomChat",
+                bot_name="EndoChat",
                 generate_gemini_fn=fake_llm,
             )
         self.assertEqual(res["action"], "WAIT_FOR_ANSWER")
         self.assertIn("36", captured_dec["action"]["criteria"]["REPLACE"])
         self.assertIn("preserve", captured_dec["action"]["criteria"]["SUPPLEMENT"].lower())
         self.assertIn("не 'replace'", captured_llm["prompt"].lower())
+
+    async def test_triage_bare_acks_skip_llm_but_clinical_negation_runs_triage(self):
+        """Bare acks/greetings/emoji skip Decisions & LLM (0 calls); clinical 'нет, аллергия...' still runs triage."""
+        dec_mock = AsyncMock(return_value=({"action": {"choice": "SUPPLEMENT", "confidence": 0.9}}, None))
+        llm_mock = AsyncMock(return_value=(MagicMock(text='{"action":"SUPPLEMENT","merged_query":"m","reason":"r"}'), None))
+
+        with patch("gemini_client.create_decision_async", new=dec_mock):
+            for ack in ("ок", "ок.", "дякую!", "👍", "Окей?", "ні", "❤️"):
+                res = await run_inflight_followup_triage(
+                    original_query="Протокол анестезии при 36",
+                    followups=[{"msg_id": 920, "text": ack, "has_media": False}],
+                    bot_name="EndoChat",
+                    generate_gemini_fn=llm_mock,
+                )
+                self.assertEqual(res["action"], "WAIT_FOR_ANSWER", f"Expected WAIT_FOR_ANSWER for {ack!r}")
+                self.assertEqual(res["merged_query"], "Протокол анестезии при 36")
+            self.assertEqual(dec_mock.await_count, 0)
+            self.assertEqual(llm_mock.await_count, 0)
+
+            res_clin = await run_inflight_followup_triage(
+                original_query="Протокол анестезии при 36",
+                followups=[{"msg_id": 921, "text": "нет, аллергия на пенициллин", "has_media": False}],
+                bot_name="EndoChat",
+                generate_gemini_fn=llm_mock,
+            )
+            self.assertEqual(res_clin["action"], "SUPPLEMENT")
+            self.assertEqual(dec_mock.await_count, 1)
 
 if __name__ == "__main__":
     unittest.main()

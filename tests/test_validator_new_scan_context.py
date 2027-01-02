@@ -14,6 +14,7 @@ import asyncio
 from datetime import datetime, timedelta
 import os
 import sys
+import tempfile
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -26,6 +27,20 @@ import assistant
 
 class TestValidatorNewScanContext(unittest.IsolatedAsyncioTestCase):
     """Тесты валидации черновиков при смене снимка, анатомической зоны или челюсти."""
+
+    def setUp(self):
+        super().setUp()
+        self._state_tmp_dir = tempfile.TemporaryDirectory(prefix="stomchat_validator_ctx_")
+        self.addCleanup(self._state_tmp_dir.cleanup)
+        iso_state = os.path.join(self._state_tmp_dir.name, "assistant_state.json")
+        for attr, path in (
+            ("STATE_PATH", iso_state),
+            ("STATE_TMP_PATH", iso_state + ".tmp"),
+            ("STATE_BAK_PATH", iso_state + ".bak"),
+        ):
+            patcher = patch.object(assistant, attr, path)
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
     async def test_new_scan_topography_shift_prompt_and_approval_universal(self):
         """
@@ -361,7 +376,7 @@ class TestValidatorNewScanContext(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(ok, f"Валидатор обязан одобрить EBM-ответ по профилактике: {reason}")
         self.assertIn("Доказательные EBM-рекомендации", reason)
         self.assertIsNotNone(captured_prompt)
-        self.assertIn("КРИВОЙ СТЕФАНА", captured_prompt)
+        self.assertIn("кривая Стефана", captured_prompt)
         self.assertIn("Spit don't rinse", captured_prompt)
         self.assertIn("ПАМЯТКАМ ДЛЯ РОДИТЕЛЕЙ", captured_prompt)
 
@@ -436,7 +451,7 @@ class TestValidatorNewScanContext(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(captured_val_prompt)
         self.assertIn("ацикловир", captured_val_prompt.lower())
         self.assertIn("15–20 мг/кг", captured_val_prompt)
-        self.assertIn("FDA Black Box 2014", captured_val_prompt)
+        self.assertIn("FDA Boxed Warning 2014", captured_val_prompt)
         self.assertIn('НИКОГДА не помечай `Rp.:`/`043/у` как "format"', captured_val_prompt)
 
         import clinical_cognitive_core

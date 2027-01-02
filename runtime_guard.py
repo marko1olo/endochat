@@ -10,7 +10,8 @@ import re
 import threading
 import time
 import weakref
-from datetime import datetime, timezone
+from collections import deque
+from datetime import datetime, timedelta, timezone
 from logging.handlers import RotatingFileHandler
 
 logger = logging.getLogger("runtime_guard")
@@ -537,7 +538,7 @@ def configure_logging():
     root.addHandler(file_handler)
     root.setLevel(logging.INFO)
 
-    if os.getenv("STOMCHAT_CONSOLE_LOG") == "1":
+    if os.getenv("ENDOCHAT_CONSOLE_LOG") == "1" or os.getenv("STOMCHAT_CONSOLE_LOG") == "1":
         console_handler = _NonBlockingConsoleHandler(sys.stderr)
         console_handler.setFormatter(formatter)
         root.addHandler(console_handler)
@@ -658,6 +659,66 @@ def _disarm_c_watchdog() -> None:
         _c_watchdog_path = None
 
 
+_MSK_TZ = timezone(timedelta(hours=3))
+_METRICS_LOCK = threading.Lock()
+_METRICS_RECENT_MAX = 8
+_METRICS_DAY_MSK = datetime.now(_MSK_TZ).strftime("%Y-%m-%d")
+_METRICS_COUNTS: dict[str, int] = {}
+_METRICS_RECENT: deque[dict[str, str]] = deque(maxlen=_METRICS_RECENT_MAX)
+
+
+def _current_msk_day() -> str:
+    return datetime.now(_MSK_TZ).strftime("%Y-%m-%d")
+
+
+def _rollover_metrics_locked(now_day: str) -> None:
+    global _METRICS_DAY_MSK
+    if _METRICS_DAY_MSK != now_day:
+        _METRICS_DAY_MSK = now_day
+        _METRICS_COUNTS.clear()
+        _METRICS_RECENT.clear()
+
+
+def record_metric(name: str, detail: str = "") -> None:
+    """Thread-safe in-memory counter and bounded recent event ring (MSK day rollover)."""
+    metric_name = str(name or "").strip()[:80]
+    if not metric_name:
+        return
+    now_msk = datetime.now(_MSK_TZ)
+    day_msk = now_msk.strftime("%Y-%m-%d")
+    entry = {
+        "ts": now_msk.strftime("%H:%M:%S"),
+        "name": metric_name,
+    }
+    if detail:
+        entry["detail"] = str(detail).strip()[:120]
+    with _METRICS_LOCK:
+        _rollover_metrics_locked(day_msk)
+        _METRICS_COUNTS[metric_name] = _METRICS_COUNTS.get(metric_name, 0) + 1
+        _METRICS_RECENT.append(entry)
+
+
+def get_metrics_snapshot() -> dict:
+    """Returns a defensive snapshot of today's MSK metrics counters and recent events."""
+    now_day = _current_msk_day()
+    with _METRICS_LOCK:
+        _rollover_metrics_locked(now_day)
+        return {
+            "day_msk": _METRICS_DAY_MSK,
+            "counts": dict(_METRICS_COUNTS),
+            "recent": [dict(item) for item in _METRICS_RECENT],
+        }
+
+
+def reset_metrics_for_tests() -> None:
+    """Clears in-memory metrics and resets the MSK day bucket (unit tests)."""
+    global _METRICS_DAY_MSK
+    with _METRICS_LOCK:
+        _METRICS_DAY_MSK = _current_msk_day()
+        _METRICS_COUNTS.clear()
+        _METRICS_RECENT.clear()
+
+
 def write_heartbeat(reason):
     global _last_heartbeat_monotonic
     _last_heartbeat_monotonic = time.monotonic()
@@ -668,6 +729,7 @@ def write_heartbeat(reason):
         "pid": os.getpid(),
         "reason": reason,
         "stale_after_seconds": WATCHDOG_STALE_SECONDS,
+        "metrics": get_metrics_snapshot(),
     }
     _atomic_write_json(HEARTBEAT_PATH, payload)
 

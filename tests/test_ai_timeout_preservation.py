@@ -194,9 +194,9 @@ def test_outreach_stays_on_fast_low_cascade_and_heavy_timeout_caps_fallbacks():
 
     cas = gemini_client.cascade_for_context({"kind": "pm_personalized_outreach", "thinking_level": "MEDIUM"})
     assert cas[0] == ("gemini-3.5-flash-lite", "gemini")
-    assert cas[1] == ("openai/gpt-oss-120b", "groq")
-    assert cas[2] == ("gemma-4-31b-it", "gemini")
-    assert cas[3] == ("gemini-3-flash-preview", "gemini")
+    assert cas[1] == ("gemini-3-flash-preview", "gemini")
+    assert cas[2] == ("gemini-helium", "gemini")
+    assert cas[-1] == ("openai/gpt-oss-120b", "groq")
     assert all("qwen" not in m.lower() for m, _ in cas)
     assert cas[0][1] != "agentrouter"
 
@@ -232,9 +232,9 @@ def test_outreach_stays_on_fast_low_cascade_and_heavy_timeout_caps_fallbacks():
     assert val_cas_check[1] == ("gemini-helium", "gemini")
     assert val_cas_check[2] == ("gemini-3.8-flash", "gemini")
     assert all(p != "agentrouter" for _, p in val_cas_check)
-    # 3.1-flash-lite may sit strictly in the late fallback tail (never head)
+    # 3.1-flash-lite sits strictly after all 5 1M-ctx models and 3.5-flash-lite (index >= 6)
     if any("3.1-flash-lite" in m for m, _ in val_cas_check):
-        assert next(i for i, (m, _) in enumerate(val_cas_check) if "3.1-flash-lite" in m) >= 7
+        assert next(i for i, (m, _) in enumerate(val_cas_check) if "3.1-flash-lite" in m) >= 6
     for bg_kind in ("daemon_memory", "protocol_extraction"):
         bg_cas = gemini_client.cascade_for_context({"kind": bg_kind})
         # 20-RPD models stay out of the high-quota head (allowed strictly in last-resort tail)
@@ -242,7 +242,9 @@ def test_outreach_stays_on_fast_low_cascade_and_heavy_timeout_caps_fallbacks():
     tri_cas = gemini_client.cascade_for_context({"kind": "llama_triage"})
     first_smart_idx = next(i for i, (m, _) in enumerate(tri_cas) if m in gemini_client.SMART_20RPD_MODELS)
     assert all(m not in gemini_client.SMART_20RPD_MODELS for m, _ in tri_cas[:first_smart_idx])
-    assert first_smart_idx >= 6
+    assert first_smart_idx >= 4
+    assert tri_cas[-1] == ("openai/gpt-oss-120b", "groq")
+    assert all("qwen" not in m.lower() for m, _ in tri_cas)
     pm_cas = gemini_client.cascade_for_context({"kind": "pm_chat", "thinking_level": "HIGH"})
     assert pm_cas.index(("gemini-3-flash-preview", "gemini")) < pm_cas.index(("gemini-4-hydrogen", "gemini"))
     assert pm_cas.index(("gemini-3-flash-preview", "gemini")) < pm_cas.index(("gemini-3.6-flash", "gemini"))
@@ -851,16 +853,18 @@ def test_validator_no_key_split_poll_ceiling_and_pm_chat_post_hang_helium():
     )
     assert 110.0 <= t_poll_150 <= 150.0, f"Expected poll_content_gen >=110.0s on 150s budget, got {t_poll_150}s"
 
-    # 3. poll_clinical_review: qwen/qwen3.8-27b в хвосте после gemini-3.5-flash-lite
+    # 3. poll_clinical_review: qwen удалён, openai/gpt-oss-120b строго последний после всех Gemini + Gemma 4
     with patch.object(gemini_client, "provider_pool", side_effect=lambda p: ["k"] if p in ("agentrouter", "gemini", "groq") else []):
         rev_ar = gemini_client.cascade_for_context({"kind": "poll_clinical_review"})
-    assert rev_ar.index(("qwen/qwen3.8-27b", "groq")) > rev_ar.index(("gemini-3.5-flash-lite", "gemini"))
-    assert rev_ar[-1] == ("qwen/qwen3.8-27b", "groq")
+    assert all("qwen" not in m.lower() for m, _ in rev_ar)
+    assert rev_ar[-1] == ("openai/gpt-oss-120b", "groq")
+    assert rev_ar.index(("openai/gpt-oss-120b", "groq")) > rev_ar.index(("gemma-4-26b-a4b-it", "gemini"))
 
     with patch.object(gemini_client, "provider_pool", side_effect=lambda p: ["k"] if p in ("gemini", "groq") else []):
         rev_no_ar = gemini_client.cascade_for_context({"kind": "poll_clinical_review"})
-    assert rev_no_ar.index(("qwen/qwen3.8-27b", "groq")) > rev_no_ar.index(("gemini-3.5-flash-lite", "gemini"))
-    assert rev_no_ar[-1] == ("qwen/qwen3.8-27b", "groq")
+    assert all("qwen" not in m.lower() for m, _ in rev_no_ar)
+    assert rev_no_ar[-1] == ("openai/gpt-oss-120b", "groq")
+    assert rev_no_ar.index(("openai/gpt-oss-120b", "groq")) > rev_no_ar.index(("gemma-4-26b-a4b-it", "gemini"))
 
     # 4. pm_chat 360с после hang deepseek (180с) оставляет gemini-helium >= 35.0с
     clock_t = [0.0]

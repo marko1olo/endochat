@@ -1109,6 +1109,18 @@ def _provider_keys_and_url(provider: str) -> tuple[list[str], str]:
     return keys, base_url
 
 
+def _insert_scout_after_gemini(cascade: list[tuple[str, str]], cur_idx: int) -> None:
+    """Вставляет Llama 4 Scout строго после всех моделей Gemini в каскаде."""
+    scout_entry = ("meta-llama/llama-4-scout-17b-16e-instruct", "groq")
+    if scout_entry in cascade:
+        return
+    last_gemini_idx = max(
+        (i for i, (_, prov) in enumerate(cascade) if prov == "gemini"),
+        default=-1,
+    )
+    cascade.insert(max(cur_idx, last_gemini_idx + 1), scout_entry)
+
+
 async def _translate_description_to_russian(
     text: str,
     client: AsyncOpenAI = None,
@@ -1142,21 +1154,55 @@ async def _translate_description_to_russian(
         )
 
     candidates = []
-    if provider == "gemini" and client is not None:
-        candidates.append(("gemini", "gemini-3.5-flash-lite", api_key, client))
-    # Альтернативный пул Gemini Flash-Lite (приоритетен для Groq/AgentRouter или при отказе текущего Gemini-ключа)
+    seen_candidates = set()
+    vision_cascade = list(gemini_client.cascade_for_context({"kind": "vision"}))
+    banned_map = gemini_client.get_banned_models()
+    cascade_gemini = [m for m, p in vision_cascade if p == "gemini"]
+    if not cascade_gemini:
+        cascade_gemini = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]
+    # Сначала лёгкие flash-lite, затем остальные Gemini из единого каскада vision;
+    # забаненные модели исключаем (если не забанены все).
+    unbanned_gemini = [m for m in cascade_gemini if m not in banned_map]
+    active_gemini = unbanned_gemini if unbanned_gemini else cascade_gemini
+    lite_models = [m for m in active_gemini if "lite" in m.lower()]
+    other_gemini = [m for m in active_gemini if "lite" not in m.lower()]
+    # Не сжигаем до 10 дорогих 20-RPD вызовов на перевод подписи:
+    # сначала все lite-модели, затем не более 1 умной Gemini-модели (key_limit=1) перед openai/gpt-oss-120b.
+    ordered_gemini = lite_models + other_gemini[:1]
+
+    smart_added = 0
+    primary_t_model = "gemini-3.5-flash-lite" if "gemini-3.5-flash-lite" in ordered_gemini else ordered_gemini[0]
+    if provider == "gemini" and client is not None and primary_t_model not in banned_map:
+        candidates.append(("gemini", primary_t_model, api_key, client))
+        seen_candidates.add(("gemini", primary_t_model, api_key))
+        if "lite" not in primary_t_model.lower():
+            smart_added += 1
+
+    # Альтернативный пул Gemini из cascade_for_context({"kind": "vision"}) — всегда приоритетнее Groq.
     g_keys, _ = _provider_keys_and_url("gemini")
     if g_keys:
         shuffled_g = list(g_keys)
         random.shuffle(shuffled_g)
-        for gm in ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite"):
+        for gm in ordered_gemini:
+            is_lite = "lite" in gm.lower()
+            if not is_lite and smart_added >= 1:
+                continue
             live_g, _, _ = gemini_client.available_keys("gemini", shuffled_g, model_name=gm)
-            for gk in live_g[:4]:
-                if gk == api_key and provider == "gemini":
+            key_limit = 4 if is_lite else 1
+            for gk in live_g[:key_limit]:
+                cand_id = ("gemini", gm, gk)
+                if cand_id in seen_candidates:
+                    continue
+                if gk == api_key and provider == "gemini" and gm == primary_t_model:
                     continue
                 candidates.append(("gemini", gm, gk, None))
-    # Если Gemini пуст/недоступен, пробуем нейтральный Groq (gpt-oss-120b), но НЕ qwen/qwen3.8-27b
-    if provider != "groq":
+                seen_candidates.add(cand_id)
+                if not is_lite:
+                    smart_added += 1
+                    break
+
+    # Крайний резерв: нейтральный Groq (gpt-oss-120b), строго ПОСЛЕ всех моделей Gemini, никогда не Qwen.
+    if provider != "groq" and "openai/gpt-oss-120b" not in banned_map:
         q_keys, _ = _provider_keys_and_url("groq")
         if q_keys:
             live_q, _, _ = gemini_client.available_keys("groq", q_keys, model_name="openai/gpt-oss-120b")
@@ -1771,8 +1817,8 @@ async def _describe_bytes_cascade(
 
                         if any(s in err_clean_low for s in ("not support image", "image input", "unsupported content")):
                             logger.warning(f"Vision provider {provider} model {model_name} does not support image input: {e}")
-                            if provider == "groq" and model_name != "meta-llama/llama-4-scout-17b-16e-instruct" and ("meta-llama/llama-4-scout-17b-16e-instruct", "groq") not in models_cascade:
-                                models_cascade.insert(idx_model, ("meta-llama/llama-4-scout-17b-16e-instruct", "groq"))
+                            if provider == "groq" and model_name != "meta-llama/llama-4-scout-17b-16e-instruct":
+                                _insert_scout_after_gemini(models_cascade, idx_model)
                             switch_model = True
                             break
                         # Check 429/rate-limit BEFORE 5xx so "429 ... 500 per day" never bans models globally.
@@ -1791,8 +1837,8 @@ async def _describe_bytes_cascade(
                         if gemini_client._HTTP_404_RE.search(err_clean_low) or any(s in err_clean_low for s in ("not_found", "does not exist", "not found")):
                             gemini_client.ban_model(model_name, 3600, reason="404/not_found")
                             logger.warning(f"Vision {provider} model {model_name} not found or unsupported for vision (404). Banning for 3600s and skipping.")
-                            if provider == "groq" and model_name != "meta-llama/llama-4-scout-17b-16e-instruct" and ("meta-llama/llama-4-scout-17b-16e-instruct", "groq") not in models_cascade:
-                                models_cascade.insert(idx_model, ("meta-llama/llama-4-scout-17b-16e-instruct", "groq"))
+                            if provider == "groq" and model_name != "meta-llama/llama-4-scout-17b-16e-instruct":
+                                _insert_scout_after_gemini(models_cascade, idx_model)
                             switch_model = True
                             break
                         if gemini_client._SERVER_ERROR_RE.search(err_clean_low) or any(s in err_clean_low for s in ("unavailable", "overload")):

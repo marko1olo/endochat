@@ -83,7 +83,7 @@ pip install -r requirements.txt
    - `GOOGLE_API_KEYS`, `GROQ_API_KEYS`, `AGENTROUTER_API_KEYS`, `TAVILY_API_KEY`
    - `DB_PATH=endo_bot.db`
    - `ADMIN_USER_IDS`, `BACKUP_RECIPIENT_IDS`, `ENABLE_DAILY_DB_BACKUP=true`, `DAILY_BACKUP_HOUR=3`
-3. При переносе живого бота перенесите рабочие БД (`endo_bot.db`, `stomat_archive.db`, `stomat_wiki.db`), `*.session` и JSON-состояния через failover-скрипт (раздел 5) или из свежего снапшота.
+3. При переносе живого бота перенесите рабочие БД (`endo_bot.db`, `endo_archive.db`, `stomat_archive.db`, `stomat_wiki.db`), `*.session` и JSON-состояния через failover-скрипт (раздел 5) или из свежего снапшота.
 
 ---
 
@@ -96,7 +96,7 @@ pip install -r requirements.txt
 
 ```powershell
 # Безопасная сухая проверка батника:
-set STOMCHAT_DRY_RUN=1 && start.bat
+set ENDOCHAT_DRY_RUN=1 && start.bat
 
 # Рабочий запуск:
 start.bat

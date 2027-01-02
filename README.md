@@ -1,21 +1,21 @@
 <div align="center">
 
-# StomChat
+# EndoChat
 
 **A Telegram knowledge-workflow prototype for dental community discussions.**
 
-StomChat combines a Telethon listener, local SQLite storage, configurable LLM and search-provider paths, media preparation, and digest delivery into one inspectable Python project. It is an evolving automation workflow, **not** a medical device, diagnostic system, or source of clinical advice.
+EndoChat combines a Telethon listener, local SQLite storage, configurable LLM and search-provider paths, media preparation, and digest delivery into one inspectable Python project. It is an evolving automation workflow, **not** a medical device, diagnostic system, or source of clinical advice.
 
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/)
 [![Telethon](https://img.shields.io/badge/Telethon-MTProto-2CA5E0?style=for-the-badge&logo=telegram&logoColor=white)](https://github.com/LonamiWebs/Telethon)
 [![Gemini](https://img.shields.io/badge/Google%20GenAI-configurable-8E75B2?style=for-the-badge&logo=google-gemini&logoColor=white)](https://ai.google.dev/)
 [![Groq](https://img.shields.io/badge/Groq-configurable-F56565?style=for-the-badge)](https://groq.com/)
 [![SQLite](https://img.shields.io/badge/Storage-SQLite-003B57?style=for-the-badge&logo=sqlite&logoColor=white)](https://sqlite.org/)
-[![GitHub Pages](https://img.shields.io/badge/Public%20docs-GitHub%20Pages-222?style=for-the-badge&logo=github)](https://marko1olo.github.io/stomchat/)
+[![GitHub Pages](https://img.shields.io/badge/Public%20docs-GitHub%20Pages-222?style=for-the-badge&logo=github)](https://marko1olo.github.io/endochat/)
 
-[**Public project surface**](https://marko1olo.github.io/stomchat/) · [**Workflow**](#workflow) · [**Repository map**](#repository-map) · [**Run locally**](#run-locally) · [**Verification**](#verification)
+[**Public project surface**](https://marko1olo.github.io/endochat/) · [**Workflow**](#workflow) · [**Repository map**](#repository-map) · [**Run locally**](#run-locally) · [**Verification**](#verification)
 
-<img src="assets/banner.svg" alt="StomChat project banner" width="100%" />
+<img src="assets/banner.svg" alt="EndoChat project banner" width="100%" />
 
 
 <img src="https://raw.githubusercontent.com/marko1olo/gigahrush/main/docs/stomchat_operator.jpg" width="100%" alt="StomChat Clinical Operator Triage Center"/>
@@ -26,7 +26,7 @@ StomChat combines a Telethon listener, local SQLite storage, configurable LLM an
 
 ## Why the project exists
 
-Professional dental conversations can include useful operational context, questions, source links, and media references — but the path from a chat stream to a useful digest is more than a single model call. StomChat keeps the major steps visible in the repository: message collection, local persistence, selection and summarization, optional external context lookup, media preparation, and delivery.
+Professional dental conversations can include useful operational context, questions, source links, and media references — but the path from a chat stream to a useful digest is more than a single model call. EndoChat keeps the major steps visible in the repository: message collection, local persistence, selection and summarization, optional external context lookup, media preparation, and delivery.
 
 > **Scope boundary.** The project can organize and summarize conversation material, but it must not be treated as a diagnosis engine, an authoritative medical reference, or a substitute for qualified clinical review. Protect patient information, follow consent and local policy, and validate any externally sourced medical statement before acting on it.
 
@@ -60,7 +60,7 @@ The diagram is a **source-level map**. It shows how the codebase separates respo
 
 ## Repository map
 
-StomChat is organized as a focused Python application. Rather than hiding the system behind a large package hierarchy, the root modules expose the major operational boundaries directly.
+EndoChat is organized as a focused Python application. Rather than hiding the system behind a large package hierarchy, the root modules expose the major operational boundaries directly.
 
 | Area | Primary paths | Role in the workflow |
 | --- | --- | --- |
@@ -93,8 +93,8 @@ Use Python 3.10 or newer. The active deployment will need Telegram API credentia
 
 ```bash
 # Clone and isolate the environment
-git clone https://github.com/marko1olo/stomchat.git
-cd stomchat
+git clone https://github.com/marko1olo/endochat.git
+cd endochat
 python -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
@@ -109,7 +109,7 @@ Create `.env` next to `config.py` and use `config.example.py` as the authoritati
 TG_BOT_TOKEN=replace-with-your-bot-token
 TG_API_ID=replace-with-your-api-id
 TG_API_HASH=replace-with-your-api-hash
-TG_SESSION_NAME=stomchat
+TG_SESSION_NAME=endochat
 ```
 
 Configure only the sources, delivery targets, provider keys, and optional integrations that the deployment actually needs. Keep tokens, session material, chat identifiers, and local state out of Git.
@@ -134,12 +134,12 @@ For a narrow change, run the relevant focused test module and inspect the result
 
 ## Public documentation
 
-The [GitHub Pages project surface](https://marko1olo.github.io/stomchat/) is a static guide to the project’s architecture and workflow. It includes an interactive system map and a non-clinical simulator explanation, but it does not connect to Telegram, model providers, databases, or real chat content.
+The [GitHub Pages project surface](https://marko1olo.github.io/endochat/) is a static guide to the project’s architecture and workflow. It includes an interactive system map and a non-clinical simulator explanation, but it does not connect to Telegram, model providers, databases, or real chat content.
 
 <details>
 <summary><strong>Кратко по-русски</strong></summary>
 
-**StomChat** — развивающийся Python-проект для организации знаний из стоматологических Telegram-сообществ. В репозитории разделены сбор сообщений через Telethon, локальное хранение, подготовка медиа, модели и поисковые провайдеры, создание дайджестов и доставка в настроенные каналы.
+**EndoChat** — развивающийся Python-проект для организации знаний из стоматологических Telegram-сообществ. В репозитории разделены сбор сообщений через Telethon, локальное хранение, подготовка медиа, модели и поисковые провайдеры, создание дайджестов и доставка в настроенные каналы.
 
 Проект **не является** медицинским изделием, системой диагностики или источником клинических рекомендаций. Любые чувствительные данные, ключи, Telegram-сессии и идентификаторы чатов должны оставаться вне Git, а итоговые материалы требуют человеческой проверки.
 
@@ -148,9 +148,9 @@ The [GitHub Pages project surface](https://marko1olo.github.io/stomchat/) is a s
 ---
 
 <p align="center">
-  <a href="https://marko1olo.github.io/stomchat/">Public project surface</a>
+  <a href="https://marko1olo.github.io/endochat/">Public project surface</a>
   ·
-  <a href="https://github.com/marko1olo/stomchat">Repository</a>
+  <a href="https://github.com/marko1olo/endochat">Repository</a>
 </p>
 
 

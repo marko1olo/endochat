@@ -1,4 +1,4 @@
-# 🛠️ Contributing to marko1olo/stomchat
+# 🛠️ Contributing to marko1olo/endochat
 
 > **Engineering Mandate, Architectural Invariants & Contribution Standard**  
 > Maintained by the **Жирняк & Адольф Петушков** Engineering Syndicate  
@@ -19,7 +19,7 @@
 
 ## 🏛️ 1. Architectural Overview & Data Flow
 
-StomChat Omnichannel Clinical Knowledge & Telemedicine Triage is engineered for maximum performance, deterministic state transitions, and zero computational slop. All contributions must respect existing subsystem boundaries and data flows:
+EndoChat Omnichannel Clinical Knowledge & Telemedicine Triage is engineered for maximum performance, deterministic state transitions, and zero computational slop. All contributions must respect existing subsystem boundaries and data flows:
 
 ```mermaid
 graph TD
@@ -71,8 +71,8 @@ Every pull request is automatically audited against these immutable project inva
 ### 3.2 Setup Procedure
 ```bash
 # 1. Clone the repository
-git clone https://github.com/marko1olo/stomchat.git
-cd stomchat
+git clone https://github.com/marko1olo/endochat.git
+cd endochat
 
 # 2. Check out target working branch
 git checkout main

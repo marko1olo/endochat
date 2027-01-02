@@ -1,4 +1,4 @@
-# 📜 Code of Conduct — marko1olo/stomchat
+# 📜 Code of Conduct — marko1olo/endochat
 
 > **Engineering Meritocracy, Professional Ethics & Truthfulness Standard**  
 > Maintained by the **Жирняк & Адольф Петушков** Engineering Syndicate
@@ -17,7 +17,7 @@
 
 ## 🎯 1. Our Core Pledge
 
-We, as maintainers and contributors to **marko1olo/stomchat** (StomChat Omnichannel Clinical Knowledge & Telemedicine Triage), are committed to fostering an open, technically rigorous, honest, and productive development environment. 
+We, as maintainers and contributors to **marko1olo/endochat** (EndoChat Omnichannel Clinical Knowledge & Telemedicine Triage), are committed to fostering an open, technically rigorous, honest, and productive development environment. 
 
 We welcome participants of all technical backgrounds who are dedicated to engineering excellence, deep research, and factual integrity.
 

@@ -9,7 +9,7 @@ flowchart LR
     Listener --> Guard["Runtime Guard & TG Safety (tg_safety.py)"]
     Listener --> Media["Media Prep & 2x2 X-Ray (media_tools.py, visionproc.py)"]
     Listener --> STT["Voice & Video-Note STT: Gemini Multimodal -> Groq Whisper"]
-    Listener --> Store[("SQLite WAL: stomat_bot.db / stomat_wiki.db / stomat_archive.db")]
+    Listener --> Store[("SQLite WAL: endo_bot.db / stomat_wiki.db / endo_archive.db")]
     Media --> Vision["4-зонный Vision-аудит КЛКТ/РГ (vision.py)"]
     STT --> Assistant["Эндо-ассистент и консилиум (assistant.py)"]
     Vision --> Assistant

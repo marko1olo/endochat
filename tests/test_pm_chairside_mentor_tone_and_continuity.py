@@ -30,19 +30,29 @@ if _REPO_ROOT not in sys.path:
 import assistant
 
 _ORIG_STATE_PATH = None
+_ORIG_STATE_TMP_PATH = None
+_ORIG_STATE_BAK_PATH = None
 _TMP_STATE_DIR = None
 
 
 def setUpModule():
-    global _ORIG_STATE_PATH, _TMP_STATE_DIR
+    global _ORIG_STATE_PATH, _ORIG_STATE_TMP_PATH, _ORIG_STATE_BAK_PATH, _TMP_STATE_DIR
     _ORIG_STATE_PATH = assistant.STATE_PATH
+    _ORIG_STATE_TMP_PATH = assistant.STATE_TMP_PATH
+    _ORIG_STATE_BAK_PATH = assistant.STATE_BAK_PATH
     _TMP_STATE_DIR = tempfile.mkdtemp(prefix="pm_mentor_state_")
     assistant.STATE_PATH = os.path.join(_TMP_STATE_DIR, "assistant_state.json")
+    assistant.STATE_TMP_PATH = assistant.STATE_PATH + ".tmp"
+    assistant.STATE_BAK_PATH = assistant.STATE_PATH + ".bak"
 
 
 def tearDownModule():
     if _ORIG_STATE_PATH is not None:
         assistant.STATE_PATH = _ORIG_STATE_PATH
+    if _ORIG_STATE_TMP_PATH is not None:
+        assistant.STATE_TMP_PATH = _ORIG_STATE_TMP_PATH
+    if _ORIG_STATE_BAK_PATH is not None:
+        assistant.STATE_BAK_PATH = _ORIG_STATE_BAK_PATH
     if _TMP_STATE_DIR:
         shutil.rmtree(_TMP_STATE_DIR, ignore_errors=True)
 
@@ -189,6 +199,8 @@ class TestPMChairsideMentorToneAndContinuity(unittest.IsolatedAsyncioTestCase):
                      patch("assistant.database.get_user_interactive_state", AsyncMock(return_value=None)), \
                      patch("assistant.database.get_user_profile", AsyncMock(return_value={})), \
                      patch("assistant.database.get_user_recent_group_messages", AsyncMock(return_value=[])), \
+                     patch("assistant.search_knowledge_corpus", AsyncMock(return_value=("", ""))), \
+                     patch("assistant.check_user_cooldown", return_value=0), \
                      patch("assistant.user_memory.get_clinician_memory", AsyncMock(return_value={})), \
                      patch("assistant.user_memory.update_clinician_memory_async", AsyncMock()), \
                      patch("assistant.generate_gemini_text_async", side_effect=mock_generate_text), \
@@ -583,6 +595,8 @@ class TestPMChairsideMentorToneAndContinuity(unittest.IsolatedAsyncioTestCase):
                      patch("assistant.database.get_user_interactive_state", AsyncMock(return_value=None)), \
                      patch("assistant.database.get_user_profile", AsyncMock(return_value={})), \
                      patch("assistant.database.get_user_recent_group_messages", AsyncMock(return_value=[])), \
+                     patch("assistant.search_knowledge_corpus", AsyncMock(return_value=("", ""))), \
+                     patch("assistant.check_user_cooldown", return_value=0), \
                      patch("assistant.user_memory.get_clinician_memory", AsyncMock(return_value={})), \
                      patch("assistant.user_memory.update_clinician_memory_async", AsyncMock()), \
                      patch("assistant.generate_gemini_text_async", side_effect=fake_gen), \

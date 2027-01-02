@@ -921,7 +921,13 @@ async def generate_clinical_rescue_text(candidate: Dict[str, Any], db_path: str,
                 return None
 
             # Токсические практики и ятрогения (детерминированная блокировка + рецензент)
-            from assistant import _has_toxic_practice, sanitize_clinical_pm_output, clean_html_formatting, check_response_quality
+            from assistant import (
+                _has_toxic_practice,
+                sanitize_clinical_pm_output,
+                clean_html_formatting,
+                check_response_quality,
+                detect_turn_language,
+            )
             if _has_toxic_practice(clean_resp):
                 logger.error("🛑 Clinical rescue generated toxic practice taboo for msg_id=%s. Suppressing rescue forever.", msg_id)
                 await asyncio.to_thread(
@@ -953,10 +959,21 @@ async def generate_clinical_rescue_text(candidate: Dict[str, Any], db_path: str,
                     candidate.get("timestamp") or candidate.get("date"),
                 )
                 return None
+            target_lang = detect_turn_language(
+                question_text,
+                recent_user_turns=[clean_d] if has_desc else None,
+            )
             val_ctx = [f"Врач: {question_text}" if has_text else "[Клинический снимок без подписи]"]
             if has_desc:
-                val_ctx.append(f"[Прикреплен снимок / данные визуализации: {clean_d[:1500]}]")
-            r_ok, r_reason = await check_response_quality(val_ctx, clean_resp, invited=False)
+                val_ctx.append(f"[Прикреплен снимок / данные визуализации: {clean_d[:4000]}]")
+            rescue_reference = str(candidate.get("reference") or "").strip()
+            r_ok, r_reason = await check_response_quality(
+                val_ctx,
+                clean_resp,
+                invited=False,
+                reference=rescue_reference,
+                target_lang=target_lang,
+            )
             if not r_ok:
                 retry_state = await asyncio.to_thread(
                     record_rescue_retry,

@@ -844,6 +844,38 @@ def _run_tests_impl():
         check("provisional tracking: has_media=True + 'Что думаете, как вести?' -> True",
               cr.is_clinical_rescue_candidate("Что думаете, как вести?", True, None))
 
+        # Verify target_lang, reference, and 4000-char media_desc cap passed to check_response_quality
+        async def _test_val_kwargs_and_cap():
+            long_desc = ("Д" * 2600) + ' очаг у апекса зуба 4.6.\n[МЕТАДАННЫЕ]\n{"modality": "CBCT"}'
+            cand_cap = {
+                "id": 799,
+                "chat_id": -1009,
+                "sender_id": 899,
+                "sender_name": "Д-р Кап",
+                "message": "Яка тактика при перфорації зуба 4.6?",
+                "has_media": True,
+                "media_description": long_desc,
+                "reference": "RescueRef-4.6",
+                "timestamp": t_forum,
+            }
+            val_spy = AsyncMock(return_value=(True, "ok"))
+            with patch("blocking_tools.generate_gemini_text_async", AsyncMock(return_value=(MagicMock(text="<b>Зуб 4.6</b>: закрити біокерамікою."), None))), \
+                 patch("assistant.check_response_quality", val_spy):
+                res = await cr.generate_clinical_rescue_text(cand_cap, l4_db)
+            return res, val_spy.call_args
+
+        cap_res, cap_call = asyncio.run(_test_val_kwargs_and_cap())
+        cap_ok = (
+            bool(cap_res)
+            and cap_call is not None
+            and cap_call.kwargs.get("target_lang") == "uk"
+            and cap_call.kwargs.get("reference") == "RescueRef-4.6"
+            and ("Д" * 2600) in cap_call.args[0][1]
+            and "очаг у апекса зуба 4.6" in cap_call.args[0][1]
+        )
+        check("check_response_quality получает target_lang, reference и media_desc до 4000 символов",
+              cap_ok, repr(cap_call))
+
     # Очистка
     try:
         os.remove(prod_db_path)

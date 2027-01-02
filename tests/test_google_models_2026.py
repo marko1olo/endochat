@@ -229,18 +229,21 @@ def test_protocol_extraction_and_poll_review_cascades():
         assert pe_c[:5] == [
             ("gemini-3.5-flash-lite", "gemini"),
             ("gemini-3.1-flash-lite", "gemini"),
-            ("openai/gpt-oss-120b", "groq"),
             ("gemma-4-31b-it", "gemini"),
             ("gemma-4-26b-a4b-it", "gemini"),
+            ("deepseek-v4.1-flash", "agentrouter"),
         ]
-        # 20-RPD models may appear strictly AFTER the high-quota head (last-resort tail)
+        # 20-RPD models and Groq last resort stay strictly AFTER the high-quota head
         for heavy_20rpd in ("gemini-3-flash-preview", "gemini-3.6-flash", "gemini-4-hydrogen", "gemini-helium"):
             if heavy_20rpd in pe_models:
                 assert pe_models.index(heavy_20rpd) >= 5
+        assert pe_c[-1] == ("openai/gpt-oss-120b", "groq")
+        assert all("qwen" not in m.lower() for m, _ in pe_c)
 
         pr_c = gc.cascade_for_context({"kind": "poll_clinical_review", "thinking_level": "HIGH"})
-        models = [m for m, _ in pr_c]
-        assert models.index("openai/gpt-oss-120b") < models.index(gc.config.GROQ_MODEL)
+        assert pr_c[0] == ("deepseek-v4.1-flash", "agentrouter")
+        assert pr_c[-1] == ("openai/gpt-oss-120b", "groq")
+        assert all("qwen" not in m.lower() for m, _ in pr_c)
 
 
 def test_sanitize_error_detail_strips_before_truncating():
@@ -708,3 +711,401 @@ def test_fast_tail_reserve_single_timeout_per_heavy_and_grounding_preserved():
     retry_models = [m for m, _, _, _, _ in seen_calls]
     assert retry_models[0] == "gemini-3-flash-preview"
     assert not (set(retry_models) & {"deepseek-v4.1-flash", "gemini-helium", "gemini-3.8-flash", "gemini-4-hydrogen", "gemini-3.6-flash"})
+
+
+def test_groq_demoted_to_last_resort_and_qwen_purged():
+    """Groq sits strictly behind ALL Gemini + Gemma 4 models; Qwen is allowed ONLY as the absolute last tail on vision, triage, and LOW chat."""
+    with patch.object(gc, "provider_pool", side_effect=lambda p: ["k"] if p in ("agentrouter", "gemini", "groq") else []):
+        checks = [
+            ({"kind": "pm_chat", "thinking_level": "HIGH"}, "Какой торк мультиюнит Neodent?"),
+            ({"kind": "pm_chat", "thinking_level": "HIGH", "is_quick_reference": True}, "Доза артикаина 12 кг"),
+            ({"kind": "pm_chat", "thinking_level": "HIGH"}, "Сложный клинический разбор зуба 36 с кистой"),
+            ({"kind": "pm_chat", "thinking_level": "LOW"}, "ок"),
+            ({"kind": "pm_web_lookup", "thinking_level": "MEDIUM"}, "Variolink IFU"),
+            ({"kind": "response_validator", "primary_provider": "agentrouter"}, None),
+            ({"kind": "response_validator", "primary_provider": "gemini"}, None),
+            ({"kind": "pm_personalized_outreach", "thinking_level": "MEDIUM"}, None),
+            ({"kind": "poll_clinical_review", "thinking_level": "HIGH"}, None),
+            ({"kind": "llama_triage"}, None),
+            ({"kind": "daemon_memory"}, None),
+            ({"kind": "daemon_memory_pm"}, None),
+            ({"kind": "protocol_extraction"}, None),
+            ({"kind": "assistant_media", "has_media": True}, None),
+            ({"kind": "daily"}, None),
+        ]
+        qwen_tail_ok = {("pm_chat", "LOW"), ("llama_triage", None)}
+        for ctx, prompt in checks:
+            cas = gc.cascade_for_context(ctx, prompt=prompt)
+            groq_idxs = [i for i, (_, p) in enumerate(cas) if p == "groq"]
+            gem_idxs = [i for i, (_, p) in enumerate(cas) if p == "gemini"]
+            if (ctx.get("kind"), ctx.get("thinking_level")) in qwen_tail_ok:
+                assert cas[-2:] == [("openai/gpt-oss-120b", "groq"), ("qwen/qwen3.8-27b", "groq")], f"Unexpected tail in {ctx}: {cas}"
+                assert groq_idxs == [len(cas) - 2, len(cas) - 1], f"Groq must be strictly last in {ctx}: {cas}"
+            else:
+                assert all("qwen" not in m.lower() for m, _ in cas), f"Qwen leaked into {ctx}: {cas}"
+                assert groq_idxs == [len(cas) - 1], f"Groq must be strictly last in {ctx}: {cas}"
+            assert gem_idxs and max(gem_idxs) < min(groq_idxs), f"Groq ahead of Gemini in {ctx}: {cas}"
+
+        # Quick-ref queries must keep AgentRouter first for native web_search
+        qr = gc.cascade_for_context({"kind": "pm_chat", "thinking_level": "HIGH"}, prompt="Какой торк мультиюнит Neodent?")
+        assert qr[0][1] == "agentrouter"
+
+        # Vision keeps ALL Gemini models strictly before meta-llama/llama-4-scout, and Qwen strictly last
+        vis = gc.cascade_for_context({"kind": "vision"})
+        assert vis[-1] == ("qwen/qwen3.8-27b", "groq")
+        vis_gem = [i for i, (_, p) in enumerate(vis) if p == "gemini"]
+        vis_scout = vis.index(("meta-llama/llama-4-scout-17b-16e-instruct", "groq"))
+        assert max(vis_gem) < vis_scout < len(vis) - 1
+
+        # generate_pm_supplement also puts Groq last with zero Qwen
+        supp_models = []
+
+        class _FailAllClient:
+            def __init__(self, timeout):
+                self.chat = SimpleNamespace(completions=self)
+
+            def create(self, **kwargs):
+                supp_models.append(kwargs["model"])
+                raise RuntimeError("400 invalid argument")
+
+            def close(self):
+                pass
+
+        with patch.object(gc, "available_keys", side_effect=lambda p, keys, model_name=None: (list(keys), [], 0)), \
+             patch.object(gc, "active_models", side_effect=lambda cas: list(cas)), \
+             patch.object(gc, "note_key_failure", return_value="request_failed"), \
+             patch.object(gc, "get_provider_client", side_effect=lambda p, k, timeout=None: _FailAllClient(timeout)):
+            gc.generate_pm_supplement("зуб 36", "ответ", timeout=60.0)
+        assert supp_models, "Expected generate_pm_supplement to attempt cascade"
+        assert all("qwen" not in m.lower() for m in supp_models)
+        assert supp_models[-1] == "openai/gpt-oss-120b"
+
+
+def test_keenable_multi_search_ru_en_and_clean_empty_fallbacks(tmp_path, monkeypatch):
+    import blocking_tools as bt
+    import web_lookup as wl
+
+    monkeypatch.setattr(bt, "_KEENABLE_COOLDOWNS_FILE", str(tmp_path / "cd_ru_en.json"))
+    bt._KEENABLE_KEY_COOLDOWNS.clear()
+    bt._WEB_SEARCH_CACHE.clear()
+
+    class _Resp:
+        def __init__(self, payload, status_code=200):
+            self.status_code = status_code
+            self._payload = payload
+
+        def json(self):
+            return self._payload
+
+    # 1) Empty Cyrillic query triggers RU->EN fallback via build_scientific_query
+    seen_queries = []
+
+    class _RuEnClient:
+        def __init__(self, *a, **kw):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def post(self, url, headers=None, json=None, timeout=None):
+            if url == "https://api.keenable.ai/v1/search":
+                q = json["query"]
+                seen_queries.append(q)
+                if "sodium hypochlorite" in q.lower():
+                    return _Resp({"results": [{"title": "PubMed", "url": "https://pubmed.ncbi.nlm.nih.gov/40000001", "snippet": "NaOCl irrigation protocol 2.5% to 5.25%."}]})
+                return _Resp({"results": []})
+            return _Resp({"results": []})
+
+    fake_cfg = SimpleNamespace(KEENABLE_API_KEYS=["keen_ru_en_1"], KEENABLE_SEARCH_MODE="pro")
+    with patch.dict("sys.modules", {"config": fake_cfg}), \
+         patch("httpx.Client", _RuEnClient), \
+         patch.object(wl, "build_scientific_query", return_value="sodium hypochlorite irrigation protocol"):
+        txt, urls = bt.keenable_multi_search_sync(["гипохлорит натрия протокол ирригации"], max_fetch=0, timeout=20.0)
+    assert len(seen_queries) == 2
+    assert "sodium hypochlorite" in seen_queries[1].lower()
+    assert urls == ["https://pubmed.ncbi.nlm.nih.gov/40000001"]
+    assert "NaOCl irrigation protocol" in txt
+
+    # 2) Clean HTTP-200 empty (both RU and EN empty) falls back once to _web_search_sync(..., _skip_keenable=True)
+    bt._WEB_SEARCH_CACHE.clear()
+    fb_calls = []
+
+    class _EmptyClient:
+        def __init__(self, *a, **kw):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def post(self, *a, **kw):
+            return _Resp({"results": []})
+
+    def _fake_ws(q, max_results=4, timeout=None, _skip_keenable=False):
+        fb_calls.append((q, _skip_keenable))
+        return ([{"url": "https://pubmed.ncbi.nlm.nih.gov/40000002", "title": "Fallback Study", "text": "Fallback PubMed excerpt."}], [])
+
+    with patch.dict("sys.modules", {"config": fake_cfg}), \
+         patch("httpx.Client", _EmptyClient), \
+         patch.object(bt, "_web_search_sync", side_effect=_fake_ws):
+        txt_fb, urls_fb = bt.keenable_multi_search_sync(["Апексдент состав"], max_fetch=0, timeout=20.0)
+    assert len(fb_calls) == 1 and fb_calls[0][1] is True
+    assert urls_fb == ["https://pubmed.ncbi.nlm.nih.gov/40000002"]
+    assert "Fallback PubMed excerpt." in txt_fb
+
+
+def test_gpt_sol_fallback_keenable_and_exhaustion_preserves_grounding(tmp_path):
+    import blocking_tools as bt
+    import requests
+
+    # 1) gpt_sol (use_responses_api=True) runs Fallback Keenable and injects <web_search_results> into /responses input
+    posted_payloads = []
+
+    class _FakeResp:
+        status_code = 200
+        text = ""
+
+        def iter_lines(self):
+            yield b'data: {"type": "response.output_text.delta", "delta": "OK_GPT_SOL_GROUNDED"}'
+            yield b"data: [DONE]"
+
+        def close(self):
+            pass
+
+    def _fake_post(url, headers=None, json=None, stream=False, timeout=None):
+        posted_payloads.append(json)
+        return _FakeResp()
+
+    with patch.multiple(
+        gc,
+        BANNED_MODELS_FILE=str(tmp_path / "b.json"),
+        BANNED_MODEL_REASONS_FILE=str(tmp_path / "br.json"),
+        KEY_COOLDOWN_FILE=str(tmp_path / "kc.json"),
+        MODEL_KEY_COOLDOWN_FILE=str(tmp_path / "mkc.json"),
+        MODEL_FAILURES_FILE=str(tmp_path / "mf.json"),
+    ), \
+         patch.object(gc.config, "AGENTROUTER_KEYS", ["sk-ar-sol-1"]), \
+         patch.object(gc.config, "AGENTROUTER_MODEL", "openai/gpt-6.2-sol"), \
+         patch.object(gc, "provider_pool", side_effect=lambda p: ["sk-ar-sol-1"] if p == "agentrouter" else []), \
+         patch.object(gc, "available_keys", side_effect=lambda p, keys, model_name=None: (list(keys), [], 0)), \
+         patch.object(gc, "active_models", side_effect=lambda cas: list(cas)), \
+         patch.object(gc, "_has_keenable_keys", return_value=True), \
+         patch.object(bt, "keenable_multi_search_sync", return_value=("SOL_KEENABLE_FACT_35_NCM", ["https://straumann.com/ifu"])), \
+         patch.object(gc, "get_provider_client", return_value=SimpleNamespace(close=lambda: None)), \
+         patch.object(requests, "post", side_effect=_fake_post), \
+         patch.object(gc, "note_success"):
+        res = gc.generate_text(
+            "Какой торк Neodent?",
+            {"kind": "pm_chat", "thinking_level": "HIGH", "enable_web_tools": True, "web_fallback_query": "Neodent multi-unit torque"},
+            timeout=120.0,
+        )
+    assert res is not None and res.text == "OK_GPT_SOL_GROUNDED"
+    assert len(posted_payloads) == 1
+    assert "SOL_KEENABLE_FACT_35_NCM" in str(posted_payloads[0]["input"])
+    assert "SOL_KEENABLE_FACT_35_NCM" in gc.get_last_grounding_text()
+
+    # 2) Full cascade exhaustion after Turn 1 search preserves tool_grounding_ref in get_last_grounding_text()
+    t1_calls = [0]
+
+    class _ExhaustClient:
+        def __init__(self):
+            self.chat = SimpleNamespace(completions=self)
+
+        def create(self, **kwargs):
+            t1_calls[0] += 1
+            if "tools" in kwargs:
+                tc = SimpleNamespace(function=SimpleNamespace(name="web_search", arguments='{"queries": ["Variolink IFU"]}'))
+                return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="", tool_calls=[tc]), finish_reason="tool_calls")])
+            raise RuntimeError("400 invalid argument: upstream failure")
+
+        def close(self):
+            pass
+
+    with patch.multiple(
+        gc,
+        BANNED_MODELS_FILE=str(tmp_path / "b2.json"),
+        BANNED_MODEL_REASONS_FILE=str(tmp_path / "br2.json"),
+        KEY_COOLDOWN_FILE=str(tmp_path / "kc2.json"),
+        MODEL_KEY_COOLDOWN_FILE=str(tmp_path / "mkc2.json"),
+        MODEL_FAILURES_FILE=str(tmp_path / "mf2.json"),
+    ), \
+         patch.object(gc, "cascade_for_context", return_value=[("deepseek-v4.1-flash", "agentrouter")]), \
+         patch.object(gc, "provider_pool", side_effect=lambda p: ["sk-ar-1"] if p == "agentrouter" else []), \
+         patch.object(gc, "available_keys", side_effect=lambda p, keys, model_name=None: (list(keys), [], 0)), \
+         patch.object(gc, "active_models", side_effect=lambda cas: list(cas)), \
+         patch.object(gc, "_has_keenable_keys", return_value=True), \
+         patch.object(bt, "keenable_multi_search_sync", return_value=("EXHAUST_KEENABLE_MARKER_HF_20S", ["https://ivoclar.com/ifu"])), \
+         patch.object(gc, "get_provider_client", side_effect=lambda p, k, timeout=None: _ExhaustClient()), \
+         patch.object(gc, "note_key_failure", return_value="request_failed"):
+        res_fail = gc.generate_text(
+            "Variolink Esthetic IFU?",
+            {"kind": "pm_chat", "thinking_level": "HIGH", "enable_web_tools": True},
+            timeout=120.0,
+        )
+    assert res_fail is None
+    assert "EXHAUST_KEENABLE_MARKER_HF_20S" in gc.get_last_grounding_text()
+
+
+def test_batch11_keenable_cache_batch_fetch_and_ru_en_threshold(tmp_path, monkeypatch):
+    import blocking_tools as bt
+    import web_lookup as wl
+
+    monkeypatch.setattr(bt, "_KEENABLE_COOLDOWNS_FILE", str(tmp_path / "cd_b11.json"))
+    bt._KEENABLE_KEY_COOLDOWNS.clear()
+    bt._WEB_SEARCH_CACHE.clear()
+
+    class _Resp:
+        def __init__(self, payload, status_code=200):
+            self.status_code = status_code
+            self._payload = payload
+
+        def json(self):
+            return self._payload
+
+    fake_cfg = SimpleNamespace(KEENABLE_API_KEYS=["keen_b11_1"], KEENABLE_SEARCH_MODE="pro", SEARCH_PROVIDER="keenable")
+
+    # 1) Clean-empty cached for 180s (does not re-hit Keenable or _web_search_sync)
+    search_hits = [0]
+    fb_hits = [0]
+
+    class _EmptyClient:
+        def __init__(self, *a, **kw):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def post(self, url, headers=None, json=None, timeout=None):
+            search_hits[0] += 1
+            return _Resp({"results": []})
+
+    def _empty_fb(q, max_results=4, timeout=None, _skip_keenable=False):
+        fb_hits[0] += 1
+        return ([], [])
+
+    with patch.dict("sys.modules", {"config": fake_cfg}), \
+         patch("httpx.Client", _EmptyClient), \
+         patch.object(bt, "_web_search_sync", side_effect=_empty_fb):
+        assert bt.keenable_multi_search_sync(["абракадабраксиз"], max_fetch=0, timeout=20.0) == ("", [])
+        assert bt.keenable_multi_search_sync(["абракадабраксиз"], max_fetch=0, timeout=20.0) == ("", [])
+    assert search_hits[0] == 1 and fb_hits[0] == 1
+
+    # 2) Partial fetch with fetched_ok=1 keeps full 1800s TTL; batched /v1/fetch sends 1 POST for all URLs
+    bt._WEB_SEARCH_CACHE.clear()
+    fetch_calls = []
+
+    class _BatchFetchClient:
+        def __init__(self, *a, **kw):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def post(self, url, headers=None, json=None, timeout=None):
+            if url.endswith("/v1/search"):
+                return _Resp({"results": [
+                    {"title": "Study 1", "url": "https://pubmed.ncbi.nlm.nih.gov/11111", "snippet": "Short 1."},
+                    {"title": "Study 2", "url": "https://pubmed.ncbi.nlm.nih.gov/22222", "snippet": "Short 2."},
+                ]})
+            fetch_calls.append(list(json["urls"]))
+            return _Resp({"results": [
+                {"url": "https://pubmed.ncbi.nlm.nih.gov/11111", "title": "Study 1", "content": "Extracted detailed clinical evidence " * 8},
+                {"url": "https://pubmed.ncbi.nlm.nih.gov/22222", "title": "Study 2", "content": "NO_RELEVANT_INFO"},
+            ]})
+
+    with patch.dict("sys.modules", {"config": fake_cfg}), \
+         patch("httpx.Client", _BatchFetchClient):
+        txt1, urls1 = bt.keenable_multi_search_sync(["MTA pulpotomy"], max_results=2, max_fetch=2, timeout=20.0)
+        assert len(fetch_calls) == 1 and len(fetch_calls[0]) == 2
+        assert "Extracted detailed clinical evidence" in txt1 and len(urls1) == 2
+        # Simulate 300s elapsed: must STILL be a cache hit (>120s partial TTL, <1800s full TTL)
+        ck = next(iter(bt._WEB_SEARCH_CACHE))
+        entry = bt._WEB_SEARCH_CACHE[ck]
+        bt._WEB_SEARCH_CACHE[ck] = (entry[0] - 300.0,) + entry[1:]
+        txt2, _ = bt.keenable_multi_search_sync(["MTA pulpotomy"], max_results=2, max_fetch=2, timeout=20.0)
+        assert txt2 == txt1 and len(fetch_calls) == 1
+
+    # 3) _web_search_sync._try_keenable skips RU->EN when RU already returned >= 2 results
+    bt._WEB_SEARCH_CACHE.clear()
+    ws_queries = []
+
+    class _RuGoodClient:
+        def __init__(self, *a, **kw):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def post(self, url, headers=None, json=None, timeout=None):
+            if url.endswith("/v1/search"):
+                ws_queries.append(json["query"])
+                return _Resp({"results": [
+                    {"title": "R1", "url": "https://pubmed.ncbi.nlm.nih.gov/33333", "snippet": "Detailed RU clinical study 1."},
+                    {"title": "R2", "url": "https://pubmed.ncbi.nlm.nih.gov/44444", "snippet": "Detailed RU clinical study 2."},
+                ]})
+            return _Resp({"results": []})
+
+    with patch.dict("sys.modules", {"config": fake_cfg}), \
+         patch("httpx.Client", _RuGoodClient), \
+         patch.object(wl, "build_scientific_query", side_effect=AssertionError("RU->EN must be skipped when len(out)>=2")):
+        res_ru, errs_ru = bt._web_search_sync("пульпотомия биодентин протокол", max_results=4, timeout=20.0)
+    assert not errs_ru and len(res_ru) == 2
+    assert len(ws_queries) == 1
+
+
+def test_smart_20rpd_skips_429_retry_and_sleep_when_tight_budget():
+    clock_t = [0.0]
+    sleeps = []
+    calls = []
+
+    class FakeClock:
+        @staticmethod
+        def monotonic():
+            return clock_t[0]
+
+        @staticmethod
+        def time():
+            return 1731100000.0 + clock_t[0]
+
+    class FakeComp:
+        def __init__(self, key):
+            self.key = key
+
+        def create(self, **kwargs):
+            m = kwargs["model"]
+            calls.append((m, self.key))
+            if m == "gemini-helium":
+                raise RuntimeError("429 RESOURCE_EXHAUSTED: rate limit")
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content="OK_LITE"), finish_reason="stop")]
+            )
+
+    with patch.object(gc, "time", FakeClock), \
+         patch.object(gc.config, "GOOGLE_KEYS", ["AIzaK1", "AIzaK2", "AIzaK3"]), \
+         patch.object(gc.config, "GROQ_KEYS", []), \
+         patch.object(gc.config, "AGENTROUTER_KEYS", []), \
+         patch.object(gc, "available_keys", side_effect=lambda p, keys, model_name=None: (list(keys), [], 0)), \
+         patch.object(gc, "active_models", side_effect=lambda cas: list(cas)), \
+         patch.object(gc, "note_key_failure", return_value="key_rate_limited"), \
+         patch.object(gc, "note_success"), \
+         patch.object(gc, "_sleep_with_status", side_effect=lambda s, *a: sleeps.append(s)), \
+         patch.object(gc, "get_provider_client", side_effect=lambda p, k, timeout=None: SimpleNamespace(chat=SimpleNamespace(completions=FakeComp(k)), close=lambda: None)), \
+         patch.object(gc, "cascade_for_context", return_value=[("gemini-helium", "gemini"), ("gemini-3.5-flash-lite", "gemini")]):
+        res = gc.generate_text("вопрос", {"kind": "pm_chat"}, timeout=30.0)
+    assert res is not None and res.text == "OK_LITE"
+    assert [m for m, _ in calls] == ["gemini-helium", "gemini-3.5-flash-lite"]
+    assert sleeps == []

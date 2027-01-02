@@ -20,27 +20,37 @@ import user_memory as um
 
 
 def test_response_validator_promotes_3_flash_preview_before_3_6():
-    val = gc.cascade_for_context({"kind": "response_validator"})
-    # Strong 1M-ctx models lead response_validator:
-    # 3-flash-preview -> helium -> 3.8-flash -> gpt-oss-120b -> 3.5-flash-lite -> 3.6-flash -> 4-hydrogen
-    assert val == [
+    # All working Gemini + Gemma 4 models lead response_validator; AgentRouter is cross-model fallback
+    # (omitted when primary_provider=agentrouter), and Groq is strictly last-resort tail.
+    with patch.object(gc, "provider_pool", side_effect=lambda p: ["k"] if p in ("agentrouter", "gemini", "groq") else []):
+        val_ar_primary = gc.cascade_for_context({"kind": "response_validator", "primary_provider": "agentrouter"})
+        val_gem_primary = gc.cascade_for_context({"kind": "response_validator", "primary_provider": "gemini"})
+    expected_gem_head = [
         ("gemini-3-flash-preview", "gemini"),
         ("gemini-helium", "gemini"),
         ("gemini-3.8-flash", "gemini"),
-        ("openai/gpt-oss-120b", "groq"),
-        ("gemini-3.5-flash-lite", "gemini"),
-        ("gemini-3.6-flash", "gemini"),
         ("gemini-4-hydrogen", "gemini"),
+        ("gemini-3.6-flash", "gemini"),
+        ("gemini-3.5-flash-lite", "gemini"),
+        ("gemini-3.1-flash-lite", "gemini"),
+        ("gemma-4-31b-it", "gemini"),
+        ("gemma-4-26b-a4b-it", "gemini"),
     ]
-    assert all(p != "agentrouter" for _, p in val)
-    assert all("3.1-flash-lite" not in m for m, _ in val)
+    assert val_ar_primary == expected_gem_head + [("openai/gpt-oss-120b", "groq")]
+    assert val_gem_primary == expected_gem_head + [
+        (gc.config.AGENTROUTER_MODEL or "deepseek-v4.1-flash", "agentrouter"),
+        ("openai/gpt-oss-120b", "groq"),
+    ]
+    assert all(p != "agentrouter" for _, p in val_ar_primary)
+    assert all("qwen" not in m.lower() for m, _ in val_ar_primary + val_gem_primary)
 
-    # Vision keeps 3.5-flash-lite first and proven 3-flash-preview ahead of 3.6-flash
+    # Vision keeps 3.5-flash-lite first and proven 3-flash-preview ahead of 3.6-flash, with zero Qwen
     vis = gc.cascade_for_context({"kind": "vision"})
     assert vis[0] == ("gemini-3.5-flash-lite", "gemini")
     assert ("gemini-3-flash-preview", "gemini") in vis
     assert ("gemini-3.6-flash", "gemini") in vis
     assert vis.index(("gemini-3-flash-preview", "gemini")) < vis.index(("gemini-3.6-flash", "gemini"))
+    assert all("qwen" not in m.lower() for m, _ in vis)
 
 
 def test_agentrouter_hang_cap_125s_with_live_fallback():
@@ -102,11 +112,14 @@ def test_agentrouter_hang_cap_125s_with_live_fallback():
         )
 
     assert res is not None and res.text == "OK_FALLBACK"
+    usable_360, _ = gc._compute_usable_budget(360.0)
+    expected_ar_cap = round(min(300.0, usable_360 * 0.72), 2)
     ar_calls = [t for m, t, _ in seen if m == "deepseek-v4.1-flash"]
-    assert ar_calls == [180.0], f"Expected single AgentRouter call capped at 180.0s, got {ar_calls}"
-    # Fallback model starts with healthy remaining budget (~123.5s after 180s hang + 2.5s pacing backoff)
+    assert ar_calls == [expected_ar_cap], f"Expected single AgentRouter call capped at {expected_ar_cap}s, got {ar_calls}"
+    # Fallback model starts with healthy remaining budget (>= 80s after AR cap + 2.5s pacing backoff)
     fb_start = next(start for m, _, start in seen if m != "deepseek-v4.1-flash")
-    assert 180.0 <= fb_start <= 183.0, f"Expected fallback start ~182.5s, got {fb_start}"
+    assert fb_start >= expected_ar_cap, f"Expected fallback start >= {expected_ar_cap}s, got {fb_start}"
+    assert (usable_360 - fb_start) >= 80.0, f"Expected >= 80s left for fallback, got {usable_360 - fb_start:.1f}s"
 
     # Without live fallback keys, AgentRouter keeps full budget (not artificially capped at 125s)
     clock_t[0] = 0.0

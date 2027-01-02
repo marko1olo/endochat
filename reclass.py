@@ -13,7 +13,12 @@ from datetime import datetime
 from google import genai
 from google.genai import types
 
-DB_PATH = "stomat_wiki.db"
+_BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DB_PATH = (
+    "endo_wiki.db"
+    if os.path.exists(os.path.join(_BASE_DIR, "endo_wiki.db"))
+    else "stomat_wiki.db"
+)
 MODEL_ID = "models/gemma-4-31b-it"
 BACKUP_PREFIX = "wiki_backup_"
 # Пауза между фактами: 16K TPM на ключ. Вынесена в константу, чтобы прогон можно

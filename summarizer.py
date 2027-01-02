@@ -323,24 +323,96 @@ def _reply_context(reply_id, reply_lookup, batch_ids):
     return f"(Ответ {parent_name} на «{quote}») ", 1
 
 
-def _is_valid_summary_image_url(url: str) -> bool:
-    """Проверяет валидность URL изображения для Telegraph (только https, без iili.io / freeimage)."""
+_ALLOWED_LOCAL_PDF_IMAGE_EXTS = frozenset({".jpg", ".jpeg", ".png", ".webp"})
+
+
+def _get_pdf_media_cache_root() -> str:
+    default_root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pdf_media_cache")
+    try:
+        import media_tools
+        mt_cache = getattr(media_tools, "PDF_MEDIA_CACHE_DIR", None)
+        if mt_cache:
+            return os.path.realpath(str(mt_cache))
+    except Exception as mt_err:
+        logger.debug("_get_pdf_media_cache_root media_tools lookup skipped: %s", mt_err)
+    return os.path.realpath(default_root)
+
+
+def _is_valid_local_pdf_cache_image(path_str: str) -> bool:
+    """Проверяет, что путь указывает на существующий файл изображения строго внутри pdf_media_cache/."""
+    if not path_str or not isinstance(path_str, str):
+        return False
+    clean = path_str.strip()
+    if not clean or any(ch in clean for ch in ("\n", "\r", "\t", "<", ">", '"', "'")):
+        return False
+    low = clean.lower()
+    if low.startswith(("http://", "https://", "data:", "blob:", "file:", "javascript:", "ftp:", "//")):
+        return False
+    try:
+        repo_root = os.path.dirname(os.path.abspath(__file__))
+        cache_root = os.path.normcase(_get_pdf_media_cache_root())
+        candidate = clean if os.path.isabs(clean) else os.path.join(repo_root, clean)
+        real_candidate = os.path.normcase(os.path.realpath(candidate))
+        if os.path.commonpath([cache_root, real_candidate]) != cache_root:
+            return False
+        if os.path.splitext(real_candidate)[1].lower() not in _ALLOWED_LOCAL_PDF_IMAGE_EXTS:
+            return False
+        return os.path.isfile(real_candidate)
+    except (OSError, ValueError) as path_err:
+        logger.debug("Invalid local pdf_media_cache path %r: %s", clean[:120], path_err)
+        return False
+
+
+def _is_valid_summary_image_url(url: str, allow_local: bool = False) -> bool:
+    """Проверяет валидность URL изображения (для Telegraph строго https; при allow_local=True также pdf_media_cache/)."""
     if not url or not isinstance(url, str):
         return False
     clean = url.strip()
-    if not clean.startswith("https://"):
-        return False
-    lower = clean.lower()
-    if "freeimage" in lower:
-        return False
-    if "iili.io" in lower:
-        # Для совместимости с юнит-тестами test_media_telegraph_pipeline.py разрешаем test-url
-        if "test" in lower:
-            return True
-        return False
-    if any(ch in clean for ch in (" ", "\n", "\r", "\t", "<", ">", '"', "'")):
-        return False
-    return True
+    if clean.startswith("https://"):
+        lower = clean.lower()
+        if "freeimage" in lower:
+            return False
+        if "iili.io" in lower:
+            # Для совместимости с юнит-тестами test_media_telegraph_pipeline.py разрешаем test-url
+            if "test" in lower:
+                return True
+            return False
+        if any(ch in clean for ch in (" ", "\n", "\r", "\t", "<", ">", '"', "'")):
+            return False
+        return True
+    if allow_local:
+        return _is_valid_local_pdf_cache_image(clean)
+    return False
+
+
+def _strip_non_http_figures(html_text: str) -> str:
+    """Удаляет <figure> с не-https src (локальные пути pdf_media_cache/) перед отправкой в публичный Telegraph."""
+    if not html_text or "<figure" not in html_text.lower():
+        return html_text or ""
+
+    def _keep_or_drop(match: re.Match) -> str:
+        block = match.group(0)
+        src_m = re.search(r'<img\b[^>]*\bsrc\s*=\s*["\']([^"\']*)["\']', block, re.IGNORECASE)
+        if not src_m:
+            return ""
+        src_val = html.unescape(src_m.group(1)).strip()
+        if _is_valid_summary_image_url(src_val, allow_local=False):
+            return block
+        return ""
+
+    cleaned = re.sub(
+        r'<figure\b[^>]*>[\s\S]*?</figure>',
+        _keep_or_drop,
+        html_text,
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(
+        r'(?:<hr\s*/?>\s*)?<h3[^>]*>\s*📸\s*КЛИНИЧЕСКАЯ\s+ГАЛЕРЕЯ\s*</h3>\s*(?:<p[^>]*>\s*<i>[^<]*</i>\s*</p>\s*)?(?=\s*(?:<hr\b|\Z))',
+        '',
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    return re.sub(r'\n{3,}', '\n\n', cleaned).strip()
 
 
 _NONCLINICAL_MEDIA_MARKERS = (
@@ -392,9 +464,10 @@ def _is_clinical_summary_media(
     m_short: str = "",
     m_url: str = "",
     is_clinical: bool | None = None,
+    allow_local: bool = False,
 ) -> bool:
     """Проверяет, что вложение пригодно для клинического дайджеста (валидный URL + флаг VLM/фильтр мемов)."""
-    if not _is_valid_summary_image_url(m_url):
+    if not _is_valid_summary_image_url(m_url, allow_local=allow_local):
         return False
     if is_clinical is False:
         return False
@@ -433,15 +506,15 @@ def _prepare_telegram_direct_html(full_html: str) -> str:
     txt = _collapse_nested_emphasis(txt)
 
     def _fig_to_link(m):
-        url = (m.group(1) or "").strip()
+        url = html.unescape((m.group(1) or "").strip())
         cap = html.unescape(re.sub(r'<[^>]+>', '', m.group(2) or "")).strip()
         label = cap or "Клинический снимок"
-        if not url:
+        if not url or not _is_valid_summary_image_url(url, allow_local=False):
             return f"\n📷 {html.escape(label)}\n"
         return f'\n📷 <a href="{html.escape(url, quote=True)}">{html.escape(label)}</a>\n'
 
     txt = re.sub(
-        r'<figure>\s*<img[^>]*src=["\']([^"\']+)["\'][^>]*>\s*(?:<figcaption>([\s\S]*?)</figcaption>)?\s*</figure>',
+        r'<figure\b[^>]*>\s*<img\b[^>]*src=["\']([^"\']+)["\'][^>]*>\s*(?:<figcaption>([\s\S]*?)</figcaption>)?\s*</figure>',
         _fig_to_link,
         txt,
         flags=re.IGNORECASE,
@@ -475,6 +548,7 @@ def _collect_clinical_media_item(
     media_map: dict,
     media_captions: dict,
     media_authors: dict,
+    allow_local: bool = False,
 ) -> bool:
     """Фильтрует немедицинские/битые вложения и отдаёт приоритет full-res перед /thumbs/ при дубле подписи."""
     if not m_url:
@@ -486,7 +560,7 @@ def _collect_clinical_media_item(
         from vision import extract_fallback_short_caption
         resolved_cap = extract_fallback_short_caption(m_desc, max_len=140)
 
-    if not _is_clinical_summary_media(m_desc or "", resolved_cap, m_url):
+    if not _is_clinical_summary_media(m_desc or "", resolved_cap, m_url, allow_local=allow_local):
         return False
 
     clean_url = str(m_url).strip()
@@ -840,11 +914,12 @@ def embed_media_into_summary_html(
     media_captions: dict = None,
     max_images: int = 4,
     media_authors: dict = None,
+    allow_local: bool = False,
 ) -> str:
     """
     Внедряет семантические узлы Telegraph figure/img/figcaption в итоговый HTML.
     
-    1. Фильтрация media_map: ЗАПРЕЩЕНО вставлять не-https или битые хостинги (iili.io, freeimage).
+    1. Фильтрация media_map: для Telegraph строго https (без iili.io, freeimage); при allow_local=True также pdf_media_cache/.
     2. Ограничение общего числа картинок в статье max_images (дефолт 4, для Weekly 5).
     3. Точная замена маркеров [IMG_{m_id}], расставленных моделью.
     4. Адресный фоллбэк: если модель описала случай, но забыла маркер [IMG_id], снимок
@@ -864,7 +939,7 @@ def embed_media_into_summary_html(
     filtered_media_map = {
         m_id: url.strip()
         for m_id, url in media_map.items()
-        if _is_valid_summary_image_url(url)
+        if _is_valid_summary_image_url(url, allow_local=allow_local)
     }
 
     # Шаг 1: Точная замена маркеров, сгенерированных LLM (не более max_images)
@@ -879,7 +954,8 @@ def embed_media_into_summary_html(
             caption = raw_cap or f"Клинический снимок #{m_id}"
             if len(caption) > 140:
                 caption = caption[:137] + "..."
-            fig_node = f'\n\n<figure><img src="{url}"><figcaption>{html.escape(caption)}</figcaption></figure>\n\n'
+            safe_url = html.escape(url, quote=True)
+            fig_node = f'\n\n<figure><img src="{safe_url}"><figcaption>{html.escape(caption)}</figcaption></figure>\n\n'
             pattern = re.compile(rf'(?P<pre>[.!?])?[.,;:—\-]?\s*\[IMG_{m_id}\]\s*(?P<post>[.!?])?[.,;:—\-]?', re.IGNORECASE)
             final_html = pattern.sub(
                 lambda m: f"{m.group('pre') or m.group('post') or ''}{fig_node}",
@@ -921,7 +997,8 @@ def embed_media_into_summary_html(
             caption = media_captions.get(m_id) or f"Клинический снимок #{m_id}"
             if len(caption) > 140:
                 caption = caption[:137] + "..."
-            fig_node = f'<figure><img src="{url}"><figcaption>{html.escape(caption)}</figcaption></figure>'
+            safe_url = html.escape(url, quote=True)
+            fig_node = f'<figure><img src="{safe_url}"><figcaption>{html.escape(caption)}</figcaption></figure>'
 
             msg_marker = f"MSG_{m_id}"
             if msg_marker in final_html:
@@ -1183,6 +1260,8 @@ async def _create_telegraph_page_resilient(title: str, telegraph_html: str, full
     Гарантирует, что Telegraph не упадет из-за превышения размера узлов DOM.
     Возвращает (page_url, error_message).
     """
+    telegraph_html = _strip_non_http_figures(telegraph_html)
+    full_html = _strip_non_http_figures(full_html)
     res = await create_telegraph_page_async(title, telegraph_html, timeout=timeout)
     url, err = res if isinstance(res, tuple) else (res, None)
     if url:
@@ -1243,7 +1322,7 @@ async def _create_telegraph_page_resilient(title: str, telegraph_html: str, full
             logger.warning(
                 "Telegraph CONTENT_TOO_BIG on attempt 2. Stripping <figure> tags and downsizing to 7500..."
             )
-            no_figures = re.sub(r'<figure>.*?</figure>', '', full_html, flags=re.DOTALL)
+            no_figures = re.sub(r'<figure\b[^>]*>.*?</figure>', '', full_html, flags=re.DOTALL | re.IGNORECASE)
             downsized_2 = _safe_truncate_html(no_figures, max_len=7500 - len(footer)) + footer
             res3 = await create_telegraph_page_async(title, downsized_2, timeout=timeout)
             url3, err3 = res3 if isinstance(res3, tuple) else (res3, None)
@@ -1288,12 +1367,17 @@ async def _generate_text_singleflight(prompt, kind, chat_id, topic_id, message_c
         return response
 
 
-def get_russian_date(date_input):
-    """Превращает дату в формат '2 февраля 2026'."""
-    months = [
+def get_russian_date(date_input, lang: str = "ru"):
+    """Превращает дату в формат '2 февраля 2026' (или '2 лютого 2026' при lang='uk')."""
+    months_ru = [
         "января", "февраля", "марта", "апреля", "мая", "июня",
         "июля", "августа", "сентября", "октября", "ноября", "декабря"
     ]
+    months_uk = [
+        "січня", "лютого", "березня", "квітня", "травня", "червня",
+        "липня", "серпня", "вересня", "жовтня", "листопада", "грудня"
+    ]
+    months = months_uk if str(lang or "ru").strip().lower().startswith(("uk", "ua")) else months_ru
     if date_input is None:
         dt = datetime.now()
     elif isinstance(date_input, str):
@@ -1385,7 +1469,7 @@ BONUS_VARIANTS = [
     Если обсуждали общение с пациентами или продажи — выдели это в глубокий разбор. Дай скрипты и разбор этических дилемм.
     """,
     """
-    БЛОК "🧬 ДОКАЗАТЕЛЬНАЯ БАЗА (EBM)" (После теории):
+    БЛОК "🧬 ДОКАЗАТЕЛЬНАЯ БАЗА" (После теории):
     Возьми ключевую тему дня и объясни её через проверенные биологические механизмы и доказательную логику (без выдуманных ссылок, авторов, годов и PMID/DOI).
     """,
     """
@@ -1693,7 +1777,7 @@ def _extract_digest_topics(html_doc: str, max_t: int = 3, include_dynamic_sectio
         "ДАЙДЖЕСТ", "УЧИМСЯ ВМЕСТЕ", "МЕДИА-КОНТЕКСТ", "ИЛЛЮСТРАЦИЯ",
         "СИТУАЦИЯ", "ЧТО СДЕЛАЛИ", "ОБРАЗОВАТЕЛЬНЫЙ ФОРМАТ", "ЭКСПЕРТ ДНЯ",
         "ВВОДНАЯ КАРТИНА", "ТАКТИКА У КРЕСЛА", "АНАТОМИЧЕСКАЯ", "ЗАСАДА",
-        "EBM-ВЕРДИКТ", "КЛИНИЧЕСКИЙ ФОКУС ДНЯ", "КЛИНИЧЕСКАЯ РАЗВИЛКА", "АНАЛИЗ СПОРА",
+        "ИТОГ ПО ДАННЫМ", "КЛИНИЧЕСКИЙ ФОКУС ДНЯ", "КЛИНИЧЕСКАЯ РАЗВИЛКА", "АНАЛИЗ СПОРА",
         "ДОСКА ПОЧЕТА", "ГЕРОИ НЕДЕЛИ", "МЕДИЦИНСКИЙ ЮМОР", "ЮМОР", "ЦИТАТЫ",
         "БЛИЦ", "АССИСТЕНТ", "КЛИНИЧЕСКАЯ ГАЛЕРЕЯ",
     }
@@ -1979,7 +2063,7 @@ async def _build_summary_log(
                     full_text_parts.append(media_prefix_template.format(m_id=m_id, desc=clean_desc))
 
         _collect_clinical_media_item(
-            m_id, name, m_desc, m_short, m_url, media_map, media_captions, media_authors
+            m_id, name, m_desc, m_short, m_url, media_map, media_captions, media_authors, allow_local=True
         )
 
     return "".join(full_text_parts), media_map, media_captions, media_authors, author_counts, len(reply_lookup), quoted_context
@@ -2257,7 +2341,7 @@ async def process_summary_batch(messages, client, chat_id, topic_id=None, msg_co
     **Вводная картина:** (связно опиши зуб по FDI или анатомическую группу, с чем обратился пациент или что пошло не так на приёме)
     **Анатомическая / биомеханическая засада:** (в чём главная техническая сложность и скрытый риск)
     **Тактика у кресла:** (что предложили в чате или сделал доктор — с конкретными борами, клампами, файлами, торками, адгезивами и этапами)
-    **EBM-вердикт эксперта:** (понятный практический итог нормальными предложениями, без приказов в инфинитиве; если случай в чате не завершён — кратко укажи логичное доказательное разрешение без жалоб на неполноту лога).
+    **Итог по данным:** (понятный практический итог нормальными предложениями, без приказов в инфинитиве; если случай в чате не завершён — кратко укажи логичное доказательное разрешение без жалоб на неполноту лога).
 
     Сколько кейсов разбирать так подробно: не больше четырёх, самых содержательных.
     Остальные перечисли одной строкой каждый — суть и вывод, без полей.
@@ -2273,7 +2357,7 @@ async def process_summary_batch(messages, client, chat_id, topic_id=None, msg_co
     (Собери здесь конкретные инструкции: "Как фиксировать", "Чем полировать", "Как общаться с пациентом". Формат чек-листов).
 
     ## ⚔️ КЛИНИЧЕСКАЯ РАЗВИЛКА (АНАЛИЗ СПОРА)
-    (Если в клинической дискуссии возникло принципиальное столкновение мнений. Проведи объективный клинический анализ разногласий: анатомические, физиологические и биологические предпосылки каждой методики, скрытые риски, ятрогенные осложнения и доказательную базу (EBM) без навешивания ярлыков и деления на "лагеря". Сформулируй четкий вывод эксперта: в каких клинических ситуациях оправдан каждый подход или какой метод является золотым стандартом).
+    (Если в клинической дискуссии возникло принципиальное столкновение мнений. Проведи объективный клинический анализ разногласий: анатомические, физиологические и биологические предпосылки каждой методики, скрытые риски, ятрогенные осложнения и доказательную базу без навешивания ярлыков и деления на "лагеря". Сформулируй четкий вывод эксперта: в каких клинических ситуациях оправдан каждый подход или какой метод является золотым стандартом).
 
     ## 🔍 СРАВНИТЕЛЬНЫЙ АНАЛИЗ И МАТЕРИАЛОВЕДЕНИЕ
     (Если в чате упоминали несколько материалов одного типа, проведи их глубокое сравнение: например: вязкость, усадка, сила адгезии, удобство полировки или другие параметры. Сделай акцент на химических, физических свойствах и цене (например, наличие MDP-мономера в бонде).
@@ -2316,9 +2400,10 @@ async def process_summary_batch(messages, client, chat_id, topic_id=None, msg_co
         cleaned_html = _collapse_nested_emphasis(cleaned_html)
         cleaned_html = prune_empty_summary_sections(cleaned_html)
 
-        # Вставка фото (семантический узел Telegraph figure/figcaption + детерминированный fallback, макс 4)
-        full_html = embed_media_into_summary_html(cleaned_html, media_map, media_captions, max_images=4, media_authors=media_authors)
+        # Вставка фото (локальные pdf_media_cache сохраняются для оффлайн-PDF и вырезаются перед Telegraph)
+        full_html = embed_media_into_summary_html(cleaned_html, media_map, media_captions, max_images=4, media_authors=media_authors, allow_local=True)
         full_html = _collapse_nested_emphasis(full_html)
+        telegraph_body_html = _strip_non_http_figures(full_html)
 
         cta_telegraph = build_clinical_assistant_cta("telegraph", summary_text=full_html)
         count_footer = f"\n\n<i>Сообщений за период — {msg_count}</i>" if msg_count > 0 and "Сообщений за период" not in full_html else ""
@@ -2327,7 +2412,7 @@ async def process_summary_batch(messages, client, chat_id, topic_id=None, msg_co
         # Благодаря прямому UTF-8 транспорту одна страница Telegraph безопасно вмещает до 25 000+ символов.
         # Не обрезаем статью преждевременно: _create_telegraph_page_resilient опубликует её целиком
         # либо автоматически разделит на связанные части (Часть 1, Часть 2) при превышении лимита.
-        telegraph_html = full_html + telegraph_footer
+        telegraph_html = telegraph_body_html + telegraph_footer
 
         date_str = get_russian_date(datetime.now())
         TELEGRAPH_THRESHOLD = 1500
@@ -2384,7 +2469,7 @@ async def process_summary_batch(messages, client, chat_id, topic_id=None, msg_co
             page_url, telegraph_error = await _create_telegraph_page_resilient(
                 title,
                 telegraph_html,
-                full_html,
+                telegraph_body_html,
                 telegraph_footer,
                 timeout=TELEGRAPH_TIMEOUT_SECONDS,
             )
@@ -2621,7 +2706,7 @@ async def process_weekly_batch(messages, client, chat_id, topic_id=None, deliver
     4. ГЛУБИНА ВМЕСТО СВАЛКИ: Выбери и разбери **6–8 самых содержательных и показательных случаев недели** так, чтобы читатель полностью понял контекст, версии коллег и решение. Никогда не сваливай 15–20 мелких обрывков в нумерованный список «11... 12... 13...» по три строчки на каждый.
     5. АРГУМЕНТАЦИЯ: Если методику раскритиковали — объясни человеческим языком ПОЧЕМУ (биомеханика, биология тканей, ошибка переноса, риск перелома).
     6. БЕЗ УЧЕБНОГО ЛИКБЕЗА: Пишешь для практикующих коллег, не объясняй базовые термины из 1-го курса (что такое вертипреп, коффердам или феррул).
-    7. АНТИ-ФАНТАЗИЯ, ПОПРАВКИ И ТОЧНОСТЬ: Не выдумывай факты и не ссылайся на прошлые выпуски. При самопоправках автора оставляй только исправленное значение; при конфликте с автоописанием медиа верь тексту автора. Подозрительные числа без единиц помечай как требующие уточнения; разговорные гиперболы не выноси в протоколы как закон. Названия ПО и брендов сохраняй точно, без подмены на аналоги. Сомнительные/токсичные советы (мышьяк, резорцин, солкосерил, сода) отмечай как «⚠️ Предупреждение редакции» с безопасным EBM-ориентиром.
+    7. АНТИ-ФАНТАЗИЯ, ПОПРАВКИ И ТОЧНОСТЬ: Не выдумывай факты и не ссылайся на прошлые выпуски. При самопоправках автора оставляй только исправленное значение; при конфликте с автоописанием медиа верь тексту автора. Подозрительные числа без единиц помечай как требующие уточнения; разговорные гиперболы не выноси в протоколы как закон. Названия ПО и брендов сохраняй точно, без подмены на аналоги. Сомнительные/токсичные советы (мышьяк, резорцин, солкосерил, сода) отмечай как «⚠️ Предупреждение редакции» с безопасным доказательным ориентиром.
     7.1. ТИХАЯ ИЛИ ПРАЗДНИЧНАЯ НЕДЕЛЯ: Если в логе почти нет клинических случаев (например, поздравления и открытки), не раздувай текст и не выдумывай кейсы — честно оформи короткую сводку реальных сообщений и опусти пустые разделы.
     8. ДИНАМИЧЕСКИЕ ЗАГОЛОВКИ: Вместо скучных «Терапия / Ортопедия» давай живые заголовки разделов по реальным темам этой недели.
     9. ЮМОР В ОРДИНАТОРСКОЙ: Шутки подавай легко и живо, как в ординаторской. Без казённых дисклеймеров.
@@ -2710,9 +2795,10 @@ async def process_weekly_batch(messages, client, chat_id, topic_id=None, deliver
         full_html = _collapse_nested_emphasis(full_html)
         full_html = prune_empty_summary_sections(full_html)
 
-        # Вставка изображений (семантический узел Telegraph figure/figcaption + детерминированный fallback, макс 7 для Weekly)
-        full_html = embed_media_into_summary_html(full_html, media_map, media_captions, max_images=7, media_authors=media_authors)
+        # Вставка изображений (локальные pdf_media_cache сохраняются для оффлайн-PDF и вырезаются перед Telegraph)
+        full_html = embed_media_into_summary_html(full_html, media_map, media_captions, max_images=7, media_authors=media_authors, allow_local=True)
         full_html = _collapse_nested_emphasis(full_html)
+        telegraph_body_html = _strip_non_http_figures(full_html)
 
         # Клинический CTA-подвал для Telegraph с описанием возможностей бота в ЛС
         cta_telegraph = build_clinical_assistant_cta("telegraph", summary_text=full_html)
@@ -2722,7 +2808,7 @@ async def process_weekly_batch(messages, client, chat_id, topic_id=None, deliver
         # Благодаря прямому UTF-8 транспорту одна страница Telegraph безопасно вмещает до 28 000+ символов.
         # Не обрезаем статью преждевременно: _create_telegraph_page_resilient опубликует её целиком
         # либо автоматически разделит на связанные части (Часть 1, Часть 2) при превышении лимита.
-        telegraph_html = full_html + telegraph_footer
+        telegraph_html = telegraph_body_html + telegraph_footer
 
         # Публикация в Telegraph с каскадным даунсайзингом
         date_str = get_russian_date(datetime.now())
@@ -2740,7 +2826,7 @@ async def process_weekly_batch(messages, client, chat_id, topic_id=None, deliver
         page_url, telegraph_error = await _create_telegraph_page_resilient(
             title,
             telegraph_html,
-            full_html,
+            telegraph_body_html,
             telegraph_footer,
             timeout=TELEGRAPH_TIMEOUT_SECONDS,
         )

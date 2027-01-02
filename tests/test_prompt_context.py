@@ -128,7 +128,7 @@ check("ветка ответа в тред тянет контекст сраз�
       "ORDER BY date ASC" in CODE, "иначе тред читается задом наперёд")
 
 # Рецензент обязан смотреть в КОНЕЦ списка — там свежее.
-validator = CODE.split("async def _check_response_quality_with_meta", 1)[1].split("async def ", 1)[0]
+validator = CODE.split("async def _check_response_quality_with_meta", 1)[1].split("\nasync def ", 1)[0]
 check("рецензент берёт последние сообщения, а не первые",
       "c_list[-12:]" in validator and "c_list[-11:]" in validator,
       "срез не с конца — рецензент увидит старое")

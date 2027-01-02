@@ -139,7 +139,7 @@ def test_slim_chat_first_menu_and_reply_keyboard():
     xray_m = assistant.build_pm_contextual_markup("рентген", msg_id=42, is_xray=True)
     assert xray_m is not None and len(xray_m) == 1 and len(xray_m[0]) == 1
     deep_m = assistant.build_pm_contextual_markup("пульпит", include_case_actions=True, reply_text="А" * 950)
-    assert deep_m is not None and len(deep_m) == 1 and len(deep_m[0]) == 2
+    assert deep_m is not None and len(deep_m) == 2 and len(deep_m[0]) == 3 and len(deep_m[1]) == 3 and deep_m[1][2].data == b"nba:chk"
 
 
 def test_opt_out_and_negative_feedback_do_not_hijack_clinical():
@@ -149,12 +149,14 @@ def test_opt_out_and_negative_feedback_do_not_hijack_clinical():
         "не пишите в выписке про кровотечение",
         "не пиши про 36 зуб",
         "стоп, пациент кровит",
+        "стоп",
+        "stop",
         "отмена антибиотика через 3 дня?",
     ):
         assert assistant.is_ping_opt_out_request(safe) is False, f"Opt-out hijack on: {safe!r}"
         assert assistant.is_negative_feedback(safe) is False, f"Negative-feedback hijack on: {safe!r}"
 
-    for opt in ("не пиши", "не пиши мне", "не пишите мне больше", "стоп", "хватит спамить", "отключи напоминания"):
+    for opt in ("не пиши", "не пиши мне", "не пишите мне больше", "хватит спамить", "отключи напоминания"):
         assert assistant.is_ping_opt_out_request(opt) is True, f"Missed opt-out: {opt!r}"
 
 

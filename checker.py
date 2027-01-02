@@ -16,7 +16,12 @@ for _stream in (sys.stdout, sys.stderr):
     except Exception:
         pass
 
-DB_PATH = "stomat_wiki.db"
+_BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DB_PATH = (
+    "endo_wiki.db"
+    if os.path.exists(os.path.join(_BASE_DIR, "endo_wiki.db"))
+    else "stomat_wiki.db"
+)
 
 # Имена рубрик берутся из taxonomy.py — это ТОТ ЖЕ объект, а не копия. Своя карта
 # здесь была третьей копией и уже разошлась: 53 кода против 55 в выгрузке, причём

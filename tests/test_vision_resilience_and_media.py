@@ -6,7 +6,7 @@
    - Переход на следующую модель при timeout без сжигания второго ключа на зависшем эндпоинте
    - Резервный переход на meta-llama/llama-4-scout-17b-16e-instruct если основной Groq отверг image_url
    - Очистка NON_DENTAL метаданных от ложных триггеров сомнений
-   - Компактность system_prompt (< 2500 симв.)
+   - Компактность system_prompt (< 3200 симв.)
 2. Нормализации изображений в media_tools.py:
    - EXIF Orientation transposition (не кладёт портретные фото на бок)
    - Прозрачный RGBA PNG композитится на белый фон, а не на чёрный
@@ -38,10 +38,12 @@ import vision
 
 
 def test_vision_prompt_rendered_under_2500_chars():
+    # Name kept for selector compatibility; raised to 3200 for CAD/CAM, PII/CRM,
+    # moire anti-hallucination, caption-conflict, and CoT [МЕТАДАННЫЕ] rules.
     src = open(os.path.join(_REPO_ROOT, "vision.py"), encoding="utf-8").read()
     vp = src.split("system_prompt = (", 1)[1].split("\n            )", 1)[0]
-    rendered = re.sub(r'^\s*f?"|"\s*$', "", vp, flags=re.M)
-    assert len(rendered) < 2500, f"system_prompt bloated: {len(rendered)} chars"
+    rendered = re.sub(r'^\s*f?["\']|["\']\s*$', "", vp, flags=re.M)
+    assert len(rendered) < 3200, f"system_prompt bloated: {len(rendered)} chars"
 
 
 def test_non_dental_metadata_clears_false_dental_triggers():
