@@ -63,28 +63,29 @@ print("\n[1] Каскад ограничен по числу попыток, а 
 check("предел ключей на модель объявлен",
       isinstance(V.VISION_KEYS_PER_MODEL, int) and V.VISION_KEYS_PER_MODEL >= 1,
       f"got {V.VISION_KEYS_PER_MODEL}")
-check("перебор ключей действительно урезан в коде",
-      "available[:VISION_KEYS_PER_MODEL]" in VISION_CODE,
-      "каскад снова пойдёт по всем ключам и вернётся к 891 с")
+check("перебор ключей ограничен дедлайном каскада",
+      "if time.monotonic() >= deadline:" in VISION_CODE,
+      "каскад зрения не проверяет дедлайн перед следующим ключом/моделью")
 keys_google = len(getattr(config, "GOOGLE_KEYS", []) or [])
 check(f"ключей у провайдера больше, чем берём ({keys_google} против {V.VISION_KEYS_PER_MODEL})",
       keys_google > V.VISION_KEYS_PER_MODEL,
       "проверка бессмысленна, если ключей и так мало")
 attempts = V.VISION_MODEL_POOL_SIZE * V.VISION_KEYS_PER_MODEL
-check(f"попыток каскада {attempts}, а не по одной на каждый ключ",
-      attempts <= 8, f"got {attempts}")
+check(f"расчётная ёмкость каскада {attempts} попыток согласована с бюджетом",
+      attempts >= 4 and V.vision_cascade_budget_seconds() <= 600,
+      f"attempts={attempts}, budget={V.vision_cascade_budget_seconds()}")
 check("отказ ключа спасается СЛЕДУЮЩЕЙ моделью, а не следующим ключом",
       V.VISION_MODEL_POOL_SIZE >= 2, "в пуле одна модель — резерва нет вовсе")
 
 print("\n[2] Размер пула в константе совпадает с фактическим кодом")
-# Пул объявлен внутри describe_image, а потолок в main.py считается по
-# константе: расхождение вернёт ту же несогласованность двух чисел.
-pool_block = VISION_SRC.split("models_pool = [", 1)[1].split("]", 1)[0]
-actual_pool = len(re.findall(r'\("', pool_block))
-check(f"в коде {actual_pool} моделей, в константе {V.VISION_MODEL_POOL_SIZE}",
-      actual_pool == V.VISION_MODEL_POOL_SIZE,
+import gemini_client as _gc_vb  # noqa: E402
+
+_vision_cascade = _gc_vb.cascade_for_context({"kind": "vision"})
+actual_pool = len(_vision_cascade)
+check(f"в каскаде {actual_pool} моделей, в константе {V.VISION_MODEL_POOL_SIZE}",
+      max(2, actual_pool) == V.VISION_MODEL_POOL_SIZE,
       "потолок разбора посчитан по неверному размеру пула")
-providers = set(re.findall(r'"(gemini|groq)"', pool_block))
+providers = {prov for _m, prov in _vision_cascade}
 check("в пуле больше одного провайдера", len(providers) >= 2, f"got {providers}")
 
 print("\n[3] Внешний потолок вмещает внутренний бюджет")
@@ -125,13 +126,17 @@ print("\n[6] Проверки выше ловят поломку")
 # проверки, поэтому образцы прогоняются в стороне от check().
 check("сравнение бюджетов видит расхождение", not (891 < 180),
       "проверка вложенности слепа")
-check("детектор урезания перебора поймал бы возврат",
-      "available[:VISION_KEYS_PER_MODEL]" not in "for api_key in available:")
-check("расчёт бюджета зависит от предела ключей",
-      V.vision_cascade_budget_seconds() ==
-      V.AGENTROUTER_VISION_HTTP_TIMEOUT_SECONDS
-      + (V.VISION_MODEL_POOL_SIZE - 1) * V.VISION_KEYS_PER_MODEL
-      * (V.GROQ_HTTP_TIMEOUT_SECONDS + V.VISION_MIN_CALL_INTERVAL_SECONDS),
+check("детектор ограничения дедлайном поймал бы пропажу",
+      "if time.monotonic() >= deadline:" not in "for api_key in available:")
+check("расчёт бюджета зависит от предела ключей и потолка 600с",
+      V.vision_cascade_budget_seconds() == min(
+          600,
+          int(
+              V.AGENTROUTER_VISION_HTTP_TIMEOUT_SECONDS
+              + (V.VISION_MODEL_POOL_SIZE - 1) * V.VISION_KEYS_PER_MODEL
+              * (V.GROQ_HTTP_TIMEOUT_SECONDS + V.VISION_MIN_CALL_INTERVAL_SECONDS)
+          ),
+      ),
       "формула разошлась с проверкой — одна из двух неверна")
 
 print(f"\n{'='*62}\nPASSED: {len(PASS)}   FAILED: {len(FAIL)}")

@@ -256,7 +256,7 @@ def clear_runtime_memory_caches():
             else:
                 media_tools._IMAGE_BASE64_CACHE.clear()
     except Exception as exc:
-        logger.debug("clear_runtime_memory_caches media_tools failed: %s", exc)
+        throttled_log(logging.WARNING, "cache_clear_media_tools", "clear_runtime_memory_caches media_tools failed: %s", exc, logger=logger)
 
     try:
         import vision
@@ -265,7 +265,7 @@ def clear_runtime_memory_caches():
         if hasattr(vision, "_VISION_CACHE") and isinstance(vision._VISION_CACHE, dict):
             vision._VISION_CACHE.clear()
     except Exception as exc:
-        logger.debug("clear_runtime_memory_caches vision failed: %s", exc)
+        throttled_log(logging.WARNING, "cache_clear_vision", "clear_runtime_memory_caches vision failed: %s", exc, logger=logger)
 
     try:
         import blocking_tools
@@ -277,14 +277,14 @@ def clear_runtime_memory_caches():
             else:
                 blocking_tools._WEB_SEARCH_CACHE.clear()
     except Exception as exc:
-        logger.debug("clear_runtime_memory_caches blocking_tools failed: %s", exc)
+        throttled_log(logging.WARNING, "cache_clear_blocking_tools", "clear_runtime_memory_caches blocking_tools failed: %s", exc, logger=logger)
 
     try:
         import gemini_client
         if hasattr(gemini_client, "_GROUNDING_CACHE") and isinstance(gemini_client._GROUNDING_CACHE, dict):
             gemini_client._GROUNDING_CACHE.clear()
     except Exception as exc:
-        logger.debug("clear_runtime_memory_caches gemini_client failed: %s", exc)
+        throttled_log(logging.WARNING, "cache_clear_gemini_client", "clear_runtime_memory_caches gemini_client failed: %s", exc, logger=logger)
 
     try:
         import database
@@ -295,7 +295,7 @@ def clear_runtime_memory_caches():
             except RuntimeError:
                 database.shrink_memory_sync()
     except Exception as exc:
-        logger.debug("clear_runtime_memory_caches database shrink failed: %s", exc)
+        throttled_log(logging.WARNING, "cache_clear_db_shrink", "clear_runtime_memory_caches database shrink failed: %s", exc, logger=logger)
 
 
 def enforce_memory_headroom(limit_mb: float = MEMORY_MAX_MB - 50.0) -> bool:
@@ -592,7 +592,7 @@ def _rotate_watchdog_dump_if_needed(path: str) -> None:
         if os.path.exists(path) and os.path.getsize(path) >= _MAX_WATCHDOG_DUMP_BYTES:
             os.replace(path, f"{path}.1")
     except OSError as exc:
-        logger.debug("watchdog dump rotation skipped for %s: %s", path, exc)
+        throttled_log(logging.WARNING, "watchdog_dump_rotate", "watchdog dump rotation skipped for %s: %s", path, exc, logger=logger)
 
 
 def _arm_c_watchdog() -> None:

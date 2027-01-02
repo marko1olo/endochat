@@ -388,7 +388,7 @@ MEDIA_RECOVERY_LIMIT = max(0, _env_int("STOMCHAT_MEDIA_RECOVERY_LIMIT", 5))
 # пропускной способности: воркер один, разбор снимка десятки секунд, за такт
 # уходит не больше MEDIA_RECOVERY_LIMIT — накопленное сходится за сутки-двое, а
 # не за год, и очередь при этом не забивается.
-MEDIA_RECOVERY_INTERVAL_SECONDS = max(60, _env_int("STOMCHAT_MEDIA_RECOVERY_INTERVAL", 900))
+MEDIA_RECOVERY_INTERVAL_SECONDS = max(60, _env_int("STOMCHAT_MEDIA_RECOVERY_INTERVAL", 1800))
 # Отметка «файл до Vision не дошёл». Пустое media_description означает «ещё не
 # разбирали», и строка с ним возвращается из get_pending_media_message_ids на
 # каждом запуске. Любое непустое значение снимает её с догона; отдельный текст

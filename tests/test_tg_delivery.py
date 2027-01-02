@@ -238,6 +238,8 @@ async def fake_rows(*a, **kw):
 
 
 async def fake_llm(prompt, status_ctx=None, timeout=None):
+    if isinstance(status_ctx, dict) and status_ctx.get("kind") == "response_validator":
+        return type("R", (), {"text": '{"ok": true, "risk_note": "ok", "category": "ok"}'})(), None
     return type("R", (), {"text": "<b>Суть:</b> спор о границе препарирования."})(), None
 
 

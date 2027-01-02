@@ -38,6 +38,7 @@ import media_tools
 
 gc.KEY_COOLDOWN_FILE = os.path.join(_TMPDIR, "key_cooldowns.json")
 gc.BANNED_MODELS_FILE = os.path.join(_TMPDIR, "banned_models.json")
+vision.VISION_CACHE_FILE = os.path.join(_TMPDIR, "vision_cache.json")
 
 GOOGLE_KEYS = [f"gk-{i:02d}-secretpart" for i in range(6)]
 GROQ_KEYS = [f"qk-{i:02d}-secretpart" for i in range(4)]
@@ -93,6 +94,7 @@ def reset(behaviour=None):
     REQUESTS.clear()
     _behaviour.clear()
     _behaviour.update(behaviour or {})
+    vision.clear_vision_cache()
     for path in (gc.KEY_COOLDOWN_FILE, gc.BANNED_MODELS_FILE):
         if os.path.exists(path):
             os.remove(path)
@@ -150,11 +152,8 @@ async def run():
     check("запрос ушёл в Groq", set(keys_used()) <= set(GROQ_KEYS), f"got {keys_used()}")
 
     print("\n[6] 429 в зрении записывает общий кулдаун, а не спит вслепую")
-    reset({
-        "gemini-3.5-flash-lite": Exception("429 Too Many Requests: rate limit"),
-        "gemini-3.1-flash-lite": Exception("429 Too Many Requests: rate limit"),
-        "qwen/qwen3.8-27b": Exception("429 Too Many Requests: rate limit"),
-    })
+    reset({m: Exception("429 Too Many Requests: rate limit")
+           for m, _p in gc.cascade_for_context({"kind": "vision"})})
     await vision.describe_image(["/tmp/fake.jpg"])
     cooled = gc.get_key_cooldowns()
     check("кулдауны записаны на диск", len(cooled) > 0, f"got {cooled}")
@@ -174,10 +173,9 @@ async def run():
     check("ни одного запроса при полностью остывшем пуле", REQUESTS == [], f"got {REQUESTS}")
     check("честно вернулся None", result is None, f"got {result!r}")
 
-    # Каскад зрения стартует со случайной модели (random.randint), поэтому
-    # ниже ошибку задаём ВСЕМ моделям — проверки не должны зависеть от того,
-    # какая выпала первой.
-    ALL_VISION_MODELS = ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "qwen/qwen3.8-27b")
+    # Каскад зрения в is_passive стартует со случайной lite-модели, поэтому
+    # ниже ошибку задаём ВСЕМ моделям единого каскада зрения.
+    ALL_VISION_MODELS = tuple(m for m, _p in gc.cascade_for_context({"kind": "vision"}))
 
     def for_all(exc_factory):
         return {m: exc_factory() for m in ALL_VISION_MODELS}

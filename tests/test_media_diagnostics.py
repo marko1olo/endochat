@@ -137,10 +137,13 @@ async def run():
         data, error = await media_tools.prepare_image_for_analysis(source, timeout=120)
         check("снимок подготовлен", data is not None and error is None, f"error={error!r}")
         if data:
+            from io import BytesIO
             check("на выходе JPEG", data[:2] == b"\xff\xd8", f"первые байты {data[:4]!r}")
+            with Image.open(BytesIO(data)) as out_img:
+                w, h = out_img.size
             check("длинная сторона уменьшена до предела",
-                  len(data) < os.path.getsize(source),
-                  f"{len(data)} против {os.path.getsize(source)} исходных")
+                  max(w, h) <= 1280 and max(w, h) < 1400,
+                  f"размер выхода {w}x{h} из 1400x900 исходных")
     except ImportError:
         check("PIL недоступен — проверка пропущена", True)
 

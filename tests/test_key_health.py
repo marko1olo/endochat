@@ -370,14 +370,12 @@ check("удача по живому ключу чужих пометок не с
 
 # Бан модели снимается тем же правилом: active_models принудительно берёт
 # последнюю забаненную, она отвечает — значит забанена она напрасно.
-_assistant_models = ("deepseek-v4.1-flash", "gpt-6.2-sol", "gemini-helium", "gemini-4-hydrogen",
-                     "gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.6-flash", "gemini-3-flash-preview",
-                     "gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite",
-                     "gemma-4-26b-a4b-it", "gemma-4-31b-it",
-                     "qwen/qwen3.8-27b", "openai/gpt-oss-120b",
-                     "llama-3.3-70b-versatile")
-_last_model = "gemma-4-31b-it"
-reset({_last_model: "ответ резервной", "openai/gpt-oss-120b": "ответ резервной"})
+_assistant_cascade = gc.cascade_for_context({"kind": "assistant"})
+_assistant_models = tuple(dict.fromkeys(
+    [m for m, _p in _assistant_cascade] + ["deepseek-v4.1-flash", "gpt-6.2-sol", "gemini-3.5-flash", "qwen/qwen3.8-27b", "llama-3.3-70b-versatile"]
+))
+_last_model = _assistant_cascade[-1][0]
+reset({_last_model: "ответ резервной"})
 for model in _assistant_models:
     gc.ban_model(model, 1200)
 res = gc.generate_text("вопрос", {"kind": "assistant"})
@@ -568,17 +566,21 @@ print("\n[14] Каскад НЕ начинает запрос, которому 
 # Часы двигает сам запрос: клиент создаётся один раз на попытку, значит момент
 # создания — это момент старта запроса.
 _CLOCK = [1000.0]
-_SPENT = 296.5              # столько «длится» каждый запрос
+_SPENT = 296.5              # столько «длится» каждый запрос (укладывается в выданный timeout)
 _REMAINING_AT_START = []
+_TIMEOUTS_EXCEEDED = []
 _BUDGET = 2100.0            # боевой бюджет сводки
-_USABLE = max(min(_BUDGET, gc.MIN_REQUEST_SECONDS), _BUDGET * gc.BUDGET_RESERVE_SHARE)
+_USABLE, _ = gc._compute_usable_budget(_BUDGET)
 _DEADLINE = _CLOCK[0] + _USABLE
 _real_monotonic = gc.time.monotonic
 
 
 def clock_client_maker(api_key, base_url, timeout=30.0):
-    _REMAINING_AT_START.append(_DEADLINE - _CLOCK[0])
-    _CLOCK[0] += _SPENT
+    rem_now = _DEADLINE - _CLOCK[0]
+    _REMAINING_AT_START.append(rem_now)
+    if timeout > rem_now + 0.05:
+        _TIMEOUTS_EXCEEDED.append((round(timeout, 2), round(rem_now, 2)))
+    _CLOCK[0] += min(_SPENT, max(0.0, float(timeout)))
     return fake_client_maker(api_key, base_url, timeout=timeout)
 
 
@@ -604,8 +606,8 @@ _late = [r for r in _REMAINING_AT_START[1:] if r < gc.MIN_REQUEST_SECONDS]
 check("ни один запрос не начат с остатком меньше минимального",
       not _late, f"начаты с остатком {[round(r, 1) for r in _late]} с")
 check("часы каскада не перешли за родительский дедлайн",
-      _CLOCK[0] <= _DEADLINE,
-      f"израсходовано {_CLOCK[0] - 1000.0:.0f} с при разрешённых {_USABLE:.0f}")
+      _CLOCK[0] <= _DEADLINE + 0.05 and not _TIMEOUTS_EXCEEDED,
+      f"израсходовано {_CLOCK[0] - 1000.0:.0f} с при разрешённых {_USABLE:.0f}, превышения timeout: {_TIMEOUTS_EXCEEDED}")
 check("остановка названа исчерпанием бюджета, а не общим провалом",
       (gc.get_last_failure() or {}).get("reason") == "budget_exhausted",
       f"got {gc.get_last_failure()}")

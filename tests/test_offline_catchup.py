@@ -515,7 +515,11 @@ async def run_all():
         ev_904 = MagicMock(); ev_904.chat_id = 888002; ev_904.message = pm_904
         await main.handle_private_message(ev_903)
         await main.handle_private_message(ev_904)
-        await asyncio.sleep(4.2)  # ждём тишины debouncing-бандлинга (до 3.5с) + обработку
+        # Для фото без подписи quiet_target увеличен до 8.0с (до 15.0с max); ждём события, а не 4.2с.
+        for _ in range(120):
+            if any(c[0] == "bundle" and c[1] == [903, 904] for c in pm_txt_calls):
+                break
+            await asyncio.sleep(0.1)
         check("офлайн-пачка ЛС (текст+фото) склеена и обработана",
               any(c[0] == "bundle" and c[1] == [903, 904] for c in pm_txt_calls),
               f"got {pm_txt_calls}")

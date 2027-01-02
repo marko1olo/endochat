@@ -117,22 +117,26 @@ class TestVoiceMediaInquisitor(unittest.TestCase):
         self.assertIn("ProTaper", norm2)
         self.assertIn("Reciproc", norm2)
 
-        # 2. Инструменты и диагностика
+        # 2. Инструменты и диагностика (не портим общеязыковое слово «мета» — укр. «головна мета лікування»)
         norm3 = blocking_tools.normalize_dental_transcription(
-            "наложили рубер дам и кафердам, промыли гипохлорид, закрыли перфорацию мета, "
+            "наложили рубер дам и кафердам, промыли гипохлорид, закрыли перфорацию про рут мта, "
             "провели де по форез, включили эндамотор и апекс локатор, задействовали ультразвуковой эндо чак, "
             "замерили эод м, сняли био пленка"
         )
         self.assertIn("раббердам", norm3)
         self.assertIn("коффердам", norm3)
         self.assertIn("гипохлорит натрия", norm3)
-        self.assertIn("МТА", norm3)
+        self.assertIn("ProRoot MTA", norm3)
         self.assertIn("депофорез", norm3)
         self.assertIn("эндомотор", norm3)
         self.assertIn("апекслокатор", norm3)
         self.assertIn("эндочак", norm3)
         self.assertIn("ЭОДМ", norm3)
         self.assertIn("биопленка", norm3)
+        self.assertEqual(
+            blocking_tools.normalize_dental_transcription("головна мета лікування"),
+            "головна мета лікування",
+        )
 
         # 3. Числа зубов по FDI (включая диктовку "зуб 3.6", "зуб 3,6" и "зуб три точка шесть")
         norm4 = blocking_tools.normalize_dental_transcription("болит зуб сорок шесть и зуб один один, а также зуб сорок семь")

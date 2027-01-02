@@ -120,13 +120,13 @@ nests("извлечение кадра", M.MEDIA_FRAME_TIMEOUT_SECONDS,
 # пробуются никогда — внешний таймаут срабатывает первым.
 # Пул моделей объявлен внутри функции, поэтому считаем его по исходнику: он и
 # задаёт, сколько раз каскад заплатит паузой троттлинга.
-import io as _io  # noqa: E402
-import re as _re  # noqa: E402
+import gemini_client as _gc_b  # noqa: E402
 
-_vision_src = _io.open("vision.py", encoding="utf-8").read()
-_pool_block = _vision_src.split("models_pool = [", 1)[1].split("]", 1)[0]
-_pool_size = len(_re.findall(r'\("', _pool_block))
-check("пул моделей зрения найден в исходнике", _pool_size >= 2, f"got {_pool_size}")
+_vision_cascade = _gc_b.cascade_for_context({"kind": "vision"})
+_pool_size = V.VISION_MODEL_POOL_SIZE
+check("размер пула зрения совпадает с единым каскадом",
+      _pool_size >= 2 and _pool_size == max(2, len(_vision_cascade)),
+      f"got pool_size={_pool_size}, cascade={len(_vision_cascade)}")
 if _pool_size >= 2:
     worst = V.VISION_MIN_CALL_INTERVAL_SECONDS * _pool_size
     check(f"пауза троттлинга зрения x {_pool_size} моделей ({worst:g} с) "
@@ -182,6 +182,8 @@ check("перебор всех ключей укладывается в роди
       f"{_worst:.0f} с против {_parent:.0f} с — последние ключи недостижимы")
 check("на попытку остаётся время на соединение", _per_attempt >= 5,
       f"{_per_attempt:.1f} с — запрос не успеет даже соединиться")
+import io as _io  # noqa: E402
+
 _src = _io.open("gemini_client.py", encoding="utf-8").read()
 check("расшифровка принимает бюджет извне",
       "def transcribe_audio_bytes_or_file(file_path, timeout=None)" in _src,

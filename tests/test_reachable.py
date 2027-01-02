@@ -323,8 +323,48 @@ def run_command_checks():
     help_block = source.split("💡 <b>Команды в ЛС:</b>", 1)[1] \
                        .split("await bot_client", 1)[0]
     bullets = set(re.findall(r"• /(\w+)", help_block))
+    # Синонимы и алиасы, ведущие в уже объявленную каноническую команду (без раздувания /help).
+    alias_to_canonical = {
+        "/delete": "del", "/wipe": "del",
+        "/emergency": "sos", "/осложнение": "sos", "/осложнения": "sos",
+        "/спасите": "sos", "/факап": "sos",
+        "/encyclopedia": "wiki",
+        "/find": "search",
+        "/insurance": "consultation", "/консультация": "consultation",
+        "/согласование": "consultation", "/экспертиза": "consultation",
+        "/saved": "bookmarks", "/закладки": "bookmarks",
+        "/start_consult": "start",
+        "/x_ray": "xray", "/визиограф": "xray",
+        "/анестезия": "anes", "/артикаин": "anes",
+        "/лидокаин": "anes", "/мепивакаин": "anes",
+        "/антибиотики": "pharma", "/нпвп": "pharma",
+        "/выбор": "vs", "/материал": "vs", "/сравнить": "vs",
+        "/дневник": "record",
+        "/настройки": "settings",
+        "/пациент": "translate", "/переводчик": "translate", "/сленг": "translate",
+        "/протокол": "protocols", "/протоколы": "protocols",
+        "/профиль": "profile",
+        "/соматика": "rx",
+        "/сохранение": "preserve",
+        "/сохранить": "save",
+        "/торк": "torque",
+    }
+    admin_only_pm_cmds = {"/backup", "/ops"}
+    main_source = io.open(os.path.join(_ORIGINAL_CWD, "main.py"), encoding="utf-8").read()
+    check("админ-команда /ops защищена проверкой get_admin_user_ids",
+          "def _handle_admin_ops_command" in main_source
+          and "chat_id not in get_admin_user_ids()" in main_source.split("def _handle_admin_ops_command", 1)[1][:600])
+    check("админ-команда /backup зарегистрирована через отдельный handler",
+          "_ADMIN_BACKUP_HANDLER" in source)
     for cmd in sorted(handled):
-        named = (cmd.lstrip("/") in menu) or (cmd.lstrip("/") in bullets) or (cmd in help_block)
+        if cmd in admin_only_pm_cmds:
+            continue
+        bare = cmd.lstrip("/")
+        canonical = alias_to_canonical.get(cmd)
+        named = (
+            bare in menu or bare in bullets or cmd in help_block
+            or (canonical is not None and (canonical in menu or canonical in bullets or f"/{canonical}" in help_block))
+        )
         check(f"{cmd} названа врачу", named,
               f"обрабатывается в {handled[cmd]}, а узнать о ней негде")
     print(f"      обрабатывается {len(handled)}, пунктом меню {len(menu)}, "
@@ -376,7 +416,7 @@ def run_command_checks():
     check("чужая команда не опознаётся", assistant.resolve_group_command("/quiz") is None)
 
     print("\n[5.2] Объявление не разошлось с разбором в main.py")
-    main_cmds = set(dispatched_commands(os.path.join(_ORIGINAL_CWD, "main.py")))
+    main_cmds = set(dispatched_commands(os.path.join(_ORIGINAL_CWD, "main.py"))) - {"/ops"}
     declared = {a for _n, aliases, _k, _d in assistant.GROUP_COMMANDS for a in aliases}
     check("все групповые команды main.py объявлены в GROUP_COMMANDS",
           main_cmds <= declared, f"не объявлены: {sorted(main_cmds - declared)}")

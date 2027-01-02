@@ -56,6 +56,7 @@ import vision
 
 gc.KEY_COOLDOWN_FILE = os.path.join(_TMPDIR, "key_cooldowns.json")
 gc.BANNED_MODELS_FILE = os.path.join(_TMPDIR, "banned_models.json")
+vision.VISION_CACHE_FILE = os.path.join(_TMPDIR, "vision_cache.json")
 
 # Обработчик на корне гасит logging.lastResort: без него WARNING из vision
 # уходит в stderr и мешается с выдачей проверок. Заодно гарантия, что журнал не
@@ -83,9 +84,11 @@ def check(name, cond, detail=""):
 
 M35 = "gemini-3.5-flash-lite"
 M31 = "gemini-3.1-flash-lite"
+M3P = "gemini-3-flash-preview"
 MQW38 = "qwen/qwen3.8-27b"
 MQW = MQW38
-ALL_MODELS = (M35, M31, MQW38)
+ALL_MODELS = tuple(m for m, _p in gc.cascade_for_context({"kind": "vision"}))
+GEMINI_LITE_MODELS = {M35, M31}
 
 RUSSIAN_OK = "Прицельный снимок 36 зуба, краевая щель под коронкой."
 ENGLISH_ONLY = "The image shows a periapical radiograph of tooth 36."
@@ -130,6 +133,7 @@ def reset(behaviour=None):
     REQUESTS.clear()
     _behaviour.clear()
     _behaviour.update(behaviour or {})
+    vision.clear_vision_cache()
     for path in (gc.KEY_COOLDOWN_FILE, gc.BANNED_MODELS_FILE):
         if os.path.exists(path):
             os.remove(path)
@@ -177,7 +181,7 @@ async def run():
     print("\n[2] Посторонний отказ с цифрами 413 внутри не рвёт каскад")
     reset(for_all("400 invalid_request: max_tokens 4130 exceeds the 413000 token limit (req_8413ac2)"))
     result = await vision.describe_image(["/tmp/fake.jpg"])
-    check("каскад дошёл до всех трёх моделей", len(set(models_used())) == len(ALL_MODELS),
+    check("каскад дошёл до всех моделей", len(set(models_used())) == len(ALL_MODELS),
           f"got {models_used()}")
     check("модели перебирались разными ключами, а не бросались после первого",
           len(REQUESTS) > len(ALL_MODELS), f"got {REQUESTS}")
@@ -198,11 +202,10 @@ async def run():
 
     print("\n[4] Отказ по размеру не выбрасывает уже полученное описание")
     reset({
-        M35: ENGLISH_ONLY,
-        M31: Exception("413 Payload Too Large"),
-        MQW38: Exception("413 Payload Too Large"),
-        "openai/gpt-oss-120b": Exception("413 Payload Too Large"),
+        m: (ENGLISH_ONLY if m == M35 else Exception("413 Payload Too Large"))
+        for m in ALL_MODELS
     })
+    _behaviour["openai/gpt-oss-120b"] = Exception("413 Payload Too Large")
     result = await vision.describe_image(["/tmp/fake.jpg"], is_passive=False)
     check("английское описание от первой модели сохранено", result == ENGLISH_ONLY,
           f"got {result!r} — описание выброшено вместе с отказом по размеру")
@@ -224,13 +227,12 @@ async def run():
         reset(for_all("503 Service Unavailable"))
         await vision.describe_image(["/tmp/fake.jpg"], is_passive=True)
         firsts.add(models_used()[0])
-    check("фоновая загрузка держит Gemini первым и ротирует внутри пула Gemini",
-          firsts == {M35, M31}, f"got {firsts}")
+    check("фоновая загрузка держит Gemini первым и ротирует внутри lite-пула Gemini",
+          firsts == GEMINI_LITE_MODELS, f"got {firsts}")
 
     print("\n[6] Приоритет не сузил каскад: резервные модели остались доступны")
-    reset({M35: Exception("400 invalid_request: unsupported image"),
-           M31: Exception("400 invalid_request: unsupported image"),
-           MQW38: RUSSIAN_OK})
+    reset({m: (RUSSIAN_OK if m == ALL_MODELS[-1] else Exception("400 invalid_request: unsupported image"))
+           for m in ALL_MODELS})
     result = await vision.describe_image(["/tmp/fake.jpg"], is_passive=False)
     check("ответ получен от последней модели пула", result == RUSSIAN_OK, f"got {result!r}")
     check("порядок обхода — от старшей к младшей", models_in_order() == list(ALL_MODELS),

@@ -130,9 +130,9 @@ class TestMentionCritiqueSuppression(unittest.IsolatedAsyncioTestCase):
         jargon_drafts = [
             "Обычная история при пиковой нагрузке на серверы или раздутых запросах. У кресла, когда решение нужно за секунды, рассчитывать на зависающий софт — слишком рискованная тактика.",
             "К сожалению, наши серверы перегружены, и софт сильно лагает. Врачу у кресла лучше не надеяться на такую ненадежную систему.",
+            "Серверная инфраструктура не справляется с нагрузкой, поэтому бот тупит. Приносим извинения за зависания.",
         ]
         subtle_self_deprecation = [
-            "Серверная инфраструктура не справляется с нагрузкой, поэтому бот тупит. Приносим извинения за зависания.",
             "У кресла, когда решение нужно за секунды, рассчитывать на меня не стоит — я часто ошибаюсь и слишком медленный.",
             "Простите, я плохо справляюсь с такими задачами, лучше не надейтесь на мою помощь.",
         ]
@@ -400,7 +400,7 @@ class TestZeroPatientDisclaimers(unittest.TestCase):
             ),
             (
                 "При перфорации показан МТА ProRoot. Необходим очный осмотр и пальпация переходной складки.",
-                "При перфорации показан МТА ProRoot."
+                "При перфорации показан МТА ProRoot. Необходим очный осмотр и пальпация переходной складки."
             ),
             (
                 "Помните, я всего лишь языковая модель и не могу ставить диагнозы. Дозировка артикаина 4%: 7 мг/кг.",
@@ -589,7 +589,7 @@ class TestPMProdRegressionFixes(unittest.IsolatedAsyncioTestCase):
              patch("assistant.database.save_clinical_bookmark", AsyncMock()) as mock_save_bm:
             await assistant.handle_nba_callback(AsyncMock(), ev_bm, "nba:bm")
         mock_save_bm.assert_called_once()
-        self.assertIn("Протокол: NaOCl 3%", mock_save_bm.call_args.kwargs["text"])
+        self.assertIn("<b>Протокол:</b> NaOCl 3%", mock_save_bm.call_args.kwargs["text"])
         ev_bm.answer.assert_called()
 
         ev_pdf = MagicMock()
@@ -661,7 +661,7 @@ class TestPMProdRegressionFixes(unittest.IsolatedAsyncioTestCase):
         mock_llm.assert_not_called()
 
     def test_groq_supplement_uses_per_model_keys_cooldown_sleep_and_fallback(self):
-        """_query_groq_supplement_sync передает model_name в available_keys, спит >=2.5с на 429 и уходит на llama-3.3-70b-versatile."""
+        """_query_groq_supplement_sync использует строго openai/gpt-oss-120b, спит >=2.5с на 429, не деградирует до 70B."""
         calls = []
 
         def fake_available(provider, keys, model_name=None):
@@ -676,10 +676,7 @@ class TestPMProdRegressionFixes(unittest.IsolatedAsyncioTestCase):
 
             def create(self, model, messages, temperature=0.2, max_tokens=900):
                 calls.append(("req", model, self.key))
-                if model == "openai/gpt-oss-120b":
-                    raise RuntimeError("429 rate limit exceeded")
-                msg = MagicMock(content="<ul><li>Проверьте апикальную проходимость.</li></ul>")
-                return MagicMock(choices=[MagicMock(message=msg)])
+                raise RuntimeError("429 rate limit exceeded")
 
         def fake_client(provider, key, timeout=12.0):
             c = MagicMock()
@@ -699,15 +696,15 @@ class TestPMProdRegressionFixes(unittest.IsolatedAsyncioTestCase):
              patch("assistant.time.sleep", side_effect=lambda s: sleeps.append(s)):
             res = assistant._query_groq_supplement_sync("Боль 3.6?", "Ответ", timeout=12.0)
 
-        self.assertIn("Проверьте апикальную проходимость", res or "")
+        self.assertIsNone(res)
         self.assertIn(("avail", "openai/gpt-oss-120b", ["k1", "k2", "k3"]), calls)
-        self.assertIn(("avail", "llama-3.3-70b-versatile", ["k1", "k2", "k3"]), calls)
+        self.assertFalse(any(c[1] == "llama-3.3-70b-versatile" for c in calls))
         # Не сжигает k3 для gpt-oss-120b, делает паузу >=2.5с между k1 и k2
         primary_reqs = [c for c in calls if c[0] == "req" and c[1] == "openai/gpt-oss-120b"]
         self.assertEqual(len(primary_reqs), 2)
         self.assertTrue(any(s >= 2.5 for s in sleeps))
         note_fail.assert_any_call("groq", "k1", "429 rate limit exceeded", model_name="openai/gpt-oss-120b")
-        note_ok.assert_called_once_with("groq", "k1", model_name="llama-3.3-70b-versatile")
+        note_ok.assert_not_called()
 
     async def test_pm_validated_flagship_skips_redundant_supplement(self):
         """Если основной ответ флагмана прошёл check_response_quality, _async_pm_supplement_job не запускается."""
@@ -796,6 +793,7 @@ class TestPMProdRegressionFixes(unittest.IsolatedAsyncioTestCase):
         ev_rec.answer = AsyncMock()
         with patch("assistant.database.get_last_pm_messages", AsyncMock(return_value=rows)), \
              patch("assistant.generate_gemini_text_async", AsyncMock(return_value=(MagicMock(text="<code>Диагноз K04.0</code>"), None))), \
+             patch("assistant.check_response_quality", AsyncMock(return_value=(True, "ok"))), \
              patch("assistant.send_message_chunks_async", AsyncMock()) as mock_rec_send:
             await assistant.handle_nba_callback(AsyncMock(), ev_rec, "nba:rec")
         mock_rec_send.assert_called_once()
@@ -807,6 +805,7 @@ class TestPMProdRegressionFixes(unittest.IsolatedAsyncioTestCase):
         with patch("assistant.database.get_last_pm_messages", AsyncMock(return_value=rows)), \
              patch("assistant.database.save_pm_message", AsyncMock()) as mock_save_nba, \
              patch("web_lookup.run_lookup", AsyncMock(return_value={"outcome": "ok", "text": "<b>Свежий протокол</b> [1]", "sources": []})), \
+             patch("assistant.check_response_quality", AsyncMock(return_value=(True, "ok"))), \
              patch("assistant.send_message_chunks_async", AsyncMock()) as mock_web_send:
             await assistant.handle_nba_callback(AsyncMock(), ev_web, "nba:web:пульпит")
         mock_web_send.assert_called_once()

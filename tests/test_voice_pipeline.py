@@ -438,9 +438,30 @@ check("незнакомый контейнер конвертируется", bo
 _gc._ffmpeg_to = _ffmpeg_real
 
 _gc_src = _io.open("gemini_client.py", encoding="utf-8").read()
-check("у ffmpeg есть таймаут",
-      "timeout=120" in _gc_src.split("def _ffmpeg_to", 1)[1][:900],
-      "без таймаута ffmpeg на битом файле висит бесконечно")
+_seen_ff_timeouts = []
+_orig_probe_ff = _gc._probe_ffmpeg
+_orig_bin_resolved = list(_gc._FFMPEG_RESOLVED)
+_orig_sp_run = _sp.run
+
+
+def _spy_ff_run(cmd, **kw):
+    _seen_ff_timeouts.append(kw.get("timeout"))
+    raise RuntimeError("spy_stop")
+
+
+_gc._FFMPEG_RESOLVED[:] = ["ffmpeg_spy_bin"]
+_gc._probe_ffmpeg = lambda path: True
+_sp.run = _spy_ff_run
+try:
+    _gc._ffmpeg_to(_fake_audio("t1.amr", 64), os.path.join(_audio_tmp, "t1.wav"), ["-ar", "16000"])
+    _gc._ffmpeg_to(_fake_audio("t2.amr", 64), os.path.join(_audio_tmp, "t2.wav"), ["-ar", "16000"], timeout=7.5)
+finally:
+    _sp.run = _orig_sp_run
+    _gc._probe_ffmpeg = _orig_probe_ff
+    _gc._FFMPEG_RESOLVED[:] = _orig_bin_resolved
+check("у ffmpeg есть таймаут (по умолчанию 120с и явный override)",
+      _seen_ff_timeouts == [120.0, 7.5],
+      f"ожидались таймауты [120.0, 7.5], получены {_seen_ff_timeouts}")
 
 # Размер PCM задан форматом ТОЧНО, поэтому кратность считается, а не берётся из
 # комментария: 16 кГц × 16 бит × моно = 32 000 Б/с против ~3.9 кБ/с у opus.

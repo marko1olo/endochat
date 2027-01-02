@@ -119,6 +119,8 @@ def reset():
 
 
 async def stub_llm(prompt, status_ctx=None, timeout=None, **kwargs):
+    if isinstance(status_ctx, dict) and status_ctx.get("kind") == "response_validator":
+        return type("R", (), {"text": '{"ok": true, "risk_note": "ok", "category": "ok"}'})(), None
     return type("R", (), {"text": "Ответ ассистента по существу вопроса."})(), None
 
 

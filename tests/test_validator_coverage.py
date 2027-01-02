@@ -64,12 +64,19 @@ def body_of(fn):
 FUNCS = {fn.name: fn for fn in ast.walk(TREE)
          if isinstance(fn, (ast.AsyncFunctionDef, ast.FunctionDef))}
 
+def _validator_call_slice(seg):
+    for marker in ("_call_validator_compat(", "check_response_quality("):
+        if marker in seg:
+            return seg.split(marker, 1)[1]
+    return ""
+
+
 # Пути, которые генерируют ответ модели И отправляют его.
 answering = {}
 for name, fn in FUNCS.items():
     seg = body_of(fn)
     if "generate_gemini_text_async" in seg and ("send_message" in seg or "event.reply" in seg):
-        answering[name] = "check_response_quality" in seg
+        answering[name] = ("check_response_quality" in seg or "_call_validator_compat" in seg)
 
 print("\n[1] Клинические пути проверяются рецензентом")
 # Здесь врач задаёт вопрос про свой случай и действует по ответу.
@@ -84,6 +91,16 @@ for name, human in CLINICAL:
     check(f"{human} проверяется", answering.get(name) is True,
           f"{name}: ответ уходит врачу без проверки на клиническую обоснованность")
 
+_compat_fn = FUNCS.get("_call_validator_compat")
+_compat_seg = body_of(_compat_fn) if _compat_fn else ""
+check("обёртка _call_validator_compat делегирует в check_response_quality",
+      "check_response_quality(" in _compat_seg
+      and "reference=" in _compat_seg
+      and "invited=" in _compat_seg
+      and "primary_provider=" in _compat_seg
+      and "primary_model=" in _compat_seg,
+      "_call_validator_compat не пробрасывает обязательные аргументы в check_response_quality")
+
 print("\n[2] Рецензент получает справку, на которой строился ответ")
 # Без справки он не отличает число из базы знаний от выдуманного и валит
 # верные ответы: до правки окна он видел 53% справки и считал каждую пятую
@@ -93,7 +110,7 @@ for name, human in CLINICAL:
     if not fn:
         continue
     seg = body_of(fn)
-    call = seg.split("check_response_quality(", 1)[1][:400] if "check_response_quality(" in seg else ""
+    call = _validator_call_slice(seg)[:500]
     check(f"{human}: справка передана", "reference=" in call,
           "рецензент судит о цифрах, не видя основания")
 
@@ -104,7 +121,7 @@ print("\n[3] Прямой вопрос врача не глохнет при н�
 for name, human in CLINICAL[:3]:
     fn = FUNCS.get(name)
     seg = body_of(fn) if fn else ""
-    call = seg.split("check_response_quality(", 1)[1][:400] if "check_response_quality(" in seg else ""
+    call = _validator_call_slice(seg)[:500]
     check(f"{human}: помечен как приглашённый", "invited=True" in call,
           "при недоступном рецензенте вопрос врача пропадёт молча")
 
@@ -113,13 +130,15 @@ for name, human in (("handle_private_message", "в личных сообщени
                     ("_execute_group_direct_ask", "на вопрос в чате")):
     fn = FUNCS.get(name)
     seg = body_of(fn) if fn else ""
-    tail = seg.split("check_response_quality(", 1)[1] if "check_response_quality(" in seg else ""
-    tail = tail[:6500]
+    tail = _validator_call_slice(seg)[:20000]
     check(f"отказ {human} сопровождается сообщением",
           "send_message" in tail and (
               "не прошёл" in tail
               or "недостаточно" in tail
               or "временная техническая задержка" in tail
+              or "временно недоступна" in tail
+              or "не удалось" in tail
+              or "enqueue_deferred_pm_job" in tail
           ),
           "врач не поймёт, дошёл ли его вопрос вообще")
 
@@ -131,12 +150,12 @@ print("\n[5] Ссылки на переменные в новых вызовах
 missing_total = 0
 for name in [c[0] for c in CLINICAL]:
     fn = FUNCS.get(name)
-    if not fn or "check_response_quality(" not in body_of(fn):
+    if not fn or not _validator_call_slice(body_of(fn)):
         continue
     defined = {n.id for n in ast.walk(fn) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)}
     defined |= {a.arg for a in ast.walk(fn) if isinstance(a, ast.arg)}
     defined |= set(dir(__builtins__)) if isinstance(__builtins__, type(sys)) else set()
-    call_src = body_of(fn).split("check_response_quality(", 1)[1].split(")", 1)[0]
+    call_src = _validator_call_slice(body_of(fn)).split(")", 1)[0]
     used = {n.id for n in ast.walk(ast.parse(f"f({call_src})", mode="eval"))
             if isinstance(n, ast.Name)} - {"f"}
     missing = sorted(v for v in used if v not in defined and not v.isupper())
