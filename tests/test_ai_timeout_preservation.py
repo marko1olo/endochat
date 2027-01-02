@@ -225,9 +225,14 @@ def test_outreach_stays_on_fast_low_cascade_and_heavy_timeout_caps_fallbacks():
     assert cap_25 <= 10.0, f"Expected first model capped <= 10.0s on 25s budget, got {cap_25}s"
     assert (23.7 - cap_25) >= 13.0
 
-    # SMART_20RPD_MODELS защищены в фоновых и триаж-каскадах, response_validator начинается с 3.5-flash-lite
-    assert gemini_client.cascade_for_context({"kind": "response_validator"})[0] == ("gemini-3.5-flash-lite", "gemini")
-    assert gemini_client.cascade_for_context({"kind": "response_validator"})[1] == ("gemini-3-flash-preview", "gemini")
+    # SMART_20RPD_MODELS защищены в фоновых и триаж-каскадах;
+    # response_validator использует сильные 1M-модели во главе (3-flash-preview -> helium -> 3.8-flash).
+    val_cas_check = gemini_client.cascade_for_context({"kind": "response_validator"})
+    assert val_cas_check[0] == ("gemini-3-flash-preview", "gemini")
+    assert val_cas_check[1] == ("gemini-helium", "gemini")
+    assert val_cas_check[2] == ("gemini-3.8-flash", "gemini")
+    assert all(p != "agentrouter" for _, p in val_cas_check)
+    assert all("3.1-flash-lite" not in m for m, _ in val_cas_check)
     for bg_kind in ("daemon_memory", "protocol_extraction"):
         bg_cas = gemini_client.cascade_for_context({"kind": bg_kind})
         assert not any(m in gemini_client.SMART_20RPD_MODELS for m, _ in bg_cas), f"20-RPD leaked into {bg_kind}: {bg_cas}"
@@ -295,9 +300,9 @@ def test_outreach_stays_on_fast_low_cascade_and_heavy_timeout_caps_fallbacks():
 
     assert res is not None and "36" in res.text
     by_model = {m: t for _p, m, t in seen}
-    assert by_model["deepseek-v4.1-flash"] <= 110.0
-    assert by_model["gemini-helium"] <= 35.0
-    assert by_model["gemini-4-hydrogen"] <= 25.0
+    assert by_model["deepseek-v4.1-flash"] <= 180.0
+    assert by_model["gemini-helium"] <= 75.0
+    assert by_model["gemini-4-hydrogen"] <= 45.0
     assert by_model["gemini-3.6-flash"] > 0
 
 
@@ -466,10 +471,10 @@ def test_heavy_timeouts_seen_persists_across_media_rounds():
 
     assert res is not None and res.text == "OK_MEDIA"
     # Round 1: helium (1st timeout -> count=1), 3.6-flash (2nd timeout -> count=2)
-    # Round 2: helium must already be capped <= 25s (not reset to 120s+!)
+    # Round 2: helium must already be capped <= 45s (not reset to 120s+!)
     assert len(timeouts_seen) == 3
     assert timeouts_seen[2][0] == "gemini-helium"
-    assert timeouts_seen[2][1] <= 25.0, f"Expected cross-round cap <=25s, got {timeouts_seen}"
+    assert timeouts_seen[2][1] <= 45.0, f"Expected cross-round cap <=45s, got {timeouts_seen}"
 
 
 def test_solkoseril_regulatory_claim_accurate():
@@ -613,9 +618,9 @@ def test_budget_math_25_60_120_360_and_validator_cap():
         attempts_planned=1,
         had_prior_attempt=True,
     )
-    assert t_360_gpt <= 60.0, f"gpt-oss-120b ate {t_360_gpt}s instead of <=60.0s!"
+    assert t_360_gpt <= 90.0, f"gpt-oss-120b ate {t_360_gpt}s instead of <=90.0s!"
 
-    # 6. response_validator budget >= 100s -> first model capped <= 30.0s
+    # 6. response_validator (HIGH) budget >= 120s -> generous ceiling <= 90.0s (not choked to 30s!)
     val_cas = gemini_client.cascade_for_context({"kind": "response_validator"})
     t_val_120 = gemini_client.compute_call_timeout(
         provider=val_cas[0][1],
@@ -626,13 +631,13 @@ def test_budget_math_25_60_120_360_and_validator_cap():
         timeout=120.0,
         is_triage=False,
         is_chatbot=False,
-        thinking_level="MEDIUM",
+        thinking_level="HIGH",
         summary_kinds=frozenset(),
         kind="response_validator",
         attempt=0,
         attempts_planned=1,
     )
-    assert t_val_120 <= 30.0, f"response_validator cap failed on 120s budget: {t_val_120}"
+    assert 60.0 <= t_val_120 <= 90.0, f"response_validator HIGH cap wrong on 120s budget: {t_val_120}"
     t_val_120_flag = gemini_client.compute_call_timeout(
         provider=val_cas[0][1],
         model_name=val_cas[0][0],
@@ -642,14 +647,14 @@ def test_budget_math_25_60_120_360_and_validator_cap():
         timeout=120.0,
         is_triage=False,
         is_chatbot=False,
-        thinking_level="MEDIUM",
+        thinking_level="HIGH",
         summary_kinds=frozenset(),
         kind="response_validator",
         attempt=0,
         attempts_planned=1,
         is_validator=True,
     )
-    assert t_val_120_flag <= 30.0, f"response_validator cap failed with is_validator=True: {t_val_120_flag}"
+    assert 60.0 <= t_val_120_flag <= 90.0, f"response_validator HIGH cap wrong with is_validator=True: {t_val_120_flag}"
 
 
 def test_create_decision_proxy_cache_strict_200_407_and_fixed_ttl():
@@ -774,3 +779,455 @@ def test_create_decision_proxy_cache_strict_200_407_and_fixed_ttl():
     assert err407 is None and ans407["q"]["noul"] == 0.85
     assert seen_407 == [proxy_url, None]
     assert gemini_client._DECISION_PREFERRED_PROXY is None
+
+
+def test_validator_no_key_split_poll_ceiling_and_pm_chat_post_hang_helium():
+    """Проверяет:
+    1. response_validator при timeout=120.0 и attempts_planned=4 получает полный потолок 90.0с (без деления на ключи).
+    2. poll_content_gen при timeout=150.0 получает >= 120.0с (не 60.0с).
+    3. poll_clinical_review держит qwen/qwen3.8-27b в хвосте после gemini-3.5-flash-lite.
+    4. pm_chat 360с после полного hang deepseek (180с) оставляет gemini-helium >= 35.0с.
+    """
+    import tempfile
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    # 1. response_validator при timeout=120.0 и attempts_planned=4 -> 90.0 (не ~25.75s)
+    val_cas = gemini_client.cascade_for_context({"kind": "response_validator"})
+    t_val_4keys = gemini_client.compute_call_timeout(
+        provider=val_cas[0][1],
+        model_name=val_cas[0][0],
+        model_index=0,
+        active_cascade=val_cas,
+        remaining_time=117.0,
+        timeout=120.0,
+        is_triage=False,
+        is_chatbot=False,
+        thinking_level="HIGH",
+        summary_kinds=frozenset(),
+        kind="response_validator",
+        attempt=0,
+        attempts_planned=4,
+        is_validator=True,
+    )
+    assert t_val_4keys == 90.0, f"Expected 90.0s without key splitting, got {t_val_4keys}s"
+
+    t_val_4keys_by_kind = gemini_client.compute_call_timeout(
+        provider=val_cas[0][1],
+        model_name=val_cas[0][0],
+        model_index=0,
+        active_cascade=val_cas,
+        remaining_time=117.0,
+        timeout=120.0,
+        is_triage=False,
+        is_chatbot=False,
+        thinking_level="HIGH",
+        summary_kinds=frozenset(),
+        kind="response_validator",
+        attempt=0,
+        attempts_planned=4,
+    )
+    assert t_val_4keys_by_kind == 90.0, f"Expected 90.0s via kind='response_validator', got {t_val_4keys_by_kind}s"
+
+    # 2. poll_content_gen при timeout=150.0 -> >= 120.0 (не 60.0)
+    poll_cas = gemini_client.cascade_for_context({"kind": "poll_content_gen"})
+    t_poll_150 = gemini_client.compute_call_timeout(
+        provider=poll_cas[0][1],
+        model_name=poll_cas[0][0],
+        model_index=0,
+        active_cascade=poll_cas,
+        remaining_time=147.0,
+        timeout=150.0,
+        is_triage=False,
+        is_chatbot=False,
+        thinking_level="HIGH",
+        summary_kinds=frozenset(),
+        kind="poll_content_gen",
+        attempt=0,
+        attempts_planned=1,
+    )
+    assert 120.0 <= t_poll_150 <= 150.0, f"Expected poll_content_gen >=120.0s on 150s budget, got {t_poll_150}s"
+
+    # 3. poll_clinical_review: qwen/qwen3.8-27b в хвосте после gemini-3.5-flash-lite
+    with patch.object(gemini_client, "provider_pool", side_effect=lambda p: ["k"] if p in ("agentrouter", "gemini", "groq") else []):
+        rev_ar = gemini_client.cascade_for_context({"kind": "poll_clinical_review"})
+    assert rev_ar.index(("qwen/qwen3.8-27b", "groq")) > rev_ar.index(("gemini-3.5-flash-lite", "gemini"))
+    assert rev_ar[-1] == ("qwen/qwen3.8-27b", "groq")
+
+    with patch.object(gemini_client, "provider_pool", side_effect=lambda p: ["k"] if p in ("gemini", "groq") else []):
+        rev_no_ar = gemini_client.cascade_for_context({"kind": "poll_clinical_review"})
+    assert rev_no_ar.index(("qwen/qwen3.8-27b", "groq")) > rev_no_ar.index(("gemini-3.5-flash-lite", "gemini"))
+    assert rev_no_ar[-1] == ("qwen/qwen3.8-27b", "groq")
+
+    # 4. pm_chat 360с после hang deepseek (180с) оставляет gemini-helium >= 35.0с
+    clock_t = [0.0]
+
+    class _FakeClock:
+        @staticmethod
+        def monotonic():
+            return clock_t[0]
+
+        @staticmethod
+        def time():
+            return 1735000000.0 + clock_t[0]
+
+        @staticmethod
+        def sleep(seconds):
+            clock_t[0] += float(seconds)
+
+    seen_calls = []
+
+    def _fake_pool(provider):
+        if provider == "agentrouter":
+            return ["sk-ar-1"]
+        if provider == "gemini":
+            return ["AIzaFake1"]
+        if provider == "groq":
+            return ["gsk-fake-1"]
+        return []
+
+    def _hang_deepseek_client(provider, api_key, timeout=120.0):
+        class _Comp:
+            def create(self, **kwargs):
+                model = kwargs["model"]
+                seen_calls.append((provider, model, round(timeout, 2), round(clock_t[0], 2)))
+                if model == "deepseek-v4.1-flash":
+                    clock_t[0] += timeout
+                    raise TimeoutError("Request timed out.")
+                return SimpleNamespace(
+                    choices=[SimpleNamespace(message=SimpleNamespace(content="OK_HELIUM"), finish_reason="stop")]
+                )
+
+        return SimpleNamespace(chat=SimpleNamespace(completions=_Comp()), close=lambda: None)
+
+    pm_cascade_with_fast_tail = [
+        ("deepseek-v4.1-flash", "agentrouter"),
+        ("gemini-helium", "gemini"),
+        ("gemini-3.8-flash", "gemini"),
+        ("gemini-4-hydrogen", "gemini"),
+        ("gemini-3.6-flash", "gemini"),
+        ("gemini-3.5-flash-lite", "gemini"),
+    ]
+    with (
+        tempfile.TemporaryDirectory() as tmpdir,
+        patch.multiple(
+            gemini_client,
+            BANNED_MODELS_FILE=os.path.join(tmpdir, "banned_models.json"),
+            BANNED_MODEL_REASONS_FILE=os.path.join(tmpdir, "banned_model_reasons.json"),
+            KEY_COOLDOWN_FILE=os.path.join(tmpdir, "key_cooldowns.json"),
+            MODEL_KEY_COOLDOWN_FILE=os.path.join(tmpdir, "model_key_cooldowns.json"),
+            MODEL_FAILURES_FILE=os.path.join(tmpdir, "model_failures.json"),
+            GROUNDING_COOLDOWN_FILE=os.path.join(tmpdir, "grounding_cooldowns.json"),
+        ),
+        patch.object(gemini_client, "time", _FakeClock),
+        patch.object(gemini_client, "cascade_for_context", return_value=pm_cascade_with_fast_tail),
+        patch.object(gemini_client, "provider_pool", side_effect=_fake_pool),
+        patch.object(gemini_client, "available_keys", side_effect=lambda p, keys, model_name=None: (list(keys), [], 0)),
+        patch.object(gemini_client, "get_banned_models", return_value={}),
+        patch.object(gemini_client, "get_provider_client", side_effect=_hang_deepseek_client),
+        patch.object(gemini_client, "_sleep_with_status", side_effect=lambda s, *a: _FakeClock.sleep(s)),
+        patch.object(gemini_client, "note_key_failure", return_value="request_failed"),
+        patch.object(gemini_client, "note_success"),
+    ):
+        res = gemini_client.generate_text(
+            "Сложный клинический разбор зуба 36.",
+            status_context={"kind": "pm_chat", "thinking_level": "HIGH"},
+            timeout=360.0,
+        )
+
+    assert res is not None and res.text == "OK_HELIUM"
+    by_model = {m: t for _p, m, t, _s in seen_calls}
+    assert by_model["deepseek-v4.1-flash"] == 180.0, f"Expected deepseek hang cap 180.0s, got {seen_calls}"
+    assert by_model["gemini-helium"] >= 35.0, f"Expected gemini-helium >=35.0s after 180s deepseek hang, got {seen_calls}"
+
+    # 5. Краевые пороги валидатора без деления на ключи (90s -> min(rem-reserve, 75.0) = 73.5s, 60s -> 39.0s)
+    # и poll_clinical_review при 120s (ceiling 120.0, не 60.0)
+    t_val_90_1k = gemini_client.compute_call_timeout(
+        provider=val_cas[0][1],
+        model_name=val_cas[0][0],
+        model_index=0,
+        active_cascade=val_cas,
+        remaining_time=87.0,
+        timeout=90.0,
+        is_triage=False,
+        is_chatbot=False,
+        thinking_level="HIGH",
+        summary_kinds=frozenset(),
+        kind="response_validator",
+        attempt=0,
+        attempts_planned=1,
+    )
+    t_val_90_4k = gemini_client.compute_call_timeout(
+        provider=val_cas[0][1],
+        model_name=val_cas[0][0],
+        model_index=0,
+        active_cascade=val_cas,
+        remaining_time=87.0,
+        timeout=90.0,
+        is_triage=False,
+        is_chatbot=False,
+        thinking_level="HIGH",
+        summary_kinds=frozenset(),
+        kind="response_validator",
+        attempt=0,
+        attempts_planned=4,
+    )
+    assert t_val_90_4k == t_val_90_1k == 73.5, (
+        f"Expected unsplit 73.5s (87.0 - 13.5 reserve, ceiling=75.0) for validator 90s budget, "
+        f"got 4k={t_val_90_4k}s 1k={t_val_90_1k}s"
+    )
+
+    t_val_60_4k = gemini_client.compute_call_timeout(
+        provider=val_cas[0][1],
+        model_name=val_cas[0][0],
+        model_index=0,
+        active_cascade=val_cas,
+        remaining_time=57.0,
+        timeout=60.0,
+        is_triage=False,
+        is_chatbot=False,
+        thinking_level="HIGH",
+        summary_kinds=frozenset(),
+        kind="response_validator",
+        attempt=0,
+        attempts_planned=4,
+    )
+    assert t_val_60_4k == 39.0, f"Expected 39.0s for validator 60s budget with 4 keys, got {t_val_60_4k}s"
+
+    t_rev_120 = gemini_client.compute_call_timeout(
+        provider=rev_no_ar[0][1],
+        model_name=rev_no_ar[0][0],
+        model_index=0,
+        active_cascade=rev_no_ar,
+        remaining_time=117.0,
+        timeout=120.0,
+        is_triage=False,
+        is_chatbot=False,
+        thinking_level="HIGH",
+        summary_kinds=frozenset(),
+        kind="poll_clinical_review",
+        attempt=0,
+        attempts_planned=1,
+    )
+    assert 90.0 <= t_rev_120 <= 120.0, f"Expected poll_clinical_review >=90.0s on 120s budget, got {t_rev_120}s"
+
+
+def test_supplement_reasoning_high_and_grounding_thinking_threshold():
+    """Проверяет:
+    1. generate_pm_supplement отправляет reasoning={'effort': 'high'} в AgentRouter /responses.
+    2. generate_google_grounding ставит thinking_level='HIGH' при rem_call >= 45.0 и 'LOW' при rem_call < 45.0.
+    """
+    import tempfile
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    # 1. AgentRouter /responses payload содержит reasoning.effort="high"
+    captured_posts = []
+
+    class _FakeHttpResp:
+        status_code = 200
+        text = ""
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def json(self):
+            return {
+                "output": [
+                    {
+                        "type": "message",
+                        "content": [{"type": "output_text", "text": "<ul><li><b>Дополнение</b>: контроль апекса.</li></ul>"}],
+                    }
+                ]
+            }
+
+    def _fake_requests_post(url, headers=None, json=None, timeout=None):
+        captured_posts.append({"url": url, "json": json, "timeout": timeout})
+        return _FakeHttpResp()
+
+    with (
+        tempfile.TemporaryDirectory() as tmpdir,
+        patch.multiple(
+            gemini_client,
+            BANNED_MODELS_FILE=os.path.join(tmpdir, "banned_models.json"),
+            BANNED_MODEL_REASONS_FILE=os.path.join(tmpdir, "banned_model_reasons.json"),
+            KEY_COOLDOWN_FILE=os.path.join(tmpdir, "key_cooldowns.json"),
+            MODEL_KEY_COOLDOWN_FILE=os.path.join(tmpdir, "model_key_cooldowns.json"),
+            MODEL_FAILURES_FILE=os.path.join(tmpdir, "model_failures.json"),
+        ),
+        patch.object(gemini_client.config, "AGENTROUTER_MODEL", "openai/gpt-6.2-sol"),
+        patch.object(gemini_client, "provider_pool", side_effect=lambda p: ["sk-ar-test"] if p == "agentrouter" else []),
+        patch.object(gemini_client, "available_keys", side_effect=lambda p, keys, model_name=None: (list(keys), [], 0)),
+        patch.object(gemini_client, "active_models", side_effect=lambda cas: list(cas)),
+        patch.object(gemini_client, "get_provider_client", return_value=SimpleNamespace(close=lambda: None)),
+        patch.object(gemini_client, "note_success"),
+        patch("requests.post", side_effect=_fake_requests_post),
+    ):
+        supp_res = gemini_client.generate_pm_supplement(
+            "Клинический вопрос по зубу 36",
+            "Первичный ответ по эндодонтии",
+            timeout=160.0,
+        )
+
+    assert supp_res is not None and "Дополнение" in supp_res.text
+    assert len(captured_posts) == 1
+    assert captured_posts[0]["url"].endswith("/responses")
+    assert captured_posts[0]["json"].get("reasoning") == {"effort": "high"}, (
+        f"Expected reasoning={{'effort': 'high'}}, got {captured_posts[0]['json']}"
+    )
+
+    # 2. google_grounding: HIGH при rem_call >= 45.0, LOW при rem_call < 45.0
+    thinking_levels_seen = []
+
+    class _FakeGenaiClient:
+        def __init__(self, api_key=None, http_options=None):
+            self.models = self
+
+        def generate_content(self, model=None, contents=None, config=None):
+            tc = getattr(config, "thinking_config", None)
+            lvl = getattr(tc, "thinking_level", None) if tc is not None else None
+            thinking_levels_seen.append((model, str(lvl)))
+            return SimpleNamespace(
+                text=f"<b>Ответ</b> по запросу {contents} [1].",
+                candidates=[SimpleNamespace(grounding_metadata=None)],
+            )
+
+    class _FakeThinkingConfig:
+        def __init__(self, thinking_level=None):
+            self.thinking_level = thinking_level
+
+    class _FakeGenConfig:
+        def __init__(self, **kwargs):
+            for k, v in kwargs.items():
+                setattr(self, k, v)
+
+    fake_types = SimpleNamespace(
+        GoogleSearch=lambda: object(),
+        Tool=lambda **kw: kw,
+        HttpOptions=lambda **kw: kw,
+        ThinkingConfig=_FakeThinkingConfig,
+        GenerateContentConfig=_FakeGenConfig,
+    )
+    fake_google_mod = SimpleNamespace(genai=SimpleNamespace(Client=_FakeGenaiClient, types=fake_types))
+
+    with (
+        tempfile.TemporaryDirectory() as tmpdir,
+        patch.dict(sys.modules, {"google": fake_google_mod, "google.genai": fake_google_mod.genai}),
+        patch.multiple(
+            gemini_client,
+            BANNED_MODELS_FILE=os.path.join(tmpdir, "banned_models.json"),
+            BANNED_MODEL_REASONS_FILE=os.path.join(tmpdir, "banned_model_reasons.json"),
+            KEY_COOLDOWN_FILE=os.path.join(tmpdir, "key_cooldowns.json"),
+            MODEL_KEY_COOLDOWN_FILE=os.path.join(tmpdir, "model_key_cooldowns.json"),
+            GROUNDING_COOLDOWN_FILE=os.path.join(tmpdir, "grounding_cooldowns.json"),
+        ),
+        patch.object(gemini_client.config, "GOOGLE_KEYS", ["AIzaFakeGroundKey"]),
+        patch.object(gemini_client.config, "GEMINI_MODEL", "gemini-helium"),
+        patch.object(gemini_client, "available_keys", side_effect=lambda p, keys, model_name=None: (list(keys), [], 0)),
+        patch.object(gemini_client, "active_models", side_effect=lambda cas: list(cas)),
+        patch.object(gemini_client, "note_success"),
+    ):
+        gemini_client._GROUNDING_CACHE.clear()
+        gemini_client._GROUNDING_KEY_COOLDOWNS.clear()
+        res_hi, err_hi = gemini_client.generate_google_grounding("Уникальный запрос HIGH 12345", timeout=160.0)
+        res_lo, err_lo = gemini_client.generate_google_grounding("Уникальный запрос LOW 67890", timeout=30.0)
+
+    assert err_hi is None and res_hi is not None
+    assert err_lo is None and res_lo is not None
+    assert thinking_levels_seen == [
+        ("gemini-helium", "HIGH"),
+        ("gemini-helium", "LOW"),
+    ], f"Expected [('gemini-helium', 'HIGH'), ('gemini-helium', 'LOW')], got {thinking_levels_seen}"
+
+
+def test_fast_tail_reserve_and_heavy_slice_no_halving_under_60s():
+    """Проверяет:
+    - usable >= 240.0 -> fast_tail_reserve = min(30.0, usable * 0.15) = 30.0s;
+    - после deepseek hang (180s) при _heavy_spare <= 60s gemini-helium получает весь _heavy_spare (не режется пополам!).
+    """
+    import tempfile
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    clock_t = [0.0]
+
+    class _FakeClock:
+        @staticmethod
+        def monotonic():
+            return clock_t[0]
+
+        @staticmethod
+        def time():
+            return 1735000000.0 + clock_t[0]
+
+        @staticmethod
+        def sleep(seconds):
+            clock_t[0] += float(seconds)
+
+    seen_calls = []
+
+    def _fake_pool(provider):
+        if provider == "agentrouter":
+            return ["sk-ar-1"]
+        if provider == "gemini":
+            return ["AIzaFake1"]
+        return []
+
+    def _hang_client(provider, api_key, timeout=120.0):
+        class _Comp:
+            def create(self, **kwargs):
+                model = kwargs["model"]
+                seen_calls.append((model, round(timeout, 2), round(clock_t[0], 2)))
+                if model == "deepseek-v4.1-flash":
+                    clock_t[0] += timeout
+                    raise TimeoutError("Request timed out.")
+                return SimpleNamespace(
+                    choices=[SimpleNamespace(message=SimpleNamespace(content="OK_HELIUM_NO_HALF"), finish_reason="stop")]
+                )
+
+        return SimpleNamespace(chat=SimpleNamespace(completions=_Comp()), close=lambda: None)
+
+    # budget=300s -> usable=255s (>=240s) -> fast_tail_reserve=min(30.0, 255*0.15)=30.0s.
+    # deepseek hangs 180s + 2.5s switch = 182.5s -> rem=72.5s -> _heavy_spare=42.5s (<=60s).
+    # Without fix, _heavy_spare/2 = 21.25s; with fix, _heavy_slice = 42.5s (>=35s)!
+    cascade = [
+        ("deepseek-v4.1-flash", "agentrouter"),
+        ("gemini-helium", "gemini"),
+        ("gemini-3.8-flash", "gemini"),
+        ("gemini-3.5-flash-lite", "gemini"),
+    ]
+    with (
+        tempfile.TemporaryDirectory() as tmpdir,
+        patch.multiple(
+            gemini_client,
+            BANNED_MODELS_FILE=os.path.join(tmpdir, "banned_models.json"),
+            BANNED_MODEL_REASONS_FILE=os.path.join(tmpdir, "banned_model_reasons.json"),
+            KEY_COOLDOWN_FILE=os.path.join(tmpdir, "key_cooldowns.json"),
+            MODEL_KEY_COOLDOWN_FILE=os.path.join(tmpdir, "model_key_cooldowns.json"),
+            MODEL_FAILURES_FILE=os.path.join(tmpdir, "model_failures.json"),
+            GROUNDING_COOLDOWN_FILE=os.path.join(tmpdir, "grounding_cooldowns.json"),
+        ),
+        patch.object(gemini_client, "time", _FakeClock),
+        patch.object(gemini_client, "cascade_for_context", return_value=cascade),
+        patch.object(gemini_client, "provider_pool", side_effect=_fake_pool),
+        patch.object(gemini_client, "available_keys", side_effect=lambda p, keys, model_name=None: (list(keys), [], 0)),
+        patch.object(gemini_client, "get_banned_models", return_value={}),
+        patch.object(gemini_client, "get_provider_client", side_effect=_hang_client),
+        patch.object(gemini_client, "_sleep_with_status", side_effect=lambda s, *a: _FakeClock.sleep(s)),
+        patch.object(gemini_client, "note_key_failure", return_value="request_failed"),
+        patch.object(gemini_client, "note_success"),
+    ):
+        res = gemini_client.generate_text(
+            "Клинический разбор зуба 46.",
+            status_context={"kind": "pm_chat", "thinking_level": "HIGH"},
+            timeout=300.0,
+        )
+
+    assert res is not None and res.text == "OK_HELIUM_NO_HALF"
+    by_model = {m: t for m, t, _s in seen_calls}
+    assert by_model["deepseek-v4.1-flash"] == 180.0
+    # remaining_time = 72.5s >= 40s (40% cap inactive); _heavy_spare = 42.5s (<= 60.0s), NOT halved to 21.25s.
+    assert by_model["gemini-helium"] == 42.5, f"Expected full unhalved _heavy_spare 42.5s, got {seen_calls}"

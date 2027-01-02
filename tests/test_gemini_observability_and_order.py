@@ -21,11 +21,17 @@ import user_memory as um
 
 def test_response_validator_promotes_3_flash_preview_before_3_6():
     val = gc.cascade_for_context({"kind": "response_validator"})
-    # 500-RPD 3.5-flash-lite goes first to protect 20-RPD smart models, then 3-flash-preview before 3.6-flash
-    assert val[0] == ("gemini-3.5-flash-lite", "gemini")
-    assert val[1] == ("gemini-3-flash-preview", "gemini")
-    assert val[2] == ("openai/gpt-oss-120b", "groq")
-    assert val[3] == ("gemini-3.6-flash", "gemini")
+    # Strong 1M-ctx models lead response_validator:
+    # 3-flash-preview -> helium -> 3.8-flash -> gpt-oss-120b -> 3.5-flash-lite -> 3.6-flash -> 4-hydrogen
+    assert val == [
+        ("gemini-3-flash-preview", "gemini"),
+        ("gemini-helium", "gemini"),
+        ("gemini-3.8-flash", "gemini"),
+        ("openai/gpt-oss-120b", "groq"),
+        ("gemini-3.5-flash-lite", "gemini"),
+        ("gemini-3.6-flash", "gemini"),
+        ("gemini-4-hydrogen", "gemini"),
+    ]
     assert all(p != "agentrouter" for _, p in val)
     assert all("3.1-flash-lite" not in m for m, _ in val)
 
@@ -97,10 +103,10 @@ def test_agentrouter_hang_cap_125s_with_live_fallback():
 
     assert res is not None and res.text == "OK_FALLBACK"
     ar_calls = [t for m, t, _ in seen if m == "deepseek-v4.1-flash"]
-    assert ar_calls == [110.0], f"Expected single AgentRouter call capped at 110.0s, got {ar_calls}"
-    # Fallback model starts with healthy remaining budget (~193.5s after 110s hang + 2.5s pacing backoff)
+    assert ar_calls == [180.0], f"Expected single AgentRouter call capped at 180.0s, got {ar_calls}"
+    # Fallback model starts with healthy remaining budget (~123.5s after 180s hang + 2.5s pacing backoff)
     fb_start = next(start for m, _, start in seen if m != "deepseek-v4.1-flash")
-    assert 110.0 <= fb_start <= 113.0, f"Expected fallback start ~112.5s, got {fb_start}"
+    assert 180.0 <= fb_start <= 183.0, f"Expected fallback start ~182.5s, got {fb_start}"
 
     # Without live fallback keys, AgentRouter keeps full budget (not artificially capped at 125s)
     clock_t[0] = 0.0

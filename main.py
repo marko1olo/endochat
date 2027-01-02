@@ -2995,7 +2995,7 @@ VOICE_TRANSCRIBE_TIMEOUT_SECONDS = 60
 # терминов (blocking_tools.correct_dental_transcription_async, timeout=80 по
 # умолчанию) плюс запас на файловые операции (10 с). Числа взяты из бюджетов
 # нижестоящих этапов; вложенность проверяет test_voice_offline.py.
-VOICE_ITEM_OVERHEAD_SECONDS = 120
+VOICE_ITEM_OVERHEAD_SECONDS = 240
 # Худший случай одного голосового целиком. Из слагаемых, а не отдельным числом.
 VOICE_ITEM_BUDGET_SECONDS = (
     VOICE_DOWNLOAD_TIMEOUT_SECONDS + VOICE_TRANSCRIBE_TIMEOUT_SECONDS + VOICE_ITEM_OVERHEAD_SECONDS
@@ -5283,7 +5283,7 @@ async def handle_private_message(event):
 
                     _PM_ACTIVE_GENERATION.add(chat_id)
                     try:
-                        pm_timeout = int(os.getenv("PM_BURST_ITEM_TIMEOUT_SECONDS", "650"))
+                        pm_timeout = int(os.getenv("PM_BURST_ITEM_TIMEOUT_SECONDS", "800"))
                         if len(burst) == 1:
                             await asyncio.wait_for(assistant.handle_private_message(bot_client, burst[0]), timeout=pm_timeout)
                         else:
@@ -6499,7 +6499,7 @@ async def _sync_recent_messages_locked(bot_client, max_lookback_hours: int = 24,
                     question = question.strip()
                     await asyncio.wait_for(
                         assistant.handle_group_direct_ask(bot_client, adapter_event, question),
-                        timeout=120
+                        timeout=240
                     )
                     replied_ok = True
                 elif is_mention:
@@ -6507,12 +6507,12 @@ async def _sync_recent_messages_locked(bot_client, max_lookback_hours: int = 24,
                     if question or reply_to_msg_id:
                         await asyncio.wait_for(
                             assistant.handle_group_direct_ask(bot_client, adapter_event, question),
-                            timeout=120
+                            timeout=240
                         )
                     else:
                         await asyncio.wait_for(
                             assistant.check_bot_mention_trigger(bot_client, adapter_event, msg_id, text_clean, sender_name),
-                            timeout=90
+                            timeout=180
                         )
                     replied_ok = True
                 elif is_reply_to_bot:
@@ -6521,12 +6521,12 @@ async def _sync_recent_messages_locked(bot_client, max_lookback_hours: int = 24,
                             bot_client, adapter_event, msg_id, text_clean, reply_to_msg_id,
                             sender_first_name=sender_name
                         ),
-                        timeout=120
+                        timeout=240
                     )
                     if not res:
                         await asyncio.wait_for(
                             assistant.check_bot_mention_trigger(bot_client, adapter_event, msg_id, text_clean, sender_name),
-                            timeout=90
+                            timeout=180
                         )
                     replied_ok = True
             except Exception as e:

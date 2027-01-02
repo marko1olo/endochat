@@ -1126,7 +1126,7 @@ class TestPersonalizedProactiveOutreach(unittest.IsolatedAsyncioTestCase):
         with patch("proactive_outreach.generate_gemini_text_async", side_effect=_fake_llm):
             res = await generate_personalized_outreach_message(3571, prof_necro)
         self.assertIsNotNone(res)
-        self.assertEqual(captured_ctx[0]["thinking_level"], "MEDIUM")
+        self.assertEqual(captured_ctx[0]["thinking_level"], "HIGH")
         self.assertIn("некроз", captured_prompts[0].lower())
         self.assertIn("просто наблюдай", captured_prompts[0].lower())
 

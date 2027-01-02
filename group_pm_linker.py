@@ -1349,7 +1349,7 @@ async def _run_dispute_triage(
     )
     status_ctx = {"kind": "pm_ping_triage", "thinking_level": "LOW"}
     try:
-        resp, err = await asyncio.wait_for(llm_fn(prompt, status_ctx, timeout=45.0), timeout=55.0)
+        resp, err = await asyncio.wait_for(llm_fn(prompt, status_ctx, timeout=45.0), timeout=80.0)
     except Exception as exc:
         logger.warning("Dispute triage LLM failed: %s", exc)
         return None
@@ -1471,7 +1471,7 @@ async def _generate_dispute_commentary(
 
     status_ctx = {"kind": "pm_ping", "chat_id": sample_uid, "thinking_level": "HIGH"}
     try:
-        resp, err = await asyncio.wait_for(llm_fn(prompt, status_ctx, timeout=90.0), timeout=110.0)
+        resp, err = await asyncio.wait_for(llm_fn(prompt, status_ctx, timeout=120.0), timeout=155.0)
     except Exception as exc:
         logger.warning("Dispute commentary LLM failed: %s", exc)
         return None
@@ -1550,9 +1550,9 @@ async def _generate_highlight_teaser(
 4. Только валидный Telegram HTML (<b>, <i> при необходимости; НИКАКИХ <p>, <br>, <ul>), без Markdown-звёздочек (*italic*), без строк с «>» и без ссылок (кнопку и ссылку добавит система).
 5. Если обсуждение не стоит внимания — верни ровно: NO_PING."""
 
-    status_ctx = {"kind": "pm_ping", "chat_id": sample_uid, "thinking_level": "LOW"}
+    status_ctx = {"kind": "pm_ping", "chat_id": sample_uid, "thinking_level": "HIGH"}
     try:
-        resp, err = await asyncio.wait_for(llm_fn(prompt, status_ctx, timeout=35.0), timeout=50.0)
+        resp, err = await asyncio.wait_for(llm_fn(prompt, status_ctx, timeout=120.0), timeout=155.0)
     except Exception as exc:
         logger.warning("Highlight teaser LLM failed: %s", exc)
         return None

@@ -1850,7 +1850,7 @@ async def _update_clinician_memory_locked(
 }}
 """
 
-        status_ctx = {"kind": "daemon_memory", "thinking_level": "MEDIUM"}
+        status_ctx = {"kind": "daemon_memory", "thinking_level": "HIGH"}
         response, error = await generate_gemini_text_async(prompt, status_ctx, timeout=180)
 
         if error or not response or not getattr(response, "text", None):
@@ -2231,7 +2231,7 @@ async def process_group_memory_daemon_batch(min_new_messages: int = 3, limit: in
 }}
 """
 
-            status_ctx = {"kind": "daemon_memory", "thinking_level": "MEDIUM"}
+            status_ctx = {"kind": "daemon_memory", "thinking_level": "HIGH"}
             response, error = await generate_gemini_text_async(prompt, status_ctx, timeout=180)
 
             if error or not response or not getattr(response, "text", None):

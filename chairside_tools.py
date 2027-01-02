@@ -3774,7 +3774,12 @@ async def handle_anes_command(bot_client, event, arg: str = ""):
         weight = ac.parse_weight_from_text(clean_arg)
         if weight is not None:
             is_cardiac = ac.detect_cardiac_risk(clean_arg)
-            has_drug_name = any(d in clean_arg for d in ["артикаин", "ультракаин", "мепивакаин", "скандонест", "лидокаин", "бупивакаин"])
+            has_drug_name = any(d in clean_arg for d in [
+                "артикаин", "артикаїн", "ультракаин", "ультракаїн",
+                "убистезин", "убістезин", "септонест",
+                "мепивакаин", "мепівакаїн", "скандонест",
+                "лидокаин", "лідокаїн", "бупивакаин", "бупівакаїн",
+            ])
             if has_drug_name:
                 calc_res = ac.calculate_anesthesia_dose(clean_arg)
                 text = calc_res.html_report

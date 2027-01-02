@@ -1500,7 +1500,7 @@ async def _generate_outreach_with_reason(
     chat_id: int,
     profile: ClinicianOutreachProfile,
     group_discussions: Optional[List[Dict[str, str]]] = None,
-    timeout: float = 25.0,
+    timeout: float = 90.0,
 ) -> Tuple[Optional[Tuple[str, List[Any]]], str]:
     """
     Внутренняя генерация проактивного сообщения через LLM с возвратом причины отказа.
@@ -1612,7 +1612,7 @@ async def _generate_outreach_with_reason(
 9. Никаких токсических методик (мышьяк, резорцин-формалин, солкосерил) и никакого «я бы» / советов от первого лица («я использую», «как сам однажды»).
 10. Формат: безличный живой тон на «ты» от коллеги к коллеге, 1–3 предложения, только валидный Telegram HTML (<b> при необходимости; НИКАКИХ <p>, <br>, <ul> или Markdown)."""
 
-    status_ctx = {"kind": "pm_personalized_outreach", "chat_id": chat_id, "thinking_level": "MEDIUM"}
+    status_ctx = {"kind": "pm_personalized_outreach", "chat_id": chat_id, "thinking_level": "HIGH"}
     try:
         resp, err = await gen_fn(prompt, status_ctx, timeout=timeout)
         if err or not resp or not getattr(resp, "text", None):
@@ -1644,7 +1644,7 @@ async def generate_personalized_outreach_message(
     chat_id: int,
     profile: ClinicianOutreachProfile,
     group_discussions: Optional[List[Dict[str, str]]] = None,
-    timeout: float = 25.0,
+    timeout: float = 90.0,
 ) -> Optional[Tuple[str, List[Any]]]:
     """
     Генерирует честное персонализированное обращение с кнопкой «🔕 Не присылать напоминания»

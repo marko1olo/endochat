@@ -645,6 +645,7 @@ async def generate_clinical_rescue_text(candidate: Dict[str, Any], db_path: str,
         import blocking_tools
         status_ctx = {
             "kind": "clinical_rescue",
+            "thinking_level": "HIGH",
             "chat_id": candidate.get("chat_id"),
             "trigger": "clinical_rescue",
             "image_urls": multimodal_image_urls if multimodal_image_urls else None,

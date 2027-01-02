@@ -878,7 +878,7 @@ SEARCH_ATTEMPT_COST_SECONDS = SEARCH_ATTEMPT_TIMEOUT_SECONDS + SUBPROCESS_SLACK_
 SEARCH_TOTAL_COST_SECONDS = SEARCH_ATTEMPT_COST_SECONDS * SEARCH_ATTEMPTS
 
 # Бюджет РЕБЁНКА на генерацию ответа по уже прочитанным выдержкам.
-ANSWER_TIMEOUT_SECONDS = 90.0
+ANSWER_TIMEOUT_SECONDS = 150.0
 ANSWER_COST_SECONDS = ANSWER_TIMEOUT_SECONDS + SUBPROCESS_SLACK_SECONDS
 
 # Меньше этого генерацию не начинаем. Запрос, которому не хватит времени даже
@@ -890,7 +890,7 @@ ANSWER_MIN_TIMEOUT_SECONDS = 25.0
 # время из нашего бюджета, и не учтённое оно съедало бы конец генерации.
 LLM_PACE_SLACK_SECONDS = 5.0
 
-# Полная цена прохода: SEARCH_TOTAL_COST_SECONDS (150) + ANSWER_COST_SECONDS (120) + LLM_PACE_SLACK_SECONDS (5) = 275 с.
+# Полная цена прохода: SEARCH_TOTAL_COST_SECONDS (150) + ANSWER_COST_SECONDS (180) + LLM_PACE_SLACK_SECONDS (5) = 335 с.
 LOOKUP_TOTAL_COST_SECONDS = (
     SEARCH_TOTAL_COST_SECONDS + ANSWER_COST_SECONDS + LLM_PACE_SLACK_SECONDS
 )
@@ -1117,6 +1117,14 @@ CLINICAL_EN_TRANSLATIONS = {
     "резорбция": "root resorption",
     "гипоплазия": "enamel hypoplasia",
     "флюороз": "dental fluorosis",
+    "клкт": "CBCT",
+    "дентикль": "pulp stone",
+    "дентикли": "pulp stones",
+    "стоматит": "stomatitis",
+    "ацикловир": "acyclovir",
+    "шанкр": "chancre",
+    "пузырчатка": "pemphigus",
+    "пемфигоид": "pemphigoid",
 
     # Материалы и медикаменты
     "биодентин": "Biodentine",
@@ -1494,11 +1502,20 @@ def query_variants(query):
     3. Международный англо-латинский эквивалент для клинических терминов и зубов FDI.
     """
     variants = []
-    candidates = [
-        query,
-        build_scientific_query(query),
-        " ".join(query.split()[:SEARCH_SHORT_WORDS]),
-    ]
+    q_words = set(query.lower().split())
+    sci_query = clean_query(build_scientific_query(query))
+    short_query = " ".join(query.split()[:SEARCH_SHORT_WORDS])
+    has_scientific_translation = bool(
+        sci_query and any(
+            tok.isascii() and any(ch.isalpha() for ch in tok) and tok not in q_words
+            for tok in sci_query.lower().split()
+        )
+    )
+    candidates = (
+        [query, sci_query, short_query]
+        if has_scientific_translation
+        else [query, short_query, sci_query]
+    )
     for candidate in candidates:
         cand_clean = clean_query(candidate)
         if cand_clean and cand_clean not in variants:

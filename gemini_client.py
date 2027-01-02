@@ -1431,29 +1431,31 @@ def compute_call_timeout(
 
     # 4. Распределяем доступное время модели между оставшимися попытками (ключами)
     attempts_left = max(1, attempts_planned - attempt)
-    if provider == "agentrouter":
-        # Для AgentRouter (deepseek-v4.1-flash / CoT) не делим время между ключами:
-        # модель должна получить достаточный бюджет на первой попытке.
-        # В случае быстрого сбоя ключа (401/429) следующий ключ динамически получит остаток.
+    if provider == "agentrouter" or is_validator:
+        # Для AgentRouter (CoT) и response_validator (HIGH) не делим время между ключами:
+        # первая попытка получает полный потолок модели, а при быстром 401/429/503 следующий ключ
+        # динамически получит остаток бюджета.
         attempt_share = model_available
     else:
         attempt_share = model_available / attempts_left
 
     # 5. Интерактивные потолки для предотвращения зависания
     if is_validator:
-        # Валидатор (MEDIUM): быстрый, но достаточный запас под длинный контекст + справку + черновик.
+        # Валидатор (HIGH): богатый бюджет под глубокую клиническую ревизию и длинную справку.
         if timeout and timeout < 20.0:
             ceiling = 7.0
         elif timeout and timeout < 30.0:
-            ceiling = min(25.0, round(max(12.0, timeout * 0.55), 2))
+            ceiling = min(25.0, round(max(12.0, timeout * 0.65), 2))
         elif timeout and timeout < 45.0:
-            ceiling = min(25.0, round(max(15.0, timeout * 0.55), 2))
-        elif timeout and timeout >= 100.0:
-            ceiling = 30.0
+            ceiling = min(35.0, round(max(18.0, timeout * 0.65), 2))
+        elif timeout and timeout >= 120.0:
+            ceiling = 90.0
+        elif timeout and timeout >= 90.0:
+            ceiling = 75.0
         elif timeout:
-            ceiling = min(45.0, round(max(20.0, timeout * 0.55), 2))
+            ceiling = min(60.0, round(max(25.0, timeout * 0.65), 2))
         else:
-            ceiling = 45.0
+            ceiling = 90.0
     elif is_triage:
         # Для триажа таймаут одного запроса не должен раздуваться,
         # чтобы гарантировать возможность опроса резервных моделей
@@ -1496,7 +1498,9 @@ def compute_call_timeout(
             for m, p in tail
         )
         if thinking_level == "HIGH" and _is_non_heavy_fb and _has_smart_gemini_tail:
-            ceiling = min(ceiling, 60.0)
+            ceiling = min(ceiling, 90.0)
+    elif kind in ("poll_content_gen", "poll_clinical_review"):
+        ceiling = 150.0 if (timeout and timeout >= 150.0) else (120.0 if (timeout and timeout >= 120.0) else 90.0)
     else:
         ceiling = 60.0
 
@@ -1926,17 +1930,17 @@ def cascade_for_context(status_context=None, prompt=None):
     is_triage = kind in TRIAGE_KINDS
 
     # 1a. response_validator (клинический рецензент ответов врачам):
-    # Сначала проверенный 500-RPD gemini-3.5-flash-lite (экономит 20-RPD пул SMART_20RPD_MODELS),
-    # затем доказавший стабильность gemini-3-flash-preview и быстрый gpt-oss-120b,
-    # а проблемные по таймаутам gemini-3.6-flash / gemini-4-hydrogen — в хвосте.
+    # Ставим сильные 1M-модели (13 ключей x 20 RPD = 260 RPD/модель = 780 проверок/день)
+    # во главе каскада: 3-flash-preview -> helium -> 3.8-flash -> gpt-oss-120b -> 3.5-lite -> 3.6 -> 4-hydrogen.
+    # AgentRouter держим вне валидатора для независимости ревью и экономии квоты генерации.
     if kind == "response_validator":
         return [
-            ("gemini-3.5-flash-lite", "gemini"),
             ("gemini-3-flash-preview", "gemini"),
-            ("openai/gpt-oss-120b", "groq"),
-            ("gemini-3.6-flash", "gemini"),
             ("gemini-helium", "gemini"),
             ("gemini-3.8-flash", "gemini"),
+            ("openai/gpt-oss-120b", "groq"),
+            ("gemini-3.5-flash-lite", "gemini"),
+            ("gemini-3.6-flash", "gemini"),
             ("gemini-4-hydrogen", "gemini"),
         ]
 
@@ -1955,7 +1959,7 @@ def cascade_for_context(status_context=None, prompt=None):
             ("gemini-3.6-flash", "gemini"),
         ]
 
-    # 1c. Персонализированный проактивный аутрич (бюджет 25с, MEDIUM):
+    # 1c. Персонализированный проактивный аутрич (бюджет 90с, HIGH):
     # Без слабой 3.1-flash-lite первой, без Qwen (chinese thought leaks в русском тексте)
     # и без медленного deepseek-v4.1-flash в голове короткого 25с бюджета.
     if kind == "pm_personalized_outreach":
@@ -2037,27 +2041,27 @@ def cascade_for_context(status_context=None, prompt=None):
             cascade.append((agentrouter_model, "agentrouter"))
         return cascade
     elif is_clinical_review:
-        # Независимый кросс-модельный рецензент: опрос от Gemini проверяет DeepSeek / GPT-OSS / Qwen!
-        # gpt-oss-120b идёт ДО Qwen, чтобы 14-критерийный JSON-ревью не резался по 950 OTPM Qwen.
+        # Независимый кросс-модельный рецензент: опрос от Gemini проверяет DeepSeek / GPT-OSS!
+        # Qwen (950 OTPM) стоит строго в хвосте, чтобы 14-критерийный JSON-ревью не резался.
         if has_agentrouter:
             return [
                 (agentrouter_model, "agentrouter"),
                 (groq_secondary, "groq"),
-                (groq_primary, "groq"),
                 ("gemini-helium", "gemini"),
                 ("gemini-3-flash-preview", "gemini"),
                 ("gemini-3.8-flash", "gemini"),
                 ("gemini-4-hydrogen", "gemini"),
                 ("gemini-3.5-flash-lite", "gemini"),
+                (groq_primary, "groq"),
             ]
         return [
             (groq_secondary, "groq"),
-            (groq_primary, "groq"),
             ("gemini-helium", "gemini"),
             ("gemini-3-flash-preview", "gemini"),
             ("gemini-3.8-flash", "gemini"),
             ("gemini-4-hydrogen", "gemini"),
             ("gemini-3.5-flash-lite", "gemini"),
+            (groq_primary, "groq"),
         ]
     elif is_poll_gen:
         # Только Gemini: Qwen выдаёт chinese thinking leaks в русском тексте.
@@ -2228,6 +2232,8 @@ def _resolve_agentrouter_reasoning_effort(status_context, prompt=None) -> str:
         return "low"
     if thinking_level == "MEDIUM":
         return "medium"
+    if isinstance(status_context, dict) and status_context.get("kind") == "response_validator":
+        return "high"
     if isinstance(prompt, str) and prompt.strip():
         m_turn = _CURRENT_TURN_RE.search(prompt)
         turn_text = m_turn.group(1).strip() if m_turn else (prompt.strip() if (len(prompt.strip()) <= 60 and "<" not in prompt) else "")
@@ -2332,10 +2338,7 @@ def generate_text(prompt, status_context=None, timeout=None):
     else:
         thinking_level = status_context.get("thinking_level", "HIGH") if status_context else "HIGH"
 
-    # Таймаут одного запроса считается ниже, когда известен каскад: он зависит от
-    # числа попыток, а число попыток — от числа моделей и живых ключей.
-    req_timeout = 140.0
-
+    # Таймаут одного запроса считается адаптивно в compute_call_timeout() по фактическому каскаду.
     models_cascade = cascade_for_context(status_context, prompt=prompt)
     active_cascade = active_models(models_cascade)
 
@@ -2380,13 +2383,7 @@ def generate_text(prompt, status_context=None, timeout=None):
         model_share = usable / share_divisor
         comfort_step = 4.0 if (is_triage or is_validator) else 12.0
         max_attempts = max(1, min(max_attempts, int(model_share // comfort_step)))
-        req_timeout = model_share / max_attempts
-        if is_triage:
-            req_timeout = max(7.0 if budget >= 7.0 else 2.5, min(req_timeout, 25.0))
-        elif is_validator:
-            val_cap = 30.0 if budget >= 100.0 else (45.0 if budget >= 45.0 else 25.0)
-            req_timeout = max(7.0 if budget >= 7.0 else 2.5, min(req_timeout, val_cap))
-        elif is_chatbot:
+        if is_chatbot:
             # Для AgentRouter ограничиваем попытку до min(300s, usable * 0.72), если в каскаде
             # есть резервные модели и бюджет >= 120s: даём полный простор под HIGH-мышление и 2-turn tool-loop
             # с расширенным 42k Turn 2 payload, но сохраняем гарантированный запас для резервных моделей (Groq/Gemini).
@@ -2401,7 +2398,6 @@ def generate_text(prompt, status_context=None, timeout=None):
                 chat_ceiling = 240.0 if thinking_level == "HIGH" else 150.0
             else:
                 chat_ceiling = 45.0
-            req_timeout = max(15.0, min(req_timeout, chat_ceiling))
         deadline = time.monotonic() + usable
         logger.debug(
             "Budget %.0fs: usable=%.1fs (guard=%.1fs), %s models in cascade, max_attempts=%s",
@@ -2418,7 +2414,7 @@ def generate_text(prompt, status_context=None, timeout=None):
         and usable >= 90.0
         and any(_is_fast_tail_model(m, p) for m, p in active_cascade)
     ):
-        fast_tail_reserve = round(min(45.0, usable * 0.22), 2)
+        fast_tail_reserve = round(min(30.0, usable * 0.15) if usable >= 240.0 else min(45.0, usable * 0.22), 2)
         logger.debug("Fast tail reserve active: %.1fs (usable=%.1fs)", fast_tail_reserve, usable)
 
     out_of_budget = False
@@ -2546,9 +2542,9 @@ def generate_text(prompt, status_context=None, timeout=None):
                     )
                 )
             ):
-                # Живой инцидент: одиночный сокет deepseek-v4.1-flash висел 221.5с при штатных
-                # ответах 24–101с; потолок 110с сохраняет глубокие рассуждения и защищает врача от 4-мин простоя.
-                _ar_cap = min(_ar_cap, 110.0)
+                # Богатый потолок 180с даёт простор под HIGH-мышление и 2-turn tool-loop,
+                # оставляя >220с резервным моделям в рамках 480с вызова.
+                _ar_cap = min(_ar_cap, 180.0)
             ar_model_deadline = (
                 time.monotonic() + _ar_cap
                 if (
@@ -2756,7 +2752,11 @@ def generate_text(prompt, status_context=None, timeout=None):
                             1 for sm, sp in active_cascade[model_index:]
                             if _is_heavy_cascade_model(sm, sp)
                         )
-                        _heavy_slice = max(_min_heavy_slice, _heavy_spare / max(1, min(2, _heavy_left)))
+                        _heavy_slice = (
+                            _heavy_spare
+                            if _heavy_spare <= 60.0
+                            else max(_min_heavy_slice, 45.0, _heavy_spare / max(1, min(2, _heavy_left)))
+                        )
                         call_timeout = round(min(call_timeout, _heavy_spare, _heavy_slice), 2)
                     else:
                         call_timeout = round(min(call_timeout, _heavy_spare), 2)
@@ -2769,10 +2769,9 @@ def generate_text(prompt, status_context=None, timeout=None):
                     and _is_heavy_cur
                     and heavy_timeouts_seen >= 1
                 ):
-                    # После медленного таймаута предыдущей тяжёлой модели (напр. deepseek ~110s)
-                    # ограничиваем тяжёлые Gemini-фоллбэки даже если все fast-tail Gemini временно на бане,
-                    # чтобы не копить 258s ожидания подряд.
-                    _post_to_cap = 35.0 if heavy_timeouts_seen == 1 else 25.0
+                    # После медленного таймаута предыдущей тяжёлой модели даём Gemini-фоллбэкам
+                    # достаточный запас под HIGH-мышление (75с -> 45с), избегая обрывов на полуслове.
+                    _post_to_cap = 75.0 if heavy_timeouts_seen == 1 else 45.0
                     _post_min = model_min_budget_seconds(model_name, provider, is_triage=False)
                     call_timeout = round(min(call_timeout, max(_post_min, _post_to_cap)), 2)
 
@@ -3483,7 +3482,8 @@ def generate_text(prompt, status_context=None, timeout=None):
                                         except Exception:
                                             pass
                                 continue
-                            if ("reasoning_effort" in err_str or "invalid argument" in err_str) and "reasoning_effort" in create_kwargs:
+                            if "reasoning_effort" in err_str and "reasoning_effort" in create_kwargs:
+                                logger.warning("Model %s rejected reasoning_effort (%s); retrying without it", model_name, err_str[:120])
                                 create_kwargs.pop("reasoning_effort", None)
                                 continue
                             if "temperature" in err_str and "temperature" in create_kwargs:
@@ -4636,7 +4636,8 @@ def generate_pm_supplement(user_question, initial_answer, timeout=160.0):
                             ar_input = _sanitize_agentrouter_text(f"{system_prompt}\n\n{user_prompt}")
                         ar_payload = {
                             "model": model_name,
-                            "input": ar_input
+                            "input": ar_input,
+                            "reasoning": {"effort": "high"},
                         }
                         ar_call_timeout = attempt_timeout
                         with _req.post(f"{ar_base}/responses", headers=ar_headers, json=ar_payload, timeout=ar_call_timeout) as ar_resp:
@@ -4844,7 +4845,8 @@ def generate_google_grounding(prompt_or_query, timeout=160.0):
                     "gemini-3.6-flash",
                     "gemini-3-flash-preview",
                 ):
-                    _cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_level="LOW")
+                    _ground_think = "HIGH" if rem_call >= 45.0 else "LOW"
+                    _cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_level=_ground_think)
                 cfg = types.GenerateContentConfig(**_cfg_kwargs)
                 try:
                     response = client.models.generate_content(

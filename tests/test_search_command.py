@@ -171,7 +171,7 @@ class Event:
 SAVED_PM = []
 
 
-async def _fake_save_pm(chat_id, who, text):
+async def _fake_save_pm(chat_id, who, text, **kwargs):
     SAVED_PM.append((chat_id, who, text))
 
 

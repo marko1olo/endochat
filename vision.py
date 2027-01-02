@@ -1185,6 +1185,8 @@ async def _describe_bytes_cascade(
                         if provider == "agentrouter":
                             chat_kwargs["reasoning_effort"] = "high"
                             chat_kwargs["max_tokens"] = 100000
+                        elif provider == "gemini" and "gemma" not in str(model_name).lower():
+                            chat_kwargs["reasoning_effort"] = "high"
                         elif provider == "groq" and "qwen" in str(model_name).lower():
                             chat_kwargs["max_tokens"] = 950
                         elif provider == "groq":

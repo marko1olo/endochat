@@ -537,7 +537,7 @@ def generate_fact_json(prompt):
                         "gemini-4-hydrogen",
                         "gemini-helium",
                     ):
-                        config_params["thinking_config"] = types.ThinkingConfig(thinking_level="LOW")
+                        config_params["thinking_config"] = types.ThinkingConfig(thinking_level="HIGH")
 
                 try:
                     response = client.models.generate_content(

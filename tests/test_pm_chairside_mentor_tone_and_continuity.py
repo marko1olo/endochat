@@ -345,6 +345,7 @@ class TestPMChairsideMentorToneAndContinuity(unittest.IsolatedAsyncioTestCase):
                      patch("assistant.database.get_user_interactive_state", AsyncMock(return_value=None)), \
                      patch("assistant.database.get_user_profile", AsyncMock(return_value={})), \
                      patch("assistant.database.get_user_recent_group_messages", AsyncMock(return_value=[])), \
+                     patch("assistant.search_knowledge_corpus", AsyncMock(return_value=("", ""))), \
                      patch("assistant.database.enqueue_deferred_pm_job", mock_enqueue), \
                      patch("assistant.user_memory.get_clinician_memory", AsyncMock(return_value={})), \
                      patch("assistant.user_memory.update_clinician_memory_async", AsyncMock()), \
@@ -394,6 +395,7 @@ class TestPMChairsideMentorToneAndContinuity(unittest.IsolatedAsyncioTestCase):
              patch("assistant.database.get_user_interactive_state", AsyncMock(return_value=None)), \
              patch("assistant.database.get_user_profile", AsyncMock(return_value={})), \
              patch("assistant.database.get_user_recent_group_messages", AsyncMock(return_value=[])), \
+             patch("assistant.search_knowledge_corpus", AsyncMock(return_value=("", ""))), \
              patch("assistant.user_memory.get_clinician_memory", AsyncMock(return_value={})), \
              patch("assistant.user_memory.update_clinician_memory_async", AsyncMock()), \
              patch("assistant.generate_gemini_text_async", AsyncMock(return_value=(MagicMock(text=safe_draft), None))), \
@@ -473,6 +475,7 @@ class TestPMChairsideMentorToneAndContinuity(unittest.IsolatedAsyncioTestCase):
                      patch("assistant.database.get_user_interactive_state", AsyncMock(return_value=None)), \
                      patch("assistant.database.get_user_profile", AsyncMock(return_value={})), \
                      patch("assistant.database.get_user_recent_group_messages", AsyncMock(return_value=[])), \
+                     patch("assistant.search_knowledge_corpus", AsyncMock(return_value=("", ""))), \
                      patch("assistant.database.enqueue_deferred_pm_job", mock_enqueue), \
                      patch("assistant.user_memory.get_clinician_memory", AsyncMock(return_value={})), \
                      patch("assistant.user_memory.update_clinician_memory_async", AsyncMock()), \

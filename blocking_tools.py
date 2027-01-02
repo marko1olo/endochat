@@ -2085,6 +2085,11 @@ EXHAUSTION_RETRY_KINDS = frozenset({
     "group_referee",
     "pm_chat",
     "pm_ping",
+    "pm_personalized_outreach",
+    "pm_web_lookup",
+    "group_web_lookup",
+    "daemon_memory",
+    "protocol_extraction",
     "dialogue_fallback",
     "media_fallback",
     "transcription_corrector",
@@ -3015,7 +3020,9 @@ async def correct_dental_transcription_async(raw_text, timeout=80):
 "{fast_normalized}"
 """
     try:
-        response, error = await generate_gemini_text_async(prompt, {"kind": "transcription_corrector"}, timeout=timeout)
+        response, error = await generate_gemini_text_async(
+            prompt, {"kind": "transcription_corrector", "thinking_level": "HIGH"}, timeout=timeout
+        )
         if response and getattr(response, "text", None):
             corrected = response.text.strip().strip('"').strip("'")
             # Срезаем возможные преамбулы LLM
