@@ -190,7 +190,7 @@ check("s объявлен массивом целых (ярлык MSG_ невы�
       f"тип: {item.properties['s'].items.type}")
 check("c объявлен строкой (склейка списка кодов не родится на стороне модели)",
       item.properties["c"].type == types.Type.STRING)
-check("c, f, s обязательны", set(item.required or []) == {"c", "f", "s"}, f"{item.required}")
+check("ev, safe, c, f, s обязательны", set(item.required or []) == {"ev", "safe", "c", "f", "s"}, f"{item.required}")
 
 print("\n[3] ГЛАВНОЕ: мусор с MSG_ отвергнут громко, а не записан")
 res, reqs, log = run(lambda m: Resp(MSG_GARBAGE))
@@ -312,8 +312,8 @@ res_ok, _, _ = run(lambda m: Resp(GOOD))
 check("чистый ответ сбрасывает was_last_call_truncated() в False",
       res_ok == GOOD and gk.was_last_call_truncated() is False)
 print("\n[9b] CoT-поля ev/safe в схеме и фильтрация safe=omit")
-check("ev и safe присутствуют в схеме, не ломая обязательные c/f/s",
-      "ev" in item.properties and "safe" in item.properties and set(item.required or []) == {"c", "f", "s"},
+check("ev и safe присутствуют в схеме и обязательны вместе с c/f/s",
+      "ev" in item.properties and "safe" in item.properties and set(item.required or []) == {"ev", "safe", "c", "f", "s"},
       f"{list(item.properties.keys())} / {item.required}")
 omit_payload = json.dumps({"facts": [
     {"ev": "MSG_5: токсичная рекомендация", "safe": "omit", "c": "1.1.2", "f": "Мышьяк на пульпу", "s": [5]},

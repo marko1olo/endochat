@@ -117,8 +117,8 @@ class TestVisionSystematicDrilldown(unittest.TestCase):
         self.assertIn("дентиклей/петрификатов пульпы", src_media)
 
     def test_metadata_extraction_denticle_keywords(self):
-        """Проверка распознавания дентиклей, петрификатов и шаровидных включений в метаданных."""
-        # Тест 1: фраза врача из инцидента («шарик в центре коронки»)
+        """Проверка явных метаданных VLM по дентиклю и запрета ложного True на отрицаемую/пустую прозу."""
+        # Тест 1: явный JSON has_clinical_doubt=true + doubt_subject -> маршрутизация в Q2
         text_incident = (
             "[ПОДРОБНОЕ ОПИСАНИЕ]\n"
             "Зона 1: В полости зуба 4.7 визуализируется шарик в центре коронки высокой плотности.\n"
@@ -126,7 +126,7 @@ class TestVisionSystematicDrilldown(unittest.TestCase):
             "[КРАТКАЯ ПОДПИСЬ]\n"
             "КТ 4.7-4.8: дентикль в коронке 4.7 и карман 4.8\n\n"
             "[МЕТАДАННЫЕ]\n"
-            '{"modality": "CBCT", "target_tooth": 47, "has_clinical_doubt": null, "doubt_subject": null}'
+            '{"modality": "CBCT", "target_tooth": 47, "has_clinical_doubt": true, "doubt_subject": "Дентикль пульпарной камеры 4.7"}'
         )
         meta = vision.extract_vision_metadata(text_incident)
         self.assertEqual(meta.get("modality"), "CBCT")
@@ -135,43 +135,42 @@ class TestVisionSystematicDrilldown(unittest.TestCase):
         self.assertIn("Дентикль", meta.get("doubt_subject"))
         self.assertEqual(meta.get("recommended_quadrant"), 2)
 
-        # Тест 2: не-JSON секция метаданных со свободным дентиклем
+        # Тест 2: не-JSON секция без has_clinical_doubt не должна включать True по сырой прозе
         text_non_json = (
             "[ПОДРОБНОЕ ОПИСАНИЕ]\n"
-            "На прицельной рентгенограмме зуба 3.7 определяется свободный дентикль пульпарной камеры.\n\n"
+            "На прицельной рентгенограмме зуба 3.7 признаков дентикля и кисты нет.\n\n"
             "[КРАТКАЯ ПОДПИСЬ]\n"
             "Прицельный снимок 3.7\n\n"
             "[МЕТАДАННЫЕ]\n"
             "- Модальность: прицельный визиограф\n"
             "- Зуб: 3.7\n"
-            "- Находка: интрапульпарный петрификат"
+            "- Находка: норма"
         )
         meta2 = vision.extract_vision_metadata(text_non_json)
         self.assertEqual(meta2.get("modality"), "PERIAPICAL_XRAY")
         self.assertEqual(meta2.get("target_tooth"), 37)
-        self.assertTrue(meta2.get("has_clinical_doubt"))
-        self.assertIn("Дентикль", meta2.get("doubt_subject"))
-        self.assertEqual(meta2.get("recommended_quadrant"), 2)
+        self.assertIs(meta2.get("has_clinical_doubt"), False)
+        self.assertIsNone(meta2.get("recommended_quadrant"))
 
     def test_metadata_extraction_other_zones(self):
-        """Проверка маршрутизации сомнений в другие квадранты для зон 2 и 3."""
+        """Проверка маршрутизации сомнений в другие квадранты по структурированному doubt_subject."""
         # Зона 2: отломок инструмента -> квадрант 4 (контурная резкость)
         t_zone2 = (
             "[ПОДРОБНОЕ ОПИСАНИЕ]\n"
             "Зона 2: в апикальной трети MB2 зуба 16 определяется отломок файла NiTi длиной 2.5 мм.\n\n"
             "[МЕТАДАННЫЕ]\n"
-            '{"modality": "PERIAPICAL_XRAY", "target_tooth": 16, "has_clinical_doubt": true, "doubt_subject": null}'
+            '{"modality": "PERIAPICAL_XRAY", "target_tooth": 16, "has_clinical_doubt": true, "doubt_subject": "Отломок файла NiTi в MB2"}'
         )
         m2 = vision.extract_vision_metadata(t_zone2)
         self.assertEqual(m2.get("recommended_quadrant"), 4)
-        self.assertIn("Инородное тело", m2.get("doubt_subject"))
+        self.assertIn("Отломок", m2.get("doubt_subject"))
 
         # Зона 3: периапикальный очаг деструкции -> квадрант 3 (негатив)
         t_zone3 = (
             "[ПОДРОБНОЕ ОПИСАНИЕ]\n"
             "Зона 3: у верхушки дистального корня зуба 46 определяется периапикальный очаг деструкции d=5 мм.\n\n"
             "[МЕТАДАННЫЕ]\n"
-            '{"modality": "PERIAPICAL_XRAY", "target_tooth": 46, "has_clinical_doubt": true, "doubt_subject": null}'
+            '{"modality": "PERIAPICAL_XRAY", "target_tooth": 46, "has_clinical_doubt": true, "doubt_subject": "Периапикальный очаг деструкции"}'
         )
         m3 = vision.extract_vision_metadata(t_zone3)
         self.assertEqual(m3.get("recommended_quadrant"), 3)
@@ -284,7 +283,7 @@ class TestVisionSystematicDrilldown(unittest.TestCase):
                 f"[ПОДРОБНОЕ ОПИСАНИЕ]\n{desc}\n\n"
                 f"[КРАТКАЯ ПОДПИСЬ]\nСнимок зуба {tooth}\n\n"
                 f"[МЕТАДАННЫЕ]\n"
-                f'{{"modality": "PERIAPICAL_XRAY", "target_tooth": {tooth}, "has_clinical_doubt": null, "doubt_subject": null}}'
+                f'{{"modality": "PERIAPICAL_XRAY", "target_tooth": {tooth}, "has_clinical_doubt": true, "doubt_subject": "Дентикль / кальцификат пульпы"}}'
             )
             meta = vision.extract_vision_metadata(raw)
             self.assertEqual(meta.get("recommended_quadrant"), 2, f"Failed routing to Q2 for: {desc}")

@@ -46,10 +46,11 @@ def calc_sha256(file_path: Path) -> str:
 
 
 def get_default_db_path() -> Path:
-    """Определяет путь к основной базе данных проекта."""
-    if config and hasattr(config, "DB_PATH"):
-        return Path(config.DB_PATH)
+    """Определяет абсолютный путь к основной базе данных проекта относительно корня репозитория."""
     root = Path(__file__).resolve().parent
+    if config and hasattr(config, "DB_PATH") and config.DB_PATH:
+        p = Path(config.DB_PATH)
+        return p if p.is_absolute() else (root / p).resolve()
     if (root / "endo_bot.db").exists():
         return root / "endo_bot.db"
     return root / "stomat_bot.db"
@@ -151,32 +152,46 @@ def backup_database(
         dest_path.parent.mkdir(parents=True, exist_ok=True)
 
     # Шаг 1: сброс WAL с контролем статуса
-    checkpoint_wal_safe(src, max_retries=max_retries)
+    wal_checkpoint_ok = bool(checkpoint_wal_safe(src, max_retries=max_retries))
 
-    tmp_dest = dest_path.with_suffix(".tmp")
-    if tmp_dest.exists():
-        tmp_dest.unlink()
-
-    # Шаг 2: горячее копирование через sqlite3.backup API
-    logger.info("Горячее копирование SQLite %s -> %s через sqlite3.backup...", src.name, tmp_dest.name)
-    src_conn = sqlite3.connect(str(src), timeout=timeout)
-    src_conn.execute("PRAGMA busy_timeout = 30000")
-    dst_conn = sqlite3.connect(str(tmp_dest))
+    tmp_dest = dest_path.with_name(f"{dest_path.name}.{os.getpid()}_{time.time_ns()}.tmp")
+    src_conn = None
+    dst_conn = None
     try:
+        # Шаг 2: горячее копирование через sqlite3.backup API
+        logger.info("Горячее копирование SQLite %s -> %s через sqlite3.backup...", src.name, tmp_dest.name)
+        src_conn = sqlite3.connect(str(src), timeout=timeout)
+        src_conn.execute("PRAGMA busy_timeout = 30000")
+        dst_conn = sqlite3.connect(str(tmp_dest))
         src_conn.backup(dst_conn)
-    finally:
         dst_conn.close()
+        dst_conn = None
         src_conn.close()
+        src_conn = None
 
-    # Шаг 3: проверка целостности созданного файла
-    is_ok, msg = verify_database_integrity(tmp_dest)
-    if not is_ok:
+        # Шаг 3: проверка целостности созданного файла
+        is_ok, msg = verify_database_integrity(tmp_dest)
+        if not is_ok:
+            raise RuntimeError(f"Созданный бекап БД поврежден: {msg}")
+
+        # Шаг 4: атомарная замена
+        os.replace(tmp_dest, dest_path)
+    finally:
+        if dst_conn is not None:
+            try:
+                dst_conn.close()
+            except Exception as close_exc:
+                logger.debug("backup_database dst_conn close failed: %s", close_exc)
+        if src_conn is not None:
+            try:
+                src_conn.close()
+            except Exception as close_exc:
+                logger.debug("backup_database src_conn close failed: %s", close_exc)
         if tmp_dest.exists():
-            tmp_dest.unlink()
-        raise RuntimeError(f"Созданный бекап БД поврежден: {msg}")
-
-    # Шаг 4: атомарная замена
-    os.replace(tmp_dest, dest_path)
+            try:
+                tmp_dest.unlink()
+            except OSError as rm_exc:
+                logger.warning("backup_database failed to delete temp file %s: %s", tmp_dest, rm_exc)
 
     sha256 = calc_sha256(dest_path)
     size = dest_path.stat().st_size
@@ -188,6 +203,7 @@ def backup_database(
         "dest": str(dest_path),
         "size": size,
         "sha256": sha256,
+        "wal_checkpoint_ok": wal_checkpoint_ok,
         "timestamp": datetime.now(timezone.utc).isoformat()
     }
 

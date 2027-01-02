@@ -47,7 +47,7 @@ from datetime import timedelta
 from datetime import timezone
 import summarizer
 from media_tools import (MEDIA_TEMP_DIR as media_temp_dir, clinical_media_kind,
-                         extract_first_frame_async, image_document,
+                         extract_first_frame_async, image_document, audio_document,
                          upload_clinical_image_async)
 try:
     import psutil
@@ -2355,7 +2355,26 @@ async def deferred_pm_worker_task(bot_client):
                             if hasattr(assistant, "_cleanup_deferred_media") and job.get("id") is not None:
                                 assistant._cleanup_deferred_media(int(job["id"]))
                         else:
-                            await assistant.process_deferred_pm_job(bot_client, job)
+                            deferred_job_timeout = float(os.getenv("DEFERRED_PM_JOB_TIMEOUT_SECONDS", "900"))
+                            try:
+                                await asyncio.wait_for(
+                                    assistant.process_deferred_pm_job(bot_client, job),
+                                    timeout=deferred_job_timeout,
+                                )
+                            except asyncio.TimeoutError:
+                                logger.warning(
+                                    "deferred_pm_job #%s timed out after %.0fs for chat_id=%s; scheduling retry.",
+                                    job.get("id"), deferred_job_timeout, job_chat_id,
+                                )
+                                await asyncio.wait_for(
+                                    database.mark_deferred_pm_retry(
+                                        job["id"],
+                                        int(job.get("retry_count") or 0),
+                                        60,
+                                        f"worker_timeout_{int(deferred_job_timeout)}s",
+                                    ),
+                                    timeout=30.0,
+                                )
         except asyncio.CancelledError:
             break
         except Exception as e:
@@ -2544,14 +2563,24 @@ async def patched_send_message(*args, **kwargs):
             logger.warning(f"bot_client.send_message: aborted sending empty message to entity={entity}")
             return None
 
-    # Гарантированная зачистка Markdown-звездочек при отправке с parse_mode='html'
+    # Гарантированная зачистка Markdown-звездочек при отправке с parse_mode='html' (с защитой <pre>/<code>/<a>)
     parse_mode = kwargs.get("parse_mode")
     if str(parse_mode).lower() == "html" and text and isinstance(text, str):
         if "**" in text or re.search(r'(?m)^\s*\*\s+', text):
+            protected_blocks = []
+
+            def _stash_code(m):
+                idx = len(protected_blocks)
+                protected_blocks.append(m.group(0))
+                return f"\x00TGMAIN{idx}\x00"
+
+            text = re.sub(r'(?is)<(pre|code|a)\b[^>]*>[\s\S]*?</\1>', _stash_code, text)
             text = re.sub(r'(?m)^\s*\*\s+', '• ', text)
             text = re.sub(r'\*\*\*([^\n*]+?)\*\*\*', r'<b><i>\1</i></b>', text)
             text = re.sub(r'\*\*([^\n*]+?)\*\*', r'<b>\1</b>', text)
             text = re.sub(r'\*\*', '', text)
+            for idx, orig in enumerate(protected_blocks):
+                text = text.replace(f"\x00TGMAIN{idx}\x00", orig)
             if "message" in kwargs:
                 kwargs["message"] = text
             elif len(args) > 1:
@@ -2908,6 +2937,11 @@ async def media_recovery_task():
             logger.exception("media recovery tick failed")
 
 
+MEDIA_ANALYSIS_ITEM_TIMEOUT_SECONDS = float(os.getenv("MEDIA_ANALYSIS_ITEM_TIMEOUT_SECONDS", "300"))
+MEDIA_ANALYSIS_MAX_RETRIES = 2
+_media_retry_counts: dict[int, int] = {}
+
+
 async def media_analysis_worker(worker_id):
     while True:
         queue_item = await _media_queue.get()
@@ -2917,12 +2951,39 @@ async def media_analysis_worker(worker_id):
             messages, msg_id, text, media_type_hint = queue_item
             trigger_assistant = True
         try:
-            await process_media_message(
-                messages, msg_id, text, media_type_hint=media_type_hint, trigger_assistant=trigger_assistant
+            await asyncio.wait_for(
+                process_media_message(
+                    messages, msg_id, text, media_type_hint=media_type_hint, trigger_assistant=trigger_assistant
+                ),
+                timeout=MEDIA_ANALYSIS_ITEM_TIMEOUT_SECONDS,
             )
+            _media_retry_counts.pop(msg_id, None)
         except asyncio.CancelledError:
             raise
+        except (asyncio.TimeoutError, TimeoutError, ConnectionError, OSError) as transient_err:
+            attempts = _media_retry_counts.get(msg_id, 0) + 1
+            if attempts <= MEDIA_ANALYSIS_MAX_RETRIES:
+                _media_retry_counts[msg_id] = attempts
+                logger.warning(
+                    "media analysis transient error worker=%s msg_id=%s (attempt %d/%d): %s — leaving unpoisoned for retry",
+                    worker_id, msg_id, attempts, MEDIA_ANALYSIS_MAX_RETRIES + 1, transient_err,
+                )
+                try:
+                    _media_queue.put_nowait((messages, msg_id, text, media_type_hint, trigger_assistant))
+                except asyncio.QueueFull:
+                    logger.warning("media queue full while requeuing msg_id=%s; recovery loop will retry later", msg_id)
+            else:
+                _media_retry_counts.pop(msg_id, None)
+                logger.error(
+                    "media analysis exhausted retries worker=%s msg_id=%s: %s",
+                    worker_id, msg_id, transient_err,
+                )
+                try:
+                    await database.update_media_description(msg_id, "[медиа — ошибка анализа]")
+                except Exception as mark_err:
+                    logger.warning("Could not mark failed media msg_id=%s: %s", msg_id, mark_err)
         except Exception:
+            _media_retry_counts.pop(msg_id, None)
             logger.exception("media analysis worker failed worker=%s msg_id=%s", worker_id, msg_id)
             # Mark as permanently failed so recover_pending_media_analysis stops retrying on every restart
             try:
@@ -3054,7 +3115,7 @@ SILENCE_HALLUCINATIONS = {
 
 def is_voice_message(message):
     """
-    Голосовое, присланный аудиофайл или видео-сообщение (кружочек).
+    Голосовое, присланный аудиофайл (включая документ audio/*), или видео-сообщение (кружочек).
     Правило ОДНО на все места пути.
 
     Догоняющая синхронизация про голосовые не знала вообще, а живой обработчик
@@ -3070,6 +3131,9 @@ def is_voice_message(message):
         value = getattr(message, attribute, None)
         if value is not None and type(value).__name__ != "MagicMock":
             return True
+    doc = getattr(message, "document", None)
+    if doc is not None and type(doc).__name__ != "MagicMock":
+        return audio_document(message) is not None
     return False
 
 
@@ -3750,7 +3814,8 @@ async def process_media_message(messages, msg_id, text, media_type_hint=None, tr
                         dt = getattr(first_m, "date", None) if first_m else None
                         rescue_enabled = bool(getattr(config, "ENABLE_CLINICAL_RESCUE", False))
                         if c_id and rescue_enabled:
-                            clinical_rescue.mark_case_and_album_rescued(
+                            await asyncio.to_thread(
+                                clinical_rescue.mark_case_and_album_rescued,
                                 config.DB_PATH, msg_id, c_id, sender_id=s_id, timestamp=dt, status="suppressed"
                             )
                         for m in (messages or []):
@@ -3758,7 +3823,8 @@ async def process_media_message(messages, msg_id, text, media_type_hint=None, tr
                             if m_id:
                                 lifeline_manager.cancel_question(m_id, reason="non_dental_media")
                                 if c_id and rescue_enabled and m_id != msg_id:
-                                    clinical_rescue.mark_case_and_album_rescued(
+                                    await asyncio.to_thread(
+                                        clinical_rescue.mark_case_and_album_rescued,
                                         config.DB_PATH, m_id, c_id, sender_id=s_id, timestamp=dt, status="suppressed"
                                     )
                     except Exception as rescue_err:
@@ -3933,12 +3999,12 @@ async def forward_to_mirror(event_msg, target_chat_id):
 
 import question_lifeline
 
-async def _send_lifeline_to_chat(chat_id: int, reply_to_msg_id: int, text: str):
+async def _send_lifeline_to_chat(chat_id: int, reply_to_msg_id: int, text: str) -> bool:
     # PROD LOCKDOWN: Do not post to production chat unless explicitly enabled
     is_prod = tg_safety.is_prod_chat(chat_id)
     if is_prod and not getattr(config, "LIFELINE_PROD_ENABLED", False):
         logger.info("🛡️ PROD LOCKDOWN: Lifeline в прод-чат %s заблокирован (LIFELINE_PROD_ENABLED=False)", chat_id)
-        return
+        return False
 
     try:
         import html_safe as _hs
@@ -3970,17 +4036,20 @@ async def _send_lifeline_to_chat(chat_id: int, reply_to_msg_id: int, text: str):
                 logger.debug("Failed to save bot sent message for lifeline: %s", save_err)
             try:
                 import clinical_rescue
-                clinical_rescue.mark_case_rescued(config.DB_PATH, reply_to_msg_id, chat_id)
-            except Exception:
-                pass
+                await asyncio.to_thread(clinical_rescue.mark_case_rescued, config.DB_PATH, reply_to_msg_id, chat_id)
+            except Exception as rescue_err:
+                logger.debug("Failed to mark lifeline case rescued msg_id=%s: %s", reply_to_msg_id, rescue_err)
             try:
                 rows = await asyncio.wait_for(database.query_db_async("SELECT sender_id FROM messages WHERE msg_id = ?", (reply_to_msg_id,)), timeout=30)
                 if rows and rows[0] and rows[0][0]:
                     assistant.record_author_group_reply(rows[0][0])
-            except Exception:
-                pass
+            except Exception as rec_err:
+                logger.debug("Failed to record author group reply for lifeline msg_id=%s: %s", reply_to_msg_id, rec_err)
+            return True
+        return False
     except Exception as exc:
         logger.error("Failed to send lifeline response to chat %s: %s", chat_id, exc)
+        return False
 
 lifeline_delay = getattr(config, "QUESTION_LIFELINE_DELAY_SECONDS", question_lifeline.DEFAULT_LIFELINE_DELAY_SECONDS)
 lifeline_manager = question_lifeline.QuestionLifelineManager(
@@ -4007,9 +4076,15 @@ async def handle_new_message(event):
         _mark_processed(chat_id, msg_id)
 
         if _BOT_RUNTIME_ACTIVE and isinstance(chat_id, int) and isinstance(msg_id, int) and msg_id > 0:
-            if await asyncio.wait_for(database.is_tg_update_processed(chat_id, msg_id, kind="group_ingest"), timeout=15.0):
-                logger.info("Persistent dedup: skipping already ingested group msg chat_id=%s msg_id=%s", chat_id, msg_id)
-                return
+            try:
+                if await asyncio.wait_for(database.is_tg_update_processed(chat_id, msg_id, kind="group_ingest"), timeout=15.0):
+                    logger.info("Persistent dedup: skipping already ingested group msg chat_id=%s msg_id=%s", chat_id, msg_id)
+                    return
+            except Exception as dedup_err:
+                logger.warning(
+                    "Group persistent dedup check failed chat_id=%s msg_id=%s (fail-open): %s",
+                    chat_id, msg_id, dedup_err,
+                )
 
         msg_age_sec = _message_age_seconds(getattr(event.message, "date", None))
         is_offline_catchup = bool(
@@ -4318,6 +4393,7 @@ async def handle_new_message(event):
                             )
                 except Exception as bookmark_exc:
                     logger.error(f"Failed to save clinical bookmark: {bookmark_exc}")
+                return
 
             # Анализ медиа (фото, видео), игнорируя стикеры/гифки
             # Если подпись является интерактивной командой (/ask, /calc), медиа ВСЁ РАВНО
@@ -5331,7 +5407,8 @@ async def handle_private_message(event):
                     except Exception as item_err:
                         logger.exception(f"Error processing PM burst item for chat_id={chat_id}: {item_err}")
                     finally:
-                        _PM_ACTIVE_GENERATION.discard(chat_id)
+                        if _PM_BURST_WORKERS.get(chat_id) is asyncio.current_task():
+                            _PM_ACTIVE_GENERATION.discard(chat_id)
 
                     # Check if new messages arrived during generation
                     if not _PM_PENDING_QUEUES.get(chat_id):
@@ -5341,10 +5418,10 @@ async def handle_private_message(event):
         except Exception as e:
             logger.exception(f"Unexpected error in PM burst worker: {e}")
         finally:
-            _PM_ACTIVE_GENERATION.discard(chat_id)
-            _PM_LAST_ARRIVAL.pop(chat_id, None)
             current_t = asyncio.current_task()
             if _PM_BURST_WORKERS.get(chat_id) is current_t:
+                _PM_ACTIVE_GENERATION.discard(chat_id)
+                _PM_LAST_ARRIVAL.pop(chat_id, None)
                 _PM_BURST_WORKERS.pop(chat_id, None)
             # Race guard: rearm worker only if task was not cancelled/cancelling and process is still running
             is_cancelled = current_t and (current_t.cancelled() or (hasattr(current_t, "cancelling") and current_t.cancelling() > 0))
@@ -6466,9 +6543,9 @@ async def _sync_recent_messages_locked(bot_client, max_lookback_hours: int = 24,
             mentioned, without_mention = strip_bot_mention(text_clean)
             if mentioned:
                 is_mention = True
-            elif bot_username and f"@{bot_username}" in text_lower:
+            elif bot_username and re.search(rf"(?i)@{re.escape(bot_username)}\b", text_clean):
                 is_mention = True
-            elif any(f"@{h}" in text_lower for h in bot_mention_names()):
+            elif any(re.search(rf"(?i)@{re.escape(h)}\b", text_clean) for h in bot_mention_names()):
                 is_mention = True
             elif text_lower.startswith("бот,") or text_lower.startswith("бот ") or text_lower == "бот":
                 is_mention = True
@@ -6507,30 +6584,31 @@ async def _sync_recent_messages_locked(bot_client, max_lookback_hours: int = 24,
 
             adapter_event = TelethonEventAdapter(tg_msg)
             replied_ok = False
+            was_replied_before = bool(assistant.REPLIED_MSG_IDS.get(msg_id))
 
             try:
                 if is_ask:
                     raw_q = is_ask_match.group(1) if is_ask_match else ""
                     _, question = strip_bot_mention(raw_q or "")
                     question = question.strip()
-                    await asyncio.wait_for(
+                    res = await asyncio.wait_for(
                         assistant.handle_group_direct_ask(bot_client, adapter_event, question),
                         timeout=240
                     )
-                    replied_ok = True
+                    replied_ok = bool(res) or (not was_replied_before and bool(assistant.REPLIED_MSG_IDS.get(msg_id)))
                 elif is_mention:
                     question = without_mention.strip()
                     if question or reply_to_msg_id:
-                        await asyncio.wait_for(
+                        res = await asyncio.wait_for(
                             assistant.handle_group_direct_ask(bot_client, adapter_event, question),
                             timeout=240
                         )
                     else:
-                        await asyncio.wait_for(
+                        res = await asyncio.wait_for(
                             assistant.check_bot_mention_trigger(bot_client, adapter_event, msg_id, text_clean, sender_name),
                             timeout=180
                         )
-                    replied_ok = True
+                    replied_ok = bool(res) or (not was_replied_before and bool(assistant.REPLIED_MSG_IDS.get(msg_id)))
                 elif is_reply_to_bot:
                     res = await asyncio.wait_for(
                         assistant.check_and_trigger_assistant(
@@ -6540,11 +6618,11 @@ async def _sync_recent_messages_locked(bot_client, max_lookback_hours: int = 24,
                         timeout=240
                     )
                     if not res:
-                        await asyncio.wait_for(
+                        res = await asyncio.wait_for(
                             assistant.check_bot_mention_trigger(bot_client, adapter_event, msg_id, text_clean, sender_name),
                             timeout=180
                         )
-                    replied_ok = True
+                    replied_ok = bool(res) or (not was_replied_before and bool(assistant.REPLIED_MSG_IDS.get(msg_id)))
             except Exception as e:
                 logger.warning("Catchup reply execution failed for msg_id=%s: %s", msg_id, e)
 
@@ -6930,6 +7008,8 @@ async def start_bot():
         _STARTUP_CATCHUP_ACTIVE = False
         _BOT_RUNTIME_ACTIVE = False
         await _flush_telethon_session_state(bot_client)
+        if not _CLIENT_IS_BOT_DUPLICATE and getattr(client, "is_connected", lambda: False)():
+            await _flush_telethon_session_state(client)
         await stop_media_analysis_workers()
         reaction_engine.stop_engine_worker()
         runtime_guard.stop_watchdog()

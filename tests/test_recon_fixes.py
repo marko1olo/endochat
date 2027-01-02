@@ -35,13 +35,19 @@ class TestReconFixes(unittest.TestCase):
         self.assertEqual([r[0] for r in sorted_rows], [102, 100, 101])
 
     def test_explicit_non_dental_postcard_detection(self):
-        postcard_desc = (
-            "На изображении представлена поздравительная открытка с праздником Рош ха-Шана "
-            "(Новым годом) от стоматологической клиники «Forest Hills Dental». "
-            "Медицинские или анатомические структуры зубочелюстной системы на данном графическом "
-            "материале визуально не дифференцируются, за исключением стилизованного контура зуба в логотипе клиники."
+        # Without _EXPLICIT_NON_DENTAL_MEDIA_RE prose regex, non-dental classification relies on
+        # structured Vision JSON modality (or Decisions API in async media handler).
+        self.assertFalse(hasattr(assistant, "_EXPLICIT_NON_DENTAL_MEDIA_RE"))
+        postcard_with_meta = (
+            '[МЕТАДАННЫЕ] {"modality": "NON_DENTAL"}\n'
+            "Поздравительная открытка от клиники «Forest Hills Dental»."
         )
-        self.assertTrue(assistant.is_explicitly_non_dental_media(postcard_desc))
+        self.assertTrue(assistant.is_explicitly_non_dental_media(postcard_with_meta))
+
+        # Clinical prosthetic / orthodontic face portraits must NOT trigger false non-dental rejection
+        self.assertFalse(assistant.is_explicitly_non_dental_media("Накладной протез верхней челюсти на модели."))
+        self.assertFalse(assistant.is_explicitly_non_dental_media("Портрет улыбки пациента для ортодонтического планирования."))
+        self.assertFalse(assistant.is_explicitly_non_dental_media("Фотография лица в анфас и профиль."))
 
         # Real clinical photo
         clinical_desc = (
@@ -70,7 +76,7 @@ class TestReconFixes(unittest.TestCase):
         self.assertTrue(
             assistant.is_explicitly_non_dental_media('[МЕТАДАННЫЕ] {"modality": "NON_DENTAL"}\nЗуб 46 на снимке')
         )
-        self.assertTrue(assistant.is_explicitly_non_dental_media("Зубы на изображении отсутствуют."))
+        self.assertFalse(assistant.is_explicitly_non_dental_media("Зубы на изображении отсутствуют."))
         self.assertTrue(assistant.is_explicitly_non_dental_media("Скриншот интерфейса переписки Telegram."))
         self.assertTrue(assistant.is_explicitly_non_dental_media("Мем про Exocad."))
 

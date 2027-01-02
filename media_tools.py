@@ -1,11 +1,13 @@
 import asyncio
 import base64
+from collections import OrderedDict
 import io
 import json
 import logging
 import os
 import re
 import sys
+import threading
 
 logger = logging.getLogger(__name__)
 
@@ -67,12 +69,21 @@ def cleanup_temp_files(*paths_or_prefixes) -> int:
         except OSError as exc:
             logger.debug("cleanup_temp_files direct remove error %s: %s", p, exc)
 
-    # 2. Сканирование префиксов в MEDIA_TEMP_DIR для очистки оборванных/частичных скачиваний Telethon
+    # 2. Сканирование префиксов в MEDIA_TEMP_DIR с границей разделителя (чтобы "photo_1" не удалял "photo_10.jpg")
+    def _matches_temp_prefix(fname: str, prefix: str) -> bool:
+        if fname == prefix:
+            return True
+        if not fname.startswith(prefix):
+            return False
+        if prefix.endswith((".", "_", "-")):
+            return True
+        return fname[len(prefix)] in (".", "_", "-", " ", "(")
+
     if prefixes and os.path.isdir(MEDIA_TEMP_DIR):
         try:
             for fname in os.listdir(MEDIA_TEMP_DIR):
                 for prefix in prefixes:
-                    if fname.startswith(prefix):
+                    if _matches_temp_prefix(fname, prefix):
                         full_p = os.path.join(MEDIA_TEMP_DIR, fname)
                         try:
                             if os.path.isfile(full_p):
@@ -113,9 +124,17 @@ def _pil_to_rgb_normalized(source):
         transposed = source
 
     cur = transposed if transposed is not None else source
+    downscaled = None
     try:
         if cur.mode.startswith("I") or cur.mode == "F":
-            arr = np.asarray(cur, dtype=np.float32)
+            if max(cur.size) > 1280:
+                sc = 1280.0 / max(cur.size)
+                new_size = (max(1, int(round(cur.size[0] * sc))), max(1, int(round(cur.size[1] * sc))))
+                downscaled = cur.resize(new_size, Image.Resampling.BILINEAR)
+                work = downscaled
+            else:
+                work = cur
+            arr = np.asarray(work, dtype=np.float32)
             min_v, max_v = float(np.min(arr)), float(np.max(arr))
             if max_v > min_v:
                 norm = ((arr - min_v) * (255.0 / (max_v - min_v))).clip(0, 255).astype(np.uint8)
@@ -140,6 +159,11 @@ def _pil_to_rgb_normalized(source):
             return cur.convert("RGB")
         return cur.copy()
     finally:
+        if downscaled is not None:
+            try:
+                downscaled.close()
+            except Exception:
+                pass
         if transposed is not None and transposed is not source:
             try:
                 transposed.close()
@@ -153,7 +177,7 @@ def _prepare_image_sync(file_path):
     img = None
     try:
         _register_heif_if_available()
-        Image.MAX_IMAGE_PIXELS = 49_000_000
+        Image.MAX_IMAGE_PIXELS = 24_000_000
         if not file_path or not os.path.exists(file_path) or os.path.getsize(file_path) <= 0:
             return None, "Пустой файл"
 
@@ -611,7 +635,9 @@ def image_document(message):
     if document is None:
         return None
     mime = (getattr(document, "mime_type", "") or "").lower()
-    return document if mime.startswith("image/") else None
+    if not mime.startswith("image/") or mime == "image/svg+xml" or "svg" in mime:
+        return None
+    return document
 
 
 def audio_document(message):
@@ -641,20 +667,52 @@ def audio_document(message):
     return None
 
 
-_IMAGE_BASE64_CACHE: dict[int, str] = {}
+_IMAGE_BASE64_CACHE_MAX_ITEMS = 32
+_IMAGE_BASE64_CACHE_MAX_BYTES = 24 * 1024 * 1024
+_IMAGE_CACHE_LOCK = threading.Lock()
+_IMAGE_BASE64_CACHE: OrderedDict[int, str] = OrderedDict()
+_IMAGE_BASE64_CACHE_BYTES = 0
+
+
+def _recompute_image_cache_bytes_unlocked() -> int:
+    global _IMAGE_BASE64_CACHE_BYTES
+    _IMAGE_BASE64_CACHE_BYTES = sum(len(v) for v in _IMAGE_BASE64_CACHE.values())
+    return _IMAGE_BASE64_CACHE_BYTES
 
 
 def cache_image_data_url(msg_id: int, data_url: str):
-    """Кэширует data:image/jpeg;base64,... URL по msg_id для мгновенного доступа."""
-    if msg_id and data_url:
+    """Кэширует data:image/jpeg;base64,... URL по msg_id в byte-bounded LRU (<=24 МБ, <=32 элементов)."""
+    global _IMAGE_BASE64_CACHE_BYTES
+    if not msg_id or not data_url:
+        return
+    entry_bytes = len(data_url)
+    if entry_bytes > _IMAGE_BASE64_CACHE_MAX_BYTES:
+        return
+    with _IMAGE_CACHE_LOCK:
+        old = _IMAGE_BASE64_CACHE.pop(msg_id, None)
+        if old is not None:
+            _IMAGE_BASE64_CACHE_BYTES = max(0, _IMAGE_BASE64_CACHE_BYTES - len(old))
         _IMAGE_BASE64_CACHE[msg_id] = data_url
-        if len(_IMAGE_BASE64_CACHE) > 200:
-            _IMAGE_BASE64_CACHE.pop(next(iter(_IMAGE_BASE64_CACHE)))
+        _IMAGE_BASE64_CACHE_BYTES += entry_bytes
+        if len(_IMAGE_BASE64_CACHE) == 1:
+            _IMAGE_BASE64_CACHE_BYTES = entry_bytes
+        elif _IMAGE_BASE64_CACHE_BYTES > _IMAGE_BASE64_CACHE_MAX_BYTES:
+            _recompute_image_cache_bytes_unlocked()
+        while _IMAGE_BASE64_CACHE and (
+            len(_IMAGE_BASE64_CACHE) > _IMAGE_BASE64_CACHE_MAX_ITEMS
+            or _IMAGE_BASE64_CACHE_BYTES > _IMAGE_BASE64_CACHE_MAX_BYTES
+        ):
+            _, evicted = _IMAGE_BASE64_CACHE.popitem(last=False)
+            _IMAGE_BASE64_CACHE_BYTES = max(0, _IMAGE_BASE64_CACHE_BYTES - len(evicted))
 
 
 def get_cached_image_data_url(msg_id: int) -> str | None:
-    """Возвращает кэшированный data URL или None."""
-    return _IMAGE_BASE64_CACHE.get(msg_id)
+    """Возвращает кэшированный data URL с LRU-обновлением или None."""
+    with _IMAGE_CACHE_LOCK:
+        val = _IMAGE_BASE64_CACHE.get(msg_id)
+        if val is not None:
+            _IMAGE_BASE64_CACHE.move_to_end(msg_id)
+        return val
 
 
 def prepare_image_bytes_sync(raw_bytes: bytes, max_dim: int = 1200, quality: int = 80) -> str | None:
@@ -665,7 +723,7 @@ def prepare_image_bytes_sync(raw_bytes: bytes, max_dim: int = 1200, quality: int
     img = None
     try:
         _register_heif_if_available()
-        Image.MAX_IMAGE_PIXELS = 49_000_000
+        Image.MAX_IMAGE_PIXELS = 24_000_000
         with Image.open(io.BytesIO(raw_bytes)) as source:
             source.load()
             img = _pil_to_rgb_normalized(source)
@@ -913,7 +971,15 @@ def upload_clinical_image_sync(file_path):
     """
     if not file_path or not os.path.exists(file_path):
         return None
+    _MAX_UPLOAD_IMAGE_BYTES = 25 * 1024 * 1024
     try:
+        file_size = os.path.getsize(file_path)
+        if file_size <= 0 or file_size > _MAX_UPLOAD_IMAGE_BYTES:
+            logger.warning(
+                "Skipping clinical image upload for %s: invalid size %d bytes (limit %d)",
+                file_path, file_size, _MAX_UPLOAD_IMAGE_BYTES,
+            )
+            return None
         with open(file_path, "rb") as f:
             img_bytes = f.read()
         if not img_bytes:

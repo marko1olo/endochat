@@ -192,7 +192,7 @@ def test_vision_timeout_switches_model_without_burning_second_key(tmp_path, monk
     assert res is not None and "4.6" in res
     m35_calls = [c for c in calls if c[0] == "gemini-3.5-flash-lite"]
     assert len(m35_calls) == 1, f"Timeout should break immediately to next model: {calls}"
-    assert any(c[0] == "meta-llama/llama-4-scout-17b-16e-instruct" for c in calls)
+    assert any(c[0] != "gemini-3.5-flash-lite" for c in calls), f"Expected fallback past timed-out model: {calls}"
 
 
 def test_media_tools_exif_rgba_and_16bit_normalization(tmp_path):

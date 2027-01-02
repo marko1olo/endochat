@@ -68,9 +68,11 @@ check("Авто-детект медиа сохраняет Gemini как над�
 cascade_triage = gc.cascade_for_context({"kind": "llama_triage"})
 check(f"В triage {ar_model} КАТЕГОРИЧЕСКИ отсутствует (только быстрые модели)", (ar_model, "agentrouter") not in cascade_triage)
 
-cascade_validator = gc.cascade_for_context({"kind": "response_validator"})
-check(f"В response_validator {ar_model} КАТЕГОРИЧЕСКИ отсутствует", (ar_model, "agentrouter") not in cascade_validator)
-check("В response_validator быстрый пул впереди (без 3.1-flash-lite, sol и agentrouter)", all(p in ("gemini", "groq") and "3.1-flash-lite" not in m and "sol" not in m for m, p in cascade_validator) and cascade_validator[0] == ("gemini-3-flash-preview", "gemini"))
+cascade_validator = gc.cascade_for_context({"kind": "response_validator", "primary_provider": "agentrouter"})
+check(f"В response_validator при primary=agentrouter {ar_model} КАТЕГОРИЧЕСКИ отсутствует", (ar_model, "agentrouter") not in cascade_validator)
+check("В response_validator сильная 1M-модель впереди (без sol и того же провайдера)", cascade_validator[0] == ("gemini-3-flash-preview", "gemini") and all("sol" not in m for m, _ in cascade_validator))
+cascade_validator_gemini = gc.cascade_for_context({"kind": "response_validator", "primary_provider": "gemini"})
+check(f"В response_validator при primary=gemini {ar_model} доступен последним кросс-модельным резервом", cascade_validator_gemini[-1] == (ar_model, "agentrouter"))
 
 # При отсутствии ключей каскад откатывается на Gemini
 config.AGENTROUTER_KEYS = []
@@ -465,12 +467,13 @@ pm_web_c = gc.cascade_for_context({"kind": "pm_web_lookup", "thinking_level": "M
 check(
     "pm_web_lookup ставит AgentRouter первым, затем Groq 120B и актуальный пул Gemini",
     pm_web_c[0] == (ar_model, "agentrouter")
-    and pm_web_c[1:8] == [
+    and pm_web_c[1:9] == [
         ("openai/gpt-oss-120b", "groq"),
         ("gemini-helium", "gemini"),
+        ("gemini-3-flash-preview", "gemini"),
+        ("gemini-3.8-flash", "gemini"),
         ("gemini-4-hydrogen", "gemini"),
         ("gemini-3.6-flash", "gemini"),
-        ("gemini-3-flash-preview", "gemini"),
         ("gemini-3.5-flash-lite", "gemini"),
         ("gemini-3.1-flash-lite", "gemini"),
     ],

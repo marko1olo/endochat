@@ -524,8 +524,10 @@ async def test_cross_channel_72h_cooldown_topic_hash_dedup_and_mode_b_prompt(tmp
 
     # 3. Topic hash dedup catches paraphrases, respects 21d window, and caps at 10
     h_opti_1 = proactive_outreach._compute_outreach_topic_hashes("Коллеги разбирали OptiBond FL при глубоком кариесе.")
-    h_opti_2 = proactive_outreach._compute_outreach_topic_hashes("Снова обсуждение адгезива optibond fl на приёме.")
+    h_opti_2 = proactive_outreach._compute_outreach_topic_hashes("Повторный разбор OptiBond FL при глубоком кариесе.")
+    h_opti_other = proactive_outreach._compute_outreach_topic_hashes("Снова обсуждение фиксации коронок на OptiBond FL на приёме.")
     assert h_opti_1 == h_opti_2
+    assert h_opti_1 != h_opti_other
 
     h_vp_1 = proactive_outreach._compute_outreach_topic_hashes("В чате разбирали vertiprep на премолярах.")
     h_vp_2 = proactive_outreach._compute_outreach_topic_hashes("По вертипрепу есть свежий нюанс фиксации.")

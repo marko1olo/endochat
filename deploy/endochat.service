@@ -2,6 +2,8 @@
 Description=EndoChat Telegram Assistant Service (@endohelp_bot)
 After=network.target network-online.target
 Wants=network-online.target
+StartLimitIntervalSec=120
+StartLimitBurst=5
 
 [Service]
 Type=simple
@@ -11,6 +13,7 @@ WorkingDirectory=/opt/endochat
 ExecStart=/opt/endochat/venv/bin/python -X utf8 -u main.py
 Restart=always
 RestartSec=5s
+RestartPreventExitStatus=75
 
 # Ресурсный баланс для 1GB RAM микро-VPS:
 # MemoryHigh: мягкое давление ядра Linux на swap и очистку кэша

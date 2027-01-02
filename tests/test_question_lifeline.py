@@ -33,11 +33,18 @@ from question_lifeline import (
 class TestQuestionLifeline(unittest.IsolatedAsyncioTestCase):
 
     def setUp(self):
+        from unittest.mock import AsyncMock, patch
         self._tmpdir = tempfile.TemporaryDirectory(prefix="endochat_lifeline_")
         self._orig_db_path = config.DB_PATH
         config.DB_PATH = os.path.join(self._tmpdir.name, "test_lifeline.db")
+        self._val_patch = patch("assistant.check_response_quality", AsyncMock(return_value=(True, "ok")))
+        self._http_patch = patch("gemini_client._httpx.Client", side_effect=AssertionError("Live HTTP forbidden"))
+        self._val_patch.start()
+        self._http_patch.start()
 
     def tearDown(self):
+        self._val_patch.stop()
+        self._http_patch.stop()
         config.DB_PATH = self._orig_db_path
         self._tmpdir.cleanup()
 
@@ -105,6 +112,7 @@ class TestQuestionLifeline(unittest.IsolatedAsyncioTestCase):
 
         async def fake_send(chat_id, reply_to_msg_id, text):
             triggered.append((chat_id, reply_to_msg_id, text))
+            return True
 
         mgr = QuestionLifelineManager(
             delay_seconds=2,  # 2 секунды для быстрого теста
@@ -139,6 +147,7 @@ class TestQuestionLifeline(unittest.IsolatedAsyncioTestCase):
 
         async def fake_send(chat_id, reply_to_msg_id, text):
             triggered.append((chat_id, reply_to_msg_id, text))
+            return True
 
         async def fake_llm(prompt, *args, **kwargs):
             return type("Resp", (), {"text": "В подобной развилке ключевое — микроскоп и тонкие файлы.\n\n💬 <i>Кто сталкивался?</i>"})(), None
@@ -192,6 +201,7 @@ class TestQuestionLifeline(unittest.IsolatedAsyncioTestCase):
 
         async def fake_send(chat_id, reply_to_msg_id, text):
             triggered.append((chat_id, reply_to_msg_id, text))
+            return True
 
         async def fake_llm(prompt, *args, **kwargs):
             return type("Resp", (), {"text": "Коллега, в подобной развилке ключевое — микроскоп."})(), None
@@ -276,6 +286,7 @@ class TestQuestionLifeline(unittest.IsolatedAsyncioTestCase):
 
         async def fake_send(chat_id, reply_to_msg_id, text):
             triggered.append((chat_id, reply_to_msg_id, text))
+            return True
 
         mgr = QuestionLifelineManager(
             delay_seconds=1,
@@ -327,6 +338,7 @@ class TestQuestionLifeline(unittest.IsolatedAsyncioTestCase):
 
         async def fake_send(chat_id, reply_to_msg_id, text):
             triggered.append((chat_id, reply_to_msg_id, text))
+            return True
 
         async def ok_llm(prompt, status_ctx=None, timeout=30.0):
             return type("Resp", (), {"text": "Оценка посадки и костного объема обязательна до этапа протезирования."})(), None
@@ -429,6 +441,86 @@ class TestQuestionLifeline(unittest.IsolatedAsyncioTestCase):
             llm_caller=fake_caller
         )
         self.assertIsNone(resp, "При NOT_CLINICAL_CASE функция должна возвращать None")
+
+    async def test_lane4_lifeline_portrait_provisional_send_bool_suppressed_validator_and_names(self):
+        """Регрессии Lane 4: портрет, provisional media, sent_lifelines по bool, status=suppressed vs llm_error, validator, first-name & generic skip, is_rate_limited(now)."""
+        import contextlib
+        import sqlite3
+        from unittest.mock import AsyncMock, patch
+        import clinical_rescue
+        from question_lifeline import PendingQuestion, generate_lifeline_response, is_explicitly_non_dental_media
+
+        # 1. Orthodontic portrait allowed; meme blocked
+        self.assertFalse(is_explicitly_non_dental_media("Портрет лица и улыбки для ортодонтического плана"))
+        self.assertTrue(is_explicitly_non_dental_media("Мем про стоматолога"))
+
+        # 2. Provisional tracking for has_media=True + question marker
+        self.assertTrue(is_clinical_question_candidate("Что думаете, как вести?", has_media=True, media_description=None))
+
+        # 3. is_rate_limited docstring and respects passed now
+        self.assertIsNotNone(QuestionLifelineManager.is_rate_limited.__doc__)
+        mgr_rl = QuestionLifelineManager(delay_seconds=60, max_per_day=2, cooldown_seconds=3600)
+        t0 = datetime.datetime(2026, 12, 1, 12, 0, 0)
+        mgr_rl.sent_lifelines[111] = [t0]
+        self.assertTrue(mgr_rl.is_rate_limited(111, now=t0 + datetime.timedelta(minutes=10)))
+        self.assertFalse(mgr_rl.is_rate_limited(111, now=t0 + datetime.timedelta(hours=2)))
+
+        # 4. on_human_message matches first-name token and ignores generic placeholders
+        mgr_n = QuestionLifelineManager(delay_seconds=60)
+        mgr_n.track_question(10, 1, 100, "Иван Петров", "Какой протокол при перфорации 4.6?")
+        mgr_n.track_question(11, 1, 101, "Участник", "Какой силер лучше для зуба 3.6?")
+        mgr_n.track_question(12, 1, 102, "Доктор #123", "Как обойти ступеньку в зубе 2.6?")
+        mgr_n.on_human_message(1, 200, text="Участник, привет!")
+        mgr_n.on_human_message(1, 200, text="Доктор #123, привет!")
+        self.assertIn(11, mgr_n.pending_questions)
+        self.assertIn(12, mgr_n.pending_questions)
+        mgr_n.on_human_message(1, 200, text="Иван, попробуй МТА.")
+        self.assertNotIn(10, mgr_n.pending_questions)
+        mgr_n.cancel_question(11)
+        mgr_n.cancel_question(12)
+
+        # 5. sent_lifelines NOT recorded when send_message_callback returns False
+        async def ok_llm(prompt, status_ctx=None, timeout=30.0):
+            return type("Resp", (), {"text": "<b>Зуб 4.6</b>: проверь изоляцию и ирригацию."})(), None
+
+        mgr_fail_send = QuestionLifelineManager(
+            delay_seconds=0,
+            send_message_callback=AsyncMock(return_value=False),
+            llm_caller=ok_llm,
+        )
+        pq_s = PendingQuestion(501, 222, 10, "Иван", "Какой протокол при перфорации 4.6?", datetime.datetime.now())
+        await mgr_fail_send._execute_lifeline(pq_s)
+        self.assertEqual(mgr_fail_send.sent_lifelines.get(222, []), [])
+
+        # 6. Non-dental marks status='suppressed' (count==0); transient llm_error does NOT mark clinical_rescues
+        mgr_nd = QuestionLifelineManager(delay_seconds=0, send_message_callback=AsyncMock(return_value=True), llm_caller=ok_llm)
+        pq_nd = PendingQuestion(
+            502, 333, 10, "Иван", "Что думаете?", datetime.datetime.now(),
+            has_media=True, media_description='[МЕТАДАННЫЕ]\n{"modality": "NON_DENTAL"}',
+        )
+        await mgr_nd._execute_lifeline(pq_nd)
+        with contextlib.closing(sqlite3.connect(config.DB_PATH)) as conn:
+            row_nd = conn.execute("SELECT status FROM clinical_rescues WHERE chat_id=333 AND msg_id=502").fetchone()
+        self.assertIsNotNone(row_nd)
+        self.assertEqual(row_nd[0], "suppressed")
+        self.assertEqual(clinical_rescue.get_rescues_count_24h(config.DB_PATH, 333), 0)
+
+        async def err_llm(prompt, status_ctx=None, timeout=30.0):
+            return None, "timeout"
+
+        mgr_err = QuestionLifelineManager(delay_seconds=0, send_message_callback=AsyncMock(return_value=True), llm_caller=err_llm)
+        pq_err = PendingQuestion(503, 333, 10, "Иван", "Какой протокол при перфорации 4.6?", datetime.datetime.now())
+        await mgr_err._execute_lifeline(pq_err)
+        with contextlib.closing(sqlite3.connect(config.DB_PATH)) as conn:
+            row_err = conn.execute("SELECT status FROM clinical_rescues WHERE chat_id=333 AND msg_id=503").fetchone()
+        self.assertIsNone(row_err)
+
+        # 7. generate_lifeline_response rejects when check_response_quality returns False
+        status_out = {}
+        with patch("assistant.check_response_quality", AsyncMock(return_value=(False, "unsafe"))):
+            res_rej = await generate_lifeline_response("Перфорация 4.6?", "Иван", llm_caller=ok_llm, status_out=status_out)
+        self.assertIsNone(res_rej)
+        self.assertEqual(status_out.get("reason"), "validator_rejected")
 
 
 if __name__ == "__main__":

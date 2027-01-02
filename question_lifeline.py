@@ -63,10 +63,10 @@ _DENTAL_MODALITIES = frozenset({
 })
 
 # Минимальный sync-fallback для legacy-прозы без VLM JSON modality:
-# НЕ проверяем «зуб отсутствует», «костная ткань отсутствует», «скриншот» или «интерфейс»
-# (клинические кадры вроде Exocad и описания отсутствующих зубов проходили мимо них).
+# НЕ проверяем «портрет» (ортодонтические фото улыбки/лица), «зуб отсутствует»,
+# «костная ткань отсутствует», «скриншот» или «интерфейс».
 _MINIMAL_NON_DENTAL_RE = re.compile(
-    r"(?i)(?:\bмем(?:а|ы|ов|у|ом|е|ами|ах)?\b|\bпортрет\w*)"
+    r"(?i)\bмем(?:а|ы|ов|у|ом|е|ами|ах)?\b"
 )
 
 _NON_DENTAL_NOUL_THRESHOLD = 0.25
@@ -242,9 +242,14 @@ def is_clinical_question_candidate(
         has_clin_desc = (media_mod in _DENTAL_MODALITIES) or has_dental_term(str(media_description))
 
     # Ликвидация слепого пролезания с медиа:
+    # Если описание медиа ещё не готово (Vision в процессе), но есть явный вопросительный маркер —
+    # отслеживаем временно и откладываем клиническую проверку до _execute_lifeline.
     if not has_clinical_term:
-        if not (has_media and has_clin_desc):
-            return False
+        if has_media and has_clin_desc:
+            return True
+        if has_media and not media_description and has_inquiry_marker:
+            return True
+        return False
 
     return True
 
@@ -318,21 +323,25 @@ class QuestionLifelineManager:
         # chat_id -> List[datetime.datetime] (время отправленных lifelines)
         self.sent_lifelines: Dict[int, List[datetime.datetime]] = {}
 
-    def cleanup_stale_questions(self, max_age_seconds: int = 3600) -> int:
+    def cleanup_stale_questions(
+        self,
+        max_age_seconds: int = 3600,
+        now: Optional[datetime.datetime] = None,
+    ) -> int:
         """Удаляет из памяти зависшие, отмененные или протухшие вопросы старше 1 часа."""
-        now = datetime.datetime.now()
+        current_time = now or datetime.datetime.now()
         stale_ids = []
         for mid, pq in list(self.pending_questions.items()):
-            if (now - pq.created_at).total_seconds() > max_age_seconds or pq.is_cancelled:
+            if (current_time - pq.created_at).total_seconds() > max_age_seconds or pq.is_cancelled:
                 stale_ids.append(mid)
         for mid in stale_ids:
             self.cancel_question(mid, reason="stale_cleanup")
         return len(stale_ids)
 
     def is_rate_limited(self, chat_id: int, now: Optional[datetime.datetime] = None) -> bool:
-        self.cleanup_stale_questions()
         """Проверяет суточный лимит и кулдаун отправки lifeline в чат."""
         current_time = now or datetime.datetime.now()
+        self.cleanup_stale_questions(now=current_time)
         history = self.sent_lifelines.get(chat_id, [])
 
         # Оставляем только за последние 24 часа
@@ -452,15 +461,34 @@ class QuestionLifelineManager:
         # Если в сообщении есть обращение к автору одного из висящих вопросов
         if text:
             lower_text = text.lower()
+            generic_placeholders = frozenset({
+                "участник", "unknown", "коллега", "врач", "доктор",
+                "doctor", "user", "аноним", "anonymous",
+            })
             for msg_id, pq in list(self.pending_questions.items()):
                 if pq.chat_id != chat_id or pq.sender_id == sender_id:
                     continue
                 author_name = (pq.sender_name or "").strip().lower()
-                if author_name and len(author_name) >= 3:
-                    prefix_b = r"(?<!\w)" if author_name[0].isalnum() else ""
-                    suffix_b = r"(?!\w)" if author_name[-1].isalnum() else ""
-                    if re.search(rf"{prefix_b}{re.escape(author_name)}{suffix_b}", lower_text):
+                if not author_name or author_name in generic_placeholders:
+                    continue
+                if re.match(r"^(?:доктор|врач|участник|user|doctor)\s*(?:#|\bid\b|\d)", author_name):
+                    continue
+                candidates: List[str] = []
+                if len(author_name) >= 3:
+                    candidates.append(author_name)
+                name_tokens = [tok for tok in re.split(r"[\s,]+", author_name) if tok]
+                if name_tokens:
+                    first_tok = name_tokens[0]
+                    if first_tok in ("доктор", "врач", "dr", "dr.", "д-р") and len(name_tokens) >= 2:
+                        first_tok = name_tokens[1]
+                    if len(first_tok) >= 3 and first_tok not in generic_placeholders and first_tok not in candidates:
+                        candidates.append(first_tok)
+                for cand in candidates:
+                    prefix_b = r"(?<!\w)" if cand[0].isalnum() else ""
+                    suffix_b = r"(?!\w)" if cand[-1].isalnum() else ""
+                    if re.search(rf"{prefix_b}{re.escape(cand)}{suffix_b}", lower_text):
                         self.cancel_question(msg_id, reason=f"human_mentioned_author_{pq.sender_name}")
+                        break
 
     async def _timer_worker(self, pq: PendingQuestion) -> None:
         """Асинхронный воркер ожидания 20 минут."""
@@ -529,10 +557,33 @@ class QuestionLifelineManager:
             try:
                 import clinical_rescue
                 import config
-                clinical_rescue.mark_case_and_album_rescued(config.DB_PATH, pq.msg_id, pq.chat_id, sender_id=pq.sender_id)
+                await asyncio.to_thread(
+                    clinical_rescue.mark_case_and_album_rescued,
+                    config.DB_PATH,
+                    pq.msg_id,
+                    pq.chat_id,
+                    sender_id=pq.sender_id,
+                    status="suppressed",
+                )
             except Exception as rescue_err:
-                logger.debug("Failed to mark non-dental lifeline msg_id=%s rescued: %s", pq.msg_id, rescue_err)
+                logger.debug("Failed to mark non-dental lifeline msg_id=%s suppressed: %s", pq.msg_id, rescue_err)
             return
+
+        # Отложенная клиническая проверка для временно отслеженных медиа-вопросов без Vision-описания при старте
+        if pq.has_media and not has_dental_term(pq.text):
+            media_has_dental = bool(
+                media_desc
+                and (
+                    _extract_structured_modality(media_desc) in _DENTAL_MODALITIES
+                    or has_dental_term(str(media_desc))
+                )
+            )
+            if not media_has_dental:
+                logger.info(
+                    "🛑 Lifeline отменен для msg_id=%s: после ожидания Vision клиническое содержание не подтверждено",
+                    pq.msg_id,
+                )
+                return
 
         logger.info("🚨 Срабатывание Lifeline («Первый ответ») для вопроса msg_id=%s от %s", pq.msg_id, pq.sender_name)
 
@@ -545,6 +596,7 @@ class QuestionLifelineManager:
             except ImportError:
                 caller = None
 
+        gen_status: dict = {}
         if self.typing_context_factory:
             try:
                 async with self.typing_context_factory(pq.chat_id):
@@ -552,7 +604,8 @@ class QuestionLifelineManager:
                         question_text=pq.text,
                         doctor_name=pq.sender_name,
                         media_desc=media_desc,
-                        llm_caller=caller
+                        llm_caller=caller,
+                        status_out=gen_status,
                     )
             except Exception as typing_err:
                 logger.debug("Lifeline typing action error: %s", typing_err)
@@ -560,39 +613,51 @@ class QuestionLifelineManager:
                     question_text=pq.text,
                     doctor_name=pq.sender_name,
                     media_desc=media_desc,
-                    llm_caller=caller
+                    llm_caller=caller,
+                    status_out=gen_status,
                 )
         else:
             response_text = await generate_lifeline_response(
                 question_text=pq.text,
                 doctor_name=pq.sender_name,
                 media_desc=media_desc,
-                llm_caller=caller
+                llm_caller=caller,
+                status_out=gen_status,
             )
 
         if not response_text:
-            logger.warning("Lifeline generation returned empty text for msg_id=%s", pq.msg_id)
-            try:
-                import clinical_rescue
-                import config
-                clinical_rescue.mark_case_and_album_rescued(config.DB_PATH, pq.msg_id, pq.chat_id, sender_id=pq.sender_id)
-            except Exception as rescue_err:
-                logger.debug("Failed to mark empty lifeline msg_id=%s rescued: %s", pq.msg_id, rescue_err)
+            reason = gen_status.get("reason", "llm_error")
+            logger.warning("Lifeline generation returned empty text for msg_id=%s (reason=%s)", pq.msg_id, reason)
+            # Не помечаем кейс при временном сбое LLM, чтобы не сжигать суточную квоту и не терять вопрос.
+            if reason in ("not_clinical", "toxic", "validator_rejected"):
+                try:
+                    import clinical_rescue
+                    import config
+                    await asyncio.to_thread(
+                        clinical_rescue.mark_case_and_album_rescued,
+                        config.DB_PATH,
+                        pq.msg_id,
+                        pq.chat_id,
+                        sender_id=pq.sender_id,
+                        status="suppressed",
+                    )
+                except Exception as rescue_err:
+                    logger.debug("Failed to mark suppressed lifeline msg_id=%s: %s", pq.msg_id, rescue_err)
             return
 
-        # Запоминаем отправку
-        now = datetime.datetime.now()
-        self.sent_lifelines.setdefault(pq.chat_id, []).append(now)
-
-        # Отправляем сообщение через коллбек
+        # Отправляем сообщение через коллбек и фиксируем rate-limit ТОЛЬКО при подтверждённой отправке
         if self.send_message_callback:
             try:
-                await self.send_message_callback(
+                send_ok = await self.send_message_callback(
                     chat_id=pq.chat_id,
                     reply_to_msg_id=pq.msg_id,
                     text=response_text
                 )
-                logger.info("✅ Lifeline успешно опубликован в чат=%s для msg_id=%s", pq.chat_id, pq.msg_id)
+                if bool(send_ok):
+                    self.sent_lifelines.setdefault(pq.chat_id, []).append(datetime.datetime.now())
+                    logger.info("✅ Lifeline успешно опубликован в чат=%s для msg_id=%s", pq.chat_id, pq.msg_id)
+                else:
+                    logger.warning("Lifeline send_message_callback returned %r for msg_id=%s; rate-limit not recorded", send_ok, pq.msg_id)
             except Exception as send_err:
                 logger.exception("Failed to send Lifeline message: %s", send_err)
 
@@ -612,13 +677,16 @@ async def generate_lifeline_response(
     question_text: str,
     doctor_name: str,
     media_desc: Optional[str] = None,
-    llm_caller: Optional[Callable] = None
+    llm_caller: Optional[Callable] = None,
+    status_out: Optional[dict] = None,
 ) -> Optional[str]:
     """
     Генерирует теплое, коллегиальное, практическое сообщение первого ответа.
     Строго без менторства, кафедральной воды и нудных лекций.
     """
     if llm_caller is None:
+        if status_out is not None:
+            status_out["reason"] = "llm_error"
         return None
 
     media_context = f"\nОписание прикрепленного снимка/фото: {media_desc}\n" if media_desc else ""
@@ -660,20 +728,57 @@ NOT_CLINICAL_CASE
         status_ctx = {"kind": "lifeline_response", "thinking_level": "HIGH", "temperature": 0.3}
         resp, err = await _call_llm_adapter(llm_caller, prompt, status_ctx, timeout=120.0)
         if err or not resp or not getattr(resp, "text", None):
+            if status_out is not None:
+                status_out["reason"] = "llm_error"
             return None
         if "NOT_CLINICAL_CASE" in resp.text.strip().upper():
             logger.info("🛑 Lifeline model returned NOT_CLINICAL_CASE. Suppressing reply.")
+            if status_out is not None:
+                status_out["reason"] = "not_clinical"
             return None
         res_text = re.sub(r'(?i)^[,\s—–-]*(?:коллег[аи],?\s*|уважаемые\s+коллеги,?\s*)', '', resp.text.strip()).strip()
         if res_text and res_text[0].islower():
             res_text = res_text[0].upper() + res_text[1:]
 
-        from assistant import _has_toxic_practice
+        from assistant import _has_toxic_practice, clean_html_formatting, check_response_quality
         if _has_toxic_practice(res_text):
             logger.error("🛑 Lifeline model generated toxic practice taboo. Suppressing reply.")
+            if status_out is not None:
+                status_out["reason"] = "toxic"
             return None
 
+        try:
+            res_text = clean_html_formatting(res_text)
+        except Exception as fmt_err:
+            logger.debug("clean_html_formatting unavailable in lifeline: %s", fmt_err)
+        try:
+            import html_safe
+            res_text = html_safe.sanitize_telegram_html(res_text)
+        except Exception as hs_err:
+            logger.debug("html_safe.sanitize_telegram_html unavailable in lifeline: %s", hs_err)
+        if not res_text:
+            if status_out is not None:
+                status_out["reason"] = "llm_error"
+            return None
+
+        val_ctx = [f"Врач: {question_text}"]
+        if media_desc:
+            val_ctx.append(f"[Прикреплен снимок / данные визуализации: {str(media_desc)[:1500]}]")
+        try:
+            v_ok, v_reason = await check_response_quality(val_ctx, res_text, invited=False)
+            if not v_ok:
+                logger.warning("🛑 Lifeline rejected by validator: %s", v_reason)
+                if status_out is not None:
+                    status_out["reason"] = "validator_rejected"
+                return None
+        except Exception as val_err:
+            logger.debug("check_response_quality failed in lifeline (fail-open for transport): %s", val_err)
+
+        if status_out is not None:
+            status_out["reason"] = "ok"
         return res_text or None
     except Exception as exc:
         logger.warning("Error generating lifeline response via LLM: %s", exc)
+        if status_out is not None:
+            status_out["reason"] = "llm_error"
         return None

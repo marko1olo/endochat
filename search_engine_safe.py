@@ -10,8 +10,8 @@ logger = logging.getLogger(__name__)
 
 
 async def perform_search(query: str, max_results: int = 2) -> str:
-    # Очистка запроса с сохранением дозировок, дробей, процентов и дефисов
-    clean_query = re.sub(r"[^\w\s./%+-]", " ", str(query or "")).strip()
+    # Очистка запроса с сохранением дозировок, соотношений вида 1:100000, дробей, процентов и дефисов
+    clean_query = re.sub(r"(?<!\d):|:(?!\d)|[^\w\s./%+:°-]", " ", str(query or "")).strip()
     clean_query = re.sub(r"\s+", " ", clean_query)
     if not clean_query:
         return "Информации не найдено."
@@ -33,7 +33,19 @@ async def perform_search(query: str, max_results: int = 2) -> str:
         if error:
             logger.warning("search subprocess failed: %s", error)
         if not results:
+            if error:
+                return "Поиск временно недоступен (сбой внешнего сервиса)."
             return "Информации не найдено."
+
+        try:
+            import web_lookup
+            ranked, report = web_lookup.rank_sources(results, max_sources=max_results)
+            if ranked:
+                results = ranked
+            elif report.get("ads"):
+                return web_lookup.NOTHING_USABLE
+        except Exception as rank_err:
+            logger.debug("search_engine_safe rank_sources skipped: %s", rank_err)
 
         formatted = []
         for r in results:

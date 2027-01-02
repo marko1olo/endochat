@@ -110,7 +110,7 @@ WEEKLY_RUBRICATOR: Dict[int, Dict[str, Any]] = {
             "широкий несформированный апекс, перфорация фуркации и стенок корня, выбор биокерамики (МТА / Biodentine), тактика при резорбциях"
         ],
         "default_type": PollType.QUIZ,
-        "keywords": ["эндо", "канал", "файл", "гуттаперча", "мта", "апекс", "пульпит", "периодонтит"]
+        "keywords": ["эндо", "эндодонт", "корнев", "ирригац", "k-файл", "ni-ti", "протейпер", "эндофайл", "гуттаперча", "мта", "апекс", "пульпит", "периодонтит"]
     },
     1: {
         "day_name": "Вторник",
@@ -185,7 +185,7 @@ WEEKLY_RUBRICATOR: Dict[int, Dict[str, Any]] = {
             "зуб с глубоким поддесневым разрушением (дефицит феррула): ортодонтическая экструзия vs хирургическое удлинение коронки vs удаление с имплантацией",
             "неотложные состояния у стоматологического кресла: системная токсичность местных анестетиков (LAST / артикаин), анафилаксия, аспирация мелких инструментов",
             "подготовка перед тотальным протезированием: зубоальвеолярное выдвижение (феномен Попова-Годона) — интрузия микроимплантами vs препарирование с депульпированием",
-            "периоперационная фармакотерапия: выбор антибиотикопрофилактики (Амоксиклав vs Клиндамицин при аллергии), тактика при сопутствующей терапии"
+            "периоперационная фармакотерапия: антибиотикопрофилактика ИЭ (AHA/ADA 2021 — простой амоксициллин vs азитромицин/кларитромицин/доксициклин/цефалексин при аллергии; клиндамицин исключён), тактика при сопутствующей терапии"
         ],
         "default_type": PollType.QUIZ,
         "keywords": ["консилиум", "осложнение", "диагностика", "тактика", "ошибка", "ятрогения"]
@@ -369,7 +369,7 @@ POLL_FALLBACK_PRESETS: List[Dict[str, Any]] = [
             "Интралигаментарная или интрапульпарная анестезия под выраженным давлением",
             "Повторная проводниковая мандибулярная анестезия 2% раствором лидокаина",
             "Подкожное введение нестероидных противовоспалительных средств в переходную складку",
-            "Аппликация ватного шарика с мышьяковистой пастой на вскрытый рог пульпы"
+            "Инъекция 3% мепивакаина без вазоконстриктора только в вестибулярный свод"
         ],
         "correct_option_id": 0,
         "explanation_brief": "При воспалительном ацидозе тканей только гидростатическое давление интралигаментарной/интрапульпарной инъекции выключает С-волокна пульпы.",
@@ -820,7 +820,7 @@ POLL_FALLBACK_PRESETS: List[Dict[str, Any]] = [
         "question": "Какой слепочный материал вы выберете для прецизионного оттиска под протяженные мостовидные каркасы?",
         "options": [
             "А-силикон (VPS): минимальная полимеризационная усадка и возможность отсроченной отливки",
-            "C-силикон (Speedex): высокая гидросовместимость при краевом кровотечении и отливка в первые 2 часа",
+            "C-силикон (Speedex): гидрофобен (нужна сухая борозда), отливка строго в первые 1–2 часа",
             "Полиэфир (Impregum): максимальная гидрофильность во влажной среде и жесткость каркаса",
             "Интраоральный цифровой скан: полный отказ от аналоговых слепочных масс и трансферов"
         ],
@@ -1173,7 +1173,7 @@ POLL_FALLBACK_PRESETS: List[Dict[str, Any]] = [
         "options": [
             "Проходимость каналов, сохранение феррула свыше 2 мм и отсутствие продольной трещины корня",
             "Размер очага деструкции менее 10 мм независимо от состояния твердых тканей коронки",
-            "Отказ пациента от имплантации и согласие на закрытие очага депофорезом гидроокиси меди",
+            "Временное пломбирование гидроксидом кальция на 6 месяцев без восстановления коронки",
             "Применение хирургической резекции всех трех корней с ретроградным запечатыванием"
         ],
         "correct_option_id": 0,
@@ -1522,15 +1522,15 @@ POLL_FALLBACK_PRESETS: List[Dict[str, Any]] = [
         "question": "Какой протокол прямого покрытия пульпы демонстрирует максимальную частоту сохранения витальности зуба?",
         "options": [
             "Гемостаз 2.5% NaOCl, прямое покрытие MTA/Biodentine и немедленный герметичный билдап",
-            "Прижигание точки вскрытия 95% спиртом или карболовой кислотой и закрытие цинк-эвгеноловым цементом",
+            "Прямое закрытие точки вскрытия цинк-оксид-эвгеноловым цементом без предварительного гемостаза",
             "Нанесение универсального самопротравливающего адгезива на обнаженную пульпу с засвечиванием",
-            "Внесение пасты с мышьяковистым ангидридом на 24 часа для последующей девитальной ампутации"
+            "Плановая витальная ампутация коронковой пульпы без попытки прямого биологического покрытия"
         ],
         "correct_option_id": 0,
         "explanation_brief": "Точку вскрытия промывают гипохлоритом, закрывают чистой биокерамикой (MTA/Biodentine) и сразу герметизируют композитом.",
         "explanation_deep": (
             "Биокерамические цементы обладают антибактериальным щелочным pH и стимулируют образование дентинного мостика. "
-            "Спирт и кислоты коагулируют пульпу, а прямой контакт адгезивных мономеров токсичен для одонтобластов."
+            "Цинк-эвгеноловый цемент вызывает раздражение без формирования дентинного мостика, а прямой контакт адгезивных мономеров токсичен для одонтобластов."
         ),
         "discussion_seed_question": "какой материал выбираете для прямого покрытия пульпы у кресла — ProRoot MTA, Biodentine или кальцийсодержащие лайнеры?"
     },
@@ -1545,7 +1545,7 @@ POLL_FALLBACK_PRESETS: List[Dict[str, Any]] = [
         "question": "Какой материал выберете для одиночной коронки во фронтальном отделе при светлой культе?",
         "options": [
             "Дисиликат лития (E.max Press/CAD) с оптической прозрачностью и адгезивной фиксацией",
-            "Высокопрочный монолитный диоксид циркония 3Y-TZP с поверхностным глазурованием",
+            "Высокопрочный монолитный диоксид циркония с поверхностным окрашиванием и глазурью",
             "Металлокерамическая коронка с плечевой фарфоровой массой на кобальт-хромовом сплаве",
             "Композитная коронка лабораторного изготовления с микронаполненным гибридным наполнителем"
         ],
@@ -1570,7 +1570,7 @@ POLL_FALLBACK_PRESETS: List[Dict[str, Any]] = [
             "Гидравлический биокерамический силер методом одиночного калиброванного штифта (Single-cone)",
             "Эпоксидный силер (AH Plus) методом непрерывной волны вертикальной конденсации",
             "Холодная латеральная конденсация стандартных штифтов на поликарбоксилатном цементе",
-            "Пастовая обтурация резорцин-формалиновой пастой с каналонаполнителем Лентуло"
+            "Термопластифицированная гуттаперча на обтураторах с пластиковым носителем"
         ],
         "correct_option_id": None,
         "explanation_brief": "Биокерамика дает химическую адгезию и биосовместимость, AH Plus — проверенный десятилетиями стандарт герметизма.",
@@ -2015,6 +2015,122 @@ def extract_chat_text(chat_context: Union[str, List[Any], None]) -> str:
     return str(chat_context).strip()
 
 
+_RUBRIC_GENERIC_WORDS = frozenset({
+    "сложная", "сложный", "сложные", "сложное", "острый", "острая", "острое",
+    "клинический", "клиническая", "клинические", "повторное", "повторный",
+    "выбор", "тактика", "подготовка", "осложнения", "протокол", "протоколы",
+    "работа", "создание", "снятие", "восстановление", "широкий", "временные",
+    "перед", "после", "между", "через", "около",
+})
+
+
+def _subtopic_antidup_tokens(subtopic: str) -> List[str]:
+    """Выделяет отличительные слова ведущей части подтемы без общих прилагательных."""
+    head = subtopic.lower().split(":", 1)[0].split("(", 1)[0]
+    words = [w for w in re.findall(r"[a-zа-яё0-9-]+", head) if len(w) >= 4]
+    distinctive = [w for w in words if w not in _RUBRIC_GENERIC_WORDS]
+    return distinctive[:3] if distinctive else words[:2]
+
+
+def _extract_balanced_json_obj(text: str) -> Optional[Dict[str, Any]]:
+    """Извлекает первый валидный сбалансированный JSON-объект (предпочитает внешний, уважает строки и escape)."""
+    if not text:
+        return None
+    raw = str(text).strip()
+    if len(raw) > 60000:
+        raw = raw[:60000]
+    cleaned = re.sub(r"^```(?:json)?\s*", "", raw, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\s*```$", "", cleaned).strip()
+    for attempt in (cleaned, re.sub(r",\s*([}\]])", r"\1", cleaned)):
+        try:
+            obj = json.loads(attempt, strict=False)
+            if isinstance(obj, dict):
+                return obj
+        except Exception:
+            pass
+    stack: List[int] = []
+    in_str = False
+    esc = False
+    outer: List[str] = []
+    inner: List[str] = []
+    for i, ch in enumerate(raw):
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch == "{":
+            stack.append(i)
+        elif ch == "}" and stack:
+            start_idx = stack.pop()
+            cand = raw[start_idx:i + 1]
+            if not stack:
+                outer.append(cand)
+            else:
+                inner.append(cand)
+    for cand in outer + inner:
+        for attempt in (cand, re.sub(r",\s*([}\]])", r"\1", cand)):
+            try:
+                obj = json.loads(attempt, strict=False)
+                if isinstance(obj, dict):
+                    return obj
+            except Exception:
+                continue
+    return None
+
+
+def _extract_json_string_array_field(raw: str, key: str) -> List[str]:
+    """Извлекает массив строк JSON-поля посимвольно, сохраняя экранированные кавычки и запятые внутри элементов."""
+    if not raw:
+        return []
+    m = re.search(rf'"{re.escape(key)}"\s*:\s*\[', raw)
+    if not m:
+        return []
+    i = m.end()
+    n = len(raw)
+    items: List[str] = []
+    while i < n:
+        while i < n and raw[i] in " \t\r\n,":
+            i += 1
+        if i >= n or raw[i] == "]":
+            break
+        if raw[i] in ('"', "'"):
+            quote = raw[i]
+            i += 1
+            buf: List[str] = []
+            esc = False
+            while i < n:
+                ch = raw[i]
+                i += 1
+                if esc:
+                    if ch == "n":
+                        buf.append("\n")
+                    elif ch == "t":
+                        buf.append("\t")
+                    elif ch == "r":
+                        buf.append("\r")
+                    else:
+                        buf.append(ch)
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == quote:
+                    break
+                else:
+                    buf.append(ch)
+            val = "".join(buf).strip()
+            if val:
+                items.append(val)
+        else:
+            break
+    return items
+
+
 def get_weekly_rubric(
     dt: Optional[datetime.datetime] = None,
     recent_polls: Optional[List[Dict[str, Any]]] = None
@@ -2031,10 +2147,13 @@ def get_weekly_rubric(
         default_idx = (((now.day - 1) // 7) + slot_offset) % len(subtopics)
         chosen_subtopic = subtopics[default_idx]
 
-        # Если передан список недавних опросов — выбираем подтему, которой не было в недавних опросах
+        # Если передан список недавних опросов — выбираем подтему, отличительные термины которой не встречались недавно
         if recent_polls:
             recent_texts = " ".join(str(p.get("question", "") + " " + p.get("topic", "")).lower() for p in recent_polls[:14])
-            available = [st for st in subtopics if not any(kw in recent_texts for kw in st.lower().split()[:2])]
+            available = [
+                st for st in subtopics
+                if not any(re.search(rf"(?<!\w){re.escape(kw)}(?!\w)", recent_texts) for kw in _subtopic_antidup_tokens(st))
+            ]
             if available:
                 chosen_subtopic = available[default_idx % len(available)]
 
@@ -2061,10 +2180,10 @@ def detect_chat_discussion_heuristic(chat_text: str) -> Optional[Tuple[str, str,
             PollType.REGULAR
         )
 
-    # Проверка клинических категорий
+    # Проверка клинических категорий (с границей начала слова, чтобы избежать ложных подстрок)
     for day_idx in (0, 1, 2, 3, 5, 6):
         rubric = WEEKLY_RUBRICATOR[day_idx]
-        matches = [kw for kw in rubric["keywords"] if kw in text_lower]
+        matches = [kw for kw in rubric["keywords"] if re.search(rf"(?<!\w){re.escape(kw)}", text_lower)]
         if len(matches) >= 2:
             return (
                 f"Клинический разбор из чата: {rubric['topic'].split('(')[0].strip()}",
@@ -2221,11 +2340,8 @@ async def triage_topic_and_format(
                                 resp, err = await _call_llm_adapter(llm_caller, topic_only_prompt, status_ctx, timeout=60)
                                 text_resp = getattr(resp, "text", "") if resp else ""
                                 if not err and text_resp:
-                                    cleaned = text_resp.strip()
-                                    start = cleaned.find("{")
-                                    end = cleaned.rfind("}")
-                                    if start != -1 and end != -1:
-                                        data = json.loads(cleaned[start:end+1])
+                                    data = _extract_balanced_json_obj(text_resp)
+                                    if data is not None:
                                         chosen_topic = str(data.get("topic", "")).strip()
                                         rationale = str(data.get("rationale", "")).strip()
                                         if chosen_topic:
@@ -2307,11 +2423,8 @@ async def triage_topic_and_format(
             resp, err = await _call_llm_adapter(llm_caller, triage_prompt, status_ctx, timeout=60)
             text_resp = getattr(resp, "text", "") if resp else ""
             if not err and text_resp:
-                cleaned = text_resp.strip()
-                start = cleaned.find("{")
-                end = cleaned.rfind("}")
-                if start != -1 and end != -1:
-                    data = json.loads(cleaned[start:end+1])
+                data = _extract_balanced_json_obj(text_resp)
+                if data is not None:
                     is_chat = bool(data.get("is_from_chat", False))
                     chosen_topic = str(data.get("topic", "")).strip()
                     fmt_str = str(data.get("format_type", "quiz")).lower()
@@ -2574,15 +2687,12 @@ discussion_seed_question:
         logger.warning("LLM content generation failed with error: %s", err)
         return None
 
-    raw_text = resp.text.strip()
-    start = raw_text.find("{")
-    end = raw_text.rfind("}")
-    if start == -1 or end == -1:
-        logger.warning("Malformed non-JSON output from LLM: %s", raw_text[:200])
+    data = _extract_balanced_json_obj(resp.text)
+    if data is None:
+        logger.warning("Malformed non-JSON output from LLM: %s", resp.text.strip()[:200])
         return None
 
     try:
-        data = json.loads(raw_text[start:end+1])
         data["poll_type"] = triage.format_type
         data["topic"] = triage.topic
         data["category"] = triage.category
@@ -2736,32 +2846,16 @@ async def review_poll_quality(
         return False, [f"Рецензент недоступен: {err}"]
 
     raw = resp.text.strip()
-    start = raw.find("{")
-    end = raw.rfind("}")
-    if start == -1 or end == -1:
-        logger.warning("Clinical reviewer returned non-JSON output: %s", raw[:200])
-        return False, ["Рецензент вернул невалидный JSON"]
-
-    result = None
-    try:
-        result = json.loads(raw[start:end + 1], strict=False)
-    except Exception as parse_exc:
+    result = _extract_balanced_json_obj(raw)
+    if result is None:
         verdict_matches = list(re.finditer(r'"verdict"\s*:\s*"([^"]+)"', raw, re.IGNORECASE))
         if verdict_matches:
             verdict_val = verdict_matches[-1].group(1).strip().upper()
-            defects_list = []
-            defects_matches = list(re.finditer(r'"defects"\s*:\s*\[(.*?)\]', raw, re.DOTALL))
-            if defects_matches:
-                defects_raw = defects_matches[-1].group(1)
-                defects_list = [
-                    d.strip().strip('"').strip("'")
-                    for d in re.split(r'",\s*"|\',\s*\'', defects_raw)
-                    if d.strip()
-                ]
+            defects_list = _extract_json_string_array_field(raw, "defects")
             result = {"verdict": verdict_val, "defects": defects_list}
         else:
-            logger.warning("Clinical reviewer JSON parse error: %s", parse_exc)
-            return False, [f"Ошибка парсинга ответа рецензента: {parse_exc}"]
+            logger.warning("Clinical reviewer returned non-JSON output: %s", raw[:200])
+            return False, ["Рецензент вернул невалидный JSON"]
 
     verdict = str(result.get("verdict", "")).strip().upper()
     defects: List[str] = result.get("defects", [])
@@ -2866,7 +2960,7 @@ def get_fallback_preset(
             poll_type=PollType.QUIZ,
             correct_option_id=0,
             explanation_brief="МТА обеспечивает надежную биосовместимую герметизацию свежей перфорации.",
-            explanation_deep="По протоколам AAE/ESE материалом выбора является МТА/биокерамика.",
+            explanation_deep="Биокерамика и МТА герметично закрывают дефект во влажной среде, снижая микробное подтекание и поддерживая регенерацию периодонта.",
             topic="Эндодонтия: перфорация",
             source="fallback"
         )

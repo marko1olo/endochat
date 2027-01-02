@@ -26,6 +26,7 @@ import contextlib
 import datetime
 import logging
 import os
+import re
 import sqlite3
 from typing import Any, Dict, List, Optional
 
@@ -65,8 +66,10 @@ def _is_non_dental_modality(description: Optional[str]) -> bool:
 try:
     from dental_vocab import has_dental_term
 except Exception:
+    _FALLBACK_DENTAL_RE = re.compile(r"(?i)(?:зуб|канал|рентген|\bкт\b|апекс)")
+
     def has_dental_term(t: str) -> bool:
-        return any(k in (t or "").lower() for k in ("зуб", "канал", "рентген", "кт", "апекс"))
+        return bool(_FALLBACK_DENTAL_RE.search(t or ""))
 
 logger = logging.getLogger("clinical_rescue")
 
@@ -102,6 +105,14 @@ MAX_RESCUES_PER_DAY = 4
 CHECK_INTERVAL_SECONDS = 180    # проверка раз в 3 минуты
 DEFAULT_RESCUE_MIN_AGE_MINUTES = 15
 DEFAULT_RESCUE_MAX_AGE_MINUTES = 180
+MAX_RESCUE_RETRIES = 2
+RESCUE_RETRY_BACKOFF_MINUTES = 15
+
+_PLACEHOLDER_MEDIA_DESCS = frozenset({
+    "-", "None", "MEDIA_UNAVAILABLE", "[медиа — ошибка анализа]",
+    "[Клинический снимок/рентген]", "[Клинический снимок/медиафайл]",
+    "[Ожидается разбор изображения]",
+})
 
 
 def resolve_bot_id(bot_client=None) -> int:
@@ -162,23 +173,56 @@ def is_case_already_rescued(db_path: str, msg_id: int, chat_id: Optional[int] = 
 
 
 def ensure_rescue_table(db_path: str, conn=None):
-    """Гарантирует существование таблицы clinical_rescues и колонки status без вложенных соединений."""
+    """Гарантирует схему clinical_rescues с составным PK (chat_id, msg_id), status, retry_count и next_retry_at."""
     def _create_on(c):
-        c.execute("""
-            CREATE TABLE IF NOT EXISTS clinical_rescues (
-                msg_id INTEGER PRIMARY KEY,
-                chat_id INTEGER,
-                rescued_at TEXT,
-                status TEXT NOT NULL DEFAULT 'rescued'
-            )
-        """)
-        cols = _get_table_columns(c, "clinical_rescues")
-        if "status" not in cols:
-            try:
-                c.execute("ALTER TABLE clinical_rescues ADD COLUMN status TEXT NOT NULL DEFAULT 'rescued'")
-            except sqlite3.OperationalError as exc:
-                if "duplicate column" not in str(exc).lower():
-                    raise
+        cur = c.execute("PRAGMA table_info(clinical_rescues)")
+        info_rows = cur.fetchall()
+        if not info_rows:
+            c.execute("""
+                CREATE TABLE clinical_rescues (
+                    msg_id INTEGER NOT NULL,
+                    chat_id INTEGER NOT NULL DEFAULT 0,
+                    rescued_at TEXT,
+                    status TEXT NOT NULL DEFAULT 'rescued',
+                    retry_count INTEGER NOT NULL DEFAULT 0,
+                    next_retry_at TEXT,
+                    PRIMARY KEY (chat_id, msg_id)
+                )
+            """)
+        else:
+            cols = {row[1] for row in info_rows}
+            pk_cols = [row[1] for row in sorted((r for r in info_rows if r[5] > 0), key=lambda r: r[5])]
+            if pk_cols != ["chat_id", "msg_id"]:
+                status_expr = "COALESCE(status, 'rescued')" if "status" in cols else "'rescued'"
+                retry_expr = "COALESCE(retry_count, 0)" if "retry_count" in cols else "0"
+                next_retry_expr = "next_retry_at" if "next_retry_at" in cols else "NULL"
+                chat_expr = "COALESCE(chat_id, 0)" if "chat_id" in cols else "0"
+                c.execute("DROP TABLE IF EXISTS clinical_rescues_new")
+                c.execute("""
+                    CREATE TABLE clinical_rescues_new (
+                        msg_id INTEGER NOT NULL,
+                        chat_id INTEGER NOT NULL DEFAULT 0,
+                        rescued_at TEXT,
+                        status TEXT NOT NULL DEFAULT 'rescued',
+                        retry_count INTEGER NOT NULL DEFAULT 0,
+                        next_retry_at TEXT,
+                        PRIMARY KEY (chat_id, msg_id)
+                    )
+                """)
+                c.execute(f"""
+                    INSERT OR IGNORE INTO clinical_rescues_new (msg_id, chat_id, rescued_at, status, retry_count, next_retry_at)
+                    SELECT msg_id, {chat_expr}, rescued_at, {status_expr}, {retry_expr}, {next_retry_expr}
+                    FROM clinical_rescues
+                """)
+                c.execute("DROP TABLE clinical_rescues")
+                c.execute("ALTER TABLE clinical_rescues_new RENAME TO clinical_rescues")
+            else:
+                if "status" not in cols:
+                    c.execute("ALTER TABLE clinical_rescues ADD COLUMN status TEXT NOT NULL DEFAULT 'rescued'")
+                if "retry_count" not in cols:
+                    c.execute("ALTER TABLE clinical_rescues ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0")
+                if "next_retry_at" not in cols:
+                    c.execute("ALTER TABLE clinical_rescues ADD COLUMN next_retry_at TEXT")
         c.execute("CREATE INDEX IF NOT EXISTS idx_clinical_rescues_chat_date ON clinical_rescues(chat_id, rescued_at)")
 
     try:
@@ -218,7 +262,10 @@ def is_clinical_rescue_candidate(
         # 2. Если текста нет, но vision подтвердил снимок зубов/каналов — допускается
         if has_clin_desc:
             return True
-        # 3. Фото без клинического текста и без клинического описания НЕЛЬЗЯ спасать вслепую!
+        # 3. Если Vision ещё не готов, но есть явный маркер вопроса — допускаем предварительное отслеживание
+        if not desc_raw and any(m in clean for m in QUESTION_MARKERS):
+            return True
+        # 4. Фото без клинического текста/вопроса и без клинического описания НЕЛЬЗЯ спасать вслепую!
         return False
 
     # Текстовое сообщение без медиа
@@ -235,6 +282,10 @@ def is_clinical_rescue_candidate(
 def _open_rescue_db(db_path: str, timeout: float = 30.0):
     conn = sqlite3.connect(db_path, timeout=timeout)
     try:
+        try:
+            conn.execute("PRAGMA journal_mode = WAL")
+        except sqlite3.OperationalError as wal_err:
+            logger.debug("PRAGMA journal_mode=WAL skipped for %s: %s", db_path, wal_err)
         conn.execute("PRAGMA busy_timeout = 30000")
         conn.execute("PRAGMA synchronous = NORMAL")
         conn.execute("PRAGMA cache_size = -4000")
@@ -311,18 +362,33 @@ def find_unanswered_clinical_candidates(
             text_col = "text" if "text" in cols else "message"
             media_desc_col = "m.media_description" if "media_description" in cols else "NULL as media_description"
 
+            root_cond = (
+                f"(m.reply_to_msg_id IS NULL OR m.reply_to_msg_id = m.reply_to_top_id OR m.reply_to_msg_id = 1 OR m.reply_to_msg_id = m.{id_col})"
+                if "reply_to_top_id" in cols
+                else f"(m.reply_to_msg_id IS NULL OR m.reply_to_msg_id = 1 OR m.reply_to_msg_id = m.{id_col})"
+            )
+            active_cr_cond = (
+                "(COALESCE(cr.status, 'rescued') IN ('rescued', 'suppressed') "
+                "OR (cr.status = 'retry_wait' AND datetime(cr.next_retry_at) > datetime('now')))"
+            )
+            active_cr_peer_cond = (
+                "(COALESCE(cr_peer.status, 'rescued') IN ('rescued', 'suppressed') "
+                "OR (cr_peer.status = 'retry_wait' AND datetime(cr_peer.next_retry_at) > datetime('now')))"
+            )
+            safe_chat_id = int(chat_id or 0)
             where_clauses = [
                 f"m.{date_col} >= datetime('now', ?)",
                 f"m.{date_col} <= datetime('now', ?)",
                 "m.sender_id != ?",
-                "m.reply_to_msg_id IS NULL",
+                root_cond,
                 f"NOT EXISTS (SELECT 1 FROM messages r WHERE r.reply_to_msg_id = m.{id_col} AND r.sender_id != m.sender_id)",
-                f"NOT EXISTS (SELECT 1 FROM clinical_rescues cr WHERE cr.msg_id = m.{id_col})"
+                f"NOT EXISTS (SELECT 1 FROM clinical_rescues cr WHERE cr.chat_id = ? AND cr.msg_id = m.{id_col} AND {active_cr_cond})"
             ]
             params: List[Any] = [
                 f"-{max_age_minutes} minutes",
                 f"-{min_age_minutes} minutes",
-                bot_id
+                bot_id,
+                safe_chat_id,
             ]
 
             if "chat_id" in cols:
@@ -330,6 +396,7 @@ def find_unanswered_clinical_candidates(
                 params.insert(0, chat_id)
 
             chat_match = "AND m_other.chat_id = m.chat_id" if "chat_id" in cols else ""
+            peer_chat_match = "AND m_peer.chat_id = m.chat_id" if "chat_id" in cols else ""
             bot_has_chat = "chat_id" in bot_cols
             bot_chat_sub = " WHERE chat_id = ?" if bot_has_chat else ""
             bot_sent_match = f"OR r_other.{id_col} IN (SELECT msg_id FROM bot_sent_messages{bot_chat_sub})" if "msg_id" in bot_cols else ""
@@ -349,14 +416,17 @@ def find_unanswered_clinical_candidates(
             if "msg_id" in bot_cols and bot_has_chat:
                 params.append(chat_id)
 
-            # Если любой пир того же автора в пределах 45 сек уже помечен в clinical_rescues:
+            # Если любой пир того же автора в пределах 45 сек уже помечен в clinical_rescues (в этом же чате):
             where_clauses.append(f"""NOT EXISTS (
                 SELECT 1 FROM messages m_peer
-                JOIN clinical_rescues cr_peer ON cr_peer.msg_id = m_peer.{id_col}
+                JOIN clinical_rescues cr_peer ON cr_peer.chat_id = ? AND cr_peer.msg_id = m_peer.{id_col}
                 WHERE m_peer.sender_id = m.sender_id
+                  {peer_chat_match}
+                  AND {active_cr_peer_cond}
                   AND m_peer.{date_col} >= datetime(m.{date_col}, '-45 seconds')
                   AND m_peer.{date_col} <= datetime(m.{date_col}, '+45 seconds')
             )""")
+            params.append(safe_chat_id)
 
             # Если в bot_sent_messages есть reply_to_msg_id (старая схема / тесты)
             if "reply_to_msg_id" in bot_cols:
@@ -527,14 +597,15 @@ def mark_case_and_album_rescued(
     в таблице clinical_rescues со статусом 'rescued' или 'suppressed'.
     """
     safe_status = status if status in ("rescued", "suppressed") else "rescued"
+    safe_chat_id = int(chat_id or 0)
     try:
         with _open_rescue_db(db_path, timeout=30.0) as conn:
             ensure_rescue_table(db_path, conn=conn)
             now_iso = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
             conn.execute("""
-                INSERT OR REPLACE INTO clinical_rescues (msg_id, chat_id, rescued_at, status)
-                VALUES (?, ?, ?, ?)
-            """, (msg_id, chat_id, now_iso, safe_status))
+                INSERT OR REPLACE INTO clinical_rescues (msg_id, chat_id, rescued_at, status, retry_count, next_retry_at)
+                VALUES (?, ?, ?, ?, 0, NULL)
+            """, (msg_id, safe_chat_id, now_iso, safe_status))
 
             if sender_id and timestamp:
                 cols = _get_table_columns(conn, "messages")
@@ -557,12 +628,55 @@ def mark_case_and_album_rescued(
                 for (a_id,) in cur.fetchall():
                     if a_id and a_id != msg_id:
                         conn.execute("""
-                            INSERT OR REPLACE INTO clinical_rescues (msg_id, chat_id, rescued_at, status)
-                            VALUES (?, ?, ?, ?)
-                        """, (a_id, chat_id, now_iso, safe_status))
+                            INSERT OR REPLACE INTO clinical_rescues (msg_id, chat_id, rescued_at, status, retry_count, next_retry_at)
+                            VALUES (?, ?, ?, ?, 0, NULL)
+                        """, (a_id, safe_chat_id, now_iso, safe_status))
             conn.commit()
     except Exception as e:
         logger.warning("Failed to mark case %s (and album) as %s: %s", msg_id, safe_status, e)
+
+
+def record_rescue_retry(
+    db_path: str,
+    msg_id: int,
+    chat_id: int,
+    sender_id: Optional[int] = None,
+    timestamp: Optional[str] = None,
+    max_retries: int = MAX_RESCUE_RETRIES,
+    backoff_minutes: int = RESCUE_RETRY_BACKOFF_MINUTES,
+) -> str:
+    """
+    Ограниченный retry/backoff после отклонения валидатором (без бесконечного 3-мин шторма).
+    После max_retries переводит кейс в status='suppressed' (не сжигая дневной лимит).
+    """
+    safe_chat_id = int(chat_id or 0)
+    try:
+        with _open_rescue_db(db_path, timeout=30.0) as conn:
+            ensure_rescue_table(db_path, conn=conn)
+            cur = conn.cursor()
+            cur.execute(
+                "SELECT COALESCE(retry_count, 0) FROM clinical_rescues WHERE chat_id = ? AND msg_id = ?",
+                (safe_chat_id, msg_id),
+            )
+            row = cur.fetchone()
+            new_count = (int(row[0]) if row else 0) + 1
+            now_utc = datetime.datetime.now(datetime.timezone.utc)
+            now_iso = now_utc.strftime("%Y-%m-%d %H:%M:%S")
+            if new_count >= max_retries:
+                new_status = "suppressed"
+                next_retry_iso = None
+            else:
+                new_status = "retry_wait"
+                next_retry_iso = (now_utc + datetime.timedelta(minutes=backoff_minutes)).strftime("%Y-%m-%d %H:%M:%S")
+            conn.execute("""
+                INSERT OR REPLACE INTO clinical_rescues (msg_id, chat_id, rescued_at, status, retry_count, next_retry_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+            """, (msg_id, safe_chat_id, now_iso, new_status, new_count, next_retry_iso))
+            conn.commit()
+            return new_status
+    except Exception as e:
+        logger.warning("Failed to record rescue retry for msg_id=%s: %s", msg_id, e)
+        return "error"
 
 
 def mark_case_rescued(
@@ -609,34 +723,49 @@ async def generate_clinical_rescue_text(candidate: Dict[str, Any], db_path: str,
     has_media = candidate.get("has_media", False)
     msg_id = candidate.get("id")
 
-    # Подтягиваем описание снимка из базы, если было медиа
-    clean_d = candidate.get("media_description") or ""
+    # Подтягиваем описание снимка и изображения по всем кадрам альбома (msg_id + album_peer_ids)
+    # Безусловно отфильтровываем плейсхолдеры вроде «[медиа — ошибка анализа]».
+    raw_cand_d = str(candidate.get("media_description") or "").strip()
+    clean_d = "" if raw_cand_d in _PLACEHOLDER_MEDIA_DESCS else raw_cand_d
+    all_media_ids: List[int] = []
+    for mid in [msg_id] + list(candidate.get("album_peer_ids") or []):
+        if mid and mid not in all_media_ids:
+            all_media_ids.append(mid)
     multimodal_image_urls = []
     if has_media:
-        if not clean_d:
+        if not clean_d and all_media_ids:
             try:
                 import database
-                rows = await database.query_db_async("SELECT media_description FROM messages WHERE msg_id = ?", (msg_id,))
-                if rows and rows[0] and rows[0][0]:
-                    cand_desc = str(rows[0][0]).strip()
-                    if cand_desc and cand_desc not in (
-                        "-", "None", "MEDIA_UNAVAILABLE", "[медиа — ошибка анализа]",
-                        "[Клинический снимок/рентген]", "[Клинический снимок/медиафайл]",
-                        "[Ожидается разбор изображения]"
-                    ):
-                        clean_d = cand_desc
+                placeholders = ",".join("?" for _ in all_media_ids)
+                rows = await database.query_db_async(
+                    f"SELECT media_description FROM messages WHERE msg_id IN ({placeholders})",
+                    tuple(all_media_ids),
+                )
+                descs: List[str] = []
+                for row in (rows or []):
+                    cand_desc = str(row[0] or "").strip() if row else ""
+                    if cand_desc and cand_desc not in _PLACEHOLDER_MEDIA_DESCS and cand_desc not in descs:
+                        descs.append(cand_desc)
+                if descs:
+                    clean_d = "\n".join(descs)
             except Exception as e:
                 logger.debug("Failed to fetch media_description in clinical_rescue: %s", e)
 
         try:
             import media_tools
-            cached_url = media_tools.get_cached_image_data_url(msg_id)
-            if cached_url:
-                multimodal_image_urls.append(cached_url)
-            elif bot_client:
+            missing_ids: List[int] = []
+            for mid in all_media_ids:
+                cached_url = media_tools.get_cached_image_data_url(mid)
+                if cached_url:
+                    multimodal_image_urls.append(cached_url)
+                else:
+                    missing_ids.append(mid)
+            if bot_client and missing_ids and len(multimodal_image_urls) < 4:
                 chat_id = candidate.get("chat_id")
                 fetched_urls = await asyncio.wait_for(
-                    media_tools.extract_multimodal_images_async(bot_client, chat_id, [msg_id], max_images=4),
+                    media_tools.extract_multimodal_images_async(
+                        bot_client, chat_id, missing_ids, max_images=max(1, 4 - len(multimodal_image_urls))
+                    ),
                     timeout=60.0,
                 )
                 if fetched_urls:
@@ -815,13 +944,32 @@ async def generate_clinical_rescue_text(candidate: Dict[str, Any], db_path: str,
             clean_resp = clean_html_formatting(clean_resp)
             clean_resp = sanitize_clinical_pm_output(clean_resp)
             if not clean_resp:
+                await asyncio.to_thread(
+                    record_rescue_retry,
+                    db_path,
+                    msg_id,
+                    candidate.get("chat_id"),
+                    candidate.get("sender_id"),
+                    candidate.get("timestamp") or candidate.get("date"),
+                )
                 return None
             val_ctx = [f"Врач: {question_text}" if has_text else "[Клинический снимок без подписи]"]
             if has_desc:
                 val_ctx.append(f"[Прикреплен снимок / данные визуализации: {clean_d[:1500]}]")
             r_ok, r_reason = await check_response_quality(val_ctx, clean_resp, invited=False)
             if not r_ok:
-                logger.warning("🛑 Clinical rescue rejected by validator msg_id=%s: %s", msg_id, r_reason)
+                retry_state = await asyncio.to_thread(
+                    record_rescue_retry,
+                    db_path,
+                    msg_id,
+                    candidate.get("chat_id"),
+                    candidate.get("sender_id"),
+                    candidate.get("timestamp") or candidate.get("date"),
+                )
+                logger.warning(
+                    "🛑 Clinical rescue rejected by validator msg_id=%s (state=%s): %s",
+                    msg_id, retry_state, r_reason,
+                )
                 return None
             return clean_resp.strip()
     except Exception as exc:

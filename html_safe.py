@@ -299,6 +299,31 @@ def sanitize_telegram_html(text: str) -> str:
 # после точки стоит "\n\n". Замер по 30 длинным статьям вики: разрез уезжал
 # назад до 759 символов, врач терял 28 686 символов там, где не влезало 19 607.
 _SENTENCE_END_RE = re.compile(r"[.!?;]\s")
+_TRAILING_ABBR_TOKEN_RE = re.compile(r"([a-zA-Zа-яёА-ЯЁіїєґІЇЄҐ]+(?:[-.][a-zA-Zа-яёА-ЯЁіїєґІЇЄҐ]+)*|№)$")
+_CLINICAL_ABBREVIATIONS = frozenset({
+    "макс", "мин", "арт", "д-р", "см", "т", "д", "п", "рис", "табл",
+    "мг", "ед", "р-р", "№", "т.д", "т.п", "т.е", "т.к", "шт", "мкг",
+    "мл", "мм", "кг", "проф", "доц", "прим", "гл", "стр", "вып",
+    "max", "min", "dr", "prof", "fig", "tab", "mg", "ml", "vs",
+    "approx", "ref", "no", "tel", "e.g", "i.e",
+    "мін", "літ", "мал", "р-н", "од", "ст",
+})
+
+
+def _is_abbreviation_dot(head: str, pos: int) -> bool:
+    if pos < 0 or pos >= len(head) or head[pos] != ".":
+        return False
+    m = _TRAILING_ABBR_TOKEN_RE.search(head[:pos])
+    if not m:
+        return False
+    token = m.group(1).lower()
+    if token in _CLINICAL_ABBREVIATIONS:
+        return True
+    if token.endswith((".д", ".п", ".е", ".к")):
+        return True
+    return False
+
+
 # Номер следующего пункта списка не должен остаться сиротой: разрез после
 # "...в пустоту.\n\n5." оставлял висящее "5." без текста, и врач видел пункт,
 # которого в статье нет.
@@ -341,6 +366,8 @@ def clip_at_sentence(text, limit):
     head = source[:limit]
     best = -1
     for match in _SENTENCE_END_RE.finditer(head):
+        if _is_abbreviation_dot(head, match.start()):
+            continue
         best = match.start()
 
     if best >= limit // 2:
@@ -682,8 +709,8 @@ def parse_markdown_tables(text: str) -> str:
                 raw_headers = raw_headers[1:]
             if stripped.endswith("|") and len(raw_headers) > 0:
                 raw_headers = raw_headers[:-1]
-            headers = [h for h in raw_headers if h != ""]
-            if not headers:
+            headers = raw_headers
+            if not any(h != "" for h in headers):
                 out_lines.append(line)
                 i += 1
                 continue
@@ -854,17 +881,7 @@ def clean_markdown_to_html(text):
     if not text:
         return ""
 
-    # 0. Извлекаем и парсим Markdown таблицы и блоки кода в атомарные токены
-    tables = {}
-    if "|" in text:
-        text_with_tables = parse_markdown_tables(text)
-        def _store_table(m):
-            t_id = len(tables)
-            t_tok = f"[CLINICAL_TABLE_{t_id}]"
-            tables[t_tok] = m.group(0)
-            return f"\n\n{t_tok}\n\n"
-        text = re.sub(r'(?:<div class="table-container">\s*)?<table[\s\S]*?</table>(?:\s*</div>)?', _store_table, text_with_tables, flags=re.IGNORECASE)
-
+    # 0. Сначала прячем блоки кода (fenced ``` / <pre> / inline `...`), чтобы таблицы внутри кода не парсились
     code_blocks = {}
 
     def _store_fenced_code(m):
@@ -893,6 +910,17 @@ def clean_markdown_to_html(text):
         return ic_tok
 
     text = re.sub(r'`([^`\n]+)`', _store_inline_code, text)
+
+    # Затем извлекаем и парсим Markdown таблицы в атомарные токены
+    tables = {}
+    if "|" in text:
+        text_with_tables = parse_markdown_tables(text)
+        def _store_table(m):
+            t_id = len(tables)
+            t_tok = f"[CLINICAL_TABLE_{t_id}]"
+            tables[t_tok] = m.group(0)
+            return f"\n\n{t_tok}\n\n"
+        text = re.sub(r'(?:<div class="table-container">\s*)?<table[\s\S]*?</table>(?:\s*</div>)?', _store_table, text_with_tables, flags=re.IGNORECASE)
 
     # Markdown ссылки [текст](https://...) -> <a href="...">текст</a>
     def _convert_md_link(m):
@@ -1073,16 +1101,16 @@ def clean_markdown_to_html(text):
     body, unclosed = balance_html(text)
     text = body + "".join(f"</{tag}>" for tag in reversed(unclosed))
 
-    # 5. Восстановление сохраненных инлайн-кодов, блоков кода и таблиц
-    if inline_codes:
-        for ic_tok, ic_html in inline_codes.items():
-            text = text.replace(ic_tok, ic_html)
-    if code_blocks:
-        for c_tok, c_html in code_blocks.items():
-            text = text.replace(c_tok, c_html)
+    # 5. Восстановление сохраненных таблиц, блоков кода и инлайн-кодов
     if tables:
         for t_tok, t_html in tables.items():
             text = text.replace(t_tok, t_html)
+    if code_blocks:
+        for c_tok, c_html in code_blocks.items():
+            text = text.replace(c_tok, c_html)
+    if inline_codes:
+        for ic_tok, ic_html in inline_codes.items():
+            text = text.replace(ic_tok, ic_html)
 
     return text.strip()
 
@@ -1117,7 +1145,7 @@ def sanitize_telegram_allowlist_html(fragment: str) -> str:
     # Экранируем любые '<', которые НЕ открывают валидный HTML-тег или закрывающий тег
     # (например, "1<x<3 мм" или "<x мм, 500 мг!"), иначе stdlib HTMLParser обрывает текст.
     fragment = re.sub(
-        r"<(?!(?:/?[a-zA-Z][a-zA-Z0-9-]*(?:\s[^<>]{0,500})?/?>))",
+        r"<(?!(?:/?[a-zA-Z][a-zA-Z0-9-]*(?:\s[^<>]*)?/?>))",
         "&lt;",
         fragment,
     )
@@ -1130,11 +1158,18 @@ def sanitize_telegram_allowlist_html(fragment: str) -> str:
             super().__init__(convert_charrefs=False)
             self.out: list[str] = []
             self.drop_depth: int = 0
+            self.code_depth: int = 0
             self.kept_stack: list[tuple[str, str]] = []  # (orig_tag, emit_tag)
+
+        def _sync_code_depth(self):
+            self.code_depth = sum(1 for _, en in self.kept_stack if en in ("pre", "code"))
 
         def handle_starttag(self, tag: str, attrs):
             raw_tag = self.get_starttag_text() or ""
             name = (tag or "").lower()
+            if self.drop_depth == 0 and self.code_depth > 0 and name not in ("pre", "code"):
+                self.out.append(html.escape(raw_tag or f"<{tag}>", quote=False))
+                return
             if name in TELEGRAM_ALLOWED_TAGS:
                 if raw_tag and not _VALID_START_TAG_RE.match(raw_tag):
                     if self.drop_depth == 0:
@@ -1146,6 +1181,7 @@ def sanitize_telegram_allowlist_html(fragment: str) -> str:
                         emit_name_m = re.match(r"<([a-zA-Z0-9-]+)", sanitized)
                         emit_name = emit_name_m.group(1).lower() if emit_name_m else name
                         self.kept_stack.append((name, emit_name))
+                        self._sync_code_depth()
                         self.out.append(sanitized)
                 return
             if raw_tag and not _VALID_START_TAG_RE.match(raw_tag):
@@ -1176,6 +1212,10 @@ def sanitize_telegram_allowlist_html(fragment: str) -> str:
             name = (tag or "").lower()
             if self.drop_depth > 0:
                 return
+            if self.code_depth > 0 and name not in ("pre", "code"):
+                raw_tag = self.get_starttag_text() or f"<{tag}/>"
+                self.out.append(html.escape(raw_tag, quote=False))
+                return
             if name == "br":
                 self.out.append("\n")
             elif name in _BLOCK_BREAK_TAGS and self.out and not self.out[-1].endswith("\n"):
@@ -1183,6 +1223,9 @@ def sanitize_telegram_allowlist_html(fragment: str) -> str:
 
         def handle_endtag(self, tag: str):
             name = (tag or "").lower()
+            if self.drop_depth == 0 and self.code_depth > 0 and name not in ("pre", "code"):
+                self.out.append(f"&lt;/{tag}&gt;")
+                return
             if name in _DROP_CONTENT_TAGS:
                 if self.drop_depth > 0:
                     self.drop_depth -= 1
@@ -1205,6 +1248,7 @@ def sanitize_telegram_allowlist_html(fragment: str) -> str:
                         while len(self.kept_stack) > idx:
                             _, emit_name = self.kept_stack.pop()
                             self.out.append(f"</{emit_name}>")
+                        self._sync_code_depth()
                         break
 
         def handle_data(self, data: str):

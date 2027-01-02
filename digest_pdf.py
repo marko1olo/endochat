@@ -72,8 +72,8 @@ def _is_endo_environment() -> bool:
             return True
         if getattr(config, "STOMCHAT_BOT_ID", None) and not getattr(config, "ENDOCHAT_BOT_ID", None):
             return False
-    except Exception:
-        pass
+    except Exception as cfg_err:
+        logger.debug("_is_endo_environment config lookup skipped: %s", cfg_err)
 
     # Переменные окружения
     env_db = str(os.getenv("DB_PATH", "")).lower()
@@ -196,8 +196,8 @@ def _get_bot_username() -> str:
         u = getattr(assistant, "BOT_USERNAME", None)
         if u:
             return str(u).lstrip("@")
-    except Exception:
-        pass
+    except Exception as ast_err:
+        logger.debug("_get_bot_username assistant lookup skipped: %s", ast_err)
     is_endo = _is_endo_environment()
     try:
         import config
@@ -206,8 +206,8 @@ def _get_bot_username() -> str:
         )
         if u:
             return str(u).lstrip("@")
-    except Exception:
-        pass
+    except Exception as cfg_err:
+        logger.debug("_get_bot_username config lookup skipped: %s", cfg_err)
     u = os.getenv("BOT_USERNAME") or os.getenv("ENDOCHAT_BOT_USERNAME" if is_endo else "STOMCHAT_BOT_USERNAME")
     if u:
         return u.lstrip("@")
@@ -339,7 +339,7 @@ def _build_journal_html(
             html_body = _nxt
     html_body = re.sub(r'<p>\s*(?:<br[^>]*>)?\s*</p>', '', html_body, flags=re.IGNORECASE)
     html_body = re.sub(r'<p>\s*[.,;:!?—\-]\s*(?:<br[^>]*>)?\s*</p>', '', html_body, flags=re.IGNORECASE)
-    html_body = re.sub(r'(<p[^>]*>)\s*[.,;:!?—\-]\s*(?:<br[^>]*>)?\s*', r'\1', html_body, flags=re.IGNORECASE)
+    html_body = re.sub(r'(<p[^>]*>)\s*(?:[.,;:!?—]|-(?!\d))\s*(?:<br[^>]*>)?\s*', r'\1', html_body, flags=re.IGNORECASE)
     html_body = re.sub(r'(<p[^>]*>)(?:\s*<br[^>]*>)+\s*', r'\1', html_body, flags=re.IGNORECASE)
 
     # 1.2 Нормализуем абзацы и сырые markdown-цитаты (> / &gt;) в <blockquote>
@@ -415,8 +415,8 @@ def _build_journal_html(
             inner_plain = re.sub(r'<[^>]+>', '', p).strip()
             if not inner_plain or re.match(r'^[.,;:!?—\-\s]+$', inner_plain):
                 continue
-            # Срезаем повисшие знаки препинания в самом начале абзаца
-            p = re.sub(r'^(<p[^>]*>)?\s*[.,;:!?—\-]\s*', r'\1', p)
+            # Срезаем повисшие знаки препинания в самом начале абзаца (сохраняя отрицательные числа вида -2 мм)
+            p = re.sub(r'^(<p[^>]*>)?\s*(?:[.,;:!?—]|-(?!\d))\s*', r'\1', p)
 
         for chunk in _split_blockquotes_in_block(p):
             if chunk.startswith(("<h", "<p", "<figure", "<blockquote", "<ul", "<ol", "<hr", "<img", "<div", "<table", "<thead", "<tbody", "<tr", "<th", "<td", "<section", "<article")):
@@ -448,7 +448,7 @@ def _build_journal_html(
         header_text = re.sub(r'^##\s*', '', header_text).strip()
         header_text = re.sub(r'</?(?:b|strong)\b[^>]*>', '', header_text, flags=re.IGNORECASE).strip()
         rest = (match.group(2) if len(match.groups()) > 1 and match.group(2) else "").strip()
-        rest = re.sub(r'^(?:[.,;:!?—\-\s]|<br[^>]*>|</?(?:b|strong)\b[^>]*>)+', '', rest, flags=re.IGNORECASE).strip()
+        rest = re.sub(r'^(?:[.,;:!?—\s]|-(?!\d)|<br[^>]*>|</?(?:b|strong)\b[^>]*>)+', '', rest, flags=re.IGNORECASE).strip()
         rest_html = f"\n<p>{rest}</p>" if rest else ""
         return (
             f'<div class="section-banner">'
@@ -506,10 +506,10 @@ def _build_journal_html(
     ))
 
     if has_numbered_cases:
-        case_start_pat = r'(?:(?:Кейс|Случай|Клинический кейс)\s*№?[0-9\.]*[^<]*)'
+        case_start_pat = r'(?:(?:Кейс|Случай|Клинический кейс)\s*№?[0-9\.]*(?:(?!</b>|</strong>|</p>|</h[2-4]>)[\s\S])*?)'
         case_bound_pat = r'(?:<figure>[\s\S]*?</figure>\s*)?<p>\s*(?:<b>|<strong>)\s*(?:###\s*)?(?:Кейс|Случай|Клинический кейс)\s*№?[0-9\.]*'
     else:
-        case_start_pat = r'(?:▶️\s*СИТУАЦИЯ[^<]*)'
+        case_start_pat = r'(?:▶️\s*СИТУАЦИЯ(?:(?!</b>|</strong>|</p>|</h[2-4]>)[\s\S])*?)'
         case_bound_pat = r'(?:<figure>[\s\S]*?</figure>\s*)?<p>\s*(?:<b>|<strong>)\s*(?:###\s*)?▶️\s*СИТУАЦИЯ'
 
     case_counter = 0
@@ -554,14 +554,14 @@ def _build_journal_html(
         r'Вердикт(?:\s+эксперта)?(?:\s*\(EBM\))?|'
         r'EBM[-\s]*вывод(?:\s+эксперта)?|'
         r'Клинический\s+(?:вердикт|вывод)(?:\s+эксперта)?|'
-        r'ВЫВОД(?:Ы)?(?:\s+ЭКСПЕРТА)?|'
-        r'ИТОГ(?:ОВЫЙ\s+ВЕРДИКТ)?'
+        r'ВЫВОД(?:Ы)?\s+ЭКСПЕРТА|'
+        r'ИТОГОВЫЙ\s+ВЕРДИКТ'
     )
-    emoji_pat = r'[\U00010000-\U0010ffff\u2000-\u32ff\ufe00-\ufe0f🎯⚖️💡📌✅🔬🦷]'
+    emoji_pat = r'(?:🎯|⚖️?|💡|📌|✅|🔬|🦷)'
 
     verdict_header_pat = (
         rf'(?:{emoji_pat}+\s*)?'
-        rf'(?:<b>|<strong>|\*\*)\s*(?:{emoji_pat}+\s*)?(?:{VERDICT_KEYWORDS})[^<*]*?(?:</b>|</strong>|\*\*)\s*:?|'
+        rf'(?:<b>|<strong>|\*\*)\s*(?:{emoji_pat}+\s*)?(?:{VERDICT_KEYWORDS}|ВЫВОД(?:Ы)?|ИТОГ)[^<*]*?(?:</b>|</strong>|\*\*)\s*:?|'
         rf'(?:{emoji_pat}+\s*)?(?:{VERDICT_KEYWORDS})[^<:\n]*:'
     )
 
@@ -603,13 +603,19 @@ def _build_journal_html(
     # 3.2 Стилизуем клинические алерты и предостережения в блок .clinical-alert-box
     ALERT_KEYWORDS = (
         r'КЛИНИЧЕСКИЙ\s+АЛЕРТ|КЛИНИЧЕСКОЕ\s+ПРЕДОСТЕРЕЖЕНИЕ|ПРЕДОСТЕРЕЖЕНИЕ|'
-        r'ОСТОРОЖНО|ВНИМАНИЕ|ВАЖНО|КРАСНЫЕ\s+ФЛАГИ|RED\s*FLAGS?'
+        r'КРАСНЫЕ\s+ФЛАГИ|RED\s*FLAGS?|ПРОТИВОПОКАЗАНИ[ЕЯ]|'
+        r'КРИТИЧЕСК(?:ОЕ|ИЙ)\s+(?:ПРЕДУПРЕЖДЕНИЕ|РИСК|ОСЛОЖНЕНИЕ)|'
+        r'ЭКСТРЕНН(?:АЯ|ЫЙ)\s+(?:ТАКТИКА|ПОМОЩЬ|АЛЕРТ)|SOS'
     )
-    alert_emoji = r'[\U00010000-\U0010ffff\u2000-\u32ff\ufe00-\ufe0f⚠️🚨🛑⚡️❗]'
+    GENERIC_ALERT_KEYWORDS = r'ОСТОРОЖНО|ВНИМАНИЕ|ВАЖНО'
+    alert_emoji = r'(?:⚠️?|🚨|🛑|⚡|❗)'
     alert_header_pat = (
         rf'(?:{alert_emoji}+\s*)?'
         rf'(?:<b>|<strong>|\*\*)\s*(?:{alert_emoji}+\s*)?(?:{ALERT_KEYWORDS})[^<*]*?(?:</b>|</strong>|\*\*)\s*:?|'
-        rf'(?:{alert_emoji}+\s*)?(?:{ALERT_KEYWORDS})[^<:\n]*:'
+        rf'(?:{alert_emoji}+\s*)(?:<b>|<strong>|\*\*)\s*(?:{GENERIC_ALERT_KEYWORDS})[^<*]*?(?:</b>|</strong>|\*\*)\s*:?|'
+        rf'(?:<b>|<strong>|\*\*)\s*(?:{alert_emoji}+\s+)(?:{GENERIC_ALERT_KEYWORDS})[^<*]*?(?:</b>|</strong>|\*\*)\s*:?|'
+        rf'(?:{alert_emoji}+\s*)?(?:{ALERT_KEYWORDS})[^<:\n]*:|'
+        rf'(?:{alert_emoji}+\s+)(?:{GENERIC_ALERT_KEYWORDS})[^<:\n]*:'
     )
 
     def _alert_replacer(m):
@@ -1392,8 +1398,8 @@ async def generate_digest_pdf(
                         try:
                             try:
                                 await page.close()
-                            except Exception:
-                                pass
+                            except Exception as pclose_err:
+                                logger.debug("page.close() before domcontentloaded fallback failed: %s", pclose_err)
                             page = await browser.new_page()
                             await page.route("**/*", _pdf_route_filter)
                             await page.set_content(full_html, wait_until="domcontentloaded", timeout=10000)
@@ -1430,8 +1436,8 @@ async def generate_digest_pdf(
                 if os.path.exists(output_path):
                     try:
                         os.remove(output_path)
-                    except OSError:
-                        pass
+                    except OSError as rm_err:
+                        logger.debug("Failed to remove empty PDF %s: %s", output_path, rm_err)
                 return None
 
         except Exception as e:
@@ -1439,8 +1445,8 @@ async def generate_digest_pdf(
             if os.path.exists(output_path) and os.path.getsize(output_path) <= 1000:
                 try:
                     os.remove(output_path)
-                except OSError:
-                    pass
+                except OSError as rm_err:
+                    logger.debug("Failed to remove partial PDF %s: %s", output_path, rm_err)
             return None
 
 
@@ -1470,5 +1476,5 @@ def render_pdf_first_page_preview(pdf_path: str, preview_png_path: str) -> bool:
         if doc is not None:
             try:
                 doc.close()
-            except Exception:
-                pass
+            except Exception as dclose_err:
+                logger.debug("fitz doc.close() failed: %s", dclose_err)

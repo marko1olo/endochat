@@ -68,7 +68,7 @@ def calculate_quiz_streaks(
     for d in vote_dates_desc:
         if isinstance(d, str):
             try:
-                parsed_dates.append(datetime.date.fromisoformat(d.split()[0]))
+                parsed_dates.append(datetime.date.fromisoformat(d.strip().replace("T", " ").split()[0]))
             except ValueError:
                 pass
         elif isinstance(d, datetime.date):
@@ -114,38 +114,44 @@ def calculate_quiz_streaks(
 
 
 def _resolve_db_path(db_path: Optional[str] = None) -> str:
-    """Возвращает актуальный путь к БД SQLite (из параметра, config.DB_PATH или автодетекта)."""
-    if db_path is not None and db_path.strip():
-        return db_path.strip()
-    try:
-        import config
-        cfg_db = getattr(config, "DB_PATH", None)
-        if cfg_db and str(cfg_db).strip():
-            return str(cfg_db).strip()
-    except Exception:
-        pass
+    """Возвращает абсолютный путь к БД SQLite относительно корня репозитория."""
     from pathlib import Path
     root = Path(__file__).resolve().parent
-    if (root / "endo_bot.db").exists():
-        return "endo_bot.db"
-    return "stomat_bot.db"
-
-
-_WAL_INITIALIZED = set()
+    raw = None
+    if db_path is not None and db_path.strip():
+        raw = db_path.strip()
+    else:
+        try:
+            import config
+            cfg_db = getattr(config, "DB_PATH", None)
+            if cfg_db and str(cfg_db).strip():
+                raw = str(cfg_db).strip()
+        except Exception:
+            pass
+    if not raw:
+        raw = "endo_bot.db" if (root / "endo_bot.db").exists() else "stomat_bot.db"
+    p = Path(raw)
+    if not p.is_absolute():
+        p = root / p
+    return str(p.resolve())
 
 
 @asynccontextmanager
 async def get_db_connection(db_path: Optional[str] = None) -> AsyncIterator[aiosqlite.Connection]:
-    """Асинхронный контекстный менеджер подключения к базе SQLite."""
+    """Асинхронный контекстный менеджер подключения к базе SQLite с общим реестром WAL."""
+    import db_worker
     target_path = _resolve_db_path(db_path)
     async with aiosqlite.connect(target_path, timeout=30.0) as db:
         await db.execute("PRAGMA busy_timeout = 30000")
         await db.execute("PRAGMA synchronous = NORMAL")
         await db.execute("PRAGMA cache_size = -4000")
-        if target_path not in _WAL_INITIALIZED:
+        with db_worker._WAL_READY_LOCK:
+            needs_wal = target_path not in db_worker._WAL_READY_PATHS
+        if needs_wal:
             try:
                 await db.execute("PRAGMA journal_mode = WAL")
-                _WAL_INITIALIZED.add(target_path)
+                with db_worker._WAL_READY_LOCK:
+                    db_worker._WAL_READY_PATHS.add(target_path)
             except Exception as e:
                 logger.warning("Could not set WAL journal mode for %s: %s", target_path, e)
         db.row_factory = aiosqlite.Row
@@ -181,25 +187,16 @@ async def init_poll_tables(db_path: Optional[str] = None) -> None:
             """
         )
 
-        try:
-            await db.execute("ALTER TABLE daily_polls ADD COLUMN case_intro TEXT")
-        except Exception:
-            pass
-
-        try:
-            await db.execute("ALTER TABLE daily_polls ADD COLUMN discussion_seed_question TEXT")
-        except Exception:
-            pass
-
-        try:
-            await db.execute("ALTER TABLE daily_polls ADD COLUMN total_voters INTEGER DEFAULT 0")
-        except Exception:
-            pass
-
-        try:
-            await db.execute("ALTER TABLE daily_polls ADD COLUMN results_json TEXT")
-        except Exception:
-            pass
+        async with db.execute("PRAGMA table_info(daily_polls)") as cursor:
+            existing_cols = {row[1] for row in await cursor.fetchall()}
+        for col_name, col_def in (
+            ("case_intro", "TEXT"),
+            ("discussion_seed_question", "TEXT"),
+            ("total_voters", "INTEGER DEFAULT 0"),
+            ("results_json", "TEXT"),
+        ):
+            if col_name not in existing_cols:
+                await db.execute(f"ALTER TABLE daily_polls ADD COLUMN {col_name} {col_def}")
 
         await db.execute(
             """
@@ -955,10 +952,13 @@ def is_duplicate_poll(
         full_cand = f"{norm_top} {norm_q}"
         full_prev = f"{norm_prev_top} {norm_prev_q}"
 
+        import re
+
         def _term_in_text(t: str, txt: str) -> bool:
-            if t in txt:
+            pat = rf"(?<!\w){re.escape(t)}(?!\w)" if len(t) <= 3 else rf"(?<!\w){re.escape(t)}"
+            if re.search(pat, txt):
                 return True
-            if t.endswith("й") and any(t[:-1] + end in txt for end in ("я", "ев", "ем", "е")):
+            if t.endswith("й") and any(re.search(rf"(?<!\w){re.escape(t[:-1] + end)}", txt) for end in ("я", "ев", "ем", "е")):
                 return True
             return False
 
@@ -1036,7 +1036,6 @@ async def get_user_quiz_stats(user_id: int, db_path: Optional[str] = None) -> Di
               AND (
                   p.poll_type = 'quiz'
                   OR iq.quiz_type IN ('quiz', 'pm')
-                  OR (p.poll_type IS NULL AND iq.quiz_type IS NULL)
               )
             ORDER BY vote_date DESC
         """
@@ -1133,7 +1132,7 @@ async def get_poll_summary_stats(poll_id: int, db_path: Optional[str] = None) ->
 
     total_votes = len(votes)
     correct_votes = sum(1 for v in votes if v["is_correct"] in (1, True))
-    incorrect_votes = total_votes - correct_votes
+    incorrect_votes = max(0, total_votes - correct_votes)
 
     votes_by_option: Dict[int, int] = {}
     for v in votes:
@@ -1156,7 +1155,7 @@ async def get_poll_summary_stats(poll_id: int, db_path: Optional[str] = None) ->
                 correct_opt = poll_meta.get("correct_option_id")
                 if correct_opt is not None:
                     correct_votes = votes_by_option.get(int(correct_opt), 0)
-                    incorrect_votes = total_votes - correct_votes
+                    incorrect_votes = max(0, total_votes - correct_votes)
             except Exception as parse_err:
                 logger.warning("Failed to parse results_json for poll #%s: %s", target_poll_id, parse_err)
 

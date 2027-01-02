@@ -5,9 +5,11 @@ import os
 import cv2
 import random
 import shutil
+import threading
 from PIL import Image
 from telethon import TelegramClient
 import config
+import gemini_client
 import vision
 from telethon.tl.types import MessageMediaWebPage
 import sys
@@ -59,15 +61,23 @@ def extract_frame(video_path):
             vid_cap.release()
     return None
 
+_PIL_MAX_PIXELS_LOCK = threading.Lock()
+
+
 def resize_and_save_final(source_path, dest_dir, max_size=768):
     """Ресайзит изображение до max_size (с учетом EXIF, альфа-канала и 16-bit) и сохраняет как JPEG."""
     from media_tools import _pil_to_rgb_normalized
     img = None
     try:
-        Image.MAX_IMAGE_PIXELS = 49_000_000
-        with Image.open(source_path) as src:
-            src.load()
-            img = _pil_to_rgb_normalized(src)
+        with _PIL_MAX_PIXELS_LOCK:
+            prev_max = Image.MAX_IMAGE_PIXELS
+            Image.MAX_IMAGE_PIXELS = 49_000_000
+            try:
+                with Image.open(source_path) as src:
+                    src.load()
+                    img = _pil_to_rgb_normalized(src)
+            finally:
+                Image.MAX_IMAGE_PIXELS = prev_max
 
         if max(img.size) > max_size:
             img.thumbnail((max_size, max_size), Image.Resampling.LANCZOS)
@@ -109,11 +119,49 @@ async def download_video_media(client, media, destination):
 
 # === ОСНОВНАЯ ЛОГИКА ===
 
+_TRANSIENT_VISION_REASONS = frozenset({
+    "key_rate_limited",
+    "all_keys_on_cooldown",
+    "model_overloaded",
+    "budget_exhausted",
+    "request_failed",
+    "empty_response",
+    "truncated_response",
+    "no_attempts_made",
+})
+
+
+def _is_image_readable(path: str) -> bool:
+    """Проверяет, что локальный файл — валидное читаемое изображение (не повреждён)."""
+    try:
+        with _PIL_MAX_PIXELS_LOCK:
+            prev_max = Image.MAX_IMAGE_PIXELS
+            Image.MAX_IMAGE_PIXELS = 49_000_000
+            try:
+                with Image.open(path) as img:
+                    img.verify()
+                return True
+            finally:
+                Image.MAX_IMAGE_PIXELS = prev_max
+    except Exception:
+        return False
+
+
+def _safe_remove(path: str | None) -> None:
+    if not path or not os.path.exists(path):
+        return
+    try:
+        os.remove(path)
+    except OSError as rm_err:
+        logger.warning("Не удалось удалить временный файл %s: %s", path, rm_err)
+
+
 async def main():
     """Главный цикл обработки медиа из архива."""
     # СБРОС ФЛАГОВ: Даем второй шанс тем, кто был помечен как обработанный, но не имеет описания
     print("🔄 Проверка и сброс зависших задач...")
     async with aiosqlite.connect(ARCHIVE_DB_PATH) as db:
+        await db.execute("PRAGMA busy_timeout = 30000")
         await db.execute('''
             UPDATE archive_messages 
             SET vision_processed = 0 
@@ -127,18 +175,34 @@ async def main():
     await client.start()
 
     print("👀 Vision-Комбайн (ЛОКАЛЬНЫЙ РЕЖИМ) запущен. Начинаю обработку медиа...")
+    deferred_ids: set[int] = set()
+    vision_timeout = max(60.0, float(vision.vision_cascade_budget_seconds()) + 15.0)
 
-    while True:
+    try:
+      while True:
         file_path = None
         final_img_path = None
 
         async with aiosqlite.connect(ARCHIVE_DB_PATH) as db:
+            await db.execute("PRAGMA busy_timeout = 30000")
             # Берем строго те, что еще не обрабатывались (vision_processed = 0)
-            cursor = await db.execute('''
-                SELECT msg_id, text, media_type FROM archive_messages 
-                WHERE media_type IN ('photo', 'video') AND vision_processed = 0 
-                ORDER BY msg_id ASC LIMIT 1
-            ''')
+            if deferred_ids:
+                placeholders = ",".join("?" for _ in deferred_ids)
+                cursor = await db.execute(
+                    f'''
+                    SELECT msg_id, text, media_type FROM archive_messages 
+                    WHERE media_type IN ('photo', 'video') AND vision_processed = 0
+                    AND msg_id NOT IN ({placeholders})
+                    ORDER BY msg_id ASC LIMIT 1
+                    ''',
+                    tuple(deferred_ids),
+                )
+            else:
+                cursor = await db.execute('''
+                    SELECT msg_id, text, media_type FROM archive_messages 
+                    WHERE media_type IN ('photo', 'video') AND vision_processed = 0 
+                    ORDER BY msg_id ASC LIMIT 1
+                ''')
             row = await cursor.fetchone()
 
             if not row:
@@ -185,8 +249,11 @@ async def main():
                 # 3. Обрабатываем, если кадр получен
                 if final_img_path and os.path.exists(final_img_path):
 
-                    # ИСПОЛЬЗУЕМ vision.describe_image (с ротацией ключей и кулдаунами)
-                    description = await vision.describe_image(final_img_path, caption=text)
+                    # ИСПОЛЬЗУЕМ vision.describe_image (с ротацией ключей, кулдаунами и wait_for)
+                    description = await asyncio.wait_for(
+                        vision.describe_image(final_img_path, caption=text),
+                        timeout=vision_timeout,
+                    )
 
                     if description:
                         # Сохранение в постоянную папку без блокировки event loop
@@ -204,15 +271,32 @@ async def main():
                         else:
                             logger.error(f"Ошибка сохранения финального файла для MSG_{msg_id}.")
                     else:
-                        # Если описание не получено (битый файл или лимиты)
-                        # Помечаем как SKIP, чтобы не застревать на этом сообщении вечно
-                        print(f"   ⚠️ Описание не получено (API лимит или битый файл) для MSG_{msg_id}. Пропускаю.")
-                        await db.execute('''
-                            UPDATE archive_messages 
-                            SET vision_description = "SKIP_UNREADABLE", vision_processed = 1 
-                            WHERE msg_id = ?
-                        ''', (msg_id,))
-                        await db.commit()
+                        last_fail = gemini_client.get_last_failure() or {}
+                        fail_reason = str(last_fail.get("reason") or "")
+                        is_transient = (
+                            fail_reason in _TRANSIENT_VISION_REASONS
+                            or _is_image_readable(final_img_path)
+                        )
+                        if is_transient:
+                            # Транзиентный 429/503/таймаут: не ставим вечный SKIP_UNREADABLE — оставляем для повтора
+                            deferred_ids.add(msg_id)
+                            logger.warning(
+                                "MSG_%s отложено для повтора (транзиентный сбой Vision: reason=%s)",
+                                msg_id, fail_reason or "api_unavailable",
+                            )
+                            await db.execute(
+                                'UPDATE archive_messages SET vision_processed = 0 WHERE msg_id = ?',
+                                (msg_id,),
+                            )
+                            await db.commit()
+                        else:
+                            print(f"   ⚠️ Файл MSG_{msg_id} повреждён или не читается. Помечаю SKIP_UNREADABLE.")
+                            await db.execute('''
+                                UPDATE archive_messages 
+                                SET vision_description = "SKIP_UNREADABLE", vision_processed = 1 
+                                WHERE msg_id = ?
+                            ''', (msg_id,))
+                            await db.commit()
                 else:
                     logger.warning(f"Не удалось извлечь изображение из MSG_{msg_id}")
                     # Помечаем как пропущенное с ошибкой, чтобы пойти дальше
@@ -223,23 +307,28 @@ async def main():
                     ''', (msg_id,))
                     await db.commit()
 
+            except asyncio.TimeoutError as te:
+                deferred_ids.add(msg_id)
+                logger.warning("⏳ Таймаут обработки MSG_%s (%s); отложено для повтора.", msg_id, te)
+                await db.execute('UPDATE archive_messages SET vision_processed = 0 WHERE msg_id = ?', (msg_id,))
+                await db.commit()
             except Exception as e:
                 logger.error(f"❌ Ошибка MSG_{msg_id}: {e}")
-                # Гарантируем продвижение даже при фатальной ошибке кода
-                await db.execute('UPDATE archive_messages SET vision_processed = 1 WHERE msg_id = ?', (msg_id,))
+                deferred_ids.add(msg_id)
+                # Оставляем vision_processed = 0 для повтора, исключив бесконечный цикл через deferred_ids
+                await db.execute('UPDATE archive_messages SET vision_processed = 0 WHERE msg_id = ?', (msg_id,))
                 await db.commit()
 
             finally:
-                # Очистка временных файлов
-                if file_path and os.path.exists(file_path):
-                    os.remove(file_path)
-                if final_img_path and final_img_path != file_path and os.path.exists(final_img_path):
-                    os.remove(final_img_path)
+                # Очистка временных файлов с защитой от OSError
+                _safe_remove(file_path)
+                if final_img_path and final_img_path != file_path:
+                    _safe_remove(final_img_path)
 
         # Пауза
         await asyncio.sleep(random.uniform(12, 15))
-
-    await client.disconnect()
+    finally:
+        await client.disconnect()
     print("🏁 Работа Vision-Комбайна завершена.")
 
 if __name__ == '__main__':

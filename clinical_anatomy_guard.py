@@ -177,8 +177,8 @@ FDI_ANATOMY_INVARIANTS: Dict[int, ToothAnatomyInvariant] = _build_fdi_invariants
 # ── Регулярные выражения для топографической и корневой защиты ──
 
 _NON_FDI_TAIL_RE = (
-    r'(?!\s*(?:[-–—]\s*\d+(?:[.,]\d+)?\s*(?:мм|mm|см|cm|мл|ml|мг|mg|мкг|mcg|кг|kg|%|°|н[·\s]*см|ncm|с\b|сек|мин|хв|ч\b|год|лет|рок))'
-    r'|\s*(?:мм|mm|см|cm|мл|ml|мг|mg|мкг|mcg|кг|kg|%|°|н[·\s]*см|ncm|бар|bar|мвт|mw|вт|лет|год|года|годика|рок\w*|рік|міс\w*|мес\w*|тиж\w*|нед\w*|мин|хв|сек|час|ч\b|руб|\$|€|:\d'
+    r'(?!\s*(?:[-–—]\s*\d+(?:[.,]\d+)?\s*(?:мм|mm|см|cm|мкм|µm|um|мл|ml|мг|mg|мкг|mcg|кг|kg|%|°|н[·\s]*см|ncm|бар|bar|атм|atm|с\b|сек|мин|хв|ч\b|год|лет|рок))'
+    r'|\s*(?:мм|mm|см|cm|мкм|µm|um|мл|ml|мг|mg|мкг|mcg|кг|kg|л\b|%|°|н[·\s]*см|ncm|бар|bar|атм|atm|мвт|mw|вт|гц|кгц|khz|hz|кв\b|kv\b|мка\b|ма\b|ma\b|нм\b|nm\b|ед\b|x\b|х\b|×|лет\w*|-летн\w*|год\w*|годика|рок\w*|рік|міс\w*|мес\w*|тиж\w*|нед\w*|мин|хв|сек|час|ч\b|руб|\$|€|:\d'
     r'|г\b|гр\b|грамм\w*|случа\w*|випадк\w*|пациент\w*|пацієнт\w*|раз\b|дн\w*|единиц\w*|одиниц\w*|балл\w*|бал\w*|точ\w*|канал\w*|процент\w*|відсотк\w*))'
 )
 
@@ -268,7 +268,11 @@ _CLAUSE_SPLIT_RE = re.compile(r'(?:[.!?;\n]|,\s*(?:зато|но|однако|а
 # Исключение для донорских трансплантатов/лоскутов/защитных пластинок с твёрдого нёба
 # при лечении рецессий или аугментации на нижней челюсти (например, "ССТ для 3.6 с нёбной поверхности").
 _PALATAL_DONOR_EXEMPTION_RE = re.compile(
-    r'(?i)(?:\b(?:сст|стт|сдт|fgg|ctg|трансплантат\w*|лоскут\w*|донор\w*|пластинк\w*)\b|тв[её]рд\w*\s+н[её]б\w*)'
+    r'(?i)(?:\b(?:сст|стт|сдт|fgg|ctg|трансплантат\w*|лоскут\w*|донор\w*|пластинк\w*)\b'
+    r'|тв[её]рд\w*\s+н[её]б\w*'
+    r'|(?:соединительнотканн\w*|деснев\w*|слизист\w*|аутогенн\w*)\s+материал\w*'
+    r'|забор\w*\s+(?:с|со)\s+н[её]б\w*'
+    r'|н[её]бн\w*\s+(?:донорск\w*|зон\w*))'
 )
 
 _LOWER_JAW_MENTION_RE = re.compile(
@@ -328,6 +332,15 @@ def extract_fdi_teeth_from_text(text: str) -> List[int]:
     teeth: List[int] = []
     seen: Set[int] = set()
     for m in _FDI_EXTRACT_RE.finditer(text):
+        # Пропускаем значения pH (напр. "pH 6.5", "pH ≈ 5.5") и коэффициенты увеличения ("1.6x", "1.6×")
+        # на голых ветвях (группы 3 и 4 без явного маркера "зуб/fdi").
+        if m.group(3) or m.group(4):
+            prefix_ctx = text[max(0, m.start() - 10):m.start()]
+            if re.search(r'(?i)\bph\s*[:=≈~<>≤≥]?\s*$', prefix_ctx):
+                continue
+            suffix_ctx = text[m.end():m.end() + 4]
+            if re.match(r'(?i)^\s*[xх×]\b|^[xх×]', suffix_ctx):
+                continue
         for group in m.groups():
             if not group:
                 continue
@@ -429,7 +442,7 @@ def verify_and_guard_anatomy(
 
     # 3. Валидация по целевым зубам (с контекстной изоляцией предложений, если в тексте обе челюсти)
     _opposing_unit_tail_re = re.compile(
-        r'^\s*(?:мм|mm|дней|дн\w*|мин|хв|лет|год\w*|мл|ml|мг|mg|см|cm|мкм|нед\w*|тиж\w*|мес\w*|міс\w*|час\w*|рок\w*|%)',
+        r'^\s*(?:мм|mm|дней|дн\w*|мин|хв|лет\w*|-летн\w*|год\w*|мл|ml|мг|mg|см|cm|мкм|µm|um|атм|atm|гц|кгц|khz|hz|кв\b|kv\b|мка\b|ма\b|ma\b|нм\b|nm\b|л\b|ед\b|x\b|х\b|×|нед\w*|тиж\w*|мес\w*|міс\w*|час\w*|рок\w*|%)',
         re.IGNORECASE,
     )
 
@@ -475,6 +488,8 @@ def verify_and_guard_anatomy(
             )
             if mb2_forbidden:
                 for m in _MB2_TOKEN_RE.finditer(seg_text):
+                    if re.search(r'(?i)\b(?:аналог\w*|эквивалент\w*|соответств\w*)\s+$', seg_text[max(0, m.start() - 20):m.start()]):
+                        continue
                     if _has_opposing_tooth_near(seg_text, m.start(), inv.jaw, m.end()):
                         continue
                     if _has_opposing_jaw_rule_near(seg_text, m.end(), inv.jaw):
@@ -598,6 +613,7 @@ def verify_and_guard_anatomy(
             c.strip()
             for c in re.split(
                 r"(?<=[.!?;])\s+|\n+|,\s*(?=(?:а|но|однако|зато|але|проте|зате)\b)"
+                r"|,\s*(?=(?:(?:в|у|на|для)\s+(?:зуб\w*\s*)?|зуб\w*\s*)(?:[1-4][.,\-]?[1-8]|[5-8][.,\-]?[1-5])\b)"
                 r"|\s+(?:и|та)\s+(?=(?:(?:в|у|на|для)\s+)?(?:зуб\w*\s*)?(?:[1-4][.,\-]?[1-8]|[5-8][.,\-]?[1-5])\b)",
                 text,
                 flags=re.IGNORECASE,

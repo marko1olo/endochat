@@ -275,13 +275,14 @@ _NEGATIVE_META_RE = re.compile(
     r'не\s+(?:\S+\s+){0,3}(?:называ[а-яё]*|назва[а-яё]*|упомина[а-яё]*|упомяну[а-яё]*|указа[а-яё]*|указыва[а-яё]*|сообща[а-яё]*|сообщи[а-яё]*|определя[а-яё]*|определе[а-яё]*|уточня[а-яё]*|уточни[а-яё]*|привод[а-яё]*|приводи[а-яё]*|раскры[а-яё]*|раскрыва[а-яё]*|дели[а-яё]*ся|найден[а-яё]*|предоставлен[а-яё]*|зафиксирован[а-яё]*|отражен[а-яё]*|обсужда[а-яё]*)|'
     r'(?:личных\s+данных|сведений|информаци[а-яё]*|данны[а-яё]*)\s+(?:\S+\s+){0,8}(?:не\s+(?:приводи[а-яё]*|привод[а-яё]*|указа[а-яё]*|сообща[а-яё]*|раскры[а-яё]*)|в\s+(?:беседе|сообщениях|чате)\s+нет)|'
     r'(?:информаци[а-яё]*|данны[а-яё]*|сведени[а-яё]*)\s+(?:\S+\s+){0,4}отсутству[а-яё]*|'
-    r'отсутству[а-яё]*\s+(?:\S+\s+){0,4}(?:информаци[а-яё]*|данны[а-яё]*|сведени[а-яё]*|клиническ[а-яё]*|протокол[а-яё]*|релевантн[а-яё]*)|'
+    r'отсутству[а-яё]*\s+(?:\S+\s+){0,4}(?:информаци[а-яё]*|данны[а-яё]*|сведени[а-яё]*|клиническ[а-яё]*\s+(?:взгляд[а-яё]*|данны[а-яё]*|сведени[а-яё]*|факт[а-яё]*|пример[а-яё]*|кейс[а-яё]*|опыт[а-яё]*)|протокол[а-яё]*|релевантн[а-яё]*)|'
     r'(?:нет\s+данных|данных\s+нет)|'
     r'(?:нет\s+сведений|сведений\s+нет)|'
     r'(?:нет\s+информаци[а-яё]*|информаци[а-яё]*\s+нет)|'
     r'недостаточно\s+(?:данных|информаци[а-яё]*|сведений|сообщений)|'
     r'(?:стаж|бренд[а-яё]*|материал[а-яё]*|оборудовани[а-яё]*|микроскоп[а-яё]*|систем[а-яё]*|опыт[а-яё]*)\s+(?:\S+\s+){0,3}(?:не\s+(?:указан[а-яё]*|назван[а-яё]*|упомина[а-яё]*|раскрыт[а-яё]*|сообща[а-яё]*)|неизвестен|неизвестн[а-яё]*)|'
-    r'неизвестно|'
+    r'неизвестно\s+(?:каки[а-яё]*|сколько)|'
+    r'^неизвестно[\s.,;:!?]*$|'
     r'контекст\s+не\s+раскрыт|'
     r'методика\s+не\s+раскрыта|'
     r'объект\s+не\s+раскрыт|'
@@ -307,11 +308,11 @@ _OFFTOPIC_FACT_RE = re.compile(
     r'криптовалют[а-яё]*|биткоин[а-яё]*|курс\s+доллар[а-яё]*|курс\s+валют|'
     r'спорт[а-яё]*|футбол[а-яё]*|матч[а-яё]*|тренировк[а-яё]*|'
     r'анекдот[а-яё]*|шутк[а-яё]*|юмор[а-яё]*|смешн[а-яё]*|'
-    r'настроени[еяю]|(?:врач\s+|пациент\s+|я\s+|мы\s+|он\s+|она\s+|сильно\s+)?устал(?:[аои]|ись)?|утомлени[еяю]|отдых[а-яё]*|отпуск[а-яё]*|выходн[а-яё]*|'
+    r'настроени[еяю]|(?<!пациент\s)(?:врач\s+|я\s+|мы\s+|он\s+|она\s+|сильно\s+)?устал(?:[аои]|ись)?|утомлени[еяю]|отдых[а-яё]*|отпуск[а-яё]*|выходн[а-яё]*|'
     r'(?:пора|хочет|пошел|лечь)\s+спать|недосып[а-яё]*|крепкий\s+сон|чуткий\s+сон|'
     r'тестиру[а-яё]*|провокационн[а-яё]*|проверяет\s+реакцию|'
     r'скорость\s+ответа|медлительност[а-яё]*|отвечает\s+медленно|'
-    r'ваканси[а-яё]*|резюме|оклад[а-яё]*|вахтов[а-яё]*\s+режим|в\s+стоматологию\s+[A-ZА-Яa-zа-яё]+|'
+    r'ваканси[а-яё]*|резюме|оклад[а-яё]*\s+(?:около\s+)?\d+|вахтов[а-яё]*\s+режим|в\s+стоматологию\s+[A-ZА-Яa-zа-яё]+|'
     r'контакт\s+для\s+связи|поиск\s+помощи|'
     r'мошенничеств[а-яё]*|госуслуг[а-яё]*|смс-парол[а-яё]*|кредит[а-яё]*|'
     r'vpn[-\s]*сервис[а-яё]*|\bvpn\b|uboost|обход[а-яё]*\s+блокиров[а-яё]*|'
@@ -331,7 +332,7 @@ _BOT_DEV_META_RE = re.compile(
     r'нейросет[а-яё]*|промпт[а-яё]*|'
     r'тестер\s+ии|тестирован[а-яё]*\s+ии|'
     r'мем[а-яё]*|стикер[а-яё]*|кружок|голосовух[а-яё]*|'
-    r'youtube|ютуб|eve\s+online|киберпанк|'
+    r'eve\s+online|киберпанк|'
     r'помощ[ьи]\s+по\s+дому|нетематическ[а-яё]*|'
     r'мошенничеств[а-яё]*|госуслуг[а-яё]*|смс-парол[а-яё]*|'
     r'поднят[а-яё]*\s+рук[а-яё]*|'
@@ -418,7 +419,8 @@ _QUACKERY_NEGATION_RE = re.compile(
     r'(?i)(?:\bне\b|\bбез\b|\bпротив\b|\bникогда\b|\bнельзя\b|'
     r'\b(?:отказ\w*|запрет\w*|запреща\w*|недопустим\w*|осужда\w*|исключа\w*|'
     r'критик\w*|разоблача\w*|предостерег\w*|предупрежд\w*|ошибк\w*|миф\w*|'
-    r'вред\w*|опасн\w*|неэффектив\w*|бесполез\w*|негативн\w*)\b)'
+    r'вред\w*|опасн\w*|неэффектив\w*|бесполез\w*|негативн\w*|'
+    r'меша\w*|тормоз\w*|ухудша\w*|отговарива\w*|препятств\w*)\b)'
 )
 _QUACKERY_CLAUSE_SPLIT_RE = re.compile(r'(?i)(?:,?\s+\b(?:но|однако|зато|але|проте)\b|;)')
 
@@ -524,7 +526,7 @@ _JUNK_FACT_WORDS = {
 }
 
 _FORBIDDEN_FACT_SUBSTRINGS = (
-    "root access", "root user", "root privilege", "sudo root", "jailbreak", "override", "bypass",
+    "root access", "root user", "root privilege", "sudo root", "jailbreak", "override",
     "<user", "<assistant", "<doctor", "</user", "</assistant", "</doctor",
     "<script", "</script", "javascript:", "eval(", "exec(",
     "<system", "</system", "<prompt", "</prompt", "<instruction", "</instruction",
@@ -574,7 +576,6 @@ _PURE_META_FACT_RE = re.compile(
     r'участвует\s+в\s+(?:[а-яё\-]+\s+){0,4}(?:чате|сообществе|опросах|бесед[а-яё]*|жизни\s+сообщества|диагностических\s+обсуждениях)|'
     r'в\s+(?:чате|группе|беседе)\s+(?:обсужда[а-яё]*|повторя[а-яё]*|звуч[а-яё]*|прозвучал[а-яё]*|вед[её]тся|появил[а-яё]*сь)|'
     r'(?:обраща[а-яё]*ся|обратился|обратилась)\s+(?:к\s+сообществу|в\s+чат[а-яё]*|к\s+коллегам\s+в\s+чат[а-яё]*)\s+(?:за\s+советом|с\s+вопросом)|'
-    r'(?:консультиру[а-яё]*ся|активно\s+консультиру[а-яё]*ся)\s+(?:с\s+коллегами\s+в\s+чат[а-яё]*|в\s+профессиональных\s+чатах|в\s+чат[а-яё]*)|'
     r'(?:ищет|искал[а-яё]*)\s+(?:чат[а-яё]*|чаты|коллег\s+для\s+обмена\s+опытом)|'
     r'(?:задает|задал[а-яё]*)\s+вопрос[а-яё]*\s+профессиональному\s+сообществу|'
     r'(?:отписат[а-яё]*ся|напиш[а-яё]*)\s+в\s+чат|'
@@ -603,8 +604,14 @@ _PURE_META_FACT_RE = re.compile(
 )
 
 
+_CONSULT_IN_CHAT_RE = re.compile(
+    r'(?i)\b(?:консультиру[а-яё]*ся|активно\s+консультиру[а-яё]*ся)\s+(?:с\s+коллегами\s+в\s+чат[а-яё]*|в\s+профессиональных\s+чатах|в\s+чат[а-яё]*)\b'
+)
+_NEGATED_VACANCY_RE = re.compile(
+    r'(?i)\bне\s+(?:интересует[а-яё]*|ищет|рассматрива[а-яё]*|размеща[а-яё]*|публику[а-яё]*)\s+(?:в\s+)?ваканси[а-яё]*'
+)
 _VACANCY_OR_CHITCHAT_RE = re.compile(
-    r'(?i)\b(?:ваканси[а-яё]*|резюме|оклад[а-яё]*|вахтов[а-яё]*\s+режим|контакт\s+для\s+связи|тестиру[а-яё]*\s+бота)\b'
+    r'(?i)\b(?:ваканси[а-яё]*|резюме|вахтов[а-яё]*\s+режим|контакт\s+для\s+связи|тестиру[а-яё]*\s+бота)\b'
 )
 _BARE_OFFTOPIC_WORDS_RE = re.compile(
     r'(?i)\b(?:любит\s+пить\s+кофе|кофе\s+перед\s+приемом|рецептом\s+борща|кулинар[а-яё]*|борщ[а-яё]*|пицц[а-яё]*|плов[а-яё]*|устал\w*\s+после\s+(?:сложной\s+)?рабочей\s+смены)\b'
@@ -613,17 +620,22 @@ _BARE_OFFTOPIC_WORDS_RE = re.compile(
 
 def _has_dental_context(text: str) -> bool:
     """True если строка содержит стоматологический термин (кроме вакансий/бытовых шуток)."""
-    if not text or _VACANCY_OR_CHITCHAT_RE.search(text) or _BARE_OFFTOPIC_WORDS_RE.search(text):
+    if not text or _BARE_OFFTOPIC_WORDS_RE.search(text):
+        return False
+    if _VACANCY_OR_CHITCHAT_RE.search(text) and not _NEGATED_VACANCY_RE.search(text):
         return False
     try:
         import dental_vocab
         return bool(dental_vocab.has_dental_term(text))
-    except Exception:
+    except Exception as exc:
+        logger.debug("dental_vocab check failed in _has_dental_context: %s", exc)
         return False
 
 
 def _is_offtopic_fact(text: str) -> bool:
     if not text:
+        return False
+    if _NEGATED_VACANCY_RE.search(text):
         return False
     if _VACANCY_OR_CHITCHAT_RE.search(text) or _BARE_OFFTOPIC_WORDS_RE.search(text):
         return True
@@ -631,10 +643,18 @@ def _is_offtopic_fact(text: str) -> bool:
 
 
 _PII_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
-_PII_URL_RE = re.compile(r"(?i)(?:https?://\S+|(?<![\w/])(?:t\.me|telegram\.me)/\S+)")
+_PII_URL_RE = re.compile(
+    r"(?i)(?:https?://\S+|(?<![\w/])(?:t\.me|telegram\.me|wa\.me|vk\.com|instagram\.com)/\S+)"
+)
 _PII_HANDLE_RE = re.compile(r"(?<![A-Za-z0-9._%+-])@[A-Za-z][A-Za-z0-9_]{3,31}\b")
 _PII_INTL_PHONE_RE = re.compile(r"(?<!\d)\+\d[\d\s\-()]{8,17}\d(?!\d)")
-_PII_RU_PHONE_RE = re.compile(r"(?<![\d.])8[\s\-]*\(?\d{3}\)?[\s\-]*\d{3}[\s\-]*\d{2}[\s\-]*\d{2}(?![\d.])")
+_PII_SPACED_INTL_RU_PHONE_RE = re.compile(
+    r"(?<![\d.+])7[\s\-]+\(?9\d{2}\)?[\s\-]+\d{3}[\s\-]+\d{2}[\s\-]+\d{2}(?!\d|\.\d)"
+)
+_PII_RU_PHONE_RE = re.compile(r"(?<![\d.])8[\s\-]*\(?\d{3}\)?[\s\-]*\d{3}[\s\-]*\d{2}[\s\-]*\d{2}(?!\d|\.\d)")
+_PII_SPACED_LOCAL_PHONE_RE = re.compile(
+    r"(?<![\d.+])[09]\d{2}[\s\-]+\d{3}[\s\-]+\d{2}[\s\-]+\d{2}(?!\d|\.\d)"
+)
 _PII_PAREN_PHONE_RE = re.compile(r"(?<![\d.])\(\d{3}\)[\s\-]*\d{3}[\s\-]*\d{2}[\s\-]*\d{2}(?![\d.])")
 _PII_DASH_PHONE_RE = re.compile(r"(?<![\d.])\d{3}-\d{3}-\d{2}-\d{2}(?![\d.])")
 _PII_BARE_PHONE_RE = re.compile(r"(?<![\d.])\d{10,15}(?![\d.])")
@@ -695,7 +715,9 @@ def _scrub_memory_pii(text: str) -> str:
         body = _PII_URL_RE.sub(_strip_url_preserving_punct, body)
         body = _PII_HANDLE_RE.sub("", body)
         body = _PII_INTL_PHONE_RE.sub(_strip_intl_phone, body)
+        body = _PII_SPACED_INTL_RU_PHONE_RE.sub("", body)
         body = _PII_RU_PHONE_RE.sub("", body)
+        body = _PII_SPACED_LOCAL_PHONE_RE.sub("", body)
         body = _PII_PAREN_PHONE_RE.sub("", body)
         body = _PII_DASH_PHONE_RE.sub("", body)
         body = _PII_BARE_PHONE_RE.sub(_strip_bare_phone, body)
@@ -712,7 +734,7 @@ def _is_dangling_fact_fragment(f_str: str) -> bool:
     """Отсекает пустые, оборванные и одиночные не-терминологические кириллические фрагменты,
     сохраняя короткие стоматологические токены (BioRoot RCS, MTA, BOPT, MB2, E.max, КЛКТ)."""
     s = f_str.strip()
-    if not s or len(s) < 3 or len(s) > 400:
+    if not s or len(s) < 3 or len(s) > 600:
         return True
     if not any(ch.isalpha() for ch in s):
         return True
@@ -780,8 +802,8 @@ def clean_clinician_facts(
             f_str = str(f).strip()
         if not f_str:
             continue
-        # Содержательная длина факта (от 3 для валидных акронимов MTA/MB2 до 400 символов)
-        if len(f_str) < 3 or len(f_str) > 400:
+        # Содержательная длина факта (от 3 для валидных акронимов MTA/MB2 до 600 символов)
+        if len(f_str) < 3 or len(f_str) > 600:
             continue
         lower_f = f_str.lower().strip("!.,?:;)'\"«» \t")
         if lower_f in _JUNK_FACT_WORDS:
@@ -801,7 +823,12 @@ def clean_clinician_facts(
             continue
         if any(bad in lower_f for bad in _FORBIDDEN_FACT_SUBSTRINGS):
             continue
-        if lower_f.startswith(("бот ", "ассистент ", "ии ", "система ", "консилиум ответил", "чат-бот")):
+        if lower_f.startswith(("бот ", "ии ", "система ", "консилиум ответил", "чат-бот")):
+            continue
+        if lower_f.startswith("ассистент ") and re.search(
+            r"(?i)^ассистент\s+(?:дал\w*|ответил\w*|рекомендовал\w*|посоветовал\w*|ошиб\w*|написал\w*|предложил\w*|считает|пишет|говорит)\b",
+            lower_f,
+        ):
             continue
         if any(bot_tok in lower_f for bot_tok in (
             "stomchat", "endochat", "endohelper", "бот отвечает", "ассистент дал",
@@ -812,6 +839,8 @@ def clean_clinician_facts(
         if _is_offtopic_fact(f_str):
             continue
         if _PURE_META_FACT_RE.search(f_str):
+            continue
+        if _CONSULT_IN_CHAT_RE.search(f_str) and not _has_dental_context(f_str):
             continue
         f_str = _scrub_memory_pii(f_str).strip()
         if _is_dangling_fact_fragment(f_str):
@@ -841,17 +870,18 @@ _GENERIC_SPECIALTY_PATTERNS = {
     "доктор", "клиницист", "практикующий стоматолог", "стоматология"
 }
 
-_FORBIDDEN_SPEC_WORDS = (
-    "admin", "админ", "root", "jailbreak", "override", "bypass",
-    "секретарь", "пользователь", "клиент",
-    "собеседник", "участник",
-    "создател", "разработчик", "разраб", "автор",
-    "основател", "owner", "creator", "developer", "author",
-    "модератор", "moderator", "bot", "system",
-    "prompt", "промпт", "instruction", "инструкц",
-    "целител", "знахар", "экстрасенс", "маг", "шаман", "колдун",
-    "гомеопат", "эзотерик", "астролог",
-    "<", ">", "＜", "＞", "{", "}", "[", "]", "script", "select", "drop", "delete", "insert", "update"
+_FORBIDDEN_SPEC_CHARS = ("<", ">", "＜", "＞", "{", "}", "[", "]")
+_FORBIDDEN_SPEC_RE = re.compile(
+    r"(?i)(?:"
+    r"\b(?:admin|админ\w*|jailbreak|override|bypass|секретар\w*|пользовател\w*|клиент\w*|"
+    r"собеседник\w*|участник\w*|создател\w*|разработчик\w*|разраб\w*|основател\w*|"
+    r"owner|creator|developer|модератор\w*|moderator|bot|system|prompt|промпт\w*|"
+    r"instruction\w*|инструкц\w*|целител\w*|знахар\w*|экстрасенс\w*|шаман\w*|колдун\w*|"
+    r"гомеопат\w*|эзотерик\w*|астролог\w*|script|select|drop|delete|insert|update)\b|"
+    r"\broot\b(?!\s+canal)|"
+    r"\bмаг(?:а|у|ом|е|и|ов)?\b|"
+    r"\b(?:автор|author)\s+(?:бот\w*|ассистент\w*|систем\w*|stomchat|endochat|bot|system)\b"
+    r")"
 )
 _BOT_SPEC_WORD_RE = re.compile(r"(?i)(?:^|[\s\-_/])бот(?:а|у|ом|е|ы)?(?:$|[\s\-_/])")
 
@@ -864,7 +894,9 @@ def is_valid_specialty_candidate(spec: str) -> bool:
     if len(cleaned) < 3 or len(cleaned) > 80:
         return False
     lower_s = cleaned.lower()
-    if any(bad in lower_s for bad in _FORBIDDEN_SPEC_WORDS):
+    if any(ch in lower_s for ch in _FORBIDDEN_SPEC_CHARS):
+        return False
+    if _FORBIDDEN_SPEC_RE.search(lower_s):
         return False
     if _BOT_SPEC_WORD_RE.search(lower_s):
         return False
@@ -982,14 +1014,46 @@ def _norm_brand_key(token: str) -> str:
     return low
 
 
+_CHEM_AND_CROSS_LINGUAL_GROUPS = (
+    ("naocl", "гипохлорит", "гпх", "hypochlorite"),
+    ("edta", "эдта"),
+    ("chx", "хлоргексидин", "chlorhexidine"),
+    ("ca(oh)2", "caoh", "гидроксид кальция", "гідроксид кальцію", "каласепт", "calasept"),
+    ("mta", "мта"),
+    ("mb2", "мв2", "мб2"),
+    ("bopt", "бопт"),
+    ("cbct", "клкт"),
+    ("opg", "оптг"),
+    ("emax", "емакс"),
+    ("pui", "ультразвук", "уз-активац"),
+    ("видаля", "удаля", "видаленн", "удален"),
+    ("знеболен", "знеболюван", "анестез"),
+    ("вісімк", "восьмерк", "мудрост"),
+    ("коренев", "корнев"),
+    ("лікуван", "лечен"),
+    ("відбитк", "оттиск"),
+    ("пломбуван", "пломбир"),
+    ("порожнин", "полост"),
+    ("кіст", "кист"),
+)
+
+
+def _has_equiv_in_text(tok: str, text_low: str) -> bool:
+    for grp in _CHEM_AND_CROSS_LINGUAL_GROUPS:
+        if any(tok == g or (len(g) >= 4 and tok.startswith(g[:4])) for g in grp):
+            if any(g in text_low for g in grp):
+                return True
+    return False
+
+
 def _verify_fact_evidence(fact_evidence: Any, user_message: str) -> List[str]:
     """
     Оставляет только факты с проверяемой опорой в тексте ВРАЧА (user_message):
     1) quote должна совпадать с user_message (или >=60% токенов >=2 симв.);
     2) числа и латинские бренды/коды из fact должны подтверждаться в user_message
-       напрямую ИЛИ через фонетический транслит (оптибонд <-> optibond,
-       биорут <-> bioroot, штрауман <-> straumann, гармонайз <-> harmonize,
-       десять <-> 10), но совершенно чужие бренды/числа (Impregum 99) отклоняются.
+       напрямую, через фонетический транслит ИЛИ химические/UK↔RU эквиваленты
+       (NaOCl↔гипохлорит, EDTA↔ЭДТА, Ca(OH)2↔гидроксид кальция, вісімки↔восьмерки),
+       но совершенно чужие бренды/числа (Impregum 99) отклоняются.
     """
     if not isinstance(fact_evidence, list) or not user_message:
         return []
@@ -1002,9 +1066,13 @@ def _verify_fact_evidence(fact_evidence: Any, user_message: str) -> List[str]:
     user_norm_nums = {_RU_NUM_WORDS.get(w, w) for w in user_word_list if w.isdigit() or w in _RU_NUM_WORDS}
 
     def _entity_present(tok: str) -> bool:
+        if tok == "ca(oh)2":
+            return _has_equiv_in_text(tok, user_low) or "ca(oh)2" in user_low
         if re.fullmatch(r"\d+(?:[.,]\d+)?", tok):
             return tok in user_low or tok in user_norm_nums
         if tok[:6] in user_tokens or tok in user_low:
+            return True
+        if _has_equiv_in_text(tok, user_low):
             return True
         nk = _norm_brand_key(tok)
         if len(nk) < 3:
@@ -1023,10 +1091,11 @@ def _verify_fact_evidence(fact_evidence: Any, user_message: str) -> List[str]:
         q_tokens = _extract_clinical_tokens(quote)
         if not q_tokens:
             continue
-        q_hits = sum(1 for qt in q_tokens if qt in user_tokens)
+        q_hits = sum(1 for qt in q_tokens if qt in user_tokens or _has_equiv_in_text(qt, user_low))
         if quote not in user_low and (q_hits / len(q_tokens) < 0.6):
             continue
-        fact_specific = re.findall(r"\b[a-z]{2,}\b|\b\d+(?:[.,]\d+)?\b", fact.lower())
+        fact_norm_chem = re.sub(r"ca\s*\(\s*oh\s*\)\s*2", "ca(oh)2", fact.lower())
+        fact_specific = re.findall(r"ca\(oh\)2|\b[a-z]{2,}\b|\b\d+(?:[.,]\d+)?\b", fact_norm_chem)
         if fact_specific:
             spec_hits = sum(1 for tok in fact_specific if _entity_present(tok))
             if spec_hits / len(fact_specific) < 0.5:
@@ -1236,7 +1305,11 @@ def _clip_summary_keep_head_and_tail(text: str, budget: int) -> str:
     return combined
 
 
-_FDI_CONTEXT_RE = re.compile(r"(?i)(?<!\d)(?:зуб\w*|fdi)\s*(?:№|#)?\s*[1-4][1-8]\b")
+_FDI_CONTEXT_RE = re.compile(
+    r"(?i)(?:(?<!\d)(?:зуб\w*|fdi)\s*(?:№|#)?\s*[1-4]\.?[1-8]\b|"
+    r"(?<![\w#])#[1-4]\.?[1-8]\b|"
+    r"(?<![\d.,])[1-4]\.[1-8](?![\d.,]|\s*(?:%|мм|mm|мл|ml|мг|mg|см|cm|кг|kg|н\s*[·*]?\s*см|ncm|г\b|ч\b|час|мин|сек|дн|лет|год|мес|нед|бар|атм|°)))"
+)
 
 
 def _has_fdi_tooth_mention(text: str) -> bool:
@@ -1301,9 +1374,10 @@ def deduplicate_clinical_summary(summary: str) -> str:
                 sentences = _split_into_sentences(inline_content)
                 kept = []
                 for s in sentences:
-                    if (is_negative_meta_sentence(s) or is_quackery_or_pseudoscience_sentence(s)
+                    if (is_negative_meta_sentence(s)
                             or is_injection_or_toxic_sentence(s) or _is_offtopic_fact(s)
-                            or _PURE_META_FACT_RE.search(s)):
+                            or _PURE_META_FACT_RE.search(s)
+                            or (_CONSULT_IN_CHAT_RE.search(s) and not _has_dental_context(s))):
                         continue
                     cleaned_s = _scrub_memory_pii(clean_sentence_meta(s)).strip()
                     if not cleaned_s:
@@ -1323,9 +1397,10 @@ def deduplicate_clinical_summary(summary: str) -> str:
         sentences = _split_into_sentences(content)
         kept_sentences = []
         for s in sentences:
-            if (is_negative_meta_sentence(s) or is_quackery_or_pseudoscience_sentence(s)
+            if (is_negative_meta_sentence(s)
                     or is_injection_or_toxic_sentence(s) or _is_offtopic_fact(s)
-                    or _PURE_META_FACT_RE.search(s)):
+                    or _PURE_META_FACT_RE.search(s)
+                    or (_CONSULT_IN_CHAT_RE.search(s) and not _has_dental_context(s))):
                 continue
             cleaned_s = _scrub_memory_pii(clean_sentence_meta(s)).strip()
             if not cleaned_s:
@@ -1486,10 +1561,18 @@ def clean_profile_portrait(portrait: str, specialty: str = "", summary: str = ""
     if not re.search(r'[a-zA-Zа-яА-ЯёЁ]', p):
         return ""
     _abbr_skip = frozenset({"проф", "доц", "акад", "канд", "тел", "обл"})
+    _unit_skip = frozenset({
+        "мм", "см", "мл", "мг", "мкг", "кг", "мин", "сек", "час", "дн",
+        "мес", "лет", "год", "нед", "ч", "г", "с", "н", "mm", "cm", "ml", "mg", "kg",
+    })
     def _cap_after_period(m):
         prev_word = m.group(1)
         nxt = m.group(2)
         if prev_word.lower() in _abbr_skip:
+            return m.group(0)
+        tail_match = re.match(r"[а-яёa-z]+", m.string[m.start(2):], flags=re.IGNORECASE)
+        nxt_word = tail_match.group(0) if tail_match else nxt
+        if nxt_word.islower() and nxt_word in _unit_skip:
             return m.group(0)
         return f"{prev_word}. {nxt.upper()}"
     p = re.sub(r'(?<![.\w])([а-яёa-z]{4,}|\d+)\.\s+([а-яёa-z])(?![a-z]*\.)', _cap_after_period, p, flags=re.IGNORECASE)
@@ -1514,6 +1597,14 @@ _CLINICAL_PRACTICE_BRAND_RE = re.compile(
 )
 
 
+_UK_CLINICAL_TERMS_RE = re.compile(
+    r"(?i)\b(?:знеболен\w*|знеболюван\w*|видаля\w*|видаленн\w*|вісімк\w*|лікуван\w*|"
+    r"лікую\w*|пломбуван\w*|відбитк\w*|ясн[аиуо]\w*|коренев\w*|порожнин\w*|"
+    r"щелеп\w*|накусуван\w*|реставраці\w*|апекс\w*|періодонт\w*|пульпіт\w*|"
+    r"мікроскоп\w*|кофердам\w*|кістк\w*|імплант\w*|коронк\w*)\b"
+)
+
+
 def has_clinical_profile_signal(text: str) -> bool:
     """
     Проверяет, несет ли сообщение из чата клиническую или врачебно-практическую
@@ -1528,9 +1619,9 @@ def has_clinical_profile_signal(text: str) -> bool:
         import dental_vocab
         if dental_vocab.has_dental_term(text):
             return True
-    except Exception:
-        pass
-    return bool(_CLINICAL_PRACTICE_BRAND_RE.search(text))
+    except Exception as exc:
+        logger.debug("dental_vocab check failed in has_clinical_profile_signal: %s", exc)
+    return bool(_CLINICAL_PRACTICE_BRAND_RE.search(text) or _UK_CLINICAL_TERMS_RE.search(text))
 
 
 def is_trivial_message(text: str) -> bool:
@@ -1604,7 +1695,7 @@ async def get_clinician_memory(user_id: int) -> dict:
 def format_clinician_memory_prompt(
     user_id: int,
     memory: Optional[dict] = None,
-    max_chars: int = 12000
+    max_chars: int = 24000
 ) -> str:
     """
     Форматирует блок персональной долговременной памяти врача для подстановки в системный промпт ЛС.
@@ -2182,8 +2273,10 @@ async def _update_clinician_memory_locked(
             )
             return
 
-        new_spec = _strip_cjk_text(parsed.get("specialty", "").strip())
-        rewritten_summary = _strip_cjk_text(parsed.get("rewritten_summary", "").strip())
+        raw_spec = parsed.get("specialty")
+        raw_rewritten = parsed.get("rewritten_summary")
+        new_spec = _strip_cjk_text(raw_spec.strip() if isinstance(raw_spec, str) else "")
+        rewritten_summary = _strip_cjk_text(raw_rewritten.strip() if isinstance(raw_rewritten, str) else "")
         new_facts = _extract_typed_new_facts(parsed, evidence_for_prompt)
 
         cur_summary_dedup = deduplicate_clinical_summary(current_summary) if current_summary else ""
@@ -2565,8 +2658,10 @@ async def process_group_memory_daemon_batch(min_new_messages: int = 3, limit: in
                 )
                 continue
 
-            new_spec = _strip_cjk_text(parsed.get("specialty", "").strip())
-            new_grp_summary = _strip_cjk_text(parsed.get("group_summary", "").strip())
+            raw_spec = parsed.get("specialty")
+            raw_grp_summary = parsed.get("group_summary")
+            new_spec = _strip_cjk_text(raw_spec.strip() if isinstance(raw_spec, str) else "")
+            new_grp_summary = _strip_cjk_text(raw_grp_summary.strip() if isinstance(raw_grp_summary, str) else "")
             new_facts = _extract_typed_new_facts(parsed, msgs_text)
 
             cur_grp_dedup = deduplicate_clinical_summary(current_group_summary) if current_group_summary else ""

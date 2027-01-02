@@ -855,8 +855,8 @@ def run_all() -> bool:
         finally:
             blocking_tools.web_search_async = _real_search
             assistant.generate_gemini_text_async = _real_gen
-        check("вариантов запроса действительно два, иначе проверка ниже слепа",
-              len(W.query_variants(W.clean_query("биодентин перфорация дна полости зуба верхней челюсти"))) == 2,
+        check("вариантов запроса минимум два, иначе проверка ниже слепа",
+              len(W.query_variants(W.clean_query("биодентин перфорация дна полости зуба верхней челюсти"))) >= 2,
               "на коротком запросе вторая попытка не создаётся и цикл нечем проверять")
         check("найденная выдача прекращает попытки", len(_probe_calls) == 1,
               f"попыток {len(_probe_calls)}: вторая тратит 55 с из {W.LOOKUP_TOTAL_COST_SECONDS:.0f} "

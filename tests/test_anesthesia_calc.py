@@ -362,13 +362,75 @@ class TestChairsideEmergencyProtocols(unittest.TestCase):
         self.assertIn("Сажать пациента", proto.card_text)
 
     def test_last_protocol_intralipid_rescue(self):
-        """LAST: Интралипид 20% болюс 1.5 мл/кг, инфузия 0.25 мл/кг/мин, запрет лидокаина."""
+        """LAST: Интралипид 20% болюс 1.5 мл/кг, инфузия 0.25 мл/кг/мин; запрет лидокаина/вазопрессина/БКК, НЕ амиодарона."""
         proto = ac.get_emergency_protocol("last")
         self.assertIsNotNone(proto)
         self.assertIn("1.5 мл/кг", proto.card_text)
         self.assertIn("0.25 мл/кг/мин", proto.card_text)
         self.assertIn("Лидокаин", proto.card_text)
-        self.assertIn("СТРОГО ЗАПРЕЩЕНЫ", proto.card_text)
+        self.assertIn("вазопрессин", proto.card_text.lower())
+        self.assertIn("блокаторы кальциевых каналов", proto.card_text.lower())
+        banned_part = proto.card_text.split("СТРОГО ЗАПРЕЩЕНЫ:")[1].split("(")[0].lower()
+        self.assertNotIn("амиодарон", banned_part)
+        self.assertIn("предпочтителен амиодарон", proto.card_text.lower())
+
+    def test_syncope_ammonia_laryngospasm_and_emphysema_anaerobes(self):
+        """Обморок предупреждает о ларингоспазме от нашатыря; эмфизема перекрывает анаэробы клиндамицином."""
+        sync = ac.get_emergency_protocol("syncope_collapse")
+        self.assertIn("ларингоспазм", sync.card_text.lower())
+        emph = ac.get_emergency_protocol("subcutaneous_emphysema")
+        self.assertIn("клиндамицин 300 мг", emph.card_text.lower())
+        self.assertIn("анаэробов", emph.card_text.lower())
+        self.assertIn("300 мг", ac.DRUG_CATALOG["mepivacaine_3"].clinical_notes)
+        self.assertIn("400 мг", ac.DRUG_CATALOG["mepivacaine_3"].clinical_notes)
+        self.assertIn("консервативный", ac.DRUG_CATALOG["lidocaine_2_epi"].clinical_notes.lower())
+
+    def test_cumulative_pediatric_refusals(self):
+        """Кумулятивный расчет блокирует articaine_* <15 кг/<4 лет и bupivacaine_05 <40 кг/<12 лет."""
+        r_art_w = ac.calculate_cumulative_remaining_dose(12.0, {"mepivacaine_3": 0.5}, "articaine_100")
+        self.assertIn("ПРОТИВОПОКАЗАН", r_art_w)
+        self.assertIn("0 карпул", r_art_w)
+
+        r_art_age = ac.calculate_cumulative_remaining_dose(16.0, {}, "articaine_200", age_years=3.0)
+        self.assertIn("ПРОТИВОПОКАЗАН", r_art_age)
+        self.assertIn("0 карпул", r_art_age)
+
+        r_bupi_w = ac.calculate_cumulative_remaining_dose(30.0, {}, "bupivacaine_05")
+        self.assertIn("ПРОТИВОПОКАЗАН", r_bupi_w)
+        self.assertIn("0 карпул", r_bupi_w)
+
+        r_bupi_age = ac.calculate_cumulative_remaining_dose(45.0, {}, "bupivacaine_05", age_years=10.0)
+        self.assertIn("ПРОТИВОПОКАЗАН", r_bupi_age)
+        self.assertIn("0 карпул", r_bupi_age)
+
+    def test_parser_regression_fixes(self):
+        """Фиксы парсера: голый вес после препарата, диапазон веса 70-75 кг, отрицание криза, 100 лет, '3 года назад'."""
+        self.assertEqual(ac.parse_weight_from_text("артикаин 12"), 12.0)
+        self.assertEqual(ac.parse_weight_from_text("мепивакаин 65"), 65.0)
+        self.assertEqual(ac.parse_weight_from_text("лидокаин 75"), 75.0)
+        self.assertIsNone(ac.parse_weight_from_text("артикаин на 36"))
+
+        p_range = ac.parse_clinical_query_params("вес 70-75 кг артикаин")
+        self.assertEqual(p_range["weight"], 70.0)
+        self.assertFalse(p_range["is_cardiac"])
+        self.assertFalse(p_range["is_hypertensive_crisis"])
+
+        p_neg = ac.parse_clinical_query_params("криза не было, вес 70 кг")
+        self.assertFalse(p_neg["is_hypertensive_crisis"])
+        self.assertEqual(p_neg["weight"], 70.0)
+
+        p_100 = ac.parse_clinical_query_params("пациент 100 лет артикаин")
+        self.assertEqual(p_100["age"], 100.0)
+        self.assertIsNone(p_100["weight"])
+
+        p_past = ac.parse_clinical_query_params("3 года назад лечил сердце, вес 70 кг")
+        self.assertIsNone(p_past["age"])
+        self.assertEqual(p_past["weight"], 70.0)
+        self.assertTrue(p_past["is_cardiac"])
+        self.assertFalse(ac.detect_pediatric_context("3 года назад лечил сердце, вес 70 кг", 70.0))
+        r_past = ac.calculate_anesthesia_dose("3 года назад лечил сердце, вес 70 кг")
+        self.assertFalse(r_past.is_pediatric)
+        self.assertFalse(r_past.contraindicated)
 
     def test_syncope_collapse_protocol(self):
         """Обморок: Тренделенбург, нашатырь на 5 см, кислород."""

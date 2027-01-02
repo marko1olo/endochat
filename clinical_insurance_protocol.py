@@ -5,7 +5,7 @@ clinical_insurance_protocol.py — Экспертный протокол кли�
 Разработан в соответствии с:
 - Клиническими рекомендациями (протоколами лечения) Стоматологической Ассоциации России (СтАР)
 - Международной классификацией болезней МКБ-10 (Класс XI: K00–K14)
-- Приказом Министерства здравоохранения РФ № 834н (Медицинская карта пациента 043/у)
+- Приказом Министерства здравоохранения РФ № 834н (утратил силу с 01.09.2025 в связи с Приказом МЗ РФ № 274н; форма № 043/у, исторически утв. Приказом Минздрава СССР № 1030, продолжает применяться)
 - Федеральным законом № 323-ФЗ «Об основах охраны здоровья граждан в РФ» (ст. 37)
 - Консенсусными руководствами ESE (European Society of Endodontology) и AAE/AAOMR
 """
@@ -115,9 +115,9 @@ CLINICAL_STANDARDS_CITATIONS: Dict[str, Dict[str, str]] = {
         "code": "Протоколы СтАР: 'Болезни периапикальных тканей' и 'Болезни пульпы зуба'",
     },
     "mz_rf_834n": {
-        "title": "Приказ Минздрава России № 834н от 15.12.2014 г.",
-        "details": "Утверждает унифицированную форму первичной медицинской документации № 043/у 'Медицинская карта ортодонтического/стоматологического пациента', требующую фиксации развернутого диагноза МКБ-10, объективного статуса, этапов лечения и обоснования диагностических методов.",
-        "code": "Приказ Минздрава РФ № 834н / Форма 043/у",
+        "title": "Форма № 043/у (Приказ МЗ СССР № 1030; ранее Приказ Минздрава РФ № 834н от 15.12.2014 — утратил силу с 01.09.2025, Приказ МЗ РФ № 274н)",
+        "details": "Унифицированная форма первичной медицинской документации № 043/у «Медицинская карта стоматологического больного» (исторически утв. Приказом Минздрава СССР № 1030 от 04.10.1980) продолжает применяться в стоматологической практике; Приказ Минздрава РФ № 834н от 15.12.2014 утратил силу с 01.09.2025 с вступлением в силу Приказа Минздрава России № 274н.",
+        "code": "Форма 043/у / Приказ МЗ РФ № 274н (взамен № 834н)",
     },
     "fz_323": {
         "title": "Федеральный закон № 323-ФЗ от 21.11.2011 г.",
@@ -125,14 +125,14 @@ CLINICAL_STANDARDS_CITATIONS: Dict[str, Dict[str, str]] = {
         "code": "ФЗ № 323-ФЗ, ст. 37",
     },
     "ese_cbct": {
-        "title": "European Society of Endodontology (ESE) Position Statement on CBCT (2019 / 2024)",
+        "title": "European Society of Endodontology (ESE) Position Statement on CBCT (2019)",
         "details": "Международный консенсус Европейского общества эндодонтологии: КЛКТ малого поля зрения (small FOV <= 5x5 см, воксел 75–100 мкм) является методом первого выбора при комплексной эндодонтической патологии: PAI >= 3, подозрение на пропущенные каналы (MB2, Radix), облитерация каналов, резорбция корня, ревизия неудач эндолечения и ятрогенные осложнения.",
         "code": "ESE Position Statement on CBCT (Int Endod J, 2019)",
     },
     "aae_aaomr": {
         "title": "AAE / AAOMR Joint Position Statement: Use of Cone Beam Computed Tomography in Endodontics",
         "details": "Совместное руководство Американской ассоциации эндодонтистов и Американской академии челюстно-лицевой радиологии: применение КЛКТ показано при расхождении клинической и 2D-рентгенологической картины, при кальцификации и облитерации каналов для исключения ятрогенной перфорации корня.",
-        "code": "AAE & AAOMR Joint Position Statement (2015/2021 Update)",
+        "code": "AAE & AAOMR Joint Position Statement (2015)",
     },
     "orstavik_pai": {
         "title": "Индекс периапикального статуса Orstavik PAI (Periapical Index, 1986)",
@@ -186,8 +186,8 @@ INSTRUMENTAL_JUSTIFICATIONS: Dict[str, Dict[str, Any]] = {
             "Работа под операционным микроскопом (увеличение 6x–25x с коаксиальным бестеневым ксеноновым/LED-освещением) "
             "обеспечивает прямую визуализацию границ между облитерированным вторичным дентином и первичным дентинным матриксом. "
             "Это предотвращает избыточное иссечение перицервикального дентина (PCD - pericervical dentin), "
-            "критически важного для выживаемости зуба под окклюзионной нагрузкой, и снижает риск ятрогенной перфорации "
-            "при прохождении склерозированных каналов с 42% (при работе без оптики) до <1.5%."
+            "критически важного для выживаемости зуба под окклюзионной нагрузкой, и существенно снижает риск "
+            "ятрогенной перфорации при прохождении склерозированных каналов по сравнению с работой без оптики."
         ),
         "insurance_rejection_risk": (
             "Отказ в согласовании микроскопа делает невозможным безопасное прохождение облитерированных каналов. "
@@ -245,7 +245,7 @@ INSTRUMENTAL_JUSTIFICATIONS: Dict[str, Dict[str, Any]] = {
 # ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ ВАЛИДАЦИИ И РАЗБОРА ВХОДНЫХ ДАННЫХ
 # ==============================================================================
 
-_TOOTH_UNIT_TAIL = r"(?![\d.,]|\s*(?:мм|mm|лет|год\w*|дн\w*|час\w*|мг|мл|%|см|cm|мкм|нед\w*|мес\w*|міс\w*|тиж\w*|рок\w*)\b)"
+_TOOTH_UNIT_TAIL = r"(?![\d.,xх×]|\s*(?:мм|mm|лет\w*|год\w*|дн\w*|час\w*|мг|мл|%|см|cm|мкм|µm|um|бар|bar|атм|atm|н[·\s]*см|нсм|ncm|мвт|mw|вт|сек|мин|хв|нед\w*|мес\w*|міс\w*|тиж\w*|рок\w*|x|х|×)\b)"
 
 
 def extract_fdi_match_str(raw: str) -> Optional[str]:
@@ -254,8 +254,8 @@ def extract_fdi_match_str(raw: str) -> Optional[str]:
     for pat in (
         r"(?i)(?:зуб[а-яёіїєґ]*|fdi|tooth)\s*#?\s*([1-4]\s*[.\-_/]?\s*[1-8])" + _TOOTH_UNIT_TAIL,
         r"(?i)(?:зуб[а-яёіїєґ]*|fdi|tooth)\s*#?\s*([5-8]\s*[.\-_/]?\s*[1-5])" + _TOOTH_UNIT_TAIL,
-        r"(?<![\d.,])([1-4]\s*[.\-_/]?\s*[1-8])" + _TOOTH_UNIT_TAIL,
-        r"(?<![\d.,])([5-8]\s*[.\-_/]?\s*[1-5])" + _TOOTH_UNIT_TAIL,
+        r"(?i)(?<![\d.,])([1-4]\s*[.\-_/]?\s*[1-8])" + _TOOTH_UNIT_TAIL,
+        r"(?i)(?<![\d.,])([5-8]\s*[.\-_/]?\s*[1-5])" + _TOOTH_UNIT_TAIL,
     ):
         m = re.search(pat, s)
         if m:
@@ -330,30 +330,31 @@ def normalize_tooth_fdi(tooth_raw: Union[int, str]) -> Dict[str, str]:
 
 def normalize_diagnosis_icd(icd_raw: str) -> Dict[str, str]:
     """
-    Нормализует код диагноза по МКБ-10.
+    Нормализует код диагноза по МКБ-10 (поддержка K и Y, кириллических К и У).
     """
     clean = (icd_raw or "").strip().upper()
-    # Ищем код типа K04.5, К04.5 (русская К), K04.03, K04.0, K02.1 и т.д.
-    clean = clean.replace("К", "K")  # Cyrillic K to Latin K
-    match = re.search(r"K\d{2}(?:\.\d{1,2})?", clean)
-    code = match.group(0) if match else clean
+    # Кириллические гомоглифы К -> K, У -> Y
+    clean = clean.replace("К", "K").replace("У", "Y")
+    match = re.search(r"[KY]\d{2}(?:\.\d{1,2})?", clean)
+    code = match.group(0) if match else ""
 
-    if code in ICD10_DENTAL_DIAGNOSES:
+    if code and code in ICD10_DENTAL_DIAGNOSES:
         return ICD10_DENTAL_DIAGNOSES[code]
 
-    # Поиск по подстроке кода
-    for c_key, data in ICD10_DENTAL_DIAGNOSES.items():
-        if code.startswith(c_key) or c_key.startswith(code):
-            return data
+    # Поиск по префиксу только для непустого валидного кода (никогда startswith("") -> K04.5!)
+    if code:
+        for c_key, data in ICD10_DENTAL_DIAGNOSES.items():
+            if code.startswith(c_key) or c_key.startswith(code):
+                return data
 
-    # Если неизвестный код — формируем базовую запись
+    # Если неизвестный или пустой код — формируем честную базовую запись без подмены на K04.5
     return {
-        "code": code or "K04.5",
-        "name": icd_raw if icd_raw else "Заболевание периапикальных тканей/пульпы",
+        "code": code or "Не указан",
+        "name": icd_raw if icd_raw else "Заболевание полости рта (уточнить код МКБ-10)",
         "category": "Стоматологическая нозология",
         "clinical_manifestations": "Клинические признаки воспалительного процесса зубочелюстной системы.",
         "star_protocol": "Клинические рекомендации Стоматологической Ассоциации России (СтАР).",
-        "recommended_tactics": "Комплексное эндодонтическое лечение по клиническим протоколам СтАР и МЗ РФ.",
+        "recommended_tactics": "Тактика определяется после уточнения кода МКБ-10 и данных очного осмотра.",
     }
 
 
@@ -362,20 +363,30 @@ def get_procedure_justification(procedure_key: str, tooth_fdi: Union[int, str] =
     """
     Возвращает детальное медико-экономическое и клиническое обоснование для запрашиваемой процедуры.
     """
-    key_low = procedure_key.lower().strip()
+    key_low = (procedure_key or "").lower().strip()
 
-    # Определение категории процедуры
-    category = "cbct"
+    # Определение категории процедуры (строго без дефолта неизвестной услуги в КЛКТ!)
+    category = "custom"
     if any(w in key_low for w in ("микроскоп", "microscope", "оптика", "лейка", "цейс", "zeiss", "leica")):
         category = "microscope"
     elif any(w in key_low for w in ("ультразвук", "ultrasound", "start-x", "proultra", "насадк", "хелатор", "edta", "эдта")):
         category = "ultrasound_chelator"
     elif any(w in key_low for w in ("биокерамика", "bioceramic", "bioroot", "мта", "mta", "biodentine", "кальци", "calcium", "каласепт")):
         category = "bioceramics_calcium"
-    elif any(w in key_low for w in ("кт", "клкт", "cbct", "томограф", "срез")):
+    elif re.search(r"\b(?:кт|клкт|cbct)\b|томограф|срез", key_low):
         category = "cbct"
 
-    info = INSTRUMENTAL_JUSTIFICATIONS.get(category, INSTRUMENTAL_JUSTIFICATIONS["cbct"])
+    if category == "custom":
+        title = str(procedure_key or "").strip() or "Стоматологическая процедура"
+        return {
+            "procedure_category": "custom",
+            "title": title,
+            "indications": ["[указать клинические показания по данным очного осмотра]"],
+            "ebm_justification": "Обоснование оформляется индивидуально по факту осмотра и клиническим рекомендациям СтАР (не подменяется протоколом КЛКТ).",
+            "rejection_risk": "[указать конкретные клинические риски отказа для данной манипуляции].",
+        }
+
+    info = INSTRUMENTAL_JUSTIFICATIONS[category]
     return {
         "procedure_category": category,
         "title": info["title"],
@@ -417,7 +428,7 @@ def format_insurance_justification_report(
     procedures_set = set()
     for p in requested_procedures:
         p_low = p.lower()
-        if any(w in p_low for w in ("кт", "клкт", "cbct", "томограф")):
+        if re.search(r"\b(?:кт|клкт|cbct)\b|томограф", p_low):
             procedures_set.add("cbct")
         elif any(w in p_low for w in ("микроскоп", "microscope", "оптика", "цейс", "zeiss", "лейка", "leica")):
             procedures_set.add("microscope")
@@ -430,9 +441,13 @@ def format_insurance_justification_report(
             procedures_set.add(p)
 
     # Если список пуст — для не-эндо кариеса K02 не подставляем дорогостоящий эндо-комплекс автоматически.
-    is_non_endo_caries = str(diag_info.get("code") or "").upper().startswith("K02") and not any(
-        w in " ".join(str(x).lower() for x in (requested_procedures or []))
-        for w in ("эндо", "канал", "микроскоп", "клкт", "кт", "cbct", "мта", "mta", "bioroot", "силер", "биокерамик")
+    joined_procs = " ".join(str(x).lower() for x in (requested_procedures or []))
+    is_non_endo_caries = str(diag_info.get("code") or "").upper().startswith("K02") and not (
+        re.search(r"\b(?:кт|клкт|cbct)\b", joined_procs)
+        or any(
+            w in joined_procs
+            for w in ("эндо", "канал", "микроскоп", "мта", "mta", "bioroot", "силер", "биокерамик")
+        )
     )
     if not procedures_set and not is_non_endo_caries:
         procedures_set = {"cbct", "microscope", "ultrasound_chelator", "bioceramics_calcium"}

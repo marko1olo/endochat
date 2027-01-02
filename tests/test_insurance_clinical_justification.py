@@ -107,12 +107,38 @@ class TestInsuranceClinicalJustification(unittest.TestCase):
         self.assertIn("323-ФЗ", report)
         self.assertIn("ст. 37", report)
 
-        # Приказ Минздрава РФ № 834н (Форма 043/у)
+        # Приказ Минздрава РФ № 834н (утратил силу 01.09.2025, № 274н) и продолжение Формы 043/у (Приказ СССР № 1030)
         self.assertIn("834н", report)
+        self.assertIn("274н", report)
+        self.assertIn("01.09.2025", report)
+        self.assertIn("1030", report)
         self.assertIn("043/у", report)
+        self.assertNotIn("2024", report)
+        self.assertNotIn("2021 Update", report)
+        self.assertNotIn("42%", report)
+        self.assertNotIn("<1.5%", report)
 
         # МКБ-10
         self.assertIn("МКБ-10", report)
+
+    def test_icd_word_boundary_and_unit_tail_regressions(self):
+        """Проверка Y-кодов МКБ-10, пустого кода, word-boundary для 'кт', отказа от дефолта в КЛКТ и единиц."""
+        self.assertEqual(cip.normalize_diagnosis_icd("У60.8")["code"], "Y60.8")
+        self.assertEqual(cip.normalize_diagnosis_icd("Y60.8")["code"], "Y60.8")
+        self.assertNotEqual(cip.normalize_diagnosis_icd("")["code"], "K04.5")
+        self.assertEqual(cip.get_procedure_justification("контактный пункт")["procedure_category"], "custom")
+        self.assertEqual(cip.get_procedure_justification("дефект коронки")["procedure_category"], "custom")
+        self.assertEqual(cip.get_procedure_justification("профессиональная гигиена")["procedure_category"], "custom")
+        self.assertEqual(cip.get_procedure_justification("КЛКТ малого поля")["procedure_category"], "cbct")
+        for non_fdi in ("1.5 бар", "2.0 атм", "35 Нсм", "12 мВт", "20 сек", "15 мин", "1.6x"):
+            self.assertIsNone(cip.extract_fdi_match_str(non_fdi), f"Ложный FDI в {non_fdi!r}")
+        report_caries = cip.format_insurance_justification_report(
+            tooth_fdi="1.6",
+            diagnosis_icd="K02.1",
+            clinical_findings="Кариес дентина на контактной поверхности",
+            requested_procedures=["дефект реставрации, контакт"],
+        )
+        self.assertNotIn("Конусно-лучевая компьютерная томография", report_caries)
 
     def test_microscope_and_cbct_clinical_arguments(self):
         """

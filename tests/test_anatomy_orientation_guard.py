@@ -335,6 +335,29 @@ class TestAnatomyOrientationGuard(unittest.TestCase):
         self.assertFalse(ok_bad, "Небный корень в клаузе зуба 3.6 должен блокироваться")
         self.assertTrue(any("36" in v for v in viols_bad), f"Ожидалось упоминание зуба 36: {viols_bad}")
 
+    def test_non_fdi_units_ph_magnification_and_donor_context(self):
+        """Проверка исключения pH, увеличения, возраста '-летнего', единиц, донорского материала и аналога MB2."""
+        for non_fdi in (
+            "Критический pH 6.5 для дентина",
+            "Оптика 1.6x и увеличение 2.5×",
+            "У 32-летнего пациента болит зуб",
+            "Толщина 25 мкм, давление 16 атм, частота 28 кГц, 15 кВ, 35 мкА, 45 нм, 12 л, 15 ед",
+        ):
+            self.assertEqual(cag.extract_fdi_teeth_from_text(non_fdi), [], f"Ложный FDI в {non_fdi!r}")
+
+        ok_donor, viols_donor = cag.verify_and_guard_anatomy(
+            "Для пластики рецессии у зуба 36 взят соединительнотканный материал с нёбной поверхности."
+        )
+        self.assertTrue(ok_donor, f"Донорский материал с нёба не должен блокироваться: {viols_donor}")
+
+        ok_analog, viols_analog = cag.verify_and_guard_anatomy("Аналог MB2 в зубе 3.6 — это канал MM.")
+        self.assertTrue(ok_analog, f"Сравнительная ссылка 'аналог MB2' не должна блокироваться: {viols_analog}")
+
+        ok_multi, viols_multi = cag.verify_and_guard_anatomy("На 36 небный корень, на 16 язычный корень.")
+        self.assertFalse(ok_multi, "Запятая между двумя челюстями не должна глушить оба нарушения")
+        self.assertTrue(any("36" in v for v in viols_multi), f"Ожидалось нарушение для 36: {viols_multi}")
+        self.assertTrue(any("16" in v for v in viols_multi), f"Ожидалось нарушение для 16: {viols_multi}")
+
 
 if __name__ == "__main__":
     unittest.main()

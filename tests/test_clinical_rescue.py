@@ -92,8 +92,8 @@ def _run_tests_impl():
           not cr.is_clinical_rescue_candidate("Подскажите, где больше пациентов в клинике?", False))
 
     import question_lifeline as ql
-    check("lifeline: мем и портрет распознаны как не-клиника",
-          ql.is_explicitly_non_dental_media("мем про стоматолога") and ql.is_explicitly_non_dental_media("портрет врача"))
+    check("lifeline: мем распознан как не-клиника, портрет (ортодонтия) НЕ отбрасывается",
+          ql.is_explicitly_non_dental_media("мем про стоматолога") and not ql.is_explicitly_non_dental_media("портрет врача"))
     check("lifeline: 'Кто подскажет про телеграм канал?' отклонено",
           not ql.is_clinical_question_candidate("Кто подскажет про телеграм канал?", False))
 
@@ -738,6 +738,111 @@ def _run_tests_impl():
         os.rmdir(sup_tmp_dir)
     except Exception:
         pass
+
+    print("\n[13] Lane 4 регрессии: composite PK (chat_id, msg_id), WAL, Forum Topic, album media, retry backoff, fallback \\bкт\\b")
+    import contextlib
+    with tempfile.TemporaryDirectory(prefix="stomchat_rescue_l4_") as l4_dir:
+        l4_db = os.path.join(l4_dir, "l4.db")
+        with cr._open_rescue_db(l4_db) as l4_conn:
+            jmode = l4_conn.execute("PRAGMA journal_mode").fetchone()[0]
+            check("_open_rescue_db включает WAL", str(jmode).lower() == "wal", str(jmode))
+            l4_conn.execute("""
+                CREATE TABLE messages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    msg_id INTEGER,
+                    reply_to_msg_id INTEGER,
+                    reply_to_top_id INTEGER,
+                    sender_id INTEGER,
+                    sender_name TEXT,
+                    text TEXT,
+                    date TEXT,
+                    has_media INTEGER DEFAULT 0,
+                    media_description TEXT
+                )
+            """)
+            l4_conn.execute("CREATE TABLE bot_sent_messages (id INTEGER PRIMARY KEY AUTOINCREMENT, msg_id INTEGER, chat_id INTEGER)")
+            # Add chat_id column via schema variation? Test composite PK directly first
+            l4_conn.commit()
+        cr.ensure_rescue_table(l4_db)
+        with contextlib.closing(sqlite3.connect(l4_db)) as l4_conn:
+            pk_info = l4_conn.execute("PRAGMA table_info(clinical_rescues)").fetchall()
+            pk_cols = [r[1] for r in sorted((x for x in pk_info if x[5] > 0), key=lambda x: x[5])]
+            check("clinical_rescues имеет составной PK (chat_id, msg_id)", pk_cols == ["chat_id", "msg_id"], str(pk_cols))
+        # Same msg_id=42 in two different chats do NOT collide
+        cr.mark_case_rescued(l4_db, 42, -1001, status="rescued")
+        cr.mark_case_rescued(l4_db, 42, -1002, status="suppressed")
+        check("chat -1001 имеет count=1, chat -1002 имеет count=0 для одного msg_id=42",
+              cr.get_rescues_count_24h(l4_db, -1001) == 1 and cr.get_rescues_count_24h(l4_db, -1002) == 0)
+
+        # Forum Topic root message (reply_to_msg_id == reply_to_top_id) is found as candidate
+        t_forum = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=30)).strftime("%Y-%m-%d %H:%M:%S")
+        with contextlib.closing(sqlite3.connect(l4_db)) as l4_conn:
+            l4_conn.execute(
+                "INSERT INTO messages (msg_id, reply_to_msg_id, reply_to_top_id, sender_id, sender_name, text, date, has_media) "
+                "VALUES (555, 77, 77, 901, 'Д-р Форум', 'Коллеги, подскажите тактику при перфорации зуба 3.6?', ?, 0)",
+                (t_forum,),
+            )
+            l4_conn.execute(
+                "INSERT INTO messages (msg_id, reply_to_msg_id, reply_to_top_id, sender_id, sender_name, text, date, has_media) "
+                "VALUES (556, 1, 1, 902, 'Д-р General', 'Подскажите протокол при переломе файла в зубе 4.6?', ?, 0)",
+                (t_forum,),
+            )
+            l4_conn.commit()
+        forum_cands = cr.find_unanswered_clinical_candidates(l4_db, -1009, bot_id=1111)
+        forum_ids = {c["msg_id"] for c in forum_cands}
+        check("Forum Topic root (555) и General root (556) найдены как кандидаты",
+              555 in forum_ids and 556 in forum_ids, str(forum_ids))
+
+        # Bounded retry/backoff on validator rejection
+        st1 = cr.record_rescue_retry(l4_db, 555, -1009, max_retries=2, backoff_minutes=15)
+        check("1-й отказ валидатора переводит в retry_wait", st1 == "retry_wait", st1)
+        cands_during_backoff = {c["msg_id"] for c in cr.find_unanswered_clinical_candidates(l4_db, -1009, bot_id=1111)}
+        check("во время retry_wait кандидат не штормится каждые 3 мин", 555 not in cands_during_backoff)
+        check("retry_wait не сжигает суточный лимит 24ч", cr.get_rescues_count_24h(l4_db, -1009) == 0)
+        st2 = cr.record_rescue_retry(l4_db, 555, -1009, max_retries=2, backoff_minutes=15)
+        check("после max_retries кейс переходит в suppressed", st2 == "suppressed", st2)
+
+        # Placeholder media_description filtered unconditionally + album_peer_ids fetched
+        async def _test_album_fetch_and_placeholder():
+            cand_ph = {
+                "id": 701,
+                "album_peer_ids": [702],
+                "chat_id": -1009,
+                "sender_id": 888,
+                "sender_name": "Д-р Альбом",
+                "message": "",
+                "has_media": True,
+                "media_description": "[медиа — ошибка анализа]",
+                "timestamp": t_forum,
+            }
+            fake_db_rows = [("[медиа — ошибка анализа]",), ("Прицельный снимок зуба 4.6 с очагом у апекса.",)]
+            fake_img_calls = []
+
+            async def _fake_extract(bot, cid, ids, max_images=4):
+                fake_img_calls.append(list(ids))
+                return ["data:image/jpeg;base64,abc"]
+
+            with patch("database.query_db_async", AsyncMock(return_value=fake_db_rows)), \
+                 patch("media_tools.get_cached_image_data_url", return_value=None), \
+                 patch("media_tools.extract_multimodal_images_async", side_effect=_fake_extract), \
+                 patch("blocking_tools.generate_gemini_text_async", AsyncMock(return_value=(MagicMock(text="<b>Зуб 4.6</b>: ревизия и ирригация."), None))), \
+                 patch("assistant.check_response_quality", AsyncMock(return_value=(True, "ok"))), \
+                 patch("gemini_client.create_decision_async", AsyncMock(return_value=({"is_dental_clinical_media": {"type": "noul", "noul": 0.95}}, None))):
+                res = await cr.generate_clinical_rescue_text(cand_ph, l4_db, bot_client=MagicMock())
+            return res, fake_img_calls
+
+        alb_res, alb_img_calls = asyncio.run(_test_album_fetch_and_placeholder())
+        check("плейсхолдер '[медиа — ошибка анализа]' отброшен и описание/фото подтянуты по album_peer_ids",
+              bool(alb_res) and alb_img_calls == [[701, 702]], f"res={alb_res!r} calls={alb_img_calls}")
+
+        # Fallback regex word-boundary check for \bкт\b
+        fb_re = cr.re.compile(r"(?i)(?:зуб|канал|рентген|\bкт\b|апекс)")
+        check("fallback \\bкт\\b не срабатывает на 'кто'/'доктор' и срабатывает на 'КТ'",
+              not fb_re.search("Кто доктор?") and bool(fb_re.search("Сделали КТ")))
+
+        # Provisional tracking for has_media=True + question marker
+        check("provisional tracking: has_media=True + 'Что думаете, как вести?' -> True",
+              cr.is_clinical_rescue_candidate("Что думаете, как вести?", True, None))
 
     # Очистка
     try:

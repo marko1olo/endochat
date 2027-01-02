@@ -186,12 +186,13 @@ _MATERIALS_AND_SYSTEMS = [
     "BOPT", "IDS", "DME"
 ]
 
-# Требуем явный зубной контекст (зуб 36 / 36 зуб / fdi 36) ИЛИ точечный FDI без единиц измерения ("в 4.6"),
-# чтобы "14 дней", "2.5%", "3.5 мм", "35 Нсм", "1.7 мл" НЕ превращались в фейковые зубы FDI
+# Требуем явный зубной контекст (зуб 36 / 36 зуб / fdi 36) ИЛИ точечный FDI после клинического предлога ("в 4.6"),
+# чтобы "версия 2.1, раствор от 1.5 до 2.5, кф 1.4", "14 дней", "2.5%", "3.5 мм", "35 Нсм", "1.7 мл" НЕ превращались в зубы FDI
 _TOOTH_FDI_RE = re.compile(
     r'(?i)(?:зуб[а-яёіїєґ]*|fdi|tooth|позици[ия]|област[ьи])\s*[:№#]?\s*([1-4]\.[1-8]|[1-4][1-8])\b'
     r'|\b([1-4]\.[1-8]|[1-4][1-8])\s*(?:зуб[а-яёіїєґ]*|tooth)\b'
-    r'|\b([1-4]\.[1-8])\b(?!\s*(?:%|мм|mm|мл|ml|мг|mg|см|cm|кг|kg|н\s*[·*]?\s*см|ncm|г\b|ч\b|час|мин|сек|дн|лет|год|мес|нед|бар|атм|°))'
+    r'|(?:(?<![\wа-яё])(?:в|у|на|к|для|с|при|по|между|#|№)\s+)([1-4]\.[1-8])\b'
+    r'(?!\d|[.,]\d|\s*(?:%|мм|mm|мл|ml|мг|mg|см|cm|кг|kg|н\s*[·*]?\s*см|ncm|г\b|ч\b|час|мин|сек|дн|лет|год|мес|нед|бар|атм|°))'
 )
 
 # Признаки реального клинического случая пациента (Режим А) vs теоретический вопрос
@@ -263,14 +264,6 @@ _BANNED_QUIZ_PATTERNS = (
     "а как ты думаешь",
     "каков твой опыт",
     "проверь себя",
-)
-
-# Сохраняется для обратной совместимости с group_pm_linker._validate_linker_text;
-# в proactive_outreach токсические/опасные советы проверяются семантически через Decisions API (no_unsafe_or_toxic_advice).
-_BANNED_TOXIC_TERMS = (
-    "мышьяк",
-    "резорцин-формалин",
-    "солкосерил",
 )
 
 _BANNED_STYLE_REGEXES = (
@@ -429,7 +422,7 @@ def _is_polite_closure_text(text: str) -> bool:
     raw_low = text.strip().lower()
     if "?" in raw_low:
         return False
-    if re.search(r"(?i)(?:^|[\s,;.!—–-])(?:но|однако|але|проте)\s+\S", raw_low):
+    if re.search(r"(?i)(?:^|[\s,;.!—–-])(?:но|однако|только|кроме|правда|зато|але|проте)\s+\S", raw_low):
         return False
     m_and = re.search(r"(?i)(?:^|[\s,;.!—–-])и\s+(.+)", raw_low)
     if m_and:
@@ -806,9 +799,11 @@ def _compute_outreach_topic_hashes(text: str) -> List[str]:
         return []
 
     anchors: List[str] = []
+    anchor_words: set[str] = set()
     for canonical, pat in _OUTREACH_TOPIC_ANCHOR_PATTERNS:
         if pat.search(plain):
             anchors.append(canonical)
+            anchor_words.update(re.findall(r"[a-zа-я0-9]{4,}", canonical.lower().replace("_", " ")))
 
     matched_mats: List[str] = []
     for item in sorted(_MATERIALS_AND_SYSTEMS, key=len, reverse=True):
@@ -816,17 +811,22 @@ def _compute_outreach_topic_hashes(text: str) -> List[str]:
         if re.search(r"(?i)\b" + re.escape(low_item) + r"\b", plain):
             if not any(low_item in existing for existing in matched_mats):
                 matched_mats.append(low_item)
+                anchor_words.update(w[:6] for w in re.findall(r"[a-zа-я0-9]{4,}", low_item))
                 if low_item not in anchors:
                     anchors.append(low_item)
-
-    if anchors:
-        return [_hash_topic_key(f"anchor:{a}") for a in anchors[:3]]
 
     tokens = [
         tok[:6]
         for tok in re.findall(r"[a-zа-я0-9]{4,}", plain)
         if tok not in _OUTREACH_STOP_WORDS and tok[:6] not in _OUTREACH_STOP_WORDS
     ]
+    top_non_brand = sorted({t for t in tokens if t not in anchor_words})[:2]
+    if anchors:
+        if top_non_brand:
+            stem_sig = " ".join(top_non_brand)
+            return [_hash_topic_key(f"anchor:{a}|{stem_sig}") for a in anchors[:3]]
+        return [_hash_topic_key(f"anchor:{a}") for a in anchors[:3]]
+
     if not tokens:
         return [_hash_topic_key(f"txt:{plain[:160]}")]
     unique_stems = sorted(set(tokens))[:10]
@@ -1196,7 +1196,7 @@ def _select_relevant_group_discussions(
         txt = item.get("text", "")
         txt_low = txt.lower()
         score = 0
-        if any(tok in txt_low for tok in tokens):
+        if any(re.search(r"(?<![a-zа-яіїєґ0-9])" + re.escape(tok) + r"(?![a-zа-яіїєґ0-9])", txt_low) for tok in tokens):
             score += 3
         if spec_re and spec_re.search(txt):
             score += 2
@@ -1376,7 +1376,7 @@ def _validate_outreach_text(
         return None
     if any(pat.search(plain) for pat in _BANNED_STYLE_REGEXES):
         return None
-    if mode == "A" and re.search(r"(?i)\bколлег[аи]\b", plain):
+    if mode == "A" and re.search(r"(?i)\bколлег(?:а|и|е|ой|ою|у|ами|ах|ам|ов)?\b", plain):
         return None
 
     return clean_text
@@ -1963,13 +1963,22 @@ async def check_and_send_personalized_outreach(bot_client: Any) -> int:
                 except Exception as ent_err:
                     _ent_str = str(ent_err).lower()
                     if any(term in _ent_str for term in (
-                        "could not find the input entity", "user was deleted",
-                        "the specified user was deleted", "user is deleted",
-                        "inputuserdeactivated", "userdeactivated",
+                        "user was deleted", "the specified user was deleted",
+                        "user is deleted", "inputuserdeactivated", "userdeactivated",
+                        "userisblocked", "user_is_blocked", "user is blocked",
+                    )):
+                        logger.info("Outreach pre-check: user %s permanently deactivated/blocked, dropping.", chat_id)
+                        assistant.drop_pm_ping(chat_id_str)
+                        continue
+                    if any(term in _ent_str for term in (
+                        "could not find the input entity",
                         "peeridinvalid", "peer_id_invalid",
                     )):
-                        logger.info("Outreach pre-check: user %s unreachable for current bot session, skipping LLM and dropping.", chat_id)
-                        assistant.drop_pm_ping(chat_id_str)
+                        logger.info("Outreach pre-check: user %s entity transiently unresolved, cooling down without drop.", chat_id)
+                        try:
+                            assistant.commit_pm_ping(chat_id_str, last_triage_evaluated=now.isoformat())
+                        except Exception as commit_err:
+                            logger.debug("Failed to commit cooldown for %s: %s", chat_id, commit_err)
                         continue
                     raise
 
@@ -1980,7 +1989,8 @@ async def check_and_send_personalized_outreach(bot_client: Any) -> int:
                 group_discussions=relevant_group,
             )
             if not outreach_result:
-                if gen_reason in ("no_ping", "insufficient_context", "invalid_output", "llm_error"):
+                # Не фиксируем last_triage_evaluated при временном сбое llm_error, только при реальном отрицательном триаже.
+                if gen_reason in ("no_ping", "insufficient_context", "invalid_output"):
                     try:
                         assistant.commit_pm_ping(chat_id_str, last_triage_evaluated=now.isoformat())
                     except Exception as commit_err:
@@ -2032,10 +2042,11 @@ async def check_and_send_personalized_outreach(bot_client: Any) -> int:
                     "Outreach skipped for chat_id=%s (%s): rejected by Decisions API gate.",
                     chat_id, ground_reason,
                 )
-                try:
-                    assistant.commit_pm_ping(chat_id_str, last_triage_evaluated=now.isoformat())
-                except Exception as commit_err:
-                    logger.debug("Failed to commit last_triage_evaluated for %s: %s", chat_id, commit_err)
+                if not ground_reason.startswith(("decisions_unavailable", "decisions_incomplete")):
+                    try:
+                        assistant.commit_pm_ping(chat_id_str, last_triage_evaluated=now.isoformat())
+                    except Exception as commit_err:
+                        logger.debug("Failed to commit last_triage_evaluated for %s: %s", chat_id, commit_err)
                 continue
 
             # 6. Отправка в Telegram через tg_safety (с уважением FloodWait без штрафа ping_failures)
@@ -2061,17 +2072,20 @@ async def check_and_send_personalized_outreach(bot_client: Any) -> int:
 
                 _err_str = str(err_obj or getattr(send_outcome, "reason", "") or "").lower()
                 if any(term in _err_str for term in (
-                    "could not find the input entity", "user was deleted",
-                    "the specified user was deleted", "user is deleted",
-                    "inputuserdeactivated", "userdeactivated",
+                    "user was deleted", "the specified user was deleted",
+                    "user is deleted", "inputuserdeactivated", "userdeactivated",
+                    "userisblocked", "user_is_blocked", "user is blocked",
                 )):
-                    logger.warning("User %s entity not found or deleted, dropping: %s", chat_id, err_obj or _err_str)
+                    logger.warning("User %s deactivated or blocked, dropping: %s", chat_id, err_obj or _err_str)
                     assistant.drop_pm_ping(chat_id_str)
+                    continue
+                if "could not find the input entity" in _err_str:
+                    logger.warning("User %s entity transiently unresolved on send, cooling down without drop: %s", chat_id, err_obj or _err_str)
+                    assistant.commit_pm_ping(chat_id_str, last_triage_evaluated=now.isoformat())
                     continue
 
                 _permanent = bool(getattr(send_outcome, "user_at_fault", False)) or any(term in _err_str for term in (
-                    "invalid peer", "peeridsinvalid", "user is blocked",
-                    "userblocked", "user_is_blocked", "bots can't", "bots cannot",
+                    "invalid peer", "peeridsinvalid", "bots can't", "bots cannot",
                     "chat_write_forbidden", "userprivacyrestricted",
                 ))
                 failures = MAX_PING_FAILURES if _permanent else info.get("ping_failures", 0) + 1
@@ -2115,17 +2129,20 @@ async def check_and_send_personalized_outreach(bot_client: Any) -> int:
                 break
             _err_str = str(send_err).lower()
             if any(term in _err_str for term in (
-                "could not find the input entity", "user was deleted",
-                "the specified user was deleted", "user is deleted",
-                "inputuserdeactivated", "userdeactivated",
+                "user was deleted", "the specified user was deleted",
+                "user is deleted", "inputuserdeactivated", "userdeactivated",
+                "userisblocked", "user_is_blocked", "user is blocked",
             )):
-                logger.warning("User %s entity not found or deleted, dropping: %s", chat_id, send_err)
+                logger.warning("User %s deactivated or blocked, dropping: %s", chat_id, send_err)
                 assistant.drop_pm_ping(chat_id_str)
+                continue
+            if "could not find the input entity" in _err_str:
+                logger.warning("User %s entity transiently unresolved on send exception, cooling down without drop: %s", chat_id, send_err)
+                assistant.commit_pm_ping(chat_id_str, last_triage_evaluated=now.isoformat())
                 continue
 
             _permanent = any(term in _err_str for term in (
-                "invalid peer", "peeridsinvalid", "user is blocked",
-                "userblocked", "user_is_blocked", "bots can't", "bots cannot",
+                "invalid peer", "peeridsinvalid", "bots can't", "bots cannot",
                 "chat_write_forbidden", "userprivacyrestricted",
             ))
             failures = MAX_PING_FAILURES if _permanent else info.get("ping_failures", 0) + 1

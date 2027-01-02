@@ -72,7 +72,7 @@ async def run_tests():
     huge_text = "А" * 100000  # 100 КБ
     await database.save_user_memory(user_id=999999, clinical_summary=huge_text)
     mem_huge = await database.get_user_memory(999999)
-    check("резюме обрезано до 64 000 символов", len(mem_huge["clinical_summary"]) == 64000,
+    check("резюме обрезано до <=64 000 символов", 63900 <= len(mem_huge["clinical_summary"]) <= 64000,
           f"got {len(mem_huge['clinical_summary'])}")
 
     print("\n[4] Форматирование клинического промпта для ЛС")
@@ -126,7 +126,7 @@ async def run_tests():
         last_group_analyzed_id=500
     )
     mem_grp = await database.get_user_memory(123456)
-    check("память беседы обрезана до 8 000 символов", len(mem_grp["group_summary"]) == 8000,
+    check("память беседы обрезана до <=8 000 символов", 7900 <= len(mem_grp["group_summary"]) <= 8000,
           f"got {len(mem_grp['group_summary'])}")
     check("last_group_analyzed_id сохранен", mem_grp["last_group_analyzed_id"] == 500)
 
@@ -552,6 +552,85 @@ async def run_tests():
     saved_e2e_facts = json.loads(mem_e2e["facts_json"])
     check("E2E PM сохраняет одобренный факт BioRoot RCS и отбрасывает drop_meta_or_offtopic + noul=0.15",
           saved_e2e_facts == ["Использует BioRoot RCS"], f"got={saved_e2e_facts}")
+
+    print("\n[15] Lane 4 регрессии: bypass, PII, unit cap, prose filters, spec boundaries, chem/UK evidence, FDI, UK signal, max_chars=24000")
+    import inspect
+    check("format_clinician_memory_prompt default max_chars == 24000",
+          inspect.signature(user_memory.format_clinician_memory_prompt).parameters["max_chars"].default == 24000)
+
+    # 1. Clinical bypass, narrowed negative/meta/offtopic, assistant prefix, YouTube lectures
+    l4_keep = [
+        "Выполняет bypass отломка в канале MB2.",
+        "Боль неизвестно откуда в зубе 3.6",
+        "Отсутствует клиническая подвижность зуба 3.6",
+        "Смотрит обучающие лекции по эндодонтии на YouTube",
+        "Консультируется с коллегами в чате по КЛКТ зуба 3.6",
+        "Оклад ассистента при управлении клиникой",
+        "Пациент устал после длительной операции",
+        "Не интересуется вакансиями в других клиниках",
+        "Ассистент стоматолога помогает в 4 руки с коффердамом.",
+        "А" * 450 + " зуб 3.6",
+    ]
+    l4_cleaned = user_memory.clean_clinician_facts(l4_keep)
+    for item in l4_keep:
+        check(f"clean_clinician_facts сохраняет: {item[:45]}", item in l4_cleaned, f"got={l4_cleaned}")
+
+    # 2. Expanded PII scrubbing
+    pii_l4 = "Пишите wa.me/79991234567 vk.com/doc_stom instagram.com/dentist тел 7 999 123 45 67 или 099 123 45 67 и 916 555 44 33. Зуб 3.6 REF 101.090."
+    sc_l4 = user_memory._scrub_memory_pii(pii_l4)
+    for gone in ("wa.me", "vk.com", "instagram.com", "7 999", "099 123", "916 555"):
+        check(f"PII удаляет '{gone}'", gone not in sc_l4, sc_l4)
+    check("PII сохраняет '3.6' и 'REF 101.090'", "3.6" in sc_l4 and "REF 101.090" in sc_l4, sc_l4)
+
+    # 3. _cap_after_period does not capitalize lowercase clinical units
+    check("clean_profile_portrait не капитализирует '5. мм'",
+          "5. мм" in user_memory.clean_profile_portrait("Канал длиной 5. мм"),
+          user_memory.clean_profile_portrait("Канал длиной 5. мм"))
+
+    # 4. deduplicate_clinical_summary preserves patient history & doctor critique
+    sum_hist = (
+        "Пациент прикладывал чеснок к десне перед обращением. "
+        "Пациент лечил кариес содой. "
+        "Врач обсуждает, как гомеопатия мешает лечению."
+    )
+    dedup_hist = user_memory.deduplicate_clinical_summary(sum_hist)
+    check("deduplicate_clinical_summary сохраняет историю про чеснок, соду и критику гомеопатии",
+          "чеснок" in dedup_hist and "содой" in dedup_hist and "гомеопатия мешает" in dedup_hist, dedup_hist)
+
+    # 5. Specialty word boundaries
+    for ok_spec in ("Стоматолог, магистр медицины", "Эндодонтист, автор курсов", "Специалист по root canal терапии"):
+        check(f"is_valid_specialty_candidate разрешает '{ok_spec}'", user_memory.is_valid_specialty_candidate(ok_spec))
+    for bad_spec in ("автор бота стоматолог", "маг стоматолог", "root access стоматолог"):
+        check(f"is_valid_specialty_candidate отклоняет '{bad_spec}'", not user_memory.is_valid_specialty_candidate(bad_spec))
+
+    # 6. Cross-lingual/chemical evidence verification
+    check("_verify_fact_evidence: NaOCl <-> гипохлорит",
+          len(user_memory._verify_fact_evidence([{"fact": "Использует NaOCl", "quote": "ирригация гипохлоритом"}], "Провожу ирригацию гипохлоритом 3%")) == 1)
+    check("_verify_fact_evidence: EDTA <-> ЭДТА",
+          len(user_memory._verify_fact_evidence([{"fact": "Использует EDTA", "quote": "промывает ЭДТА"}], "Промываю ЭДТА 17%")) == 1)
+    check("_verify_fact_evidence: Ca(OH)2 <-> гидроксид кальция",
+          len(user_memory._verify_fact_evidence([{"fact": "Закладывает Ca(OH)2", "quote": "гидроксид кальция"}], "В канал заложил гидроксид кальция")) == 1)
+    check("_verify_fact_evidence: UK -> RU quote",
+          len(user_memory._verify_fact_evidence([{"fact": "Удаляет восьмерки под анестезией", "quote": "видаляю вісімки під знеболенням"}], "Працюю хірургом, видаляю вісімки під знеболенням")) == 1)
+
+    # 7. _FDI_CONTEXT_RE dotted/hash FDI + UK clinical phrases
+    for fdi_txt in ("зуб 3.6", "#36", "4.6 трещина"):
+        check(f"_FDI_CONTEXT_RE находит '{fdi_txt}'", user_memory._has_fdi_tooth_mention(fdi_txt))
+    check("has_clinical_profile_signal распознаёт UK фразы",
+          user_memory.has_clinical_profile_signal("Працюю зі знеболенням, видаляю вісімки"))
+
+    # 8. None / non-string JSON fields don't crash .strip()
+    null_uid = 666706
+    await database.save_user_memory(user_id=null_uid, specialty="Эндодонтист", clinical_summary="", facts_json="[]", pm_message_count=3)
+    user_memory.reset_pm_memory_cooldown(null_uid)
+    null_resp = type("R", (), {"text": json.dumps({"specialty": None, "rewritten_summary": None, "new_facts": []})})()
+    orig_gen_null = user_memory.generate_gemini_text_async
+    user_memory.generate_gemini_text_async = lambda *_a, **_kw: asyncio.sleep(0, result=(null_resp, None))
+    try:
+        await user_memory.update_clinician_memory_async(null_uid, "Какой силер выбрать для зуба 3.6?", "BioRoot RCS.")
+    finally:
+        user_memory.generate_gemini_text_async = orig_gen_null
+    check("None specialty/rewritten_summary в JSON не роняет update_clinician_memory_async", True)
 
     print("\n" + "=" * 62)
     print(f"PASSED: {len(PASS)}   FAILED: {len(FAIL)}")

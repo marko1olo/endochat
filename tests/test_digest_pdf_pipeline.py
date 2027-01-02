@@ -1,6 +1,7 @@
 import asyncio
 import os
 import sys
+import tempfile
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT_DIR not in sys.path:
@@ -35,28 +36,30 @@ async def test_pdf_generation():
     """
 
     print("Generating Clinical Digest PDF...")
-    pdf_path = await generate_digest_pdf(
-        html_content=test_html,
-        title="Клинический Вестник EndoChat",
-        subtitle="Еженедельный клинический дайджест профессионального сообщества",
-        msg_count=420,
-        date_str="17.09.2026",
-    )
+    with tempfile.TemporaryDirectory() as tmp_out:
+        pdf_path = await generate_digest_pdf(
+            html_content=test_html,
+            title="Клинический Вестник EndoChat",
+            subtitle="Еженедельный клинический дайджест профессионального сообщества",
+            msg_count=420,
+            date_str="17.09.2026",
+            output_dir=tmp_out,
+        )
 
-    if not pdf_path or not os.path.exists(pdf_path):
-        print("FAILED: PDF was not created.")
-        return False
+        if not pdf_path or not os.path.exists(pdf_path):
+            print("FAILED: PDF was not created.")
+            return False
 
-    file_size = os.path.getsize(pdf_path)
-    print(f"SUCCESS: PDF created at {pdf_path} (size={file_size} bytes)")
+        file_size = os.path.getsize(pdf_path)
+        print(f"SUCCESS: PDF created at {pdf_path} (size={file_size} bytes)")
 
-    # Render first page preview to PNG
-    preview_png = os.path.join(os.path.dirname(pdf_path), "preview_page_1.png")
-    ok = render_pdf_first_page_preview(pdf_path, preview_png)
-    if ok:
-        print(f"SUCCESS: Preview PNG rendered at {preview_png} (size={os.path.getsize(preview_png)} bytes)")
-    else:
-        print("WARNING: Preview rendering failed.")
+        # Render first page preview to PNG
+        preview_png = os.path.join(tmp_out, "preview_page_1.png")
+        ok = render_pdf_first_page_preview(pdf_path, preview_png)
+        if ok:
+            print(f"SUCCESS: Preview PNG rendered at {preview_png} (size={os.path.getsize(preview_png)} bytes)")
+        else:
+            print("WARNING: Preview rendering failed.")
 
     return True
 

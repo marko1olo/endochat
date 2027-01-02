@@ -439,7 +439,7 @@ def test_web_lookup_prefix_fdi_uk_tiers_and_fast_cascade_and_pm_guards():
     assert "who.int.wikipedia.org" not in wl.SOURCE_TIERS[3][1]
     assert wl.tier_of("pwho.int") == wl.UNKNOWN_TIER
     vars_long = wl.query_variants("артикаин дозировка ребенку при пульпите зуба 36")
-    assert len(vars_long) == 2 and "articaine" in vars_long[1]
+    assert len(vars_long) >= 2 and "articaine" in vars_long[1]
 
     # Fast grounded cascade: DeepSeek/AgentRouter must NOT sit first for web lookup.
     web_cascade = gc.cascade_for_context({"kind": "pm_web_lookup", "thinking_level": "MEDIUM"}, prompt="x" * 2000)

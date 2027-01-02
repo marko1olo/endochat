@@ -241,21 +241,49 @@ def get_subprocess_semaphore():
 def clear_runtime_memory_caches():
     """
     Принудительно очищает локальные кэши в памяти при высоком расходе RAM.
-    Сбрасывает кэш пережатых JPEG, кэш ссылок Vision и сжимает память SQLite (PRAGMA shrink_memory).
+    Сбрасывает кэш пережатых JPEG, кэши Vision, веб-поиска, grounding и сжимает память SQLite.
     """
     try:
         import media_tools
         if hasattr(media_tools, "_IMAGE_BASE64_CACHE") and isinstance(media_tools._IMAGE_BASE64_CACHE, dict):
-            media_tools._IMAGE_BASE64_CACHE.clear()
-    except Exception:
-        pass
+            lock = getattr(media_tools, "_IMAGE_CACHE_LOCK", None)
+            if lock is not None:
+                with lock:
+                    media_tools._IMAGE_BASE64_CACHE.clear()
+                    if hasattr(media_tools, "_IMAGE_BASE64_CACHE_BYTES"):
+                        media_tools._IMAGE_BASE64_CACHE_BYTES = 0
+            else:
+                media_tools._IMAGE_BASE64_CACHE.clear()
+    except Exception as exc:
+        logger.debug("clear_runtime_memory_caches media_tools failed: %s", exc)
 
     try:
         import vision
         if hasattr(vision, "_RECENT_IMAGE_URLS") and isinstance(vision._RECENT_IMAGE_URLS, dict):
             vision._RECENT_IMAGE_URLS.clear()
-    except Exception:
-        pass
+        if hasattr(vision, "_VISION_CACHE") and isinstance(vision._VISION_CACHE, dict):
+            vision._VISION_CACHE.clear()
+    except Exception as exc:
+        logger.debug("clear_runtime_memory_caches vision failed: %s", exc)
+
+    try:
+        import blocking_tools
+        if hasattr(blocking_tools, "_WEB_SEARCH_CACHE") and isinstance(blocking_tools._WEB_SEARCH_CACHE, dict):
+            bt_lock = getattr(blocking_tools, "_WEB_STATE_LOCK", None)
+            if bt_lock is not None:
+                with bt_lock:
+                    blocking_tools._WEB_SEARCH_CACHE.clear()
+            else:
+                blocking_tools._WEB_SEARCH_CACHE.clear()
+    except Exception as exc:
+        logger.debug("clear_runtime_memory_caches blocking_tools failed: %s", exc)
+
+    try:
+        import gemini_client
+        if hasattr(gemini_client, "_GROUNDING_CACHE") and isinstance(gemini_client._GROUNDING_CACHE, dict):
+            gemini_client._GROUNDING_CACHE.clear()
+    except Exception as exc:
+        logger.debug("clear_runtime_memory_caches gemini_client failed: %s", exc)
 
     try:
         import database
@@ -265,8 +293,8 @@ def clear_runtime_memory_caches():
                 asyncio.get_running_loop()
             except RuntimeError:
                 database.shrink_memory_sync()
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("clear_runtime_memory_caches database shrink failed: %s", exc)
 
 
 def enforce_memory_headroom(limit_mb: float = MEMORY_MAX_MB - 50.0) -> bool:
@@ -553,6 +581,19 @@ def _atomic_write_json(path: str, payload: dict, *, suppress_errors: bool = Fals
             time.sleep(0.02)
 
 
+_MAX_WATCHDOG_DUMP_BYTES = 2 * 1024 * 1024
+
+
+def _rotate_watchdog_dump_if_needed(path: str) -> None:
+    if not path or path == os.devnull:
+        return
+    try:
+        if os.path.exists(path) and os.path.getsize(path) >= _MAX_WATCHDOG_DUMP_BYTES:
+            os.replace(path, f"{path}.1")
+    except OSError as exc:
+        logger.debug("watchdog dump rotation skipped for %s: %s", path, exc)
+
+
 def _arm_c_watchdog() -> None:
     """
     Взводит/перезаряжает независимый C-уровневый сторож faulthandler.dump_traceback_later.
@@ -582,6 +623,7 @@ def _arm_c_watchdog() -> None:
                 _c_watchdog_file = None
             for candidate in (target_path, os.devnull):
                 try:
+                    _rotate_watchdog_dump_if_needed(candidate)
                     _c_watchdog_file = open(candidate, "a", encoding="utf-8")
                     _c_watchdog_path = candidate
                     break
@@ -744,6 +786,7 @@ def read_summary_status():
 # Виды работ, которые сторож саммари обязан охранять: только у них зависание
 # означает потерянный отчёт всему чату врачей.
 SUMMARY_KINDS = frozenset({"daily", "weekly", "group_summary"})
+_SUMMARY_STATUS_LOCK = threading.Lock()
 
 
 def release_generation_status(kind=None, reason=None, extra=None):
@@ -775,14 +818,15 @@ def release_generation_status(kind=None, reason=None, extra=None):
     """
     if kind in SUMMARY_KINDS:
         return False
-    current = read_summary_status()
-    if current.get("active") and current.get("kind") in SUMMARY_KINDS:
-        return False
-    payload = {"active": False, "stage": reason or f"{kind or 'generation'}_done"}
-    if extra:
-        payload.update(extra)
-    write_summary_status(payload)
-    return True
+    with _SUMMARY_STATUS_LOCK:
+        current = read_summary_status()
+        if current.get("active") and current.get("kind") in SUMMARY_KINDS:
+            return False
+        payload = {"active": False, "stage": reason or f"{kind or 'generation'}_done"}
+        if extra:
+            payload.update(extra)
+        write_summary_status(payload)
+        return True
 
 
 def dump_active_tasks(dump_file):
@@ -823,6 +867,7 @@ def _runtime_brand_tag() -> str:
 
 def dump_runtime_state(reason):
     try:
+        _rotate_watchdog_dump_if_needed(WATCHDOG_DUMP_PATH)
         with open(WATCHDOG_DUMP_PATH, "a", encoding="utf-8") as dump_file:
             dump_file.write(f"\n=== {_runtime_brand_tag()} RUNTIME DUMP ===\n")
             dump_file.write(f"utc={utc_now_text()} pid={os.getpid()} reason={reason}\n")
@@ -995,6 +1040,7 @@ def _watchdog_loop():
                     _terminate_current_process_now(78)
                 dump_error = None
                 try:
+                    _rotate_watchdog_dump_if_needed(WATCHDOG_DUMP_PATH)
                     with open(WATCHDOG_DUMP_PATH, "a", encoding="utf-8") as dump_file:
                         dump_file.write(f"\n=== {_runtime_brand_tag()} WATCHDOG EXIT ===\n")
                         dump_file.write(
@@ -1008,7 +1054,6 @@ def _watchdog_loop():
                     dump_error = f"{type(exc).__name__}: {exc}"
                 _log_watchdog_exit(age, dump_error)
                 os._exit(78)
-                _terminate_current_process_now(78)
 
             # Поддерживаем обратную совместимость: если _maintenance_thread не запущен
             # (например, при прямом вызове _watchdog_loop() в тестах), запускаем шаг здесь.

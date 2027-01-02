@@ -168,10 +168,18 @@ check("выход за апекс: консервация биокерамико
 # ==============================================================================
 print("\n[5] Фармакотерапия прямо у кресла")
 
-# Ребенок 20 кг без аллергии: Амоксиклав суспензия
+# Ребенок 20 кг без аллергии: Амоксиклав суспензия 4:1 (ограничение клавуланата <=10 мг/кг/сут и <=250 мг/сут)
 kid = ct.calculate_antibiotic(weight_kg=20, is_child=True)
 check("ребенок 20 кг: Амоксиклав суспензия", "Амоксициллин" in kid.drug_name or "Амоксиклав" in kid.patient_message_text)
-check("ребенок 20 кг: разовая доза 10.0 мл (500 мг/сут)", "10.0 мл" in kid.dosage)
+check("ребенок 20 кг: разовая доза 8.0 мл (400 мг/приём, 800 мг/сут, клав. 200 мг/сут)", "8.0 мл" in kid.dosage and "800/200" in kid.dosage)
+
+# Ребенок 39 кг без аллергии: потолок клавуланата строго <= 250 мг/сут (никаких 487.5 мг/сут!)
+kid39 = ct.calculate_antibiotic(weight_kg=39, is_child=True)
+check("ребенок 39 кг: клавуланат не превышает 250 мг/сут", "1000/250 мг/сут" in kid39.dosage and "487.5" not in kid39.patient_message_text and "10.0 мл" in kid39.dosage)
+
+# Ребенок 10 кг без аллергии: консервативное округление вниз
+kid10 = ct.calculate_antibiotic(weight_kg=10, is_child=True)
+check("ребенок 10 кг: 4.0 мл (400/100 мг/сут)", "4.0 мл" in kid10.dosage and "400/100" in kid10.dosage)
 
 # Ребенок 20 кг с аллергией на пенициллин: Азитромицин
 kid_all = ct.calculate_antibiotic(weight_kg=20, is_child=True, allergy_penicillin=True)
@@ -194,6 +202,13 @@ check("предупреждение об алкоголе", "АЛКОГОЛЬ" i
 # Анальгезия: синергия ибупрофен + парацетамол
 analgesia = ct.calculate_analgesia()
 check("золотой стандарт анальгезии: Ибупрофен 400 + Парацетамол 500", "Ибупрофен" in analgesia and "Парацетамол" in analgesia)
+
+# Анальгезия при гастрите: парацетамол 1-я линия + предупреждения по нимесулиду
+analgesia_g = ct.calculate_analgesia(has_gastritis=True)
+check("гастрит: парацетамол 1-я линия", "1-я линия — Парацетамол 500 мг" in analgesia_g)
+check("гастрит: предупреждения по нимесулиду (язвы ЖКТ, гепатотоксичность, III триместр, <12 лет)",
+      "язв" in analgesia_g and "кровотечений ЖКТ" in analgesia_g and "гепатотоксичности" in analgesia_g
+      and "III триместре" in analgesia_g and "&lt;12 лет" in analgesia_g)
 
 # Дексаметазон
 dex = ct.dexamethasone_emergency_card()
@@ -353,27 +368,43 @@ check("Straumann: отвертка SCS / TorcFit", "SCS" in straumann_t.screwdri
 # 3. Neodent Grand Morse
 neodent_t = ct.get_implant_torque("neodent")
 check("Neodent GM: торк 32 Нсм", "32 Н·см" in neodent_t.permanent_abutment_torque)
-check("Neodent GM: отвертка Neo (шестилучевой)", "Neo" in neodent_t.screwdriver_profile)
+check("Neodent GM: отвертка Neo (шестилучевой) и Hexagonal Prosthetic Driver для прямого MUA",
+      "Neo Screwdriver" in neodent_t.screwdriver_profile and "Hexagonal Prosthetic Driver" in neodent_t.screwdriver_profile)
 check("Neodent GM: ЗАПРЕТ шестигранника 1.2 мм", "ЗАПРЕЩЕНО затягивать винты Neodent GM шестигранником" in neodent_t.warning_and_pearl)
 
 # 4. Osstem TSIII
 osstem_t = ct.get_implant_torque("osstem")
-check("Osstem: торк 30 Нсм", "30 Н·см" in osstem_t.permanent_abutment_torque)
+check("Osstem: Mini 20 Нсм и Regular 30 Нсм", "Mini — 20 Н·см" in osstem_t.permanent_abutment_torque and "Regular — 30 Н·см" in osstem_t.permanent_abutment_torque)
 check("Osstem: отвертка 1.2 Hex", "1.2 Hex" in osstem_t.screwdriver_profile)
 
 # 5. Dentium SuperLine
 dentium_t = ct.get_implant_torque("dentium")
 check("Dentium: торк 30 Нсм", "30 Н·см" in dentium_t.permanent_abutment_torque)
-check("Dentium: отвертка 1.27 Hex (.050 inch)", "1.27" in dentium_t.screwdriver_profile)
+check("Dentium: отвертка 1.27 Hex (.050 inch) и оговорка 1.25 мм", "1.27" in dentium_t.screwdriver_profile and "1.25 мм" in dentium_t.screwdriver_profile)
 
 # 6. Nobel Biocare
 nobel_t = ct.get_implant_torque("nobel")
 check("Nobel: торк 35 Нсм", "35 Н·см" in nobel_t.permanent_abutment_torque)
+check("Nobel: прямой MUA 35 vs угловой 17°/30° MUA 15 Н·см (Unigrip)",
+      "35 Н·см" in nobel_t.multiunit_torque and "17°/30°" in nobel_t.multiunit_torque and "15 Н·см" in nobel_t.multiunit_torque and "Unigrip" in nobel_t.multiunit_torque)
+check("Nobel: IFU1093 временные абатменты (35 NP/RP/WP, 15 3.0/MUA)",
+      "IFU1093" in nobel_t.temporary_abutment_torque and "35 Н·см" in nobel_t.temporary_abutment_torque and "15 Н·см" in nobel_t.temporary_abutment_torque)
 check("Nobel: отвертка Unigrip", "Unigrip" in nobel_t.screwdriver_profile)
 
 # 7. Astra Tech EV
 astra_t = ct.get_implant_torque("astra")
 check("Astra Tech: торк постоянного абатмента строго 25 Нсм (не 35!)", "25 Н·см" in astra_t.permanent_abutment_torque)
+check("Astra Tech: отвертка Hex 1.27 мм (0.050\")", "1.27 мм (0.050\")" in astra_t.screwdriver_profile)
+
+# 15. Маршрутизация рутинных протоколов (negation & intent guards)
+import chairside_clinical_routines as ccr
+check("routine: 'лунка не болит' != dry socket", ccr.get_routine_clinical_protocol("после удаления 3-й день, ничего не болит") is None)
+check("routine: 'лунка болит, но не пульсирует' -> dry socket", ccr.get_routine_clinical_protocol("лунка болит, но не пульсирует") == ccr.PROTOCOL_ALVEOLITIS_DRY_SOCKET)
+check("routine: 'когда снимать швы после удаления моляра' != extraction", ccr.get_routine_clinical_protocol("когда снимать швы после удаления моляра?") is None)
+check("routine: 'удаление старой пломбы моляра' != extraction", ccr.get_routine_clinical_protocol("удаление старой пломбы моляра 36") is None)
+check("routine: 'удаление моляра и кровотечение' -> extraction", ccr.get_routine_clinical_protocol("удаление моляра и кровотечение из лунки") == ccr.PROTOCOL_EXTRACTION_BLEEDING)
+check("routine: 'силер выведен в нижнечелюстной канал' != AH Plus comparison", ccr.get_routine_clinical_protocol("силер ah plus выведен в нижнечелюстной канал, парестезия") is None)
+check("routine: 'ah plus vs биокерамика' -> obturation comparison", ccr.get_routine_clinical_protocol("сравнение силеров ah plus и биокерамика") == ccr.PROTOCOL_OBTURATING_SEALER_TUG_BACK)
 
 # 8. Мультиюниты (All-on-4 / All-on-6)
 multi_t = ct.get_implant_torque("multiunit")

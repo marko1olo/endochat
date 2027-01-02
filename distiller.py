@@ -404,7 +404,8 @@ def clinical_density(rows):
     """
     try:
         import dental_vocab
-    except Exception:
+    except Exception as imp_exc:
+        logger.debug("dental_vocab import failed in clinical_density: %s", imp_exc)
         return None
     n = 0
     try:
@@ -1060,20 +1061,39 @@ async def process_batch(messages, parent_lookup=None):
     return facts, status, stats
 
 
-def prepare_fact(f, allowed_ids, known_hashes):
+def prepare_fact(f, allowed_ids, known_hashes, *, safety_checker=None):
     """
     Готовит одну запись к вставке. Возвращает (row, notes) или (None, notes).
 
     Здесь собраны все проверки, каждая из которых раньше отсутствовала:
     нормализация провенанса (F3), сверка кода (F4), защита от дублей (F10),
-    обрезка текста по границе предложения, детектор протечки промпта (F6).
+    обрезка текста по границе предложения, детектор протечки промпта (F6),
+    независимая проверка безопасности (no_unsafe_clinical_advice + fail-safe).
     """
     notes = []
-    if str(f.get("safe") or "").strip().lower() == "omit":
+    safe_flag = str(f.get("safe") or "").strip().lower()
+    if safe_flag == "omit":
         return None, ["факт отброшен по самооценке безопасности модели (safe=omit)"]
     content = str(f.get("f") or f.get("content") or "").strip()
     if not content:
         return None, ["факт без текста отброшен"]
+
+    if safe_flag != "warn":
+        dec_safe = None
+        if callable(safety_checker):
+            try:
+                dec_safe = safety_checker(content)
+            except Exception as sc_exc:
+                logger.debug("safety_checker failed in prepare_fact: %s", sc_exc)
+                dec_safe = None
+        if dec_safe is False:
+            return None, ["факт отброшен независимой проверкой безопасности (no_unsafe_clinical_advice)"]
+        try:
+            from assistant import _has_toxic_practice
+            if _has_toxic_practice(content):
+                return None, ["факт отброшен: токсичная/дискредитированная практика без предупреждения (Rule 16)"]
+        except Exception as imp_exc:
+            logger.debug("Fallback _has_toxic_practice unavailable in distiller.prepare_fact: %s", imp_exc)
 
     content, dropped_chars = clip_at_sentence(content, CONTENT_CHAR_CAP)
     if dropped_chars:

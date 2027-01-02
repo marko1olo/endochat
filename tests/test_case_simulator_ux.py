@@ -576,6 +576,7 @@ class TestCaseBankAndNeuralEvaluation(unittest.IsolatedAsyncioTestCase):
         opts = case["options"]
         self.assertEqual(len(opts), 4)
         self.assertEqual(case["ebm_key"], "B")
+        self.assertIn("коллагеновой/PRF апикальной матрицы", opts["B"])
         self.assertIn("MTA", opts["B"])
         self.assertIn("запрет сморкаться", opts["B"])
 

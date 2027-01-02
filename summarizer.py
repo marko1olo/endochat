@@ -351,14 +351,19 @@ _NONCLINICAL_MEDIA_MARKERS = (
     "отсутствуют стоматологическ",
     "нет стоматологических",
     "структуры полости рта отсутствуют",
-    "без стоматологических признаков",
     "бытовое изображение",
     "бытовая иллюстрация",
     "бытовое фото",
-    "ироничн",
     "юмористическ",
     "скриншот переписки",
-    "мем",
+)
+_MEME_WORD_RE = re.compile(
+    r"(?<!\w)(?:мем|мемы|мема|мему|мемом|меме|мемов|мемам|мемами|мемах|мемчик\w*|memes?)(?!\w)",
+    re.IGNORECASE,
+)
+_STANDALONE_NO_DENTAL_SIGNS_RE = re.compile(
+    r"без\s+стоматологических\s+признаков\s*(?:$|[.,;!?)])",
+    re.IGNORECASE,
 )
 
 
@@ -369,13 +374,28 @@ def _is_nonclinical_caption(text: str) -> bool:
     low = str(text).strip().lower()
     if not low or low == "-" or low.startswith("skip"):
         return True
-    return any(marker in low for marker in _NONCLINICAL_MEDIA_MARKERS)
+    if any(marker in low for marker in _NONCLINICAL_MEDIA_MARKERS):
+        return True
+    if _MEME_WORD_RE.search(low):
+        return True
+    if _STANDALONE_NO_DENTAL_SIGNS_RE.search(low):
+        return True
+    return False
 
 
-def _is_clinical_summary_media(m_desc: str = "", m_short: str = "", m_url: str = "") -> bool:
-    """Проверяет, что вложение пригодно для клинического дайджеста (валидный URL + нет маркера бытового мема)."""
+def _is_clinical_summary_media(
+    m_desc: str = "",
+    m_short: str = "",
+    m_url: str = "",
+    is_clinical: bool | None = None,
+) -> bool:
+    """Проверяет, что вложение пригодно для клинического дайджеста (валидный URL + флаг VLM/фильтр мемов)."""
     if not _is_valid_summary_image_url(m_url):
         return False
+    if is_clinical is False:
+        return False
+    if is_clinical is True:
+        return True
     if _is_nonclinical_caption(m_short) or _is_nonclinical_caption(m_desc):
         return False
     return True
@@ -665,7 +685,13 @@ def prune_empty_summary_sections(html_or_md: str) -> str:
             plain_body = re.sub(r'<[^>]+>', ' ', body_text)
 
             is_boilerplate = bool(boilerplate_re.search(plain_body))
-            has_financial_figures = bool(re.search(r'\d+[\s\xa0]*(?:руб|₽|\$|%|тыс)', plain_body, re.IGNORECASE))
+            has_financial_figures = bool(
+                re.search(
+                    r'\d+[\s\xa0]*(?:руб(?:л\w*|\.)?|₽|евро|EUR|доллар\w*|USD|грн|₴|тенге|₸|у\.е\.|\$|%|тыс)',
+                    plain_body,
+                    re.IGNORECASE,
+                )
+            )
 
             if is_boilerplate and not has_financial_figures:
                 i = j
@@ -742,18 +768,53 @@ def _deduplicate_consecutive_figcaptions(html_text: str) -> str:
     return res
 
 
-def _extract_teeth_from_text(text: str) -> set:
-    """Извлекает номера зубов по классификации FDI из текста (нормализует 1.1 -> 11)."""
-    if not text:
-        return set()
+_FDI_UNIT_LOOKAHEAD = (
+    r'(?!\s*(?:%|°|(?:мм|см|мкм|мл|мг|г|кг|мин|сек|с|ч|сут|дн|нед|мес|лет|год\w*|гр|'
+    r'mm|cm|um|ml|mg|kg|min|sec|h|bar|бар|нсм|ncm|н[·•]см)\b))'
+)
+_FDI_DOTTED_RE = re.compile(rf'(?<!\d)([1-4])\.([1-8])(?![\d.]){_FDI_UNIT_LOOKAHEAD}', re.IGNORECASE)
+_FDI_AFTER_KW_RE = re.compile(
+    r'(?:зуб(?:а|у|е|ы|ом|ов|ах|ами)?|tooth|teeth|fdi|#\s*|№\s*)'
+    r'([1-4][1-8](?:\s*[,;/и]\s*[1-4][1-8])*)'
+    rf'(?!\d){_FDI_UNIT_LOOKAHEAD}',
+    re.IGNORECASE,
+)
+_FDI_AFTER_KW_SPACE_RE = re.compile(
+    r'(?:зуб(?:а|у|е|ы|ом|ов|ах|ами)?|tooth|teeth|fdi)\s+'
+    r'([1-4][1-8](?:\s*[,;/и]\s*[1-4][1-8])*)'
+    rf'(?!\d){_FDI_UNIT_LOOKAHEAD}',
+    re.IGNORECASE,
+)
+_FDI_BEFORE_KW_RE = re.compile(
+    r'(?<!\d)([1-4][1-8])\s*[-–]?\s*(?:зуб(?:а|у|е|ы|ом|ов)?|го\s+зуба)\b',
+    re.IGNORECASE,
+)
+
+
+def _normalize_fdi_code(val) -> str:
+    s = str(val or "").strip()
+    m = re.fullmatch(r'([1-4])\.?([1-8])', s)
+    return f"{m.group(1)}{m.group(2)}" if m else ""
+
+
+def _extract_teeth_from_text(text: str, teeth_fdi=None) -> set:
+    """Извлекает номера зубов FDI из структурированных метаданных teeth_fdi и явного зубного контекста."""
     teeth = set()
-    for m in re.finditer(r'\b([1-4])\.([1-8])\b', text):
+    if teeth_fdi:
+        for item in teeth_fdi:
+            code = _normalize_fdi_code(item)
+            if code:
+                teeth.add(code)
+    if not text:
+        return teeth
+    for m in _FDI_DOTTED_RE.finditer(text):
         teeth.add(f"{m.group(1)}{m.group(2)}")
-    for m in re.finditer(r'(?:зуб[аеы]?|tooth)\s*([1-4][1-8])\b', text, re.IGNORECASE):
+    for pat in (_FDI_AFTER_KW_SPACE_RE, _FDI_AFTER_KW_RE):
+        for m in pat.finditer(text):
+            for num in re.findall(r'[1-4][1-8]', m.group(1)):
+                teeth.add(num)
+    for m in _FDI_BEFORE_KW_RE.finditer(text):
         teeth.add(m.group(1))
-    if len(text) < 120:
-        for m in re.finditer(r'\b([1-4][1-8])\b', text):
-            teeth.add(m.group(1))
     return teeth
 
 

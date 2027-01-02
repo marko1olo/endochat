@@ -482,18 +482,18 @@ config.AGENTROUTER_KEYS = ["ar-01-secretpart", "ar-02-secretpart"]
 ar_model = getattr(config, "AGENTROUTER_MODEL", "deepseek-v4.1-flash") or "deepseek-v4.1-flash"
 
 # 1. Валидатор ответов и триаж: ТОЛЬКО быстрые модели, AgentRouter и тяжёлые модели строго запрещены
-val_cascade = gc.cascade_for_context({"kind": "response_validator"})
-check("«response_validator» содержит 7 моделей с сильной 1M-ctx головой", len(val_cascade) == 7, f"got {val_cascade}")
+val_cascade = gc.cascade_for_context({"kind": "response_validator", "primary_provider": "agentrouter"})
+check("«response_validator» содержит полный резервный пул (>=10 моделей) с сильной 1M-ctx головой", len(val_cascade) >= 10, f"got {val_cascade}")
 check("«response_validator» 1-я модель gemini-3-flash-preview", val_cascade[0] == ("gemini-3-flash-preview", "gemini"))
 check("«response_validator» 2-я модель gemini-helium", val_cascade[1] == ("gemini-helium", "gemini"))
 check("«response_validator» 3-я модель gemini-3.8-flash", val_cascade[2] == ("gemini-3.8-flash", "gemini"))
 check("«response_validator» 4-я модель openai/gpt-oss-120b", val_cascade[3] == ("openai/gpt-oss-120b", "groq"))
-check("«response_validator» хвост: 3.5-flash-lite -> 3.6-flash -> 4-hydrogen",
-      val_cascade[4:] == [("gemini-3.5-flash-lite", "gemini"), ("gemini-3.6-flash", "gemini"), ("gemini-4-hydrogen", "gemini")],
+check("«response_validator» ядро 3.5-flash-lite -> 3.6-flash -> 4-hydrogen перед хвостом",
+      val_cascade[4:7] == [("gemini-3.5-flash-lite", "gemini"), ("gemini-3.6-flash", "gemini"), ("gemini-4-hydrogen", "gemini")],
       f"got {val_cascade}")
-check("«response_validator» НЕ содержит слабую gemini-3.1-flash-lite", not any(m == "gemini-3.1-flash-lite" for m, _ in val_cascade))
-check("«response_validator» НЕ содержит agentrouter", not any(p == "agentrouter" for _, p in val_cascade))
-check(f"«response_validator» НЕ содержит {ar_model}", not any(m == ar_model for m, _ in val_cascade))
+check("«response_validator» gemini-3.1-flash-lite стоит только в резервном хвосте", val_cascade.index(("gemini-3.1-flash-lite", "gemini")) >= 7, f"got {val_cascade}")
+check("«response_validator» при primary=agentrouter НЕ содержит agentrouter", not any(p == "agentrouter" for _, p in val_cascade))
+check(f"«response_validator» при primary=agentrouter НЕ содержит {ar_model}", not any(m == ar_model for m, _ in val_cascade))
 
 triage_cascade = gc.cascade_for_context({"kind": "llama_triage"})
 check("«llama_triage» НЕ содержит agentrouter", not any(p == "agentrouter" for _, p in triage_cascade))
@@ -551,26 +551,26 @@ check("«assistant_media» 10-я модель qwen/qwen3.8-27b", media_cascade[9
 prompt_media_cascade = gc.cascade_for_context({"kind": "pm_chat"}, prompt="[МУЛЬТИМОДАЛЬНОЕ ЗРЕНИЕ: снимок зуба 3.6]")
 check(f"Авто-детект медиа начинает с {ar_model} (agentrouter)", prompt_media_cascade[0] == (ar_model, "agentrouter"))
 
-# 3. Фоновое распознавание картинок (vision): быстрые Flash-Lite -> 3-flash-preview -> 1M-ctx резерв (3.6 в хвосте)
+# 3. Фоновое распознавание картинок (vision): единый каскад (Flash-Lite -> 3-flash-preview -> умные Gemini -> Llama/Qwen -> AR)
 vis_cascade = gc.cascade_for_context({"kind": "vision"})
-check("«vision» НЕ содержит agentrouter", not any(p == "agentrouter" for _, p in vis_cascade))
 check("«vision» 1-я модель gemini-3.5-flash-lite", vis_cascade[0] == ("gemini-3.5-flash-lite", "gemini"))
 check("«vision» 2-я модель gemini-3.1-flash-lite", vis_cascade[1] == ("gemini-3.1-flash-lite", "gemini"))
 check("«vision» 3-я модель gemini-3-flash-preview", vis_cascade[2] == ("gemini-3-flash-preview", "gemini"))
-check("«vision» хвост: helium -> 3.8-flash -> 4-hydrogen -> 3.6-flash",
-      vis_cascade[3:] == [
+check("«vision» содержит helium -> 3.8-flash -> 4-hydrogen -> 3.6-flash -> llama-4-scout перед AR-хвостом",
+      vis_cascade[3:8] == [
           ("gemini-helium", "gemini"),
           ("gemini-3.8-flash", "gemini"),
           ("gemini-4-hydrogen", "gemini"),
           ("gemini-3.6-flash", "gemini"),
+          ("meta-llama/llama-4-scout-17b-16e-instruct", "groq"),
       ], f"got {vis_cascade}")
 
-# 4. Таймаут валидатора: максимум 90с на запрос при бюджете 120с, без деления по ключам
+# 4. Таймаут валидатора: щедрый потолок до 120с при бюджете 120с, без деления по ключам
 reset({m: ANY_FAIL for m in ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "qwen/qwen3.8-27b", "openai/gpt-oss-120b", "gemini-3.6-flash", "gemini-3-flash-preview", "gemini-helium", "gemini-4-hydrogen", "gemini-3.8-flash")}, spend_full_timeout=False)
 gc.generate_text("проверь черновик", {"kind": "response_validator"}, timeout=120)
 val_timeouts = timeouts_used()
-check("таймаут каждого запроса валидатора не превышает 90с", bool(val_timeouts) and all(t <= 90.01 for t in val_timeouts), f"got {val_timeouts}")
-check("первая попытка валидатора при 120с получает полный потолок 90с", bool(val_timeouts) and val_timeouts[0] == 90.0, f"got {val_timeouts}")
+check("таймаут каждого запроса валидатора не превышает 120с", bool(val_timeouts) and all(t <= 120.01 for t in val_timeouts), f"got {val_timeouts}")
+check("первая попытка валидатора при 120с получает щедрый срез >=80с", bool(val_timeouts) and val_timeouts[0] >= 80.0, f"got {val_timeouts}")
 check("валидатор не делал запросов к agentrouter", not any(m == ar_model for m in models_used()))
 config.AGENTROUTER_KEYS = []
 

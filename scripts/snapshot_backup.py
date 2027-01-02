@@ -42,15 +42,65 @@ def _get_project_root() -> Path:
 
 def _detect_db_name(root: Path) -> str:
     # Определение по config.py или наличию файла
+    try:
+        if str(root) not in sys.path:
+            sys.path.insert(0, str(root))
+        import config
+        cfg_db = getattr(config, "DB_PATH", None)
+        if cfg_db:
+            return Path(str(cfg_db)).name
+    except Exception:
+        pass
     if (root / "endo_bot.db").exists():
         return "endo_bot.db"
     return "stomat_bot.db"
 
 
+def _is_sqlite_file(name: str) -> bool:
+    return name.endswith(".db") or name.endswith(".session")
+
+
+def _backup_sqlite_file(src_path: Path, dst_path: Path, root: Path) -> None:
+    """Горячее копирование SQLite файла (.db или .session) с WAL checkpoint и integrity_check."""
+    if str(root) not in sys.path:
+        sys.path.insert(0, str(root))
+    import backup_db
+    meta = backup_db.backup_database(src_path=src_path, dest_path=dst_path, timeout=60.0)
+    if not meta.get("wal_checkpoint_ok", True):
+        logger.warning("WAL checkpoint был busy для %s, резервная копия создана через sqlite3.backup", src_path.name)
+
+
+def prune_old_snapshots(output_dir: Path, keep_hourly: int = 24, keep_daily: int = 7) -> int:
+    """Удаляет устаревшие снапшоты сверх лимитов хранения (24 hourly + 7 daily)."""
+    if not output_dir.exists():
+        return 0
+    removed = 0
+    hourly_snaps = []
+    daily_snaps = []
+    for p in output_dir.glob("snapshot_*.tar.gz"):
+        if not p.is_file():
+            continue
+        name = p.name
+        if "_daily" in name:
+            daily_snaps.append(p)
+        else:
+            hourly_snaps.append(p)
+
+    for bucket, keep in ((hourly_snaps, keep_hourly), (daily_snaps, keep_daily)):
+        bucket.sort(key=lambda f: f.stat().st_mtime, reverse=True)
+        for stale in bucket[max(0, keep):]:
+            try:
+                stale.unlink()
+                removed += 1
+                logger.info("Удалён устаревший снапшот (retention): %s", stale.name)
+            except OSError as exc:
+                logger.warning("Не удалось удалить устаревший снапшот %s: %s", stale.name, exc)
+    return removed
+
+
 def create_snapshot(output_dir: Path = None, tag: str = "") -> Path:
     root = _get_project_root()
     db_name = _detect_db_name(root)
-    db_path = root / db_name
 
     if output_dir is None:
         output_dir = root / "snapshots"
@@ -68,34 +118,23 @@ def create_snapshot(output_dir: Path = None, tag: str = "") -> Path:
         payload_dir = tmp_dir / "data"
         payload_dir.mkdir()
 
-        # 1. Горячий бекап SQLite через backup_db (backup API + WAL checkpoint)
-        if db_path.exists():
-            temp_db_path = payload_dir / db_name
-            logger.info("Сброс WAL и горячее резервное копирование SQLite %s...", db_name)
-            try:
-                if str(root) not in sys.path:
-                    sys.path.insert(0, str(root))
-                import backup_db
-                backup_db.backup_database(src_path=db_path, dest_path=temp_db_path, timeout=60.0)
-                logger.info("БД %s успешно скопирована и верифицирована (%d байт)", db_name, temp_db_path.stat().st_size)
-            except Exception as e:
-                logger.warning("Ошибка при использовании backup_db: %s, выполняем резервный backup...", e)
-                src_conn = sqlite3.connect(str(db_path), timeout=60)
-                src_conn.execute("PRAGMA busy_timeout = 30000")
-                try:
-                    try:
-                        src_conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-                    except Exception:
-                        pass
-                    dst_conn = sqlite3.connect(str(temp_db_path))
-                    try:
-                        src_conn.backup(dst_conn)
-                    finally:
-                        dst_conn.close()
-                finally:
-                    src_conn.close()
-        else:
-            logger.warning("Файл БД %s не найден в %s", db_name, root)
+        # 1. Горячий бекап ВСЕХ настроенных SQLite WAL БД (основная, archive, wiki) через backup_db
+        candidate_dbs = []
+        for candidate in (db_name, "stomat_archive.db", "stomat_wiki.db"):
+            if candidate not in candidate_dbs:
+                candidate_dbs.append(candidate)
+        backed_up_dbs = []
+        for cand_name in candidate_dbs:
+            cand_path = root / cand_name
+            if not cand_path.exists():
+                if cand_name == db_name:
+                    logger.warning("Файл БД %s не найден в %s", db_name, root)
+                continue
+            temp_db_path = payload_dir / cand_name
+            logger.info("Сброс WAL и горячее резервное копирование SQLite %s...", cand_name)
+            _backup_sqlite_file(cand_path, temp_db_path, root)
+            backed_up_dbs.append(cand_name)
+            logger.info("БД %s успешно скопирована и верифицирована (%d байт)", cand_name, temp_db_path.stat().st_size)
 
         # 2. Копирование JSON-файлов состояния
         state_files = [
@@ -112,21 +151,28 @@ def create_snapshot(output_dir: Path = None, tag: str = "") -> Path:
                 copied_states.append(sf)
         logger.info("Скопированы файлы состояния: %s", copied_states)
 
-        # 3. Копирование сессий Telethon (*.session)
-        session_files = list(root.glob("*.session"))
+        # 3. Горячее резервное копирование сессий Telethon (*.session — это SQLite WAL!)
+        session_files = sorted(root.glob("*.session"))
         copied_sessions = []
         for sess in session_files:
             # Игнорируем временные/тестовые сессии нулевого размера
             if sess.stat().st_size > 0:
-                shutil.copy2(sess, payload_dir / sess.name)
-                copied_sessions.append(sess.name)
-        logger.info("Скопированы сессии Telethon: %s", copied_sessions)
+                temp_sess_path = payload_dir / sess.name
+                try:
+                    _backup_sqlite_file(sess, temp_sess_path, root)
+                    copied_sessions.append(sess.name)
+                except Exception as sess_err:
+                    logger.error("Не удалось выполнить SQLite backup сессии %s: %s", sess.name, sess_err)
+                    raise
+        logger.info("Скопированы и верифицированы сессии Telethon: %s", copied_sessions)
 
         # 4. Формирование манифеста с SHA-256
         manifest = {
-            "version": 1,
+            "version": 2,
             "created_at": datetime.now(timezone.utc).isoformat(),
             "db_name": db_name,
+            "databases": backed_up_dbs,
+            "sessions": copied_sessions,
             "files": {}
         }
         for f in payload_dir.iterdir():
@@ -138,18 +184,30 @@ def create_snapshot(output_dir: Path = None, tag: str = "") -> Path:
         with open(payload_dir / "manifest.json", "w", encoding="utf-8") as mf:
             json.dump(manifest, mf, indent=2, ensure_ascii=False)
 
-        # 5. Упаковка в tar.gz
-        with tarfile.open(archive_path, "w:gz") as tar:
-            for item in payload_dir.iterdir():
-                tar.add(item, arcname=item.name)
+        # 5. Упаковка в tar.gz атомарно через временный файл
+        tmp_archive = output_dir / f".{archive_name}.{os.getpid()}_{time.time_ns()}.tmp"
+        try:
+            with tarfile.open(tmp_archive, "w:gz") as tar:
+                for item in payload_dir.iterdir():
+                    tar.add(item, arcname=item.name)
+            os.replace(tmp_archive, archive_path)
+        finally:
+            if tmp_archive.exists():
+                try:
+                    tmp_archive.unlink()
+                except OSError:
+                    pass
 
     # Симлинк / копия latest_snapshot.tar.gz
     latest_path = output_dir / f"latest_{db_name.split('.')[0]}_snapshot.tar.gz"
     try:
-        shutil.copy2(archive_path, latest_path)
+        tmp_latest = output_dir / f".{latest_path.name}.{os.getpid()}_{time.time_ns()}.tmp"
+        shutil.copy2(archive_path, tmp_latest)
+        os.replace(tmp_latest, latest_path)
     except Exception as e:
         logger.warning("Не удалось обновить latest_snapshot: %s", e)
 
+    prune_old_snapshots(output_dir, keep_hourly=24, keep_daily=7)
     logger.info("Снапшот успешно создан: %s (размер: %d байт)", archive_path, archive_path.stat().st_size)
     return archive_path
 
@@ -180,8 +238,16 @@ def verify_snapshot(archive_path: Path) -> bool:
         with open(manifest_file, "r", encoding="utf-8") as mf:
             manifest = json.load(mf)
 
-        # Проверка контрольных сумм каждого файла
+        root = _get_project_root()
+        if str(root) not in sys.path:
+            sys.path.insert(0, str(root))
+        import backup_db
+
+        # Проверка контрольных сумм каждого файла и basename безопасности
         for filename, meta in manifest.get("files", {}).items():
+            if not filename or filename in (".", "..") or Path(filename).name != filename or "/" in filename or "\\" in filename:
+                logger.error("Небезопасное имя файла в манифесте: %r", filename)
+                return False
             target_f = tmp_dir / filename
             if not target_f.exists():
                 logger.error("Файл %s указан в манифесте, но отсутствует в архиве!", filename)
@@ -191,20 +257,13 @@ def verify_snapshot(archive_path: Path) -> bool:
                 logger.error("Несовпадение SHA-256 для %s! Ожидалось %s, получено %s", filename, meta["sha256"], actual_hash)
                 return False
 
-        # Проверка целостности базы данных SQLite (PRAGMA integrity_check)
-        db_name = manifest.get("db_name")
-        if db_name and (tmp_dir / db_name).exists():
-            db_file = tmp_dir / db_name
-            logger.info("Проверка PRAGMA integrity_check для %s...", db_name)
-            root = _get_project_root()
-            if str(root) not in sys.path:
-                sys.path.insert(0, str(root))
-            import backup_db
-            is_ok, msg = backup_db.verify_database_integrity(db_file)
-            if not is_ok:
-                logger.error("PRAGMA integrity_check вернул ошибки для %s: %s", db_name, msg)
-                return False
-            logger.info("База данных SQLite прошла проверку целостности: %s", msg)
+            if _is_sqlite_file(filename):
+                logger.info("Проверка PRAGMA integrity_check для %s...", filename)
+                is_ok, msg = backup_db.verify_database_integrity(target_f)
+                if not is_ok:
+                    logger.error("PRAGMA integrity_check вернул ошибки для %s: %s", filename, msg)
+                    return False
+                logger.info("SQLite файл %s прошёл проверку целостности: %s", filename, msg)
 
     logger.info("Снапшот %s ПОЛНОСТЬЮ ВАЛИДЕН.", archive_path.name)
     return True
@@ -233,7 +292,14 @@ def restore_snapshot(archive_path: Path, force: bool = False) -> bool:
         # Создаем бекап (.bak) существующих файлов перед заменой
         backup_stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
         for filename in manifest.get("files", {}):
-            target = root / filename
+            if not filename or filename in (".", "..") or Path(filename).name != filename or "/" in filename or "\\" in filename:
+                logger.error("Восстановление прервано: небезопасное имя файла %r", filename)
+                return False
+            target = (root / filename).resolve()
+            if target.parent != root.resolve():
+                logger.error("Восстановление прервано: путь вне корня проекта %s", target)
+                return False
+
             if target.exists():
                 bak_path = root / f"{filename}.bak_{backup_stamp}"
                 try:
@@ -241,8 +307,8 @@ def restore_snapshot(archive_path: Path, force: bool = False) -> bool:
                 except Exception as e:
                     logger.warning("Не удалось создать .bak для %s: %s", filename, e)
 
-            # Если это база данных SQLite, убираем старые WAL/SHM файлы чтобы они не конфликтовали с новой базой
-            if filename.endswith(".db"):
+            # Если это SQLite (.db или .session), убираем старые WAL/SHM файлы чтобы они не конфликтовали с новой базой
+            if _is_sqlite_file(filename):
                 for suffix in ("-wal", "-shm"):
                     stale_wal = root / f"{filename}{suffix}"
                     if stale_wal.exists():
@@ -253,22 +319,31 @@ def restore_snapshot(archive_path: Path, force: bool = False) -> bool:
                         except Exception as e:
                             logger.warning("Не удалось удалить устаревший WAL %s: %s", stale_wal, e)
 
-            # Копируем файл из снапшота
+            # Атомарное восстановление через временный файл + os.replace
             src_file = tmp_dir / filename
-            shutil.copy2(src_file, target)
+            tmp_target = root / f".{filename}.restore_{os.getpid()}_{time.time_ns()}.tmp"
+            try:
+                shutil.copy2(src_file, tmp_target)
+                os.replace(tmp_target, target)
+            finally:
+                if tmp_target.exists():
+                    try:
+                        tmp_target.unlink()
+                    except OSError:
+                        pass
             logger.info("Восстановлен файл: %s (%d байт)", filename, target.stat().st_size)
 
-            # Для баз данных SQLite проводим финальную валидацию целостности
-            if filename.endswith(".db"):
+            # Для баз данных SQLite и сессий проводим финальную валидацию целостности
+            if _is_sqlite_file(filename):
                 try:
                     if str(root) not in sys.path:
                         sys.path.insert(0, str(root))
                     import backup_db
                     is_ok, msg = backup_db.verify_database_integrity(target)
                     if not is_ok:
-                        logger.error("Восстановленная база данных %s не прошла проверку целостности: %s", filename, msg)
+                        logger.error("Восстановленный SQLite файл %s не прошел проверку целостности: %s", filename, msg)
                         return False
-                    logger.info("Восстановленная БД %s успешно прошла PRAGMA integrity_check", filename)
+                    logger.info("Восстановленный SQLite файл %s успешно прошел PRAGMA integrity_check", filename)
                 except Exception as e:
                     logger.warning("Не удалось запустить verify_database_integrity для %s: %s", filename, e)
 

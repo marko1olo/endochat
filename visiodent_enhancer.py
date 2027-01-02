@@ -27,6 +27,8 @@ import io
 import os
 import re
 import logging
+import threading
+import uuid
 from typing import Optional, Dict, Any, Tuple, Union
 
 import cv2
@@ -58,7 +60,7 @@ PERIAPICAL_KEYWORDS = [
 NON_PERIAPICAL_STOPWORDS = [
     "кт", "клкт", "томограф", "оптг", "панорам", "ортопантомограмм",
     "клиническое фото", "внутриротовое фото", "фото полости рта",
-    "скриншот", "мем", "интерфейс", "документ", "срез", "бутылк", "еда", "котик"
+    "скриншот", "мем", "интерфейс", "срез", "бутылк", "еда", "котик"
 ]
 
 # Клинические триггеры сомнений и развилок
@@ -144,6 +146,7 @@ draw_pill_badge = draw_hud_pill_badge
 
 MAX_XRAY_FILE_BYTES = 25 * 1024 * 1024
 MAX_XRAY_PIXELS = 49_000_000
+_PIL_MAX_PIXELS_LOCK = threading.Lock()
 
 _STOPWORD_BOUNDARY_TOKENS = frozenset({"кт", "клкт", "оптг", "мем", "еда"})
 _NON_FDI_NEXT_FALLBACK_RE = re.compile(
@@ -185,19 +188,20 @@ def _decode_xray_image_safe(input_source: Union[str, bytes]) -> Tuple[Optional[n
     else:
         return None, "Не удалось открыть изображение"
 
-    prev_max = Image.MAX_IMAGE_PIXELS
-    Image.MAX_IMAGE_PIXELS = MAX_XRAY_PIXELS
-    try:
-        with Image.open(io.BytesIO(raw_bytes)) as probe:
-            pw, ph = probe.size
-            if pw <= 0 or ph <= 0 or (pw * ph) > MAX_XRAY_PIXELS:
-                return None, f"Превышен безопасный лимит разрешения ({pw}x{ph})"
-    except Image.DecompressionBombError as bomb_err:
-        return None, f"Превышен безопасный лимит пикселей (decompression bomb): {bomb_err}"
-    except Exception:
-        return None, "Поврежденный графический файл"
-    finally:
-        Image.MAX_IMAGE_PIXELS = prev_max
+    with _PIL_MAX_PIXELS_LOCK:
+        prev_max = Image.MAX_IMAGE_PIXELS
+        Image.MAX_IMAGE_PIXELS = MAX_XRAY_PIXELS
+        try:
+            with Image.open(io.BytesIO(raw_bytes)) as probe:
+                pw, ph = probe.size
+                if pw <= 0 or ph <= 0 or (pw * ph) > MAX_XRAY_PIXELS:
+                    return None, f"Превышен безопасный лимит разрешения ({pw}x{ph})"
+        except Image.DecompressionBombError as bomb_err:
+            return None, f"Превышен безопасный лимит пикселей (decompression bomb): {bomb_err}"
+        except Exception:
+            return None, "Поврежденный графический файл"
+        finally:
+            Image.MAX_IMAGE_PIXELS = prev_max
 
     nparr = np.frombuffer(raw_bytes, np.uint8)
     img = cv2.imdecode(nparr, cv2.IMREAD_UNCHANGED)
@@ -385,7 +389,7 @@ def generate_visiodent_collage(
         if not output_path:
             from media_tools import MEDIA_TEMP_DIR
             os.makedirs(MEDIA_TEMP_DIR, exist_ok=True)
-            output_path = os.path.join(MEDIA_TEMP_DIR, f"visio_collage_{os.getpid()}_{np.random.randint(1000, 9999)}.jpg")
+            output_path = os.path.join(MEDIA_TEMP_DIR, f"visio_collage_{os.getpid()}_{uuid.uuid4().hex}.jpg")
 
         out_dir = os.path.dirname(output_path)
         if out_dir:
@@ -434,7 +438,7 @@ def is_periapical_xray_confirmed(vision_description: Any, user_text: str = "") -
 
 _BENIGN_NON_PERIAPICAL_RE = re.compile(
     r"(?:рекоменд\w*|показ\w*|нужн\w*|необходим\w*|желательн\w*|бажан\w*|дополнительно\s+сделать|"
-    r"для\s+уточнения\s+выполнить|выполнить|направить\s+на|стоит\s+сделать|после\s+проведения)\s+"
+    r"для\s+уточнения\s+выполнить|выполнить|направить\s+на|стоит\s+(?:ли\s+)?(?:с?делать|выполнить)|после\s+проведения)\s+"
     r"(?:\w+\s+){0,2}(?:клкт|кт|оптг|томограмм\w*|панорамн\w*)|"
     r"панорамн\w*\s+(?:тен\w*|наложен\w*|артефакт\w*)",
     re.IGNORECASE | re.UNICODE,
@@ -487,7 +491,7 @@ def validate_visiodent_candidate(img_source: Union[str, bytes], user_text: str =
     """
     try:
         t_low = (user_text or "").lower()
-        if any(w in t_low for w in ["срез кт", "компьютерная томография", "клкт", "томограмм", "cbct"]):
+        if any(w in t_low for w in ["срез кт", "срез клкт", "аксиальный срез", "сагиттальный срез", "корональный срез", "это клкт", "это кт"]):
             return False, "Обнаружен срез КТ/КЛКТ. Фильтры 2х2 разработаны строго для прицельных визиограмм."
 
         img, dec_err = _decode_xray_image_safe(img_source)
@@ -564,7 +568,17 @@ async def analyze_xray_context_and_doubt_async(
     combined_lower = f"{t_lower} {desc_lower}"
 
     denticle_kws = ["дентикл", "петрификат", "пульполит", "кальцификат", "кальцинат", "шарик", "шаровидн", "камень в пульп", "интрапульпарн", "облитерац"]
-    is_denticle = any(k in combined_lower for k in denticle_kws)
+    is_user_denticle = any(k in t_lower for k in denticle_kws)
+
+    raw_doubt = meta.get("has_clinical_doubt")
+    if isinstance(raw_doubt, bool):
+        explicit_doubt = raw_doubt
+    elif isinstance(raw_doubt, str) and raw_doubt.strip().lower() in ("true", "1", "yes"):
+        explicit_doubt = True
+    elif isinstance(raw_doubt, str) and raw_doubt.strip().lower() in ("false", "0", "no"):
+        explicit_doubt = False
+    else:
+        explicit_doubt = None
 
     # Определение целевого зуба:
     # 1. Приоритетно берем из мультимодальных метаданных Vision (Gemini Vision нативно извлекает FDI зуб)
@@ -575,24 +589,35 @@ async def analyze_xray_context_and_doubt_async(
         # 2. Если в метаданных не указан, извлекаем FDI-нотацию (11-48, 51-85), исключая единицы измерения
         target_tooth = _extract_fdi_tooth_safe(combined_lower)
 
-    has_doubt = bool(meta.get("has_clinical_doubt")) or has_clinical_doubt_heuristic(user_t) or is_denticle
+    # Доверяем явному VLM JSON has_clinical_doubt: никогда не перезаписываем явный False сканированием прозы.
+    if explicit_doubt is False:
+        has_doubt = False
+    elif explicit_doubt is True:
+        has_doubt = True
+    else:
+        has_doubt = has_clinical_doubt_heuristic(user_t) or is_user_denticle
 
-    # Автомаршрутизация кальцификатов пульпарной камеры («шарик», «дентикль», «петрификат») строго в Квадрант 2 (CLAHE HD)
-    if is_denticle:
+    raw_quad = meta.get("recommended_quadrant")
+    explicit_quad = (
+        int(raw_quad)
+        if not isinstance(raw_quad, bool) and str(raw_quad or "").strip() in ("2", "3", "4")
+        else None
+    )
+    if explicit_quad is not None:
+        rec_quad = explicit_quad
+    elif is_user_denticle and explicit_doubt is not False:
         rec_quad = 2
     else:
-        rec_quad = meta.get("recommended_quadrant")
-        if not rec_quad:
-            if any(k in t_lower for k in ["отломок", "обломок", "сломал", "сепарац", "ступен", "нависающ", "край"]):
-                rec_quad = 4
-            elif any(k in t_lower for k in ["периодонтит", "очаг", "кист", "разрежени", "трещин", "перелом", "зажив"]):
-                rec_quad = 3
-            else:
-                rec_quad = 2
+        if any(k in t_lower for k in ["отломок", "обломок", "сломал", "сепарац", "ступен", "нависающ", "край"]):
+            rec_quad = 4
+        elif any(k in t_lower for k in ["периодонтит", "очаг", "кист", "разрежени", "трещин", "перелом", "зажив"]):
+            rec_quad = 3
+        else:
+            rec_quad = 2
 
     focus = meta.get("doubt_subject")
     if not focus:
-        if is_denticle:
+        if is_user_denticle and explicit_doubt is not False:
             focus = f"Зуб {target_tooth or ''}: ревизия пульпарной камеры (дентикли/петрификаты пульпы)".strip()
         elif rec_quad == 4 or any(k in t_lower for k in ["отломок", "обломок", "сепарац", "ступен"]):
             focus = f"Зуб {target_tooth or ''}: поиск отломка инструмента / дефектов канала".strip()
@@ -708,8 +733,29 @@ async def send_visiodent_collage_safe(
 
     err_str = str(outcome.error or "")
     err_name = type(outcome.error).__name__ if outcome.error else ""
+    err_check = f"{err_name} {err_str}".lower()
+    is_image_decode_err = any(
+        tok in err_check
+        for tok in (
+            "image_process_failed",
+            "imageprocessfailed",
+            "failure while processing image",
+            "photo_invalid",
+            "photoinvaliddimensions",
+            "photo_ext_invalid",
+            "photo_save_file_invalid",
+            "media_invalid",
+            "mediainvalid",
+        )
+    )
+    if not is_image_decode_err:
+        log.error(
+            "send_visiodent_collage_safe: отправка как фото не удалась (не ошибка декодирования, err=%s: %s); fallback force_document пропущен для chat_id=%s",
+            err_name, err_str, chat_id,
+        )
+        return False
     log.warning(
-        "send_visiodent_collage_safe: отправка как фото не удалась (err=%s: %s), запускаем fallback force_document=True для chat_id=%s",
+        "send_visiodent_collage_safe: ошибка декодирования фото (err=%s: %s), запускаем fallback force_document=True для chat_id=%s",
         err_name, err_str, chat_id
     )
 

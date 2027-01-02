@@ -660,7 +660,7 @@ def _web_search_sync(query, max_results, timeout=None, _skip_keenable=False):
                     "urls": fetch_urls,
                     "content": {"max_chars": 6000, "prompt": extract_prompt},
                 },
-                timeout=min(16.0, max(3.0, rem - 0.5)),
+                timeout=max(3.0, rem - 0.5),
             )
             _telemetry["fetch_ms"] = int((time.monotonic() - fetch_t0) * 1000)
             if fresp.status_code != 200:
@@ -761,7 +761,7 @@ def _web_search_sync(query, max_results, timeout=None, _skip_keenable=False):
             if rem < 2.5:
                 last_err = last_err or "deadline exhausted before keenable call"
                 break
-            req_timeout = min(12.0, max(2.5, (rem * 0.55) if rem >= 10.0 else (rem - 0.5)))
+            req_timeout = max(2.5, (rem * 0.7) if rem >= 10.0 else (rem - 0.5))
             s_t0 = time.monotonic()
             try:
                 with httpx.Client(timeout=req_timeout, trust_env=False) as client:
@@ -824,7 +824,7 @@ def _web_search_sync(query, max_results, timeout=None, _skip_keenable=False):
                             en_query = ""
                         if en_query and en_query.lower() != query.lower() and not re.search(r"[а-яёА-ЯЁіїєґІЇЄҐ]", en_query):
                             try:
-                                en_timeout = min(10.0, max(2.5, _time_left() - 0.5))
+                                en_timeout = max(2.5, _time_left() - 0.5)
                                 resp2 = client.post(
                                     "https://api.keenable.ai/v1/search",
                                     headers={"X-API-Key": api_key, "Content-Type": "application/json"},
@@ -864,7 +864,7 @@ def _web_search_sync(query, max_results, timeout=None, _skip_keenable=False):
             return out
         try:
             from tavily import TavilyClient
-            _tv_to = min(15, max(2, int(_time_left() - 0.5)))
+            _tv_to = max(2, int(_time_left() - 0.5))
             try:
                 response = TavilyClient(api_key=tavily_key).search(
                     query=query,
@@ -899,7 +899,7 @@ def _web_search_sync(query, max_results, timeout=None, _skip_keenable=False):
             return out
         try:
             from ddgs import DDGS
-            _ddgs_to = min(20, max(2, int(_time_left() - 0.5)))
+            _ddgs_to = max(2, int(_time_left() - 0.5))
             try:
                 ddgs_instance = DDGS(timeout=_ddgs_to)
             except TypeError:
@@ -1171,6 +1171,7 @@ _BACKGROUND_SUBPROCESS_ACTIONS = frozenset({
 })
 _BACKGROUND_SUBPROCESS_KINDS = frozenset({
     "daemon_memory",
+    "daemon_memory_pm",
     "pm_ping_triage",
     "group_ping_hot_check",
     "protocol_extraction",
@@ -1271,19 +1272,20 @@ async def _run_json_tool(action, payload, timeout=None):
     wait_start = time.monotonic()
     if is_fast_lane:
         async with _get_fast_lane_subprocess_semaphore():
-            waited = time.monotonic() - wait_start
-            if waited > 1.0:
-                _throttled(
-                    logging.WARNING,
-                    f"sem_wait:{action}:{kind or 'fast'}",
-                    "ожидание fast-lane слота action=%s kind=%s wait=%.2fs",
-                    action,
-                    kind or "-",
-                    waited,
-                )
-            if not _check_memory_headroom(action, stage="post_sem"):
-                return None, f"{action} rejected: critical host memory pressure"
-            return await _run_json_tool_guarded(action, payload, timeout=timeout)
+            async with _get_subprocess_semaphore():
+                waited = time.monotonic() - wait_start
+                if waited > 1.0:
+                    _throttled(
+                        logging.WARNING,
+                        f"sem_wait:{action}:{kind or 'fast'}",
+                        "ожидание fast-lane слота action=%s kind=%s wait=%.2fs",
+                        action,
+                        kind or "-",
+                        waited,
+                    )
+                if not _check_memory_headroom(action, stage="post_sem"):
+                    return None, f"{action} rejected: critical host memory pressure"
+                return await _run_json_tool_guarded(action, payload, timeout=timeout)
 
     if is_background:
         async with _get_background_subprocess_semaphore():
@@ -1319,23 +1321,28 @@ async def _run_json_tool(action, payload, timeout=None):
 
 
 async def _run_json_tool_guarded(action, payload, timeout=None):
-    proc = await asyncio.wait_for(
-        asyncio.create_subprocess_exec(
-            sys.executable,
-            "-X",
-            "utf8",
-            os.path.abspath(__file__),
-            action,
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            # На POSIX своя группа процессов — единственный способ снять внуков одним
-            # сигналом; на Windows этот флаг означает совсем другое (отдельная группа
-            # для Ctrl-Break) и не нужен.
-            **({} if _IS_WINDOWS else {"start_new_session": True}),
-        ),
-        timeout=30.0,
-    )
+    try:
+        proc = await asyncio.wait_for(
+            asyncio.create_subprocess_exec(
+                sys.executable,
+                "-X",
+                "utf8",
+                os.path.abspath(__file__),
+                action,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                # На POSIX своя группа процессов — единственный способ снять внуков одним
+                # сигналом; на Windows этот флаг означает совсем другое (отдельная группа
+                # для Ctrl-Break) и не нужен.
+                **({} if _IS_WINDOWS else {"start_new_session": True}),
+            ),
+            timeout=30.0,
+        )
+    except asyncio.TimeoutError:
+        error = f"{action} subprocess spawn timeout after 30.0s"
+        _log_tool_failure(action, None, "spawn_timeout", error)
+        return None, error
     request_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8", errors="replace")
 
     # Пайпы дренируем сами, а не через proc.communicate().
@@ -1619,7 +1626,7 @@ def keenable_multi_search_sync(queries, max_results=4, max_fetch=3, timeout=28.0
             if rem < 2.0:
                 had_provider_error = True
                 break
-            req_to = min(14.0, max(2.5, (rem * 0.55) if rem >= 8.0 else (rem - 0.5)))
+            req_to = max(2.5, (rem * 0.65) if rem >= 8.0 else (rem - 0.5))
             try:
                 with httpx.Client(timeout=req_to, trust_env=False) as client:
                     s_resp = client.post(
@@ -1712,7 +1719,7 @@ def keenable_multi_search_sync(queries, max_results=4, max_fetch=3, timeout=28.0
                                 _cur_f_rem = deadline - time.monotonic()
                                 if _cur_f_rem < (6.0 if _f_idx > 0 else 3.0):
                                     break
-                                per_to = min(10.0, max(2.5, _cur_f_rem - 0.5))
+                                per_to = max(2.5, _cur_f_rem - 0.5)
                                 try:
                                     with httpx.Client(timeout=per_to, trust_env=False) as f_client:
                                         f_resp = f_client.post(
@@ -1793,7 +1800,7 @@ def keenable_multi_search_sync(queries, max_results=4, max_fetch=3, timeout=28.0
                 fb_res, fb_errs = _web_search_sync(
                     q_str,
                     max_results=max(1, min(int(max_results or 4), 6)),
-                    timeout=min(8.0, fb_rem - 0.5),
+                    timeout=max(2.5, fb_rem - 0.5),
                     _skip_keenable=True,
                 )
                 if fb_res:
@@ -2089,6 +2096,7 @@ EXHAUSTION_RETRY_KINDS = frozenset({
     "pm_web_lookup",
     "group_web_lookup",
     "daemon_memory",
+    "daemon_memory_pm",
     "protocol_extraction",
     "dialogue_fallback",
     "media_fallback",
@@ -2397,7 +2405,8 @@ async def web_search_async(query, max_results, timeout):
 
     ck = _web_cache_key(query, max_results)
     if not bypass_cache:
-        hit = _WEB_SEARCH_CACHE.get(ck)
+        with _WEB_STATE_LOCK:
+            hit = _WEB_SEARCH_CACHE.get(ck)
         if hit:
             _ttl = _WEB_SEARCH_CACHE_TTL_SECONDS if (len(hit) >= 3 and hit[2]) else _WEB_SNIPPET_CACHE_TTL_SECONDS
             if (time.monotonic() - hit[0]) < _ttl:
@@ -2424,10 +2433,11 @@ async def web_search_async(query, max_results, timeout):
         or (_tel_req > 0 and _tel_ok >= _tel_req)
     )
     if cleaned and not bypass_cache:
-        if len(_WEB_SEARCH_CACHE) >= _WEB_SEARCH_CACHE_MAX_ENTRIES:
-            oldest_key = min(_WEB_SEARCH_CACHE, key=lambda k: _WEB_SEARCH_CACHE[k][0])
-            _WEB_SEARCH_CACHE.pop(oldest_key, None)
-        _WEB_SEARCH_CACHE[ck] = (time.monotonic(), [dict(e) for e in cleaned], _has_full_fetch)
+        with _WEB_STATE_LOCK:
+            if len(_WEB_SEARCH_CACHE) >= _WEB_SEARCH_CACHE_MAX_ENTRIES:
+                oldest_key = min(_WEB_SEARCH_CACHE, key=lambda k: _WEB_SEARCH_CACHE[k][0])
+                _WEB_SEARCH_CACHE.pop(oldest_key, None)
+            _WEB_SEARCH_CACHE[ck] = (time.monotonic(), [dict(e) for e in cleaned], _has_full_fetch)
     return cleaned, None
 
 
@@ -2609,7 +2619,6 @@ DENTAL_TERM_REPLACEMENTS = [
 
     # МТА и биокерамика
     (r"\b(?:м[\s\.-]*т[\s\.-]*а|эм[\s-]т[эе][\s-]а)\b", "МТА"),
-    (r"\bмет[аы]\b(?!\s*[-\s]?анализ)", "МТА"),
 
     # Депофорез
     (r"\b(?:де\s*по\s*форез|депо\s*форез|дэпофорез)\b", "депофорез"),
@@ -3145,7 +3154,9 @@ def _main():
             initial_answer = payload.get("initial_answer") or ""
             timeout = payload.get("timeout")
             res = gemini_client.generate_pm_supplement(user_question, initial_answer, timeout=timeout)
-            text = getattr(res, "text", "") if res else ""
+            text = (getattr(res, "text", "") or "").strip() if res else ""
+            if res is None or not text:
+                _json_exit({"ok": False, "text": "", "error": "pm-supplement returned empty or None"})
             _json_exit({"ok": True, "text": text})
 
         if action == "google-grounding":

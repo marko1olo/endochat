@@ -22,10 +22,11 @@ from openai import OpenAI  # noqa: E402
 logger = logging.getLogger(__name__)
 
 class DummyResponse:
-    def __init__(self, text, model=None, grounding_text=""):
+    def __init__(self, text, model=None, grounding_text="", truncated=False):
         self.text = text
         self.model = model
         self.grounding_text = grounding_text or ""
+        self.truncated = bool(truncated)
 
 
 _LAST_GROUNDING_TLS = threading.local()
@@ -753,46 +754,88 @@ def set_model_key_cooldown(provider, model_name, api_key, seconds=KEY_COOLDOWN_S
 
 
 def _parse_retry_delay_seconds(error_text: str, default: int = KEY_COOLDOWN_SECONDS, cap: int = 3600) -> int:
-    """Извлекает retryDelay / 'try again in XhYmZs' из 429-ответа провайдера."""
+    """Извлекает retryDelay / retry-after / 'try again in XhYmZs' из 429-ответа провайдера."""
     txt = str(error_text or "")
     # 1. Google RetryInfo: 'retryDelay': '4940s'
-    m_sec = re.search(r"retryDelay['\"]?\s*:\s*['\"]?(\d+)s", txt, re.IGNORECASE)
+    m_sec = re.search(r"retryDelay['\"]?\s*:\s*['\"]?(\d+(?:\.\d+)?)s", txt, re.IGNORECASE)
     if m_sec:
-        val = int(m_sec.group(1))
-        return max(30, min(cap, val))
-    # 2. Human duration: '1h22m20.2s', '45m26.352s', '38.5s'
-    m_dur = re.search(r"(?:retry|try again)\s+in\s+(?:(\d+)h)?(?:(\d+)m)?(\d+(?:\.\d+)?)s", txt, re.IGNORECASE)
+        val = int(float(m_sec.group(1)) + 0.999)
+        if val > 0:
+            return max(5, min(cap, val))
+    # 2. HTTP header / JSON field: Retry-After: 12 / "retry_after": 8.5
+    m_hdr = re.search(r"retry[-_ ]after['\"]?\s*[:=]\s*['\"]?(\d+(?:\.\d+)?)\s*(ms|s)?", txt, re.IGNORECASE)
+    if m_hdr:
+        raw_val = float(m_hdr.group(1))
+        if (m_hdr.group(2) or "").lower() == "ms":
+            raw_val /= 1000.0
+        val = int(raw_val + 0.999)
+        if val > 0:
+            return max(5, min(cap, val))
+    # 3. Human duration: '1h22m20.2s', '45m26.352s', '38.5s', '850ms'
+    m_dur = re.search(r"(?:retry|try again)\s+in\s+(?:(\d+)h)?(?:(\d+)m)?(\d+(?:\.\d+)?)(ms|s)", txt, re.IGNORECASE)
     if m_dur:
         hours = int(m_dur.group(1) or 0)
         mins = int(m_dur.group(2) or 0)
-        secs = float(m_dur.group(3) or 0)
-        total = int(hours * 3600 + mins * 60 + secs)
+        raw_tail = float(m_dur.group(3) or 0)
+        if m_dur.group(4).lower() == "ms":
+            raw_tail /= 1000.0
+        total = int(hours * 3600 + mins * 60 + raw_tail + 0.999)
         if total > 0:
-            return max(30, min(cap, total))
+            return max(5, min(cap, total))
     return default
 
 
 def _is_model_scoped_quota_error(provider: str, error_text: str, model_name: str | None = None) -> bool:
     """
-    Определяет, относится ли 429 к лимиту конкретной модели (RPD/TPD одной модели),
-    а не ко всему ключу/проекту целиком.
+    Определяет, относится ли 429 к лимиту конкретной модели (RPD/TPD/RPM/TPM одной модели
+    или короткому по-модельному retry-after), а не ко всему ключу/проекту целиком.
     """
     err_lower = str(error_text or "").lower()
+    has_short_retry = (
+        bool(re.search(r"retry[-_ ]after['\"]?\s*[:=]|(?:retry|try again)\s+in\s+\d", err_lower))
+        and _parse_retry_delay_seconds(err_lower, default=9999, cap=3600) <= 120
+    )
     if provider == "gemini":
-        # Google FreeTier RPD: GenerateRequestsPerDayPerProjectPerModel-FreeTier
+        if is_gcp_project_quota_error(err_lower):
+            return False
         if (
             "generaterequestsperdayperprojectpermodel" in err_lower
             or "generate_content_free_tier_requests" in err_lower
-            or ("perprojectpermodel" in err_lower)
+            or "perprojectpermodel" in err_lower
             or ("per day" in err_lower and "per model" in err_lower)
+            or ("per minute" in err_lower and "per model" in err_lower)
+            or ("per model" in err_lower)
+            or (bool(model_name) and ("generate_content_free_tier" in err_lower or "retrydelay" in err_lower or has_short_retry))
         ):
             return bool(model_name or re.search(r"\bmodel\s*:\s*[a-z0-9._-]+", err_lower))
     elif provider == "groq":
-        # Groq TPD: Rate limit reached for model `qwen/qwen3.8-27b` ... on tokens per day (TPD)
-        if "rate limit reached for model" in err_lower and (
-            "tokens per day" in err_lower or "(tpd)" in err_lower or "requests per day" in err_lower or "(rpd)" in err_lower
-        ):
+        # Groq TPD/RPD/TPM/RPM: не отравляем весь ключ (включая Whisper и gpt-oss) из-за лимита одной модели.
+        is_groq_model_limit = (
+            "rate limit reached for model" in err_lower
+            or "for model" in err_lower
+            or "tokens per day" in err_lower
+            or "(tpd)" in err_lower
+            or "requests per day" in err_lower
+            or "(rpd)" in err_lower
+            or "tokens per minute" in err_lower
+            or "(tpm)" in err_lower
+            or "requests per minute" in err_lower
+            or "(rpm)" in err_lower
+            or has_short_retry
+        )
+        if is_groq_model_limit:
             return bool(model_name or "for model" in err_lower)
+    elif provider == "agentrouter":
+        if model_name and (
+            "per model" in err_lower
+            or "for model" in err_lower
+            or "(tpm)" in err_lower
+            or "(rpm)" in err_lower
+            or "(tpd)" in err_lower
+            or "(rpd)" in err_lower
+            or has_short_retry
+        ):
+            return True
     return False
 
 
@@ -1124,9 +1167,9 @@ def note_key_failure(provider, api_key, error_text, model_name=None):
         elif _is_model_scoped_quota_error(provider, err_msg, model_name=model_name):
             eff_model = model_name
             if not eff_model:
-                m_mod = re.search(r"\bmodel\s*:\s*([a-z0-9._/-]+)", err_msg)
+                m_mod = re.search(r"for model [`'\"]?([a-z0-9._/-]+)[`'\"]?|\bmodel\s*:\s*([a-z0-9._/-]+)", err_msg)
                 if m_mod:
-                    eff_model = m_mod.group(1)
+                    eff_model = m_mod.group(1) or m_mod.group(2)
             max_cap = 300 if provider == "groq" else 600
             applied_cd = _parse_retry_delay_seconds(err_msg, default=300, cap=max_cap)
             set_model_key_cooldown(provider, eff_model, api_key, seconds=applied_cd)
@@ -1145,7 +1188,7 @@ def note_key_failure(provider, api_key, error_text, model_name=None):
             _record_failure("key_rate_limited", error_text, api_key)
             return "key_rate_limited"
         else:
-            applied_cd = KEY_COOLDOWN_SECONDS
+            applied_cd = _parse_retry_delay_seconds(err_msg, default=KEY_COOLDOWN_SECONDS, cap=600)
             set_key_cooldown(provider, api_key, seconds=applied_cd)
             alive = len(available_keys(provider, pool)[0]) if pool else 0
 
@@ -1310,10 +1353,18 @@ MIN_REQUEST_SECONDS = 4.0
 # каждой достанется хотя бы столько: иначе ротация ключей превращается в серию
 # запросов, убитых по таймауту на середине ответа.
 COMFORT_REQUEST_SECONDS = 92.0
-# 15% бюджета не раздаём запросам: это сны между попытками (2-12 с,
-# _retry_sleep_seconds), старт подпроцесса с импортом openai (~1-2 с) и запас,
-# чтобы успеть записать причину провала ДО того, как родитель убьёт процесс.
-BUDGET_RESERVE_SHARE = 0.85
+# Фиксированный небольшой резерв (min(25 с, 5% бюджета), минимум 0.5 с):
+# не выбрасываем 15% от >=180-секундных бюджетов (раньше 2100с -> 1785с теряли 315с).
+BUDGET_RESERVE_MAX_SECONDS = 25.0
+BUDGET_RESERVE_SHARE = 0.95
+
+
+def _compute_usable_budget(budget: float) -> tuple[float, float]:
+    """Возвращает (usable, reserve) с малым фиксированным резервом min(25.0, max(0.5, budget * 0.05))."""
+    b = max(0.0, float(budget))
+    reserve = min(BUDGET_RESERVE_MAX_SECONDS, max(0.5, b * 0.05))
+    usable = max(min(b, MIN_REQUEST_SECONDS), b - reserve)
+    return usable, reserve
 
 
 SMART_20RPD_MODELS = frozenset({
@@ -1430,33 +1481,28 @@ def compute_call_timeout(
         remaining_time - fallback_reserve
     )
 
-    # 4. Распределяем доступное время модели между оставшимися попытками (ключами)
-    attempts_left = max(1, attempts_planned - attempt)
-    if provider == "agentrouter" or is_validator:
-        # Для AgentRouter (CoT) и response_validator (HIGH) не делим время между ключами:
-        # первая попытка получает полный потолок модели, а при быстром 401/429/503 следующий ключ
-        # динамически получит остаток бюджета.
-        attempt_share = model_available
-    else:
-        attempt_share = model_available / attempts_left
+    # 4. Не делим доступное время модели на attempts_left заранее:
+    # при быстром 401/429/503 следующий ключ динамически получит остаток бюджета,
+    # а здоровый HIGH-запрос не должен преждевременно обрываться на 1/N доли.
+    attempt_share = model_available
 
-    # 5. Интерактивные потолки для предотвращения зависания
+    # 5. Интерактивные потолки (щедрые для HIGH-рассуждений, без удушения моделей)
     if is_validator:
-        # Валидатор (HIGH): богатый бюджет под глубокую клиническую ревизию и длинную справку.
+        # Валидатор (HIGH): достаточный бюджет под глубокую клиническую ревизию.
         if timeout and timeout < 20.0:
-            ceiling = 7.0
+            ceiling = min(14.0, round(max(10.0, timeout * 0.80), 2))
         elif timeout and timeout < 30.0:
-            ceiling = min(25.0, round(max(12.0, timeout * 0.65), 2))
+            ceiling = min(25.0, round(max(15.0, timeout * 0.80), 2))
         elif timeout and timeout < 45.0:
-            ceiling = min(35.0, round(max(18.0, timeout * 0.65), 2))
+            ceiling = min(38.0, round(max(24.0, timeout * 0.80), 2))
         elif timeout and timeout >= 120.0:
-            ceiling = 90.0
+            ceiling = 120.0
         elif timeout and timeout >= 90.0:
-            ceiling = 75.0
-        elif timeout:
-            ceiling = min(60.0, round(max(25.0, timeout * 0.65), 2))
-        else:
             ceiling = 90.0
+        elif timeout:
+            ceiling = min(75.0, round(max(35.0, timeout * 0.80), 2))
+        else:
+            ceiling = 120.0
     elif is_triage:
         # Для триажа таймаут одного запроса не должен раздуваться,
         # чтобы гарантировать возможность опроса резервных моделей
@@ -1483,39 +1529,36 @@ def compute_call_timeout(
     elif is_chatbot:
         # Для Gemini и Groq в интерактивном диалоге
         if thinking_level == "HIGH":
-            ceiling = 240.0 if (timeout and timeout >= 300.0) else (150.0 if (timeout and timeout >= 180.0) else 90.0)
+            ceiling = 240.0 if (timeout and timeout >= 300.0) else (150.0 if (timeout and timeout >= 180.0) else 120.0)
         elif thinking_level == "MEDIUM":
-            ceiling = 90.0 if (timeout and timeout >= 120.0) else 60.0
+            ceiling = 120.0 if (timeout and timeout >= 120.0) else 75.0
         else:
             ceiling = 45.0
-        # Lite-модели в интерактивном чате не должны бесконечно висеть при наличии резервов в хвосте каскада.
+        # Lite-модели при HIGH не душим до 45с: даём до 90с (при не-HIGH — до 75с).
         if provider == "gemini" and "lite" in model_name.lower() and not is_last_model:
-            ceiling = min(ceiling, 45.0)
-        # Не-heavy фолбэк-модели (gpt-oss-120b, qwen, gemma-4) при HIGH не должны съедать 160с+
-        # из бюджета и оставлять умным Gemini в хвосте крохи.
-        _is_non_heavy_fb = not _is_heavy_cascade_model(model_name, provider)
+            ceiling = min(ceiling, 90.0 if thinking_level == "HIGH" else 75.0)
+        # Не-heavy и не-SMART фолбэк-модели (gpt-oss-120b, qwen, gemma-4) при HIGH не должны
+        # съедать >120с при наличии умных Gemini в хвосте каскада.
+        _is_non_heavy_fb = (
+            not _is_heavy_cascade_model(model_name, provider)
+            and str(model_name or "").lower() not in SMART_20RPD_MODELS
+        )
         _has_smart_gemini_tail = any(
             p == "gemini" and str(m or "").lower() in SMART_20RPD_MODELS
             for m, p in tail
         )
         if thinking_level == "HIGH" and _is_non_heavy_fb and _has_smart_gemini_tail:
-            ceiling = min(ceiling, 90.0)
+            ceiling = min(ceiling, 120.0)
     elif kind in ("poll_content_gen", "poll_clinical_review"):
         ceiling = 150.0 if (timeout and timeout >= 150.0) else (120.0 if (timeout and timeout >= 120.0) else 90.0)
     else:
         ceiling = 60.0
 
-    # При коротком остатке (<40с, не на последней модели) ограничиваем долю 40%,
-    # ТОЛЬКО если сам бюджет короткий (usable < 45с, напр. pm_personalized_outreach 25с)
-    # ИЛИ уже выполнялась попытка — чтобы не душить 1-ю модель pm_chat/vision на свежих 60s/120s бюджетах.
+    # При коротком остатке (<40с, не на последней модели) ограничиваем долю 65%
+    # (не 40%, чтобы HIGH-рассуждающие модели не душились до ~5–14с).
     _usable_est = remaining_time
     if timeout is not None:
-        _b = float(timeout)
-        _gm = min(3.0, max(0.5, _b * 0.05))
-        if _b >= 180.0:
-            _usable_est = max(min(_b, MIN_REQUEST_SECONDS), min(_b - _gm, _b * BUDGET_RESERVE_SHARE))
-        else:
-            _usable_est = max(min(_b, MIN_REQUEST_SECONDS), _b - _gm)
+        _usable_est, _gm = _compute_usable_budget(float(timeout))
     if (
         not is_last_model
         and not is_triage
@@ -1524,7 +1567,7 @@ def compute_call_timeout(
         and remaining_time < 40.0
         and (_usable_est < 45.0 or had_prior_attempt or model_index > 0 or attempt > 0)
     ):
-        ceiling = min(ceiling, max(min_current, remaining_time * 0.40))
+        ceiling = min(ceiling, max(min_current, remaining_time * 0.65))
 
     call_timeout = min(attempt_share, ceiling, remaining_time)
 
@@ -1931,11 +1974,10 @@ def cascade_for_context(status_context=None, prompt=None):
     is_triage = kind in TRIAGE_KINDS
 
     # 1a. response_validator (клинический рецензент ответов врачам):
-    # Ставим сильные 1M-модели (13 ключей x 20 RPD = 260 RPD/модель = 780 проверок/день)
-    # во главе каскада: 3-flash-preview -> helium -> 3.8-flash -> gpt-oss-120b -> 3.5-lite -> 3.6 -> 4-hydrogen.
-    # AgentRouter держим вне валидатора для независимости ревью и экономии квоты генерации.
+    # Сильные 1M-модели во главе каскада + полный высококвотный и кросс-модельный хвост
+    # (включая DeepSeek в самом конце, когда основной генератор != AgentRouter).
     if kind == "response_validator":
-        return [
+        cascade = [
             ("gemini-3-flash-preview", "gemini"),
             ("gemini-helium", "gemini"),
             ("gemini-3.8-flash", "gemini"),
@@ -1943,7 +1985,21 @@ def cascade_for_context(status_context=None, prompt=None):
             ("gemini-3.5-flash-lite", "gemini"),
             ("gemini-3.6-flash", "gemini"),
             ("gemini-4-hydrogen", "gemini"),
+            ("gemini-3.1-flash-lite", "gemini"),
+            ("gemma-4-31b-it", "gemini"),
+            ("gemma-4-26b-a4b-it", "gemini"),
         ]
+        if (groq_primary, "groq") not in cascade:
+            cascade.append((groq_primary, "groq"))
+        primary_provider = str((status_context or {}).get("primary_provider") or "").strip().lower()
+        primary_model = str((status_context or {}).get("primary_model") or "").strip().lower()
+        is_primary_ar = (
+            primary_provider == "agentrouter"
+            or (primary_model and (primary_model == agentrouter_model.lower() or "deepseek" in primary_model))
+        )
+        if has_agentrouter and not is_primary_ar:
+            cascade.append((agentrouter_model, "agentrouter"))
+        return cascade
 
     # 1b. triage (быстрый фильтр безопасности и короткие классификаторы):
     # Сначала исключительно высококвотные модели (500 RPD Flash-Lite, Groq, 14.4K RPD Gemma 4);
@@ -1971,15 +2027,20 @@ def cascade_for_context(status_context=None, prompt=None):
             ("gemini-3-flash-preview", "gemini"),
             ("gemini-3.1-flash-lite", "gemini"),
             ("gemini-3.6-flash", "gemini"),
+            ("gemini-helium", "gemini"),
+            ("gemini-3.8-flash", "gemini"),
+            ("gemini-4-hydrogen", "gemini"),
+            ("gemma-4-26b-a4b-it", "gemini"),
         ]
         if has_agentrouter:
             cascade.append((agentrouter_model, "agentrouter"))
         return cascade
 
     # 2. Фоновое распознавание картинок (vision):
-    # Высококвотные Flash-Lite (500 RPD/ключ) -> 3-flash-preview -> умный резерв (4-hydrogen/3.6 в хвосте).
+    # Единый каскад для vision.py: высококвотные Flash-Lite -> 3-flash-preview -> умные Gemini ->
+    # Llama 4 Scout (Groq) -> Qwen (Groq) -> DeepSeek (AgentRouter).
     if kind in ("vision", "image_description", "chairside_vision"):
-        return [
+        cascade = [
             ("gemini-3.5-flash-lite", "gemini"),
             ("gemini-3.1-flash-lite", "gemini"),
             ("gemini-3-flash-preview", "gemini"),
@@ -1987,11 +2048,16 @@ def cascade_for_context(status_context=None, prompt=None):
             ("gemini-3.8-flash", "gemini"),
             ("gemini-4-hydrogen", "gemini"),
             ("gemini-3.6-flash", "gemini"),
+            ("meta-llama/llama-4-scout-17b-16e-instruct", "groq"),
+            (groq_primary, "groq"),
         ]
+        if has_agentrouter:
+            cascade.append((agentrouter_model, "agentrouter"))
+        return cascade
 
     # 3. Клинический разбор кейсов с медиа/фото/рентгеном:
     # DeepSeek -> Helium -> 3-flash-preview -> 3.8-flash -> 4-hydrogen -> 3.6-flash ->
-    # высококвотные lite -> Groq 120B -> Qwen.
+    # высококвотные lite -> Groq 120B -> Qwen -> Gemma 4 (текстовый хвост через адаптер).
     if is_media_task(status_context, prompt):
         cascade = []
         if has_agentrouter:
@@ -2006,6 +2072,8 @@ def cascade_for_context(status_context=None, prompt=None):
             ("gemini-3.1-flash-lite", "gemini"),
             ("openai/gpt-oss-120b", "groq"),
             (groq_primary, "groq"),
+            ("gemma-4-31b-it", "gemini"),
+            ("gemma-4-26b-a4b-it", "gemini"),
         ])
         return cascade
 
@@ -2017,7 +2085,7 @@ def cascade_for_context(status_context=None, prompt=None):
     is_poll_gen = kind in POLL_GEN_KINDS
     if kind == "daemon_memory_pm":
         # Редкое обновление 64КБ PM-досье врача: AgentRouter DeepSeek первым (если доступен),
-        # затем высококвотные lite -> GPT-OSS-120B -> Gemma 4 (без Qwen и без 20-RPD пула).
+        # затем высококвотные lite -> GPT-OSS-120B -> Gemma 4 -> умные Gemini в самом хвосте резерва.
         daemon_groq = groq_secondary if "qwen" in groq_primary.lower() else groq_primary
         cascade = []
         if has_agentrouter:
@@ -2028,11 +2096,16 @@ def cascade_for_context(status_context=None, prompt=None):
             (daemon_groq, "groq"),
             ("gemma-4-31b-it", "gemini"),
             ("gemma-4-26b-a4b-it", "gemini"),
+            ("gemini-helium", "gemini"),
+            ("gemini-3-flash-preview", "gemini"),
+            ("gemini-3.8-flash", "gemini"),
+            ("gemini-4-hydrogen", "gemini"),
+            ("gemini-3.6-flash", "gemini"),
         ])
         return cascade
     if kind == "daemon_memory":
-        # Фоновое обновление досье врача: пропускаем Qwen (лимит 950 OTPM режет JSON на середине)
-        # и исключаем 20-RPD пул SMART_20RPD_MODELS из фонового каскада.
+        # Фоновое обновление досье врача: пропускаем Qwen (лимит 950 OTPM режет JSON на середине);
+        # умные 20-RPD Gemini — строго в самом хвосте на случай исчерпания всего высококвотного пула.
         daemon_groq = groq_secondary if "qwen" in groq_primary.lower() else groq_primary
         cascade = [
             ("gemini-3.5-flash-lite", "gemini"),
@@ -2043,9 +2116,16 @@ def cascade_for_context(status_context=None, prompt=None):
         ]
         if has_agentrouter:
             cascade.append((agentrouter_model, "agentrouter"))
+        cascade.extend([
+            ("gemini-helium", "gemini"),
+            ("gemini-3-flash-preview", "gemini"),
+            ("gemini-3.8-flash", "gemini"),
+            ("gemini-4-hydrogen", "gemini"),
+            ("gemini-3.6-flash", "gemini"),
+        ])
         return cascade
     elif kind == "protocol_extraction":
-        # Фоновое извлечение пошаговых протоколов: исключаем 20-RPD пул SMART_20RPD_MODELS.
+        # Фоновое извлечение пошаговых протоколов: умные 20-RPD Gemini — строго в самом хвосте резерва.
         cascade = [
             ("gemini-3.5-flash-lite", "gemini"),
             ("gemini-3.1-flash-lite", "gemini"),
@@ -2055,32 +2135,36 @@ def cascade_for_context(status_context=None, prompt=None):
         ]
         if has_agentrouter:
             cascade.append((agentrouter_model, "agentrouter"))
+        cascade.extend([
+            ("gemini-helium", "gemini"),
+            ("gemini-3-flash-preview", "gemini"),
+            ("gemini-3.8-flash", "gemini"),
+            ("gemini-4-hydrogen", "gemini"),
+            ("gemini-3.6-flash", "gemini"),
+        ])
         return cascade
     elif is_clinical_review:
         # Независимый кросс-модельный рецензент: опрос от Gemini проверяет DeepSeek / GPT-OSS!
         # Qwen (950 OTPM) стоит строго в хвосте, чтобы 14-критерийный JSON-ревью не резался.
+        cascade = []
         if has_agentrouter:
-            return [
-                (agentrouter_model, "agentrouter"),
-                (groq_secondary, "groq"),
-                ("gemini-helium", "gemini"),
-                ("gemini-3-flash-preview", "gemini"),
-                ("gemini-3.8-flash", "gemini"),
-                ("gemini-4-hydrogen", "gemini"),
-                ("gemini-3.5-flash-lite", "gemini"),
-                (groq_primary, "groq"),
-            ]
-        return [
+            cascade.append((agentrouter_model, "agentrouter"))
+        cascade.extend([
             (groq_secondary, "groq"),
             ("gemini-helium", "gemini"),
             ("gemini-3-flash-preview", "gemini"),
             ("gemini-3.8-flash", "gemini"),
             ("gemini-4-hydrogen", "gemini"),
+            ("gemini-3.6-flash", "gemini"),
             ("gemini-3.5-flash-lite", "gemini"),
+            ("gemini-3.1-flash-lite", "gemini"),
+            ("gemma-4-31b-it", "gemini"),
+            ("gemma-4-26b-a4b-it", "gemini"),
             (groq_primary, "groq"),
-        ]
+        ])
+        return cascade
     elif is_poll_gen:
-        # Только Gemini: Qwen выдаёт chinese thinking leaks в русском тексте.
+        # Приоритетно Gemini + Gemma 4 (без Qwen); DeepSeek и GPT-OSS — крайний резерв.
         base = [
             ("gemini-helium", "gemini"),
             ("gemini-3-flash-preview", "gemini"),
@@ -2089,9 +2173,12 @@ def cascade_for_context(status_context=None, prompt=None):
             ("gemini-3.6-flash", "gemini"),
             ("gemini-3.5-flash-lite", "gemini"),
             ("gemini-3.1-flash-lite", "gemini"),
+            ("gemma-4-31b-it", "gemini"),
+            ("gemma-4-26b-a4b-it", "gemini"),
         ]
         if has_agentrouter:
             base.append((agentrouter_model, "agentrouter"))
+        base.append((groq_secondary, "groq"))
         return base
     is_quick_ref = (
         bool(isinstance(status_context, dict) and status_context.get("is_quick_reference"))
@@ -2114,6 +2201,7 @@ def cascade_for_context(status_context=None, prompt=None):
             ("gemini-3.1-flash-lite", "gemini"),
             (groq_primary, "groq"),
             ("gemma-4-31b-it", "gemini"),
+            ("gemma-4-26b-a4b-it", "gemini"),
         ])
         return cascade
     if is_chatbot and is_quick_ref:
@@ -2129,6 +2217,7 @@ def cascade_for_context(status_context=None, prompt=None):
             ("gemini-3.6-flash", "gemini"),
             (groq_primary, "groq"),
             ("gemma-4-31b-it", "gemini"),
+            ("gemma-4-26b-a4b-it", "gemini"),
         ]
         if has_agentrouter:
             cascade.append((agentrouter_model, "agentrouter"))
@@ -2169,10 +2258,11 @@ def cascade_for_context(status_context=None, prompt=None):
             ("gemini-3.1-flash-lite", "gemini"),
             (groq_primary, "groq"),
             ("gemma-4-31b-it", "gemini"),
+            ("gemma-4-26b-a4b-it", "gemini"),
         ])
         return cascade
     elif kind in summary_kinds:
-        # Дайджесты с огромным контекстом (50k–200k+ симв.): 1M-ctx пул Gemini (900 RPD умных + 9000 RPD lite).
+        # Дайджесты с огромным контекстом (50k–200k+ симв.): 1M-ctx пул Gemini -> AR -> lite -> gpt-oss -> qwen -> gemma-4.
         primary_heavy = getattr(config, "GEMINI_MODEL", "gemini-helium") or "gemini-helium"
         all_gem = [
             "gemini-helium", "gemini-3.8-flash", "gemini-3-flash-preview",
@@ -2192,11 +2282,16 @@ def cascade_for_context(status_context=None, prompt=None):
                 cascade.append(m)
         if has_agentrouter:
             cascade.append((agentrouter_model, "agentrouter"))
-        cascade.extend([
+        for tail_item in (
             ("gemini-3.1-flash-lite", "gemini"),
-            (groq_primary, "groq"),
             (groq_secondary, "groq"),
-        ])
+            (groq_primary, "groq"),
+            ("gemma-4-31b-it", "gemini"),
+            ("gemma-4-26b-a4b-it", "gemini"),
+        ):
+            if tail_item not in seen:
+                seen.add(tail_item)
+                cascade.append(tail_item)
         return cascade
     else:
         # Сложные задачи (аналитика и пр.)
@@ -2219,11 +2314,16 @@ def cascade_for_context(status_context=None, prompt=None):
                 cascade.append(m)
         if has_agentrouter:
             cascade.append((agentrouter_model, "agentrouter"))
-        cascade.extend([
+        for tail_item in (
             ("gemini-3.1-flash-lite", "gemini"),
-            (groq_primary, "groq"),
             (groq_secondary, "groq"),
-        ])
+            (groq_primary, "groq"),
+            ("gemma-4-31b-it", "gemini"),
+            ("gemma-4-26b-a4b-it", "gemini"),
+        ):
+            if tail_item not in seen:
+                seen.add(tail_item)
+                cascade.append(tail_item)
         return cascade
 
 
@@ -2290,22 +2390,21 @@ _COMPLETE_LIST_LINE_TAIL_RE = re.compile(
 )
 
 
+_TRUNCATED_DRAFT_WARNING_RU = (
+    "\n\n<i>⚠️ Ответ мог оборваться из-за ограничения длины — "
+    "если нужна недостающая часть протокола, напишите «продолжи».</i>"
+)
+
+
 def _is_safe_truncated_draft(text: str) -> bool:
-    """Reject truncated drafts ending mid-word/mid-sentence or with unbalanced HTML tags."""
+    """Reject truncated drafts ending mid-word/mid-list/mid-sentence or with unbalanced HTML tags."""
     if not text or not isinstance(text, str):
         return False
     stripped = text.strip()
     if not stripped:
         return False
     if stripped[-1] not in ".!?…»\")":
-        last_line = stripped.splitlines()[-1].strip()
-        visible_last = _TRAILING_ALLOWED_CLOSE_TAGS_RE.sub("", last_line).strip()
-        is_complete_list_line = bool(
-            _LIST_LINE_PREFIX_RE.match(visible_last)
-            and _COMPLETE_LIST_LINE_TAIL_RE.search(visible_last)
-        )
-        if not is_complete_list_line:
-            return False
+        return False
     # Reject dangling unclosed '<tag...' fragment
     last_lt = stripped.rfind("<")
     if last_lt != -1 and stripped.find(">", last_lt) == -1:
@@ -2394,12 +2493,8 @@ def generate_text(prompt, status_context=None, timeout=None):
         # (меньше 8 с такие вызывающие сейчас не передают) лучше один запрос на
         # весь бюджет, чем ноль запросов и гарантированный None.
         min_req_step = 2.0 if (is_triage or is_validator) else 7.0
-        # Запас на безопасный выход подпроцесса до убийства родителем через asyncio.wait_for:
-        guard_margin = min(3.0, max(0.5, budget * 0.05))
-        if budget >= 180.0:
-            usable = max(min(budget, MIN_REQUEST_SECONDS), min(budget - guard_margin, budget * BUDGET_RESERVE_SHARE))
-        else:
-            usable = max(min(budget, MIN_REQUEST_SECONDS), budget - guard_margin)
+        # Малый фиксированный резерв min(25 с, max(0.5 с, 5% бюджета)) на безопасный выход подпроцесса.
+        usable, guard_margin = _compute_usable_budget(budget)
         models_fit = max(1, min(len(active_cascade), int(usable // min_req_step)))
         share_divisor = max(1, min(models_fit, len(active_cascade)))
         model_share = usable / share_divisor
@@ -2551,22 +2646,6 @@ def generate_text(prompt, status_context=None, timeout=None):
                 if (chat_ceiling is not None and usable is not None and fast_tail_reserve > 0.0 and _tail_has_live_fast)
                 else chat_ceiling
             )
-            if (
-                provider == "agentrouter"
-                and is_chatbot
-                and _ar_cap is not None
-                and len(active_cascade) > 1
-                and (
-                    _tail_has_live_fast
-                    or any(
-                        bool(available_keys(sp, provider_pool(sp), model_name=sm)[0])
-                        for sm, sp in _tail_after
-                    )
-                )
-            ):
-                # Богатый потолок 180с даёт простор под HIGH-мышление и 2-turn tool-loop,
-                # оставляя >220с резервным моделям в рамках 480с вызова.
-                _ar_cap = min(_ar_cap, 180.0)
             ar_model_deadline = (
                 time.monotonic() + _ar_cap
                 if (
@@ -2792,8 +2871,8 @@ def generate_text(prompt, status_context=None, timeout=None):
                     and heavy_timeouts_seen >= 1
                 ):
                     # После медленного таймаута предыдущей тяжёлой модели даём Gemini-фоллбэкам
-                    # достаточный запас под HIGH-мышление (75с -> 45с), избегая обрывов на полуслове.
-                    _post_to_cap = 75.0 if heavy_timeouts_seen == 1 else 45.0
+                    # достаточный запас под HIGH-мышление (120с -> 75с), избегая обрывов на полуслове.
+                    _post_to_cap = 120.0 if heavy_timeouts_seen == 1 else 75.0
                     _post_min = model_min_budget_seconds(model_name, provider, is_triage=False)
                     call_timeout = round(min(call_timeout, max(_post_min, _post_to_cap)), 2)
 
@@ -3825,7 +3904,7 @@ def generate_text(prompt, status_context=None, timeout=None):
         t_prov, t_model, t_fr = best_truncated_meta or ("unknown", "unknown", "length")
         if _is_safe_truncated_draft(best_truncated_text):
             logger.error(
-                "Returning best truncated draft after cascade exhaustion: provider=%s model=%s finish_reason=%s chars=%d",
+                "Returning best truncated draft WITH warning after cascade exhaustion: provider=%s model=%s finish_reason=%s chars=%d",
                 t_prov, t_model, t_fr, len(best_truncated_text),
             )
             _release_generation_status(
@@ -3833,7 +3912,12 @@ def generate_text(prompt, status_context=None, timeout=None):
                 reason="all_exhausted_truncated",
                 extra={"failure_reason": "truncated_response", "error": f"{t_model} truncated ({t_fr})"},
             )
-            return DummyResponse(best_truncated_text, model=t_model, grounding_text=tool_grounding_ref)
+            return DummyResponse(
+                best_truncated_text.rstrip() + _TRUNCATED_DRAFT_WARNING_RU,
+                model=t_model,
+                grounding_text=tool_grounding_ref,
+                truncated=True,
+            )
         logger.warning(
             "Discarding unsafe truncated draft (mid-sentence or unbalanced HTML): provider=%s model=%s finish_reason=%s chars=%d",
             t_prov, t_model, t_fr, len(best_truncated_text),
@@ -3959,7 +4043,7 @@ def ffmpeg_binary():
     return None
 
 
-def _ffmpeg_to(file_path, out_path, args):
+def _ffmpeg_to(file_path, out_path, args, timeout: float | None = None):
     """Прогон через ffmpeg с ограничением по времени. None, если не вышло."""
     import subprocess
 
@@ -3968,6 +4052,7 @@ def _ffmpeg_to(file_path, out_path, args):
         # Спавнить обречённый процесс на каждый файл незачем: причина уже в журнале.
         return None
 
+    eff_timeout = 120.0 if timeout is None else max(1.0, float(timeout))
     cmd = [binary, "-y", "-i", file_path] + args + [out_path]
     try:
         logger.info("Converting audio: %s", " ".join(cmd))
@@ -3975,7 +4060,7 @@ def _ffmpeg_to(file_path, out_path, args):
         # родитель убивает дерево процессов по своему дедлайну и оставляет
         # недописанный файл.
         subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                       check=True, timeout=120)
+                       check=True, timeout=eff_timeout)
         if os.path.exists(out_path) and os.path.getsize(out_path) > 0:
             return out_path
     except Exception as exc:
@@ -4200,7 +4285,7 @@ async def transcribe_audio_gemini_multimodal(
 
     active_stt_models = [m for m, _p in active_models([(m, "gemini") for m in models_to_try])]
     tls_verify = os.getenv("STOMCHAT_VISION_TLS_VERIFY", "1").strip().lower() not in ("0", "false", "no", "off")
-    stt_deadline = time.monotonic() + min(180.0, gemini_timeout + 30.0)
+    stt_deadline = time.monotonic() + min(600.0, max(180.0, gemini_timeout + 60.0))
     httpx_timeout = _httpx.Timeout(gemini_timeout, connect=15.0)
 
     _stt_thinking_models = frozenset({
@@ -4210,7 +4295,7 @@ async def transcribe_audio_gemini_multimodal(
         "gemini-4-hydrogen",
         "gemini-helium",
     })
-    for gkey in available[:8]:
+    for gkey in available:
         if time.monotonic() >= stt_deadline:
             last_error = "gemini multimodal stt overall deadline exceeded"
             break
@@ -4294,7 +4379,14 @@ async def transcribe_audio_gemini_multimodal(
                                 "Gemini multimodal STT HTTP %s model=%s",
                                 resp.status_code, model_name,
                             )
-                            if resp.status_code not in (403,):
+                            is_geo_400 = (
+                                resp.status_code == 400
+                                and any(
+                                    m in err_body.lower()
+                                    for m in ("location is not supported", "user location", "region is not supported")
+                                )
+                            )
+                            if resp.status_code not in (403,) and not is_geo_400:
                                 break
                 except Exception as exc:
                     last_error = f"{model_name}: {exc}"
@@ -4509,12 +4601,13 @@ def generate_pm_supplement(user_question, initial_answer, timeout=160.0):
         "Выдай клинические дополнения (или строго NONE, если дополнять нечего):"
     )
 
+    groq_primary = getattr(config, "GROQ_MODEL", "qwen/qwen3.8-27b") or "qwen/qwen3.8-27b"
     groq_secondary = "openai/gpt-oss-120b"
     agentrouter_model = getattr(config, "AGENTROUTER_MODEL", "deepseek-v4.1-flash") or "deepseek-v4.1-flash"
     cascade = []
     if provider_pool("agentrouter"):
         cascade.append((agentrouter_model, "agentrouter"))
-    cascade.extend([
+    for _entry in (
         (groq_secondary, "groq"),
         ("gemini-helium", "gemini"),
         ("gemini-3-flash-preview", "gemini"),
@@ -4523,7 +4616,12 @@ def generate_pm_supplement(user_question, initial_answer, timeout=160.0):
         ("gemini-3.6-flash", "gemini"),
         ("gemini-3.5-flash-lite", "gemini"),
         ("gemini-3.1-flash-lite", "gemini"),
-    ])
+        ("gemma-4-31b-it", "gemini"),
+        ("gemma-4-26b-a4b-it", "gemini"),
+        (groq_primary, "groq"),
+    ):
+        if _entry not in cascade:
+            cascade.append(_entry)
 
     cascade = active_models(cascade)
     deadline = time.monotonic() + float(timeout or 160.0)
@@ -4844,13 +4942,13 @@ def generate_google_grounding(prompt_or_query, timeout=160.0):
             ]
         if not model_keys:
             continue
-        for api_key in model_keys[:6]:
+        for api_key in model_keys:
             if time.monotonic() >= deadline or consecutive_429 >= 2:
                 break
             key_id = f"gemini...{api_key[-5:]}" if api_key else "none"
             client = None
             try:
-                rem_call = max(5.0, min(deadline - time.monotonic(), 60.0))
+                rem_call = max(5.0, min(deadline - time.monotonic(), 120.0))
                 try:
                     client = genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=int(rem_call * 1000)))
                 except Exception:
@@ -4867,8 +4965,7 @@ def generate_google_grounding(prompt_or_query, timeout=160.0):
                     "gemini-3.6-flash",
                     "gemini-3-flash-preview",
                 ):
-                    _ground_think = "HIGH" if rem_call >= 45.0 else "LOW"
-                    _cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_level=_ground_think)
+                    _cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_level="HIGH")
                 cfg = types.GenerateContentConfig(**_cfg_kwargs)
                 try:
                     response = client.models.generate_content(
@@ -4945,8 +5042,8 @@ def generate_google_grounding(prompt_or_query, timeout=160.0):
                     "Google Search Grounding failed model=%s key=%s err=%s",
                     model_name, key_id, last_err,
                 )
-                exc_low = str(exc).lower()
-                if "429" in exc_low or "resource_exhausted" in exc_low or "quota" in exc_low:
+                exc_clean_low = _strip_request_ids(str(exc)).lower()
+                if re.search(r"\b429\b", exc_clean_low) or "resource_exhausted" in exc_clean_low or "quota" in exc_clean_low:
                     # Do NOT call note_key_failure here: Google Search Grounding has a separate
                     # zero/tiny quota on free-tier keys and must NOT poison healthy text/vision keys!
                     with _GROUNDING_LOCK:
@@ -5035,7 +5132,7 @@ def _summarize_decision_answers(answers: dict, max_items: int = 6) -> str:
 def create_decision(
     input_text: str,
     questions: dict,
-    timeout: float = 10.0,
+    timeout: float = 20.0,
     models: tuple = ("gemini-decision-2", "gemini-decision-1"),
 ) -> tuple:
     """
@@ -5063,7 +5160,7 @@ def create_decision(
 
     random.shuffle(keys)
     _dec_t0 = time.monotonic()
-    deadline = _dec_t0 + max(0.5, float(timeout or 10.0))
+    deadline = _dec_t0 + max(0.5, float(timeout or 20.0))
     proxy_url = os.getenv("PROXY_URL") or os.getenv("HTTPS_PROXY") or os.getenv("HTTP_PROXY") or None
     if proxy_url:
         with _DECISION_LOCK:
@@ -5105,13 +5202,13 @@ def create_decision(
                 "questions": questions,
             }
             server_err_keys: set[str] = set()
-            for api_key in model_keys[:8]:
+            for api_key in model_keys:
                 rem = model_deadline - time.monotonic()
                 if rem <= 0.5:
                     break
                 key_tail = _mask_key_tail(api_key)
                 url = f"https://generativelanguage.googleapis.com/v1beta/decisions?key={api_key}"
-                per_req = min(5.0, rem)
+                per_req = min(10.0, rem)
                 model_skip = False
                 direct_failed_geo_or_net = False
                 for p_idx, proxy in enumerate(proxies_to_try):
@@ -5286,7 +5383,7 @@ def create_decision(
 async def create_decision_async(
     input_text: str,
     questions: dict,
-    timeout: float = 10.0,
+    timeout: float = 20.0,
     models: tuple = ("gemini-decision-2", "gemini-decision-1"),
 ) -> tuple:
     """Асинхронная обёртка над create_decision (без блокировки event loop)."""

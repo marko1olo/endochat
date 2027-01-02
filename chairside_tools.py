@@ -15,6 +15,7 @@ chairside_tools.py — Клинические chairside-инструменты �
 from dataclasses import dataclass
 import html
 import logging
+import math
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -510,11 +511,11 @@ IMPLANT_TORQUE_CATALOG: Dict[str, ImplantTorqueSpec] = {
         healing_abutment_torque="Ручная затяжка отверткой Neo (10–15 Н·см).",
         temporary_abutment_torque="15–20 Н·см (отвертка Neo).",
         permanent_abutment_torque="Прямой GM Mini Conical Abutment (MUA) — 32 Н·см; угловой 17°/30° — 20 Н·см; GM Titanium Base (Ti-Base) — 20 Н·см (не 32 Н·см!).",
-        multiunit_torque="Прямой GM Mini Conical Abutment (MUA) — 32 Н·см; угловой GM MUA 17°/30° — 20 Н·см.",
-        prosthetic_screw_torque="10 Н·см (протетический винт конструкции к GM Mini Conical Abutment / MUA по официальному IFU Neodent).",
-        screwdriver_profile="Отвертка Neo (шестилучевой профиль типа Torx). Не путать с обычным шестигранником!",
-        mis_snippet="Neodent Grand Morse: Установка GM Titanium Base (Ti-Base) — затяжка ключом 20 Н·см отверткой Neo (прямой GM Mini Conical Abutment / MUA — 32 Н·см, угловой 17°/30° — 20 Н·см, протетический винт MUA — 10 Н·см). Рентген-контроль полного сопоставления конуса 16°. Закрытие шахты PTFE и композитом.",
-        warning_and_pearl="КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО затягивать винты Neodent GM шестигранником 1.2 / 1.27 мм — шестилучевой профиль Neo слизывается мгновенно! Не путать торки по IFU: прямой GM MUA = 32 Н·см, угловой 17°/30° и Ti-Base = 20 Н·см, протетический винт MUA = 10 Н·см."
+        multiunit_torque="Прямой GM Mini Conical Abutment (MUA) — 32 Н·см (Hexagonal Prosthetic Driver); угловой GM MUA 17°/30° — 20 Н·см (Neo Screwdriver).",
+        prosthetic_screw_torque="10 Н·см (протетический / фиксирующий винт конструкции к GM Mini Conical Abutment / MUA по официальному IFU Neodent, отвертка Neo Screwdriver).",
+        screwdriver_profile="По компоненту (IFU Neodent GM): прямой GM Mini Conical Abutment / MUA (32 Н·см) — Hexagonal Prosthetic Driver (шестигранный ключ-адаптер); угловой 17°/30° GM MUA (20 Н·см), Ti-Base (20 Н·см), coping/prosthetic винты (10 Н·см) — Neo Screwdriver (шестилучевой профиль типа Torx).",
+        mis_snippet="Neodent Grand Morse: Установка GM Titanium Base (Ti-Base) — затяжка ключом 20 Н·см отверткой Neo Screwdriver (прямой GM Mini Conical Abutment / MUA — 32 Н·см через Hexagonal Prosthetic Driver, угловой 17°/30° GM MUA — 20 Н·см Neo Screwdriver, протетический/coping винт MUA — 10 Н·см Neo Screwdriver). Рентген-контроль полного сопоставления конуса 16°. Закрытие шахты PTFE и композитом.",
+        warning_and_pearl="КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО затягивать винты Neodent GM шестигранником 1.2 / 1.27 мм — шестилучевой профиль Neo слизывается мгновенно! Не путать инструмент и торки по IFU: прямой GM MUA = 32 Н·см (Hexagonal Prosthetic Driver); угловой 17°/30° и Ti-Base = 20 Н·см, протетический винт MUA = 10 Н·см (Neo Screwdriver)."
     ),
     "osstem": ImplantTorqueSpec(
         system_key="osstem",
@@ -522,12 +523,12 @@ IMPLANT_TORQUE_CATALOG: Dict[str, ImplantTorqueSpec] = {
         implant_insertion_torque="30–40 Н·см. При плотной кости D1/D2 обязателен кортикальный фрезер во избежание клина (>50 Н·см).",
         healing_abutment_torque="Ручная затяжка 1.2 Hex (пальцами, 10–12 Н·см).",
         temporary_abutment_torque="20 Н·см.",
-        permanent_abutment_torque="30 Н·см (абатмент Regular / Mini с конусом 11°).",
-        multiunit_torque="30 Н·см (абатмент Multi-Unit Osstem в тело имплантата).",
+        permanent_abutment_torque="Mini — 20 Н·см; Regular — 30 Н·см (конус 11°, строго по IFU Osstem — не перетягивать Mini до 30 Н·см!).",
+        multiunit_torque="30 Н·см (абатмент Multi-Unit Osstem в тело имплантата; для платформы Mini — проверять паспортный IFU).",
         prosthetic_screw_torque="15 Н·см (протетический винт к мультиюниту).",
         screwdriver_profile="Шестигранник 1.2 мм (1.2 Hex driver). Длина 20 / 25 мм.",
-        mis_snippet="Osstem TSIII: Установка постоянного индивидуального циркониевого абатмента на Ti-Base. Торк 30 Н·см динамометрическим ключом, отвертка 1.2 Hex. Выдержка 10 мин, контрольный дотяг 30 Н·см. Защита шахты PTFE.",
-        warning_and_pearl="Внутренний конус 11° у Osstem создает колоссальный эффект заклинивания. Обязателен контрольный снимок до затяжки 30 Н·см!"
+        mis_snippet="Osstem TSIII: Установка постоянного индивидуального циркониевого абатмента на Ti-Base. Торк 30 Н·см для Regular (Mini — 20 Н·см по IFU!) динамометрическим ключом, отвертка 1.2 Hex. Выдержка 10 мин, контрольный дотяг. Защита шахты PTFE.",
+        warning_and_pearl="Внутренний конус 11° у Osstem создает колоссальный эффект заклинивания. Обязателен контрольный снимок до затяжки! Не перетягивайте платформу Mini до 30 Н·см — по IFU Osstem её торк 20 Н·см (Regular — 30 Н·см)."
     ),
     "dentium": ImplantTorqueSpec(
         system_key="dentium",
@@ -538,7 +539,7 @@ IMPLANT_TORQUE_CATALOG: Dict[str, ImplantTorqueSpec] = {
         permanent_abutment_torque="30 Н·см (Dual / Combi / Ti-Base абатмент).",
         multiunit_torque="30 Н·см (Multi-Unit Dentium в имплантат).",
         prosthetic_screw_torque="15 Н·см (винт мостовидного протеза к мультиюниту).",
-        screwdriver_profile="Шестигранник 1.27 мм (1.27 Hex / .050 inch). Отвертка 1.2 мм проскальзывает!",
+        screwdriver_profile="Шестигранник 1.27 мм (1.27 Hex / .050 inch; в отдельных сторонних наборах встречается 1.25 мм — сверять посадку без люфта!). Отвертка 1.2 мм проскальзывает!",
         mis_snippet="Dentium SuperLine: Установка постоянного абатмента Combi. Затяжка ключом 30 Н·см отверткой 1.27 Hex. Повторный дотяг через 10 минут. Шахта изолирована тефлоном, световая пломба.",
         warning_and_pearl="Внимание: Отвертка 1.2 мм от Osstem меньше посадочного гнезда Dentium (1.27 мм) и при усилии 30 Н·см может провернуться в головке винта!"
     ),
@@ -549,11 +550,11 @@ IMPLANT_TORQUE_CATALOG: Dict[str, ImplantTorqueSpec] = {
         healing_abutment_torque="Ручная затяжка отверткой Unigrip (пальцами, 10–15 Н·см).",
         temporary_abutment_torque="CC прямой NP/RP/WP — 35 Н·см, 3.0 — 15 Н·см (IFU1093); временный/протетический винт на Multi-unit — 15 Н·см (не 10 Н·см!).",
         permanent_abutment_torque="35 Н·см (Conical Connection / Tri-Lobe).",
-        multiunit_torque="35 Н·см (Multi-unit Plus в имплантат).",
-        prosthetic_screw_torque="15 Н·см (клинический протетический винт к Multi-unit).",
+        multiunit_torque="Прямой Multi-unit — 35 Н·см; угловой 17°/30° Multi-unit — 15 Н·см (отвертка Unigrip, не 35 Н·см!).",
+        prosthetic_screw_torque="15 Н·см (клинический протетический винт к Multi-unit, Unigrip).",
         screwdriver_profile="Отвертка Unigrip (звездообразная форма с фрикционным удержанием).",
-        mis_snippet="Nobel Active CC: Установка прямого титанового абатмента Snappy / Universal. Динамометрический ключ 35 Н·см, отвертка Unigrip. Контрольный снимок, тефлоновая заглушка шахты.",
-        warning_and_pearl="Отвертка Unigrip должна плотно входить в винт до упора. Изношенный кончик отвертки при 35 Н·см срезает грани фирменного винта TorqTite."
+        mis_snippet="Nobel Active CC: Установка прямого титанового абатмента Snappy / Universal — 35 Н·см (прямой MUA — 35 Н·см, угловой 17°/30° MUA — 15 Н·см, винт MUA — 15 Н·см), отвертка Unigrip. Контрольный снимок, тефлоновая заглушка шахты.",
+        warning_and_pearl="У Nobel Biocare прямой MUA тянется на 35 Н·см, а угловой 17°/30° MUA — строго на 15 Н·см (Unigrip)! Отвертка Unigrip должна плотно входить в винт до упора — изношенный кончик при 35 Н·см срезает грани TorqTite."
     ),
     "astra": ImplantTorqueSpec(
         system_key="astra",
@@ -564,7 +565,7 @@ IMPLANT_TORQUE_CATALOG: Dict[str, ImplantTorqueSpec] = {
         permanent_abutment_torque="25 Н·см (внимание: у Astra стандарт постоянного абатмента 25 Н·см, а не 35!).",
         multiunit_torque="25 Н·см (Uni Abutment к имплантату).",
         prosthetic_screw_torque="15 Н·см (протетический мостовой винт).",
-        screwdriver_profile="Шестигранная отвертка EV / TX Hex.",
+        screwdriver_profile="Шестигранная отвертка Hex 1.27 мм (0.050\") / EV-отвертка (для TX / EV).",
         mis_snippet="Astra Tech EV: Фиксация абатмента TiDesign / CastDesign. Затяжка ключом 25 Н·см шестигранной отверткой EV. Контрольный рентген-снимок посадки конуса Conical Seal Design.",
         warning_and_pearl="У Astra Tech коническое соединение Conical Seal Design требует торк 25 Н·см! Затягивать на 35 Н·см категорически запрещено — деформация шейки!"
     ),
@@ -1230,19 +1231,38 @@ def calculate_antibiotic(weight_kg: float, is_child: bool = False, allergy_penic
                                       "Мониторинг при аритмиях (удлинение QT)", p_msg)
 
     if is_child or w < 40:
-        total_mg = w * 50
-        single_mg = total_mg / 2
-        ml_single = round(single_mg * 5 / 250, 1)
+        # Суспензия 4:1 (250 мг амоксициллина + 62.5 мг клавуланата / 5 мл):
+        # ограничиваем амоксициллин (25–45 мг/кг/сут, макс 875 мг/доза и 1750 мг/сут) И клавуланат
+        # (строго <= 10 мг/кг/сут И <= 250 мг/сут -> в пропорции 4:1 амоксициллин <= min(40*w, 1000) мг/сут).
+        max_amox_by_weight = min(w * 45.0, 1750.0)
+        max_amox_by_clav_4to1 = min(w * 10.0 * 4.0, 250.0 * 4.0)
+        total_mg = min(max_amox_by_weight, max_amox_by_clav_4to1)
+        single_mg = min(total_mg / 2.0, 875.0)
+        total_mg = single_mg * 2.0
+        # Консервативное округление объёма строго ВНИЗ до 0.1 мл (не превышаем лимит клавуланата).
+        ml_single = math.floor((single_mg * 5.0 / 250.0) * 10.0 + 1e-9) / 10.0
+        actual_single_mg = round(ml_single * 250.0 / 5.0, 1)
+        actual_daily_amox = round(actual_single_mg * 2.0, 1)
+        actual_daily_clav = round(actual_daily_amox / 4.0, 1)
         p_msg = (
-            f"💊 <b>Назначение антибиотика ребенку (вес {w} кг):</b>\n"
-            f"• Препарат: <b>Амоксиклав (Аугментин) суспензия 250 мг + 62.5 мг / 5 мл</b>\n"
-            f"• Дозировка: по <b>{ml_single} мл</b> 2 раза в день (каждые 12 часов).\n"
+            f"💊 <b>Назначение антибиотика ребенку (вес {w:g} кг):</b>\n"
+            f"• Препарат: <b>Амоксиклав (Аугментин) суспензия 4:1 (250 мг + 62.5 мг / 5 мл)</b>\n"
+            f"• Дозировка: по <b>{ml_single:.1f} мл</b> 2 раза в день (каждые 12 часов; "
+            f"амоксициллин <b>{actual_single_mg:g} мг</b>/приём, <b>{actual_daily_amox:g} мг/сут</b>; "
+            f"клавуланат <b>{actual_daily_clav:g} мг/сут</b> ≤ 10 мг/кг/сут и ≤ 250 мг/сут).\n"
+            f"• <i>Округление дозы выполнено строго вниз; для режимов &gt; 40 мг/кг/сут или веса ближе к 40 кг применяйте суспензию 7:1 (400/57 мг/5 мл) либо взрослые таблетки.</i>\n"
             f"• Курс: <b>5-7 дней</b> строго по часам (например, в 9:00 и в 21:00).\n"
             f"• Давать: в начале приема пищи (для защиты животика).\n"
             f"• Готовую суспензию хранить строго <b>в холодильнике</b> (годен 7 дней)!"
         )
-        return PrescriptionResult("Амоксициллин+Клавуланат (суспензия 250/5)", f"{ml_single} мл (={int(single_mg)} мг)",
-                                  "2 раза в сутки каждые 12 ч", "5-7 дней", "Хранить суспензию в холодильнике!", p_msg)
+        return PrescriptionResult(
+            "Амоксициллин+Клавуланат (суспензия 250/62.5 мг/5 мл, 4:1)",
+            f"{ml_single:.1f} мл ({actual_single_mg:g} мг/приём; {actual_daily_amox:g}/{actual_daily_clav:g} мг/сут)",
+            "2 раза в сутки каждые 12 ч",
+            "5-7 дней",
+            "Клавуланат ограничен ≤10 мг/кг/сут и ≤250 мг/сут! Хранить суспензию в холодильнике!",
+            p_msg,
+        )
     else:
         if severe_infection:
             p_msg = (
@@ -1273,9 +1293,10 @@ def calculate_analgesia(has_gastritis: bool = False, severe_pain: bool = True) -
     if has_gastritis:
         return (
             "🛡 <b>Обезболивание при чувствительном желудке / гастрите:</b>\n"
-            "• <b>Парацетамол 500 мг:</b> по 1-2 таблетки при боли (не более 4 грамм в сутки).\n"
-            "• <b>Нимесулид (Нимесил порошок 100 мг):</b> по 1 пакетику растворить в теплой воде строго <b>ПОСЛЕ ПЛОТНОЙ ЕДЫ</b> (максимум 2 раза в день).\n"
-            "• <b>Защита желудка:</b> капсула Омепразола (или Омез) 20 мг за 20 минут до завтрака."
+            "• <b>1-я линия — Парацетамол 500 мг:</b> по 1–2 таблетки при боли (не более 4 г/сут у взрослых; снижать при печёночной патологии).\n"
+            "• <b>Резерв (по строгим показаниям) — Нимесулид (Нимесил 100 мг):</b> по 1 пакетику после еды (макс 2 раза в день, минимально короткий курс).\n"
+            "  ⚠️ <i>Нимесулид НЕ является полностью безопасным для ЖКТ: сохраняются риски язв и кровотечений ЖКТ, гепатотоксичности; строго противопоказан в III триместре беременности и детям &lt;12 лет!</i>\n"
+            "• <b>Защита желудка (при назначении НПВП):</b> капсула Омепразола (или Омез) 20 мг за 20 минут до завтрака."
         )
     return (
         "⚡ <b>«Золотой стандарт» обезболивания (синергия Ибупрофен + Парацетамол):</b>\n"

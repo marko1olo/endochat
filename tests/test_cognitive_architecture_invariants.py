@@ -79,5 +79,34 @@ class TestCognitiveArchitectureInvariants(unittest.TestCase):
         self.assertNotIn("один конкретный вопрос по исходу", src)
         self.assertIn("БЕЗ экзаменующих вопросов и школярских тестов", src)
 
+    def test_ifu_and_internal_contradiction_fixes(self):
+        master = clinical_cognitive_core.MASTER_COGNITIVE_ARCHITECTURE
+        runtime = clinical_cognitive_core.RUNTIME_COGNITIVE_CORE
+        # IFU precision
+        self.assertIn("11.5°", master)
+        self.assertIn("Hex 0.9 мм", master)
+        self.assertIn("Screw Carrying System", master)
+        self.assertIn("Mini — 20 Нсм, Regular — 30 Нсм", master)
+        self.assertIn("Hex 1.27 мм (0.050\")", master)
+        self.assertIn("Mini — 20 Н·см, Regular — 30 Н·см", runtime)
+        self.assertIn("Hex 1.27 мм (0.050\")", runtime)
+        # FDA 2014 narrowed to oral viscous lidocaine 2%
+        self.assertIn("oral viscous lidocaine 2%", runtime)
+        # Emphysema & OAC & Flare-up consistency
+        self.assertNotIn("в 2–3 раза независимо от SpO2", runtime)
+        self.assertIn("Доксициклин 100 мг", master)
+        self.assertIn("Моксифлоксацин 400 мг", master)
+        self.assertIn("ТОЛЬКО при системных признаках или распространении инфекции", master)
+        self.assertIn("ТОЛЬКО при системных признаках или распространении инфекции", runtime)
+        # Contradictions resolved
+        self.assertNotIn("26. ОСВЕДОМЛЁННОСТЬ БОТА", master)
+        self.assertIn("40. ОСВЕДОМЛЁННОСТЬ БОТА", master)
+        self.assertIn("добавляй ТОЛЬКО по явному запросу врача", master)
+        self.assertIn("0–2 года (<3 лет", master)
+        self.assertIn("3–6 лет", master)
+        self.assertNotIn("RED 109.953", master)
+        self.assertNotIn("RED 109.953", runtime)
+        self.assertNotIn("EFP S3-level, EAO", runtime)
+
 if __name__ == "__main__":
     unittest.main()

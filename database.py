@@ -44,7 +44,7 @@ def _connect():
     return db_worker.connect_db(config.DB_PATH, timeout=30)
 
 
-def checkpoint_wal(mode: str = "TRUNCATE", max_retries: int = 5, retry_delay: float = 0.25) -> bool:
+def checkpoint_wal(mode: str = "TRUNCATE", max_retries: int = 5, retry_delay: float = 0.25, timeout_budget: Optional[float] = None) -> bool:
     """Сбрасывает WAL-журнал в основной файл базы данных (TRUNCATE или PASSIVE).
     
     Для ручного бекапа/синхронизации узлов используется TRUNCATE.
@@ -63,28 +63,44 @@ def checkpoint_wal(mode: str = "TRUNCATE", max_retries: int = 5, retry_delay: fl
         db_path_obj = _Path(__file__).resolve().parent / db_path_obj
     if not db_path_obj.exists():
         return False
+    deadline = (time.monotonic() + float(timeout_budget)) if timeout_budget is not None else None
     effective_retries = min(max_retries, 2) if mode_upper == "PASSIVE" else max_retries
     for attempt in range(effective_retries):
+        conn_timeout = 30.0
+        if deadline is not None:
+            rem = deadline - time.monotonic()
+            if rem <= 0.2:
+                break
+            conn_timeout = max(1.0, min(15.0, rem))
         try:
-            with _connection() as db:
-                row = db.execute(f"PRAGMA wal_checkpoint({mode_upper})").fetchone()
-                if row:
-                    busy, log_pages, ckpt_pages = row[0], row[1], row[2]
-                    if busy == 0:
-                        logger.debug("WAL checkpoint (%s) успешен: log=%d, checkpointed=%d", mode_upper, log_pages, ckpt_pages)
-                        return True
-                    logger.warning(
-                        "WAL checkpoint (%s) busy (попытка %d/%d): log=%d, checkpointed=%d. Ожидание...",
-                        mode_upper, attempt + 1, effective_retries, log_pages, ckpt_pages
-                    )
-                else:
+            conn = db_worker.connect_db(config.DB_PATH, timeout=conn_timeout)
+            try:
+                with conn:
+                    row = conn.execute(f"PRAGMA wal_checkpoint({mode_upper})").fetchone()
+            finally:
+                conn.close()
+            if row:
+                busy, log_pages, ckpt_pages = row[0], row[1], row[2]
+                if busy == 0:
+                    logger.debug("WAL checkpoint (%s) успешен: log=%d, checkpointed=%d", mode_upper, log_pages, ckpt_pages)
                     return True
+                logger.warning(
+                    "WAL checkpoint (%s) busy (попытка %d/%d): log=%d, checkpointed=%d. Ожидание...",
+                    mode_upper, attempt + 1, effective_retries, log_pages, ckpt_pages
+                )
+            else:
+                return True
         except sqlite3.OperationalError as exc:
             logger.warning("WAL checkpoint (%s) lock contention (попытка %d/%d): %s", mode_upper, attempt + 1, effective_retries, exc)
         except Exception as exc:
             logger.warning("WAL checkpoint (%s) error (попытка %d/%d): %s", mode_upper, attempt + 1, effective_retries, exc)
         if attempt + 1 < effective_retries:
             sleep_sec = 0.05 if mode_upper == "PASSIVE" else (retry_delay * (attempt + 1))
+            if deadline is not None:
+                rem = deadline - time.monotonic()
+                if rem <= 0.05:
+                    break
+                sleep_sec = min(sleep_sec, max(0.0, rem - 0.05))
             time.sleep(sleep_sec)
     if mode_upper == "PASSIVE":
         logger.debug("WAL checkpoint (PASSIVE) отложен из-за активных читателей")
@@ -93,16 +109,24 @@ def checkpoint_wal(mode: str = "TRUNCATE", max_retries: int = 5, retry_delay: fl
     return False
 
 
-def close_db(checkpoint: bool = True) -> bool:
+def close_db(checkpoint: bool = True, checkpoint_timeout: float = 15.0) -> bool:
     """Корректное закрытие базы данных с соблюдением SQLite WAL Checkpoint Law (RULE 12):
-    1. Автоматический PRAGMA wal_checkpoint(TRUNCATE) для сброса WAL-журнала в основной файл базы.
-    2. Освобождение кэша страниц PRAGMA shrink_memory.
-    3. Остановка рабочего пула транзакций _DB_EXECUTOR.
+    1. Сначала дренируется и останавливается _DB_EXECUTOR (без гонок с активной записью).
+    2. Затем выполняется PRAGMA wal_checkpoint(TRUNCATE) с потолком <=15с (< TimeoutStopSec=30s).
+    3. Освобождение памяти Python/SQLite (gc.collect).
     """
+    import threading as _threading
+    in_worker = _threading.current_thread().name.startswith("db-worker")
+    if not in_worker:
+        try:
+            db_worker.shutdown_db_worker(wait=True)
+        except Exception as exc:
+            logger.debug("close_db: shutdown_db_worker failed: %s", exc)
     success = True
     if checkpoint:
         try:
-            success = checkpoint_wal(mode="TRUNCATE", max_retries=5)
+            bounded_timeout = min(15.0, max(1.0, float(checkpoint_timeout or 15.0)))
+            success = checkpoint_wal(mode="TRUNCATE", max_retries=5, timeout_budget=bounded_timeout)
         except Exception as exc:
             logger.warning("close_db: checkpoint_wal failed: %s", exc)
             success = False
@@ -110,10 +134,6 @@ def close_db(checkpoint: bool = True) -> bool:
         shrink_memory_sync()
     except Exception as exc:
         logger.debug("close_db: shrink_memory_sync failed: %s", exc)
-    try:
-        db_worker.shutdown_db_worker(wait=True)
-    except Exception as exc:
-        logger.debug("close_db: shutdown_db_worker failed: %s", exc)
     return success
 
 
@@ -186,13 +206,15 @@ async def checkpoint_wal_async(mode: str = "TRUNCATE", max_retries: int = 5, ret
     return await _run_db(lambda: checkpoint_wal(mode=mode, max_retries=max_retries, retry_delay=retry_delay))
 
 def shrink_memory_sync() -> bool:
-    """Выполняет PRAGMA shrink_memory для освобождения неиспользуемых страниц кэша SQLite в ОС."""
+    """Освобождает удерживаемые Python объекты и несобранные sqlite3-соединения с кэшем страниц.
+    Открытие нового соединения для PRAGMA shrink_memory было no-op (свежее соединение не держит страниц).
+    """
     try:
-        with _connection() as db:
-            db.execute("PRAGMA shrink_memory;")
+        import gc
+        gc.collect()
         return True
     except Exception as exc:
-        logger.debug("PRAGMA shrink_memory failed: %s", exc)
+        logger.debug("shrink_memory_sync gc.collect failed: %s", exc)
         return False
 
 @contextmanager
@@ -368,8 +390,23 @@ async def init_db():
             # уже стоит, а CREATE ... IF NOT EXISTS сверяет только имя и молча
             # оставил бы прежнее двухколоночное определение.
             try:
-                idx_exists = db.execute("SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_bookmark_unique'").fetchone()
-                if not idx_exists:
+                idx_meta = db.execute(
+                    "SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_bookmark_unique'"
+                ).fetchone()
+                idx_valid = False
+                if idx_meta and idx_meta[0]:
+                    idx_sql_low = str(idx_meta[0]).lower()
+                    idx_info = db.execute("PRAGMA index_info('idx_bookmark_unique')").fetchall()
+                    idx_list = db.execute("PRAGMA index_list('clinical_bookmarks')").fetchall()
+                    is_unique = any(r[1] == "idx_bookmark_unique" and r[2] == 1 for r in idx_list)
+                    col_names = [r[2] for r in idx_info]
+                    idx_valid = (
+                        is_unique
+                        and len(idx_info) == 3
+                        and col_names[:2] == ["saved_by_user_id", "msg_id"]
+                        and "chat_id" in idx_sql_low
+                    )
+                if not idx_valid:
                     db.execute("DROP INDEX IF EXISTS idx_bookmark_unique")
                     db.execute(
                         """
@@ -1282,8 +1319,12 @@ async def get_reply_chain_texts(msg_id, max_depth=5):
     def operation():
         with _connection() as db:
             chain = []
+            visited = set()
             curr_id = msg_id
             for _ in range(max_depth):
+                if curr_id is None or curr_id in visited:
+                    break
+                visited.add(curr_id)
                 row = db.execute(
                     "SELECT reply_to_msg_id, sender_name, text FROM messages WHERE msg_id = ?",
                     (curr_id,)
@@ -1292,7 +1333,7 @@ async def get_reply_chain_texts(msg_id, max_depth=5):
                     parent_id, sender_name, text = row
                     if text:
                         chain.append(f"{sender_name}: {text}")
-                    if parent_id:
+                    if parent_id and parent_id not in visited:
                         curr_id = parent_id
                     else:
                         break
@@ -2200,7 +2241,10 @@ async def is_bot_message_or_sender(msg_id, bot_id=None, chat_id=None):
                 SELECT 1 FROM messages 
                 WHERE msg_id = ? AND (
                     LOWER(IFNULL(sender_username, '')) IN ({ph_unames})
-                    OR LOWER(IFNULL(sender_name, '')) LIKE '%bot%'
+                    OR LOWER(TRIM(IFNULL(sender_name, ''))) = 'bot'
+                    OR LOWER(IFNULL(sender_name, '')) LIKE '% bot'
+                    OR LOWER(IFNULL(sender_name, '')) LIKE 'bot %'
+                    OR LOWER(IFNULL(sender_name, '')) LIKE '%_bot'
                     OR LOWER(IFNULL(sender_name, '')) LIKE '%учимся вместе%'
                     OR sender_id IN ({ph_ids})
                 ) LIMIT 1
@@ -2508,6 +2552,20 @@ async def update_pm_message_prefix_preserving_tail(message_id, new_prefix: str) 
     return await _run_db(operation)
 
 
+_EMBEDDED_ATTACHMENT_IMAGE_PREFIXES = (
+    "[Прикреплён клинический снимок",
+    "[Прикреплен клинический снимок",
+    "[Прикреплён снимок",
+    "[Прикреплен снимок",
+    "[Клинический снимок:",
+)
+_EMBEDDED_ATTACHMENT_DOC_PREFIXES = (
+    "[Прикреплён документ:",
+    "[Прикреплен документ:",
+)
+_EMBEDDED_ATTACHMENT_ALL_PREFIXES = _EMBEDDED_ATTACHMENT_IMAGE_PREFIXES + _EMBEDDED_ATTACHMENT_DOC_PREFIXES
+
+
 async def update_pm_message_by_tg_id(user_id, tg_msg_id, new_text) -> bool:
     """Обновляет реплику врача в pm_messages по (user_id, tg_msg_id), сохраняя описание снимка/документа."""
     if not user_id or not tg_msg_id:
@@ -2518,14 +2576,14 @@ async def update_pm_message_by_tg_id(user_id, tg_msg_id, new_text) -> bool:
             row = db.execute(
                 "SELECT id, text FROM pm_messages "
                 "WHERE user_id = ? AND tg_msg_id = ? "
-                "AND LOWER(COALESCE(sender_name, '')) IN ('user', 'врач', 'Врач') "
+                "AND LOWER(COALESCE(sender_name, '')) IN ('user', 'врач') "
                 "ORDER BY id DESC LIMIT 1",
                 (int(user_id), int(tg_msg_id)),
             ).fetchone()
             if not row:
                 return False
             row_id, cur_text = int(row[0]), str(row[1] or "")
-            if cur_text.startswith(("[Прикреплён клинический снимок", "[Прикреплён документ:")):
+            if cur_text.startswith(_EMBEDDED_ATTACHMENT_ALL_PREFIXES):
                 prefix = cur_text.split("\nВопрос врача:", 1)[0]
                 merged = f"{prefix}\nВопрос врача: {new_text}" if (new_text or "").strip() else prefix
             else:
@@ -2567,20 +2625,6 @@ async def get_last_pm_messages(user_id, limit=25, include_proactive=True):
                 for row in reversed(rows)
             ]
     return await _run_db(operation)
-
-
-_EMBEDDED_ATTACHMENT_IMAGE_PREFIXES = (
-    "[Прикреплён клинический снимок",
-    "[Прикреплен клинический снимок",
-    "[Прикреплён снимок",
-    "[Прикреплен снимок",
-    "[Клинический снимок:",
-)
-_EMBEDDED_ATTACHMENT_DOC_PREFIXES = (
-    "[Прикреплён документ:",
-    "[Прикреплен документ:",
-)
-_EMBEDDED_ATTACHMENT_ALL_PREFIXES = _EMBEDDED_ATTACHMENT_IMAGE_PREFIXES + _EMBEDDED_ATTACHMENT_DOC_PREFIXES
 
 
 def strip_embedded_attachment_ai_text(text: str) -> str:
@@ -2765,15 +2809,18 @@ async def get_user_recent_group_messages(user_id, limit=20, include_dates=False)
 
 async def get_active_pm_users(days_limit=30):
     def operation():
+        excluded_ids = sorted(set(_resolve_known_bot_ids()) | {777, 4242, 555111, 12345})
+        ph = ",".join("?" for _ in excluded_ids)
         with _connection() as db:
             # Выбираем уникальных пользователей, которые РЕАЛЬНО писали боту в ЛС за последние N дней
             rows = db.execute(
-                """
+                f"""
                 SELECT DISTINCT user_id FROM pm_messages 
-                WHERE sender_name = 'User' AND date >= datetime('now', ?)
-                  AND user_id < 900000000 AND user_id NOT IN (777, 4242, 555111, 12345)
+                WHERE LOWER(COALESCE(sender_name, '')) IN ('user', 'врач')
+                  AND date >= datetime('now', ?)
+                  AND user_id NOT IN ({ph})
                 """,
-                (f"-{days_limit} days",)
+                [f"-{days_limit} days"] + excluded_ids,
             ).fetchall()
             return [r[0] for r in rows]
     return await _run_db(operation)
@@ -2842,37 +2889,69 @@ async def save_user_memory(
     if user_id in _resolve_known_bot_ids():
         logger.warning(f"save_user_memory called for known bot id {user_id}, ignoring")
         return
-    # Санитизация PII (телефоны, @username, email, URL/t.me) до записи в БД
+    # Санитизация PII (телефоны, @username, email, URL/t.me) до записи в БД (с fail-safe fallback)
+    def _fallback_scrub_pii(raw_val: str) -> str:
+        s = re.sub(r"\b[\w.+-]+@[\w-]+\.[\w.-]+\b", "", str(raw_val or ""))
+        s = re.sub(r"https?://\S+|\bt\.me/\S+", "", s, flags=re.IGNORECASE)
+        s = re.sub(r"(?<!\w)@[A-Za-z0-9_]{4,}", "", s)
+        s = re.sub(r"\+?\d[\d\s\-()]{8,}\d", "", s)
+        return re.sub(r"[ \t]{2,}", " ", s).strip()
+
     try:
         from user_memory import _scrub_memory_pii
     except ImportError as exc:
-        logger.warning("save_user_memory could not import _scrub_memory_pii: %s", exc)
-        _scrub_memory_pii = None
-    if _scrub_memory_pii is not None:
-        if clinical_summary is not None:
-            clinical_summary = _scrub_memory_pii(clinical_summary)
-        if group_summary is not None:
-            group_summary = _scrub_memory_pii(group_summary)
-    # Лимит объема на одного пользователя в БД: строго до 64 КБ для ЛС и до 8 КБ для беседы
-    if clinical_summary and len(clinical_summary) > 64000:
+        logger.warning("save_user_memory could not import _scrub_memory_pii (using fail-safe scrubber): %s", exc)
+        _scrub_memory_pii = _fallback_scrub_pii
+
+    def _clip_utf8_bytes(text_val: str, max_bytes: int) -> str:
+        if not text_val or len(text_val.encode("utf-8")) <= max_bytes:
+            return text_val
         import html_safe
-        clinical_summary = html_safe.clip_at_sentence_text(clinical_summary, 64000)
-    if group_summary and len(group_summary) > 8000:
-        import html_safe
-        group_summary = html_safe.clip_at_sentence_text(group_summary, 8000)
+        approx_limit = max(1, min(len(text_val), max_bytes))
+        clipped = html_safe.clip_at_sentence_text(text_val, approx_limit)
+        while len(clipped.encode("utf-8")) > max_bytes and len(clipped) > 1:
+            over = len(clipped.encode("utf-8")) - max_bytes
+            next_lim = max(1, len(clipped) - max(1, over // 2))
+            next_clipped = html_safe.clip_at_sentence_text(clipped, next_lim)
+            if len(next_clipped) >= len(clipped):
+                clipped = clipped[:next_lim].rstrip()
+            else:
+                clipped = next_clipped
+        return clipped
+
+    if clinical_summary is not None:
+        clinical_summary = _scrub_memory_pii(clinical_summary)
+    if group_summary is not None:
+        group_summary = _scrub_memory_pii(group_summary)
+    # Лимит объема на одного пользователя в БД: 64 000 символов (<=128 КБ UTF-8) для ЛС и 8 000 символов (<=16 КБ UTF-8) для беседы
+    if clinical_summary:
+        if len(clinical_summary) > 64000:
+            import html_safe
+            clinical_summary = html_safe.clip_at_sentence_text(clinical_summary, 64000)
+        clinical_summary = _clip_utf8_bytes(clinical_summary, 128000)
+    if group_summary:
+        if len(group_summary) > 8000:
+            import html_safe
+            group_summary = html_safe.clip_at_sentence_text(group_summary, 8000)
+        group_summary = _clip_utf8_bytes(group_summary, 16000)
     if specialty and len(specialty) > 80:
         specialty = specialty[:80].strip()
     if facts_json:
         try:
             f_list = json.loads(facts_json) if isinstance(facts_json, str) else facts_json
             if isinstance(f_list, list):
-                if _scrub_memory_pii is not None:
-                    cleaned_facts_list = []
-                    for item in f_list:
-                        scrubbed_item = _scrub_memory_pii(str(item)).strip()
-                        if scrubbed_item:
-                            cleaned_facts_list.append(scrubbed_item)
-                    f_list = cleaned_facts_list
+                cleaned_facts_list = []
+                for item in f_list:
+                    if isinstance(item, dict):
+                        item_text = str(item.get("text") or item.get("fact") or "").strip()
+                    else:
+                        item_text = str(item).strip()
+                    if not item_text:
+                        continue
+                    scrubbed_item = _scrub_memory_pii(item_text).strip()
+                    if scrubbed_item:
+                        cleaned_facts_list.append(scrubbed_item)
+                f_list = cleaned_facts_list
                 if len(f_list) > 30:
                     f_list = f_list[-30:]
                 facts_json = json.dumps(f_list, ensure_ascii=False)
@@ -3221,10 +3300,10 @@ async def get_clinical_protocols(category: Optional[str] = None, search: Optiona
                             expanded_terms.update(syns)
                             expanded_terms.add(k)
 
-                # Попытка поиска через FTS5
+                # Попытка поиска через FTS5 (экранируем двойные кавычки)
                 fts_ids = []
                 try:
-                    fts_tokens = [f'"{t}"' for t in tokens if len(t) >= 2]
+                    fts_tokens = ['"' + t.replace('"', '""') + '"' for t in tokens if len(t) >= 2]
                     if fts_tokens:
                         fts_match_query = " OR ".join(fts_tokens)
                         fts_rows = db.execute(
@@ -3235,13 +3314,16 @@ async def get_clinical_protocols(category: Optional[str] = None, search: Optiona
                 except sqlite3.Error as exc:
                     logger.debug("clinical_protocols_fts query fallback: %s", exc)
 
+                def _escape_like(val: str) -> str:
+                    return val.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
                 if expanded_terms:
                     clauses = []
                     for term in expanded_terms:
-                        like_p = f"%{term}%"
+                        like_p = f"%{_escape_like(term)}%"
                         clauses.append(
-                            "(LOWER(title) LIKE ? OR LOWER(materials) LIKE ? OR LOWER(steps_json) LIKE ? "
-                            "OR LOWER(indication) LIKE ? OR LOWER(key_nuances) LIKE ? OR LOWER(category) LIKE ?)"
+                            "(LOWER(title) LIKE ? ESCAPE '\\' OR LOWER(materials) LIKE ? ESCAPE '\\' OR LOWER(steps_json) LIKE ? ESCAPE '\\' "
+                            "OR LOWER(indication) LIKE ? ESCAPE '\\' OR LOWER(key_nuances) LIKE ? ESCAPE '\\' OR LOWER(category) LIKE ? ESCAPE '\\')"
                         )
                         params.extend([like_p] * 6)
                     
@@ -3278,23 +3360,23 @@ async def get_clinical_protocols(category: Optional[str] = None, search: Optiona
 
                     boost_sql = "\n                        ".join(intent_boosters) + "\n                        " if intent_boosters else ""
 
-                    title_cases = " OR ".join(["LOWER(title) LIKE ?"] * len(expanded_terms))
-                    mat_cases = " OR ".join(["LOWER(materials) LIKE ?"] * len(expanded_terms))
+                    title_cases = " OR ".join(["LOWER(title) LIKE ? ESCAPE '\\'"] * len(expanded_terms))
+                    mat_cases = " OR ".join(["LOWER(materials) LIKE ? ESCAPE '\\'"] * len(expanded_terms))
                     query += (
                         f" ORDER BY CASE "
                         f"{boost_sql}"
-                        f"WHEN LOWER(title) LIKE ? THEN 0 "
+                        f"WHEN LOWER(title) LIKE ? ESCAPE '\\' THEN 0 "
                         f"WHEN {title_cases} THEN 1 "
-                        f"WHEN LOWER(materials) LIKE ? THEN 2 "
+                        f"WHEN LOWER(materials) LIKE ? ESCAPE '\\' THEN 2 "
                         f"WHEN {mat_cases} THEN 3 "
                         f"ELSE 4 END, id DESC LIMIT ?"
                     )
-                    params.append(f"%{clean_search}%")
+                    params.append(f"%{_escape_like(clean_search)}%")
                     for term in expanded_terms:
-                        params.append(f"%{term}%")
-                    params.append(f"%{clean_search}%")
+                        params.append(f"%{_escape_like(term)}%")
+                    params.append(f"%{_escape_like(clean_search)}%")
                     for term in expanded_terms:
-                        params.append(f"%{term}%")
+                        params.append(f"%{_escape_like(term)}%")
                     params.append(limit)
                 else:
                     query += " ORDER BY id DESC LIMIT ?"

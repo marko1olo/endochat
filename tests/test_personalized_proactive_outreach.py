@@ -1319,7 +1319,7 @@ class TestPersonalizedProactiveOutreach(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(llm_spy.await_count, 0)
         self.assertTrue(any(cid == "3576" and "last_triage_evaluated" in kw for cid, kw in commits))
 
-        # llm_error also commits last_triage_evaluated to prevent retry spam every cycle
+        # Transient llm_error does NOT commit last_triage_evaluated (retry allowed next cycle)
         fresh_state = {
             "pm_pings": {
                 "3577": {
@@ -1345,7 +1345,28 @@ class TestPersonalizedProactiveOutreach(unittest.IsolatedAsyncioTestCase):
              patch("database.get_user_interactive_state", AsyncMock(return_value=None)):
             sent_err = await check_and_send_personalized_outreach(type("FakeBot", (), {"get_input_entity": AsyncMock(return_value=3577)})())
         self.assertEqual(sent_err, 0)
-        self.assertTrue(any(cid == "3577" and "last_triage_evaluated" in kw for cid, kw in commits))
+        self.assertFalse(any(cid == "3577" and "last_triage_evaluated" in kw for cid, kw in commits))
+
+        # Transient decisions_unavailable also does NOT commit last_triage_evaluated
+        commits.clear()
+        with patch("assistant.load_state", return_value=fresh_state), \
+             patch("assistant.commit_pm_ping", side_effect=lambda cid, **kw: commits.append((cid, kw))), \
+             patch("assistant.get_msk_now", return_value=now), \
+             patch("assistant.is_ping_quiet_hours", return_value=False), \
+             patch("assistant.is_pm_ping_work_hours", return_value=True), \
+             patch("config.ENABLE_PM_PROACTIVE_PINGS", True), \
+             patch("config.BOT_ID", 7971556097), \
+             patch("proactive_outreach.generate_gemini_text_async", AsyncMock(return_value=(_DummyResp("По 4.6 проверь перкуссию и динамику на контроле."), None))), \
+             patch("proactive_outreach.create_decision_async", AsyncMock(return_value=(None, "timeout"))), \
+             patch("user_memory.get_clinician_memory", AsyncMock(return_value={"specialty": "Эндодонтист", "clinical_summary": "Кейс по BioRoot RCS", "facts_json": json.dumps(["BioRoot RCS"])})), \
+             patch("database.get_user_profile", AsyncMock(return_value={})), \
+             patch("database.get_last_pm_messages", AsyncMock(return_value=[{"sender_name": "User", "text": "Пациент с болью в 4.6, заложил кальций.", "date": (now_utc - timedelta(days=2)).strftime("%Y-%m-%d %H:%M:%S")}])), \
+             patch("database.get_messages_for_period", AsyncMock(return_value=[])), \
+             patch("database.get_messages_for_range", AsyncMock(return_value=[])), \
+             patch("database.get_user_interactive_state", AsyncMock(return_value=None)):
+            sent_dec_err = await check_and_send_personalized_outreach(type("FakeBot", (), {"get_input_entity": AsyncMock(return_value=3577)})())
+        self.assertEqual(sent_dec_err, 0)
+        self.assertFalse(any(cid == "3577" and "last_triage_evaluated" in kw for cid, kw in commits))
 
         # Dynamic lookup picks up updated gemini_client.create_decision_async when module attribute is unpatched
         dyn_mock = AsyncMock(return_value=({
@@ -1625,8 +1646,8 @@ class TestPersonalizedProactiveOutreach(unittest.IsolatedAsyncioTestCase):
 
     async def test_semantic_toxic_warning_protocol_mm_and_mode_a_theoretical_question(self):
         """Red-Team #4: безопасное предупреждение о мышьяке и феррул ≥1.5 мм проходят _validate_outreach_text и решаются Decisions API."""
-        # Совместимость с group_pm_linker._validate_linker_text сохранена
-        self.assertIn("мышьяк", proactive_outreach._BANNED_TOXIC_TERMS)
+        # Мертвая константа _BANNED_TOXIC_TERMS удалена после переноса проверки в Decisions API
+        self.assertFalse(hasattr(proactive_outreach, "_BANNED_TOXIC_TERMS"))
 
         safe_warning = "Мышьяк давно не применяют, он даёт некроз кости и периодонта."
         self.assertEqual(proactive_outreach._validate_outreach_text(safe_warning, mode="A"), safe_warning)
@@ -1738,6 +1759,97 @@ class TestPersonalizedProactiveOutreach(unittest.IsolatedAsyncioTestCase):
             res_theo = await generate_personalized_outreach_message(9903, prof_theo)
         self.assertIsNone(res_theo)
         self.assertIn("общий теоретический вопрос о практике", captured_prompts[0])
+
+    async def test_lane4_fdi_decimals_closure_word_boundary_oblique_and_entity_cooldown(self):
+        """Регрессии Lane 4: голые десятичные числа, 'только зуб ноет', словограницы IDS, 'коллеге', бренд+стем хеш и временный entity error."""
+        # 1. Bare decimals must NOT extract FDI teeth
+        prof_dec = extract_clinician_outreach_profile(
+            9910,
+            recent_messages=[{"sender_name": "User", "text": "версия 2.1, раствор от 1.5 до 2.5, кф 1.4"}],
+        )
+        self.assertEqual(prof_dec.tracked_teeth, [])
+        prof_real = extract_clinician_outreach_profile(
+            9911,
+            recent_messages=[{"sender_name": "User", "text": "Боль в 4.6 и трещина у 3.6"}],
+        )
+        self.assertEqual(sorted(prof_real.tracked_teeth), ["3.6", "4.6"])
+
+        # 2. Contrastive 'только зуб ноет' is NOT polite closure
+        self.assertFalse(proactive_outreach._is_polite_closure_text("Ок, понял, только зуб ноет"))
+        self.assertTrue(proactive_outreach._is_polite_closure_text("Ок, спасибо, хорошего дня"))
+
+        # 3. Word boundaries in _select_relevant_group_discussions ('IDS' != 'kids fluids and opioids')
+        prof_ids = ClinicianOutreachProfile(
+            user_id=9912,
+            specialty_category="эндодонтия",
+            protocols=["IDS"],
+            has_rich_profile=True,
+        )
+        selected = proactive_outreach._select_relevant_group_discussions(
+            prof_ids,
+            [
+                {"text": "kids fluids and opioids dosing table"},
+                {"text": "протокол IDS при глубоком кариесе"},
+            ],
+        )
+        self.assertEqual(len(selected), 1)
+        self.assertIn("протокол IDS", selected[0]["text"])
+
+        # 4. Mode A oblique forms of 'коллега' rejected
+        for form in ("коллеге", "коллегой", "коллегу"):
+            self.assertIsNone(
+                proactive_outreach._validate_outreach_text(
+                    f"По зубу 4.6 стоит уточнить динамику и передать {form} снимок для контроля.",
+                    mode="A",
+                )
+            )
+
+        # 5. Topic hash combines brand + top stem so one brand doesn't mute unrelated topics
+        h_caries = proactive_outreach._compute_outreach_topic_hashes("OptiBond FL при глубоком кариесе")
+        h_veneer = proactive_outreach._compute_outreach_topic_hashes("OptiBond FL для фиксации виниров")
+        self.assertNotEqual(h_caries, h_veneer)
+        h_caries_dup = proactive_outreach._compute_outreach_topic_hashes("Обсуждали глубокий кариес с OptiBond FL")
+        self.assertEqual(h_caries, h_caries_dup)
+
+        # 6. Transient 'Could not find the input entity' cools down instead of permanent drop_pm_ping
+        now = datetime(2026, 12, 30, 14, 0, 0)
+        now_utc = now.replace(tzinfo=proactive_outreach._MSK_TZ).astimezone(proactive_outreach.timezone.utc)
+        st = {"pm_pings": {"9915": {"last_activity": (now - timedelta(days=3)).isoformat(), "bot_id": 7971556097}}}
+        dropped = []
+        commits = []
+        with patch("assistant.load_state", return_value=st), \
+             patch("assistant.drop_pm_ping", side_effect=lambda cid: dropped.append(cid)), \
+             patch("assistant.commit_pm_ping", side_effect=lambda cid, **kw: commits.append((cid, kw))), \
+             patch("assistant.get_msk_now", return_value=now), \
+             patch("assistant.is_ping_quiet_hours", return_value=False), \
+             patch("assistant.is_pm_ping_work_hours", return_value=True), \
+             patch("config.ENABLE_PM_PROACTIVE_PINGS", True), \
+             patch("config.BOT_ID", 7971556097), \
+             patch("user_memory.get_clinician_memory", AsyncMock(return_value={"specialty": "Эндодонтист", "clinical_summary": "Кейс 4.6", "facts_json": "[]"})), \
+             patch("database.get_user_profile", AsyncMock(return_value={})), \
+             patch("database.get_last_pm_messages", AsyncMock(return_value=[{"sender_name": "User", "text": "Пациент с болью в 4.6", "date": (now_utc - timedelta(days=2)).strftime("%Y-%m-%d %H:%M:%S")}])), \
+             patch("database.get_user_interactive_state", AsyncMock(return_value=None)):
+            fake_bot = type("FB", (), {"get_input_entity": AsyncMock(side_effect=ValueError("Could not find the input entity"))})()
+            await check_and_send_personalized_outreach(fake_bot)
+        self.assertEqual(dropped, [])
+        self.assertTrue(any(cid == "9915" and "last_triage_evaluated" in kw for cid, kw in commits))
+
+        # Permanent UserDeactivated still calls drop_pm_ping
+        with patch("assistant.load_state", return_value=st), \
+             patch("assistant.drop_pm_ping", side_effect=lambda cid: dropped.append(cid)), \
+             patch("assistant.commit_pm_ping", side_effect=lambda cid, **kw: commits.append((cid, kw))), \
+             patch("assistant.get_msk_now", return_value=now), \
+             patch("assistant.is_ping_quiet_hours", return_value=False), \
+             patch("assistant.is_pm_ping_work_hours", return_value=True), \
+             patch("config.ENABLE_PM_PROACTIVE_PINGS", True), \
+             patch("config.BOT_ID", 7971556097), \
+             patch("user_memory.get_clinician_memory", AsyncMock(return_value={"specialty": "Эндодонтист", "clinical_summary": "Кейс 4.6", "facts_json": "[]"})), \
+             patch("database.get_user_profile", AsyncMock(return_value={})), \
+             patch("database.get_last_pm_messages", AsyncMock(return_value=[{"sender_name": "User", "text": "Пациент с болью в 4.6", "date": (now_utc - timedelta(days=2)).strftime("%Y-%m-%d %H:%M:%S")}])), \
+             patch("database.get_user_interactive_state", AsyncMock(return_value=None)):
+            fake_bot_del = type("FB", (), {"get_input_entity": AsyncMock(side_effect=ValueError("UserDeactivatedError"))})()
+            await check_and_send_personalized_outreach(fake_bot_del)
+        self.assertEqual(dropped, ["9915"])
 
 
 if __name__ == "__main__":

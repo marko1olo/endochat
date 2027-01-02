@@ -48,15 +48,17 @@ _WAL_READY_PATHS: Set[str] = set()
 _WAL_READY_LOCK = threading.Lock()
 
 # Единый однопоточный исполнитель для строгой сериализации транзакций SQLite
+_DB_EXECUTOR_LOCK = threading.Lock()
 _DB_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="db-worker")
 
 
 def get_db_executor() -> ThreadPoolExecutor:
-    """Возвращает актуальный исполнитель транзакций SQLite, автоматически пересоздавая его при необходимости."""
+    """Возвращает актуальный исполнитель транзакций SQLite, потокобезопасно пересоздавая его при необходимости."""
     global _DB_EXECUTOR
-    if _DB_EXECUTOR is None or getattr(_DB_EXECUTOR, "_shutdown", False):
-        _DB_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="db-worker")
-    return _DB_EXECUTOR
+    with _DB_EXECUTOR_LOCK:
+        if _DB_EXECUTOR is None or getattr(_DB_EXECUTOR, "_shutdown", False):
+            _DB_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="db-worker")
+        return _DB_EXECUTOR
 
 
 def get_default_db_path() -> str:
@@ -177,7 +179,22 @@ async def run_in_db_worker(
     и автоматическим retry при блокировках.
     """
     depth = get_worker_queue_depth()
-    if depth > MAX_QUEUE_BACKLOG:
+    if depth > MAX_QUEUE_BACKLOG * 2:
+        if throttled_log:
+            throttled_log(
+                logging.ERROR,
+                "db_queue_overload",
+                "DB worker queue overloaded (%d tasks pending > %d). Applying brief backpressure yield.",
+                depth, MAX_QUEUE_BACKLOG * 2,
+                logger=logger,
+            )
+        else:
+            logger.error(
+                "DB worker queue overloaded (%d tasks pending > %d). Applying brief backpressure yield.",
+                depth, MAX_QUEUE_BACKLOG * 2,
+            )
+        await asyncio.sleep(0.05)
+    elif depth > MAX_QUEUE_BACKLOG:
         if throttled_log:
             throttled_log(
                 logging.WARNING,
@@ -203,8 +220,10 @@ async def run_in_db_worker(
 
 
 def shutdown_db_worker(wait: bool = True):
-    """Корректно останавливает рабочий пул БД."""
+    """Потокобезопасно и корректно останавливает рабочий пул БД."""
     global _DB_EXECUTOR
-    if _DB_EXECUTOR and not getattr(_DB_EXECUTOR, "_shutdown", False):
-        _DB_EXECUTOR.shutdown(wait=wait)
-    _DB_EXECUTOR = None
+    with _DB_EXECUTOR_LOCK:
+        executor = _DB_EXECUTOR
+        _DB_EXECUTOR = None
+    if executor and not getattr(executor, "_shutdown", False):
+        executor.shutdown(wait=wait)

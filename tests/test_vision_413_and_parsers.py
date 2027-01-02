@@ -50,6 +50,9 @@ def _setup_isolated_vision(tmp_path, monkeypatch):
     monkeypatch.setattr(gemini_client, "KEY_COOLDOWN_FILE", str(tmp_path / "key_cooldowns.json"))
     monkeypatch.setattr(gemini_client, "MODEL_KEY_COOLDOWN_FILE", str(tmp_path / "model_key_cooldowns.json"))
     monkeypatch.setattr(gemini_client, "BANNED_MODELS_FILE", str(tmp_path / "banned_models.json"))
+    monkeypatch.setattr(gemini_client, "BANNED_MODEL_REASONS_FILE", str(tmp_path / "banned_model_reasons.json"))
+    monkeypatch.setattr(gemini_client, "MODEL_FAILURES_FILE", str(tmp_path / "model_failures.json"))
+    monkeypatch.setattr(gemini_client, "GROUNDING_COOLDOWN_FILE", str(tmp_path / "grounding_cooldowns.json"))
     monkeypatch.setattr(vision, "VISION_CACHE_FILE", str(tmp_path / "vision_cache.json"))
     monkeypatch.setattr(vision, "VISION_MIN_CALL_INTERVAL_SECONDS", 0.0)
     vision.clear_vision_cache()
@@ -57,8 +60,11 @@ def _setup_isolated_vision(tmp_path, monkeypatch):
     monkeypatch.delenv("GOOGLE_KEYS", raising=False)
     monkeypatch.delenv("GROQ_API_KEYS", raising=False)
     monkeypatch.delenv("GROQ_KEYS", raising=False)
+    monkeypatch.delenv("AGENTROUTER_API_KEYS", raising=False)
+    monkeypatch.delenv("AGENTROUTER_KEYS", raising=False)
     monkeypatch.setattr(vision.config, "GOOGLE_KEYS", ["gk-test-1", "gk-test-2"], raising=False)
     monkeypatch.setattr(vision.config, "GROQ_KEYS", ["gq-test-1"], raising=False)
+    monkeypatch.setattr(vision.config, "AGENTROUTER_KEYS", [], raising=False)
 
 
 # ---------------------------------------------------------------------------
@@ -469,3 +475,216 @@ def test_distiller_does_not_corrupt_true_false_null_inside_strings():
 
     empty_facts, empty_status, empty_stats = asyncio.run(distiller.process_batch([]))
     assert empty_facts == [] and empty_status == "ok" and empty_stats["used"] == 0
+
+
+def test_vision_413_split_frame2_failure_marks_fallback_and_skips_cache(tmp_path, monkeypatch):
+    _setup_isolated_vision(tmp_path, monkeypatch)
+    frames = [_make_noisy_jpeg_bytes(220, 220, seed=50 + i, quality=60) for i in range(3)]
+    fake_paths = []
+    for idx, b in enumerate(frames):
+        p = tmp_path / f"f2fail_{idx}.jpg"
+        p.write_bytes(b)
+        fake_paths.append(str(p))
+
+    async def fake_prep(fp, timeout=None):
+        idx = int(os.path.basename(fp).split("_")[1].split(".")[0])
+        return frames[idx], None
+
+    monkeypatch.setattr(vision, "prepare_image_for_analysis", fake_prep)
+
+    class FakeCompletions:
+        async def create(self, model=None, messages=None, max_tokens=None):
+            content_arr = messages[0]["content"]
+            prompt_txt = next(c["text"] for c in content_arr if c.get("type") == "text")
+            img_urls = [c["image_url"]["url"] for c in content_arr if c.get("type") == "image_url"]
+            if len(img_urls) > 1:
+                raise Exception("Request Entity Too Large (413)")
+            if "Кадр 2 из 3" in prompt_txt:
+                raise Exception("HTTP 500: sensitive words detected on frame 2")
+            return type("R", (), {
+                "choices": [type("C", (), {
+                    "finish_reason": "stop",
+                    "message": type("M", (), {
+                        "content": "Прицельная рентгенограмма: очагов деструкции костной ткани у верхушки корня не выявлено, канал обтурирован герметично."
+                    })(),
+                })()]
+            })()
+
+    class FakeAsyncOpenAI:
+        def __init__(self, **kwargs):
+            self.chat = type("Chat", (), {"completions": FakeCompletions()})()
+
+    monkeypatch.setattr(vision, "AsyncOpenAI", FakeAsyncOpenAI)
+    monkeypatch.setattr(vision.config, "GOOGLE_KEYS", ["gk-test-1"], raising=False)
+    monkeypatch.setattr(vision.config, "GROQ_KEYS", [], raising=False)
+
+    res = asyncio.run(vision.describe_image(fake_paths, is_passive=False, use_cache=True))
+    assert res is not None
+    assert getattr(res, "_is_fallback", False) is True
+    assert "Неполный разбор альбома: кадры 2 из 3" in str(res)
+    assert len(vision.get_vision_cache()) == 0
+
+
+def test_vision_clean_short_caption_finish_reason_stop_not_dropped(tmp_path, monkeypatch):
+    _setup_isolated_vision(tmp_path, monkeypatch)
+    monkeypatch.setattr(vision.config, "GROQ_KEYS", [], raising=False)
+
+    class FakeCompletions:
+        async def create(self, model=None, messages=None, max_tokens=None):
+            return type("R", (), {
+                "choices": [type("C", (), {
+                    "finish_reason": "stop",
+                    "message": type("M", (), {
+                        "content": "Прицельная рентгенограмма зуба 36: норма"
+                    })(),
+                })()]
+            })()
+
+    monkeypatch.setattr(
+        vision,
+        "AsyncOpenAI",
+        lambda **kw: type("C", (), {"chat": type("Chat", (), {"completions": FakeCompletions()})()})(),
+    )
+    res = asyncio.run(
+        vision._describe_bytes_cascade([b"jpeg"], ["data:image/jpeg;base64,AA=="], "Опиши", allow_split=False)
+    )
+    assert res is not None and "зуба 36: норма" in str(res)
+
+
+def test_vision_sidexis_and_document_and_negated_omitted_doubt():
+    assert vision.classify_modality_fallback("Скриншот Sidexis: зуб 36") == "CLINICAL_PHOTO"
+    assert vision.classify_modality_fallback("Скриншот Romexis Planmeca: имплант 46") == "CLINICAL_PHOTO"
+    assert vision.classify_modality_fallback("NewTom NNT и Galileos 3D, срез челюсти") == "CLINICAL_PHOTO"
+    assert vision.classify_modality_fallback("Пациент принес документ со старым снимком") != "NON_DENTAL"
+
+    raw_omitted = (
+        "[ПОДРОБНОЕ ОПИСАНИЕ]\n"
+        "Признаков кисты, трещины и отломка нет.\n\n"
+        "[МЕТАДАННЫЕ]\n"
+        '{"modality": "PERIAPICAL_XRAY", "target_tooth": 36}'
+    )
+    meta = vision.extract_vision_metadata(raw_omitted)
+    assert meta.get("has_clinical_doubt") is False
+    assert meta.get("recommended_quadrant") is None
+
+
+def test_visiodent_explicit_false_benign_cbct_document_and_force_document(tmp_path, monkeypatch):
+    import visiodent_enhancer
+    import tg_safety
+
+    # 1. Explicit VLM False NOT overridden by negation-blind denticle_kws prose scan
+    vd = vision.VisionDescription(
+        "Дентиклей не выявлено, кисты и отломков нет.",
+        metadata={"modality": "PERIAPICAL_XRAY", "has_clinical_doubt": False, "recommended_quadrant": 3, "target_tooth": 46},
+    )
+    analysis = asyncio.run(
+        visiodent_enhancer.analyze_xray_context_and_doubt_async(user_text="", vision_description=vd)
+    )
+    assert analysis["has_clinical_doubt"] is False
+    assert analysis["recommended_quadrant"] == 3
+
+    # 2. Grayscale radiograph with question "стоит ли делать КЛКТ?" is accepted
+    gray = np.full((300, 260, 3), 120, dtype=np.uint8)
+    buf = io.BytesIO()
+    Image.fromarray(gray, mode="RGB").save(buf, format="JPEG", quality=90)
+    ok_q, reason_q = visiodent_enhancer.validate_visiodent_candidate(buf.getvalue(), user_text="стоит ли делать КЛКТ?")
+    assert ok_q is True, f"False drop on benign question: {reason_q}"
+    ok_slice, _ = visiodent_enhancer.validate_visiodent_candidate(buf.getvalue(), user_text="посмотри срез кт")
+    assert ok_slice is False
+
+    # 3. "пациент принес документ" is NOT falsely dropped by is_periapical_xray_heuristic
+    assert visiodent_enhancer.is_periapical_xray_heuristic(
+        "Прицельный снимок 36, пациент принес документ",
+        "радиовизиограмма нижнего моляра",
+    ) is True
+    assert visiodent_enhancer.is_periapical_xray_heuristic(
+        "Прицельный снимок 36, стоит ли делать КЛКТ?",
+        "радиовизиограмма",
+    ) is True
+
+    # 4. force_document=True fallback triggers ONLY on Telegram image decode errors
+    collage = tmp_path / "collage.jpg"
+    collage.write_bytes(buf.getvalue())
+    assert collage.stat().st_size >= 1024
+
+    calls_net = []
+
+    async def fake_send_net(*args, **kwargs):
+        calls_net.append(kwargs.get("force_document"))
+        return type("O", (), {"ok": False, "error": TimeoutError("network timeout")})()
+
+    monkeypatch.setattr(tg_safety, "send_file", fake_send_net)
+    assert asyncio.run(visiodent_enhancer.send_visiodent_collage_safe(object(), 1, str(collage))) is False
+    assert calls_net == [False]
+
+    calls_img = []
+
+    async def fake_send_img(*args, **kwargs):
+        calls_img.append(kwargs.get("force_document"))
+        if not kwargs.get("force_document"):
+            return type("O", (), {"ok": False, "error": RuntimeError("IMAGE_PROCESS_FAILED")})()
+        return type("O", (), {"ok": True, "error": None})()
+
+    monkeypatch.setattr(tg_safety, "send_file", fake_send_img)
+    assert asyncio.run(visiodent_enhancer.send_visiodent_collage_safe(object(), 1, str(collage))) is True
+    assert calls_img == [False, True]
+
+
+def test_visionproc_transient_api_error_does_not_stamp_skip_unreadable(tmp_path, monkeypatch):
+    import sqlite3
+    import visionproc
+
+    db_file = tmp_path / "archive.db"
+    conn = sqlite3.connect(str(db_file))
+    conn.execute(
+        "CREATE TABLE archive_messages (msg_id INTEGER PRIMARY KEY, text TEXT, media_type TEXT, "
+        "vision_processed INTEGER DEFAULT 0, vision_description TEXT, media_remote_url TEXT)"
+    )
+    conn.execute("INSERT INTO archive_messages (msg_id, text, media_type, vision_processed) VALUES (1, 'кейс', 'photo', 0)")
+    conn.commit()
+    conn.close()
+
+    img_file = tmp_path / "valid.jpg"
+    Image.new("RGB", (64, 64), color=(100, 100, 100)).save(img_file, format="JPEG")
+
+    class FakeMsg:
+        media = object()
+
+        async def download_media(self, file=None):
+            return str(img_file)
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def start(self):
+            return None
+
+        async def get_messages(self, chat_id, ids=None):
+            return FakeMsg()
+
+        async def disconnect(self):
+            return None
+
+    async def fake_describe(*args, **kwargs):
+        gemini_client._record_failure("key_rate_limited", "429 transient")
+        return None
+
+    async def fake_sleep(_s):
+        return None
+
+    monkeypatch.setattr(visionproc, "ARCHIVE_DB_PATH", str(db_file))
+    monkeypatch.setattr(visionproc, "TEMP_DIR", str(tmp_path / "tmp"))
+    monkeypatch.setattr(visionproc, "UPLOADED_DIR", str(tmp_path / "up"))
+    os.makedirs(visionproc.TEMP_DIR, exist_ok=True)
+    os.makedirs(visionproc.UPLOADED_DIR, exist_ok=True)
+    monkeypatch.setattr(visionproc, "TelegramClient", FakeClient)
+    monkeypatch.setattr(visionproc.vision, "describe_image", fake_describe)
+    monkeypatch.setattr(visionproc.asyncio, "sleep", fake_sleep)
+
+    asyncio.run(visionproc.main())
+
+    conn = sqlite3.connect(str(db_file))
+    row = conn.execute("SELECT vision_processed, vision_description FROM archive_messages WHERE msg_id = 1").fetchone()
+    conn.close()
+    assert row == (0, None), f"Transient 429 must not stamp SKIP_UNREADABLE: {row}"

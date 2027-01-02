@@ -115,7 +115,7 @@ def test_routing_kinds_and_validator_timeout_contract():
         attempts_planned=1,
         is_validator=True,
     )
-    assert 7.0 < t_prod <= 15.0
+    assert 15.0 < t_prod <= 22.5
 
     t_val_35 = gemini_client.compute_call_timeout(
         provider="gemini",
@@ -133,7 +133,7 @@ def test_routing_kinds_and_validator_timeout_contract():
         attempts_planned=1,
         is_validator=True,
     )
-    assert 15.0 < t_val_35 <= 25.0
+    assert 20.0 < t_val_35 <= 30.0
 
     t_short = gemini_client.compute_call_timeout(
         provider="gemini",
@@ -151,7 +151,7 @@ def test_routing_kinds_and_validator_timeout_contract():
         attempts_planned=1,
         is_validator=True,
     )
-    assert t_short <= 7.0
+    assert 10.0 <= t_short <= 14.0
 
 
 def test_cyrillic_prompt_preemptively_skips_gpt_oss_120b():
@@ -385,11 +385,14 @@ def test_vision_resolution_budget_groq_compression_max_tokens_and_short_endings(
             assert out_img.size == (1280, 960)
 
     # 2. Realistic vision_cascade_budget_seconds with 1 AgentRouter timeout + remaining models
-    expected_budget = int(
-        vision.AGENTROUTER_VISION_HTTP_TIMEOUT_SECONDS
-        + (vision.VISION_MODEL_POOL_SIZE - 1)
-        * vision.VISION_KEYS_PER_MODEL
-        * (vision.GROQ_HTTP_TIMEOUT_SECONDS + vision.VISION_MIN_CALL_INTERVAL_SECONDS)
+    expected_budget = min(
+        600,
+        int(
+            vision.AGENTROUTER_VISION_HTTP_TIMEOUT_SECONDS
+            + (vision.VISION_MODEL_POOL_SIZE - 1)
+            * vision.VISION_KEYS_PER_MODEL
+            * (vision.GROQ_HTTP_TIMEOUT_SECONDS + vision.VISION_MIN_CALL_INTERVAL_SECONDS)
+        ),
     )
     assert vision.vision_cascade_budget_seconds() == expected_budget
     assert vision.VISION_MAX_TOTAL_RAW_BYTES == 900_000
@@ -421,7 +424,7 @@ def test_vision_resolution_budget_groq_compression_max_tokens_and_short_endings(
                 )]
             )
 
-    # 3a. 2-image album skips qwen/qwen3.8-27b
+    # 3a. 2-image album skips qwen/qwen3.8-27b and falls through to first-class Llama 4 Scout
     with (
         tempfile.TemporaryDirectory() as tmpdir,
         _patch_state_files(tmpdir),
@@ -435,12 +438,13 @@ def test_vision_resolution_budget_groq_compression_max_tokens_and_short_endings(
                 list(big_frames), list(full_urls), "Разбор снимков", allow_split=False
             )
         )
-    assert res_multi is None
+    assert res_multi is not None
     assert all(c[0] != "qwen/qwen3.8-27b" for c in seen_calls)
+    assert any(c[0] == "meta-llama/llama-4-scout-17b-16e-instruct" for c in seen_calls)
     gem_multi = next(c for c in seen_calls if c[0].startswith("gemini-"))
     assert gem_multi[1] is None and gem_multi[3] == full_urls
 
-    # 3b. Single >220KB frame compresses for Groq Qwen while Gemini keeps full-res
+    # 3b. Single >220KB frame compresses for Groq while Gemini keeps full-res
     single_big = big_frames[0]
     assert len(single_big) > 220_000
     single_url = vision._build_image_data_urls([single_big])
@@ -462,7 +466,7 @@ def test_vision_resolution_budget_groq_compression_max_tokens_and_short_endings(
     assert res is not None and "MB." in str(res)
     assert res.image_urls == single_url
     gem_call = next(c for c in seen_calls if c[0].startswith("gemini-"))
-    groq_call = next(c for c in seen_calls if c[0] == "qwen/qwen3.8-27b")
+    groq_call = next(c for c in seen_calls if c[0] == "meta-llama/llama-4-scout-17b-16e-instruct")
     assert gem_call[1] is None
     assert gem_call[3] == single_url
     assert groq_call[2] <= 220_500, f"Groq batch not compressed: {groq_call[2]}"
@@ -566,6 +570,139 @@ def test_vision_artifact_cleanup_and_cad_prompt_contract():
         assert tok in captured_prompts[0], f"Missing {tok!r} in vision prompt"
     assert "(разбор)" not in captured_prompts[0] and "(без кавычек)" not in captured_prompts[0]
     assert "не меняй цвета и значения местами" in captured_prompts[0]
+
+
+def test_short_groq_429_does_not_poison_whisper_or_other_models():
+    with tempfile.TemporaryDirectory() as tmpdir, _patch_state_files(tmpdir):
+        reason = gemini_client.note_key_failure(
+            "groq",
+            "gq-shared-key-1",
+            "Error code: 429 - Rate limit reached for model `qwen/qwen3.8-27b` on tokens per minute (TPM). Please try again in 6.5s.",
+            model_name="qwen/qwen3.8-27b",
+        )
+        assert reason == "key_rate_limited"
+        live_qwen, cooling_qwen, wait_qwen = gemini_client.available_keys(
+            "groq", ["gq-shared-key-1"], model_name="qwen/qwen3.8-27b"
+        )
+        assert live_qwen == [] and cooling_qwen == ["gq-shared-key-1"]
+        assert 1 <= wait_qwen <= 15, f"Expected short model-scoped cooldown, got {wait_qwen}s"
+        # Whisper (no model_name) and gpt-oss-120b on the same key stay LIVE
+        live_whisper, _, _ = gemini_client.available_keys("groq", ["gq-shared-key-1"])
+        live_gpt, _, _ = gemini_client.available_keys("groq", ["gq-shared-key-1"], model_name="openai/gpt-oss-120b")
+        assert live_whisper == ["gq-shared-key-1"]
+        assert live_gpt == ["gq-shared-key-1"]
+
+
+def test_budget_reserve_fixed_cap_and_cascade_fallbacks_and_truncated_warning():
+    assert gemini_client.BUDGET_RESERVE_SHARE == 0.95
+    assert gemini_client._compute_usable_budget(180.0) == (171.0, 9.0)
+    assert gemini_client._compute_usable_budget(600.0) == (575.0, 25.0)
+    assert gemini_client._compute_usable_budget(2100.0) == (2075.0, 25.0)
+
+    # No mid-list cut silently accepted as complete
+    assert gemini_client._is_safe_truncated_draft("Протокол:\n- Глубина 5 мм") is False
+
+    # finish_reason="length" draft returned on exhaustion MUST carry visible incomplete warning
+    long_draft = ("Клинический этап обработки корневого канала зуба 36 выполняется под коффердамом с ирригацией гипохлоритом натрия. " * 14).strip()
+    assert len(long_draft) >= 1200
+
+    class _LenComp:
+        def create(self, **kwargs):
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content=long_draft), finish_reason="length")]
+            )
+
+    with (
+        tempfile.TemporaryDirectory() as tmpdir,
+        _patch_state_files(tmpdir),
+        patch.object(gemini_client, "cascade_for_context", return_value=[("gemini-3.5-flash-lite", "gemini")]),
+        patch.object(gemini_client, "provider_pool", return_value=["gk-1"]),
+        patch.object(gemini_client, "get_provider_client", return_value=SimpleNamespace(chat=SimpleNamespace(completions=_LenComp()))),
+        patch.object(gemini_client, "_sleep_with_status"),
+        patch.object(runtime_guard, "write_summary_status"),
+    ):
+        out = gemini_client.generate_text("Протокол 36", status_context={"kind": "pm_chat"}, timeout=60.0)
+    assert out is not None and out.truncated is True
+    assert "мог оборваться" in out.text
+
+    # Logical fallback completeness in cascade_for_context
+    with patch.object(gemini_client, "provider_pool", return_value=["k-1"]):
+        val_no_ar = gemini_client.cascade_for_context({"kind": "response_validator", "primary_provider": "gemini"})
+        val_names = [m for m, _ in val_no_ar]
+        for expected in ("gemini-3.1-flash-lite", "gemma-4-31b-it", "gemma-4-26b-a4b-it", "qwen/qwen3.8-27b", "deepseek-v4.1-flash"):
+            assert expected in val_names, f"Missing {expected} in response_validator: {val_names}"
+        val_ar_primary = gemini_client.cascade_for_context({"kind": "response_validator", "primary_provider": "agentrouter"})
+        assert all(p != "agentrouter" for _, p in val_ar_primary)
+
+        daily_names = [m for m, _ in gemini_client.cascade_for_context({"kind": "daily"})]
+        assert daily_names.index("openai/gpt-oss-120b") < daily_names.index("qwen/qwen3.8-27b")
+        assert "gemma-4-31b-it" in daily_names and "gemma-4-26b-a4b-it" in daily_names
+
+        vis_names = [m for m, _ in gemini_client.cascade_for_context({"kind": "vision"})]
+        for expected in ("gemini-3-flash-preview", "gemini-helium", "gemini-3.8-flash", "gemini-4-hydrogen", "gemini-3.6-flash", "meta-llama/llama-4-scout-17b-16e-instruct", "qwen/qwen3.8-27b", "deepseek-v4.1-flash"):
+            assert expected in vis_names, f"Missing {expected} in vision cascade: {vis_names}"
+
+        for kind in ("daemon_memory_pm", "daemon_memory", "protocol_extraction"):
+            names = [m for m, _ in gemini_client.cascade_for_context({"kind": kind})]
+            assert "gemini-helium" in names and "gemini-3.6-flash" in names
+
+        for kind in ("pm_web_lookup", "pm_chat"):
+            names = [m for m, _ in gemini_client.cascade_for_context({"kind": kind, "thinking_level": "HIGH"})]
+            assert "gemma-4-26b-a4b-it" in names
+
+
+def test_grounding_429_boundary_high_thinking_and_ffmpeg_timeout():
+    # 1. _ffmpeg_to honors optional timeout kwarg
+    seen_to = []
+    with (
+        patch.object(gemini_client, "ffmpeg_binary", return_value="ffmpeg"),
+        patch("subprocess.run", side_effect=lambda *a, **kw: seen_to.append(kw.get("timeout")) or (_ for _ in ()).throw(RuntimeError("stop"))),
+    ):
+        gemini_client._ffmpeg_to("in.ogg", "out.wav", ["-ar", "16000"], timeout=17.5)
+    assert seen_to == [17.5]
+
+    # 2. generate_google_grounding keeps HIGH thinking even when rem_call < 45s
+    #    and ignores request_id=req_429001 when detecting 429
+    seen_cfgs = []
+
+    class _FakeModels:
+        def __init__(self, key):
+            self.key = key
+
+        def generate_content(self, model=None, contents=None, config=None):
+            seen_cfgs.append((model, getattr(getattr(config, "thinking_config", None), "thinking_level", None)))
+            if len(seen_cfgs) == 1:
+                raise RuntimeError("HTTP 500 error request_id=req_429001")
+            return SimpleNamespace(text="Ответ EBM [1].", candidates=[])
+
+    class _FakeGenaiClient:
+        def __init__(self, api_key=None, http_options=None):
+            self.models = _FakeModels(api_key)
+
+        def close(self):
+            return None
+
+    class _FakeTypes:
+        Tool = staticmethod(lambda **kw: kw)
+        GoogleSearch = staticmethod(lambda: {})
+        HttpOptions = staticmethod(lambda **kw: SimpleNamespace(**kw))
+        ThinkingConfig = staticmethod(lambda **kw: SimpleNamespace(**kw))
+        GenerateContentConfig = staticmethod(lambda **kw: SimpleNamespace(**kw))
+
+    fake_google = SimpleNamespace(genai=SimpleNamespace(Client=_FakeGenaiClient, types=_FakeTypes))
+    with (
+        tempfile.TemporaryDirectory() as tmpdir,
+        _patch_state_files(tmpdir),
+        patch.dict(sys.modules, {"google": fake_google, "google.genai": fake_google.genai, "google.genai.types": _FakeTypes}),
+        patch.object(gemini_client.config, "GOOGLE_KEYS", ["gk-g-1"]),
+        patch.object(gemini_client, "_GROUNDING_CACHE", {}),
+        patch.object(gemini_client, "_GROUNDING_KEY_COOLDOWNS", {}),
+        patch.object(gemini_client, "note_key_failure", return_value="request_failed"),
+    ):
+        res, err = gemini_client.generate_google_grounding("EBM query unique test", timeout=25.0)
+    assert err is None and res and "Ответ EBM" in res["text"]
+    assert all(level == "HIGH" for _, level in seen_cfgs if level is not None)
+    assert len(gemini_client._GROUNDING_KEY_COOLDOWNS) == 0
 
 
 if __name__ == "__main__":

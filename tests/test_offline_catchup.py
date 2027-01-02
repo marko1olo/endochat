@@ -369,6 +369,7 @@ async def run_all():
 
     async def spy_direct_ask(cli, ev, q):
         caught_asks.append((ev.message.id, q))
+        assistant.REPLIED_MSG_IDS[ev.message.id] = True
 
     assistant.handle_group_direct_ask = spy_direct_ask
     assistant.REPLIED_MSG_IDS.pop(1002, None)

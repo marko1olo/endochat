@@ -465,6 +465,8 @@ class TestDisputeAndHighlightPings(unittest.IsolatedAsyncioTestCase):
                 "chat_attribution_ok": {"type": "noul", "noul": 0.94},
                 "clinical_anatomy_and_facts_ok": {"type": "noul", "noul": 0.93},
                 "recent_pm_consistent": {"type": "noul", "noul": 0.95},
+                "no_unsafe_or_toxic_advice": {"type": "noul", "noul": 0.95},
+                "style_no_cliche_ok": {"type": "noul", "noul": 0.94},
             }, None)),
         )
         self.patch_http = patch(
@@ -834,13 +836,15 @@ class TestDisputeAndHighlightPings(unittest.IsolatedAsyncioTestCase):
         clear_unreachable_user(998877)
 
     def test_validate_linker_text_strips_p_tags_and_blocks_hallucinations(self):
-        """_validate_linker_text конвертирует <p> в валидный Telegram HTML и отсекает 'я бы'/артефакты."""
+        """_validate_linker_text конвертирует <p> в валидный Telegram HTML, отсекает 'я бы' и пропускает предупреждения о токсичных методах."""
         clean = group_pm_linker._validate_linker_text("<p>Привет! В чате разбирают <b>обтурацию 3.6</b> и выбор силера.</p>")
         self.assertIsNotNone(clean)
         self.assertNotIn("<p>", clean)
         self.assertIn("<b>обтурацию 3.6</b>", clean)
-        # Вырезанный инцидент-специфичный мусор ("файлы кросса"/"биокерамический сеял") удалён из regex-чёрного списка;
-        # проверяем реальные гардрейлы: запрет "я бы" и чистку <p>-тегов.
+        # Легитимные предупреждения против резорцин-формалина, мышьяка и солкосерила НЕ рубятся regex-списком
+        for warn_term in ("резорцин-формалин", "мышьяк", "солкосерил"):
+            warn_msg = f"В чате коллеги напомнили, что {warn_term} давно устарел и токсичен."
+            self.assertIsNotNone(group_pm_linker._validate_linker_text(warn_msg), warn_term)
         self.assertIsNone(group_pm_linker._validate_linker_text("Я бы закрывал перфорацию без изоляции сразу цементом."))
 
     async def test_is_eligible_recipient_fails_closed_on_db_error(self):
@@ -981,6 +985,8 @@ class TestDisputeAndHighlightPings(unittest.IsolatedAsyncioTestCase):
             "chat_attribution_ok",
             "clinical_anatomy_and_facts_ok",
             "recent_pm_consistent",
+            "no_unsafe_or_toxic_advice",
+            "style_no_cliche_ok",
         }
         for qid, q in questions.items():
             assert q.get("type") == "noul", f"Bad type for {qid}"
@@ -1062,6 +1068,8 @@ class TestDisputeAndHighlightPings(unittest.IsolatedAsyncioTestCase):
                 "chat_attribution_ok": {"type": "noul", "noul": 0.93},
                 "clinical_anatomy_and_facts_ok": {"type": "noul", "noul": 0.92},
                 "recent_pm_consistent": {"type": "noul", "noul": pm_ok},
+                "no_unsafe_or_toxic_advice": {"type": "noul", "noul": 0.95},
+                "style_no_cliche_ok": {"type": "noul", "noul": 0.94},
             }, None
 
         sent = []
@@ -1101,19 +1109,32 @@ class TestDisputeAndHighlightPings(unittest.IsolatedAsyncioTestCase):
         }
         thread_lines = "[msg_id=1 | Д-р А] В hyperDENT шаг 0,045"
 
-        # Проверка границ LINKER_DECISION_MIN_PROB и всех 3 ортогональных ключей
+        # Проверка границ LINKER_DECISION_MIN_PROB и всех 5 ортогональных ключей
+        def _ok5(**overrides):
+            base = {
+                "chat_attribution_ok": {"noul": 0.95},
+                "clinical_anatomy_and_facts_ok": {"noul": 0.95},
+                "recent_pm_consistent": {"noul": 0.95},
+                "no_unsafe_or_toxic_advice": {"noul": 0.95},
+                "style_no_cliche_ok": {"noul": 0.95},
+            }
+            base.update(overrides)
+            return base
+
         cases = [
-            ({"chat_attribution_ok": {"noul": 0.40}, "clinical_anatomy_and_facts_ok": {"noul": 0.95}, "recent_pm_consistent": {"noul": 0.95}}, False, "decisions_ungrounded_chat"),
-            ({"chat_attribution_ok": {"noul": 0.95}, "clinical_anatomy_and_facts_ok": {"noul": 0.45}, "recent_pm_consistent": {"noul": 0.95}}, False, "decisions_ungrounded_clinical"),
-            ({"chat_attribution_ok": {"noul": 0.95}, "clinical_anatomy_and_facts_ok": {"noul": 0.95}, "recent_pm_consistent": {"noul": 0.30}}, False, "decisions_pm_inconsistent"),
-            ({"chat_attribution_ok": {"noul": 0.69}, "clinical_anatomy_and_facts_ok": {"noul": 0.95}, "recent_pm_consistent": {"noul": 0.95}}, False, "decisions_ungrounded_chat"),
-            ({"chat_attribution_ok": {"noul": 0.70}, "clinical_anatomy_and_facts_ok": {"noul": 0.70}, "recent_pm_consistent": {"noul": 0.70}}, True, "decisions_ok"),
+            (_ok5(chat_attribution_ok={"noul": 0.40}), False, "decisions_ungrounded_chat"),
+            (_ok5(clinical_anatomy_and_facts_ok={"noul": 0.45}), False, "decisions_ungrounded_clinical"),
+            (_ok5(recent_pm_consistent={"noul": 0.30}), False, "decisions_pm_inconsistent"),
+            (_ok5(no_unsafe_or_toxic_advice={"noul": 0.25}), False, "decisions_unsafe_toxic_advice"),
+            (_ok5(style_no_cliche_ok={"noul": 0.20}), False, "decisions_style_cliche"),
+            (_ok5(chat_attribution_ok={"noul": 0.69}), False, "decisions_ungrounded_chat"),
+            ({k: {"noul": 0.70} for k in ("chat_attribution_ok", "clinical_anatomy_and_facts_ok", "recent_pm_consistent", "no_unsafe_or_toxic_advice", "style_no_cliche_ok")}, True, "decisions_ok"),
             ({"chat_attribution_ok": {"noul": 0.95}, "clinical_anatomy_and_facts_ok": {"noul": 0.95}}, False, "decisions_incomplete"),
-            ({"chat_attribution_ok": {"noul": float("nan")}, "clinical_anatomy_and_facts_ok": {"noul": 0.95}, "recent_pm_consistent": {"noul": 0.95}}, False, "decisions_incomplete"),
-            ({"chat_attribution_ok": {"noul": True}, "clinical_anatomy_and_facts_ok": {"noul": 0.95}, "recent_pm_consistent": {"noul": 0.95}}, False, "decisions_incomplete"),
+            (_ok5(chat_attribution_ok={"noul": float("nan")}), False, "decisions_incomplete"),
+            (_ok5(chat_attribution_ok={"noul": True}), False, "decisions_incomplete"),
         ]
         for ans, expected_ok, expected_prefix in cases:
-            async def _dec(ev, qs, timeout=10.0, _ans=ans):
+            async def _dec(ev, qs, timeout=25.0, _ans=ans):
                 self._assert_linker_decisions_schema(qs)
                 return _ans, None
             with patch("group_pm_linker.create_decision_async", side_effect=_dec):
@@ -1146,12 +1167,14 @@ class TestDisputeAndHighlightPings(unittest.IsolatedAsyncioTestCase):
 
         dec_calls = []
 
-        async def _fail_chat_dec(ev, qs, timeout=10.0):
+        async def _fail_chat_dec(ev, qs, timeout=25.0):
             dec_calls.append(ev)
             return {
                 "chat_attribution_ok": {"type": "noul", "noul": 0.20},
                 "clinical_anatomy_and_facts_ok": {"type": "noul", "noul": 0.90},
                 "recent_pm_consistent": {"type": "noul", "noul": 0.95},
+                "no_unsafe_or_toxic_advice": {"type": "noul", "noul": 0.95},
+                "style_no_cliche_ok": {"type": "noul", "noul": 0.95},
             }, None
 
         async def fake_llm(prompt, ctx, timeout=30.0):
@@ -1259,12 +1282,14 @@ class TestDisputeAndHighlightPings(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(len(huge_chat), 15000)
         captured_ev = []
 
-        async def _capture_dec(ev, _qs, timeout=10.0):
+        async def _capture_dec(ev, _qs, timeout=25.0):
             captured_ev.append(ev)
             return {
                 "chat_attribution_ok": {"type": "noul", "noul": 0.94},
                 "clinical_anatomy_and_facts_ok": {"type": "noul", "noul": 0.93},
                 "recent_pm_consistent": {"type": "noul", "noul": 0.95},
+                "no_unsafe_or_toxic_advice": {"type": "noul", "noul": 0.95},
+                "style_no_cliche_ok": {"type": "noul", "noul": 0.95},
             }, None
 
         triage = {
@@ -1281,6 +1306,75 @@ class TestDisputeAndHighlightPings(unittest.IsolatedAsyncioTestCase):
         self.assertLessEqual(len(captured_ev[0]), 12000)
         self.assertIn("=== RECENT_PM ===", captured_ev[0])
         self.assertIn("Это не мой случай!", captured_ev[0])
+
+    async def test_lane4_bot_ru_exclusion_head_tail_body_and_4_highlight_recipients(self):
+        """
+        1) Russian sender_name='бот' исключается в _extract_recent_group_messages, _load_recent_pm_context и _is_meaningful_pm_history.
+        2) Длинный body сохраняет хвост (клинические уточнения) в _extract_recent_group_messages (>480 chars).
+        3) Механика Б рассылает до MAX_HIGHLIGHT_RECIPIENTS_DEFAULT (4), а не жестко [:2].
+        4) Таймауты Decisions (25.0) и pm_ping_triage (90.0) увеличены.
+        """
+        import inspect
+        sig = inspect.signature(group_pm_linker._verify_linker_grounding_decisions)
+        self.assertEqual(sig.parameters["timeout"].default, 25.0)
+
+        now_msk = datetime(2026, 12, 26, 14, 0, 0)
+        fresh_utc_str = (now_msk - timedelta(hours=3, minutes=20)).strftime("%Y-%m-%d %H:%M:%S")
+        long_tail_body = ("Начальный клинический анамнез пациента. " * 25) + "ВАЖНОЕ_УТОЧНЕНИЕ_ХВОСТА_4_6"
+        rows = [
+            (9401, "Бот", "helper", "Ответ бота по 3.6", "", fresh_utc_str, None, None, 777),
+            (9402, "Д-р А", "dr_a", long_tail_body, "", fresh_utc_str, None, None, 101),
+            (9403, "Д-р Б", "dr_b", "Согласен, проверяем обтурацию 4.6.", "", fresh_utc_str, 9402, None, 102),
+        ]
+        extracted = group_pm_linker._extract_recent_group_messages(rows, now_msk)
+        by_id = {m["msg_id"]: m for m in extracted}
+        self.assertTrue(by_id[9401]["is_bot"])
+        self.assertIn("ВАЖНОЕ_УТОЧНЕНИЕ_ХВОСТА_4_6", by_id[9402]["text"])
+        self.assertFalse(group_pm_linker._is_meaningful_pm_history([{"sender_name": "бот", "text": "Кейс по эндодонтии 3.6"}]))
+
+        with patch.object(group_pm_linker.database, "get_last_pm_messages", AsyncMock(return_value=[{"sender_name": "бот", "text": "Автоответ бота"}])):
+            ctx = await group_pm_linker._load_recent_pm_context(888)
+        self.assertTrue(ctx.startswith("Ассистент:"))
+
+        await database.init_db()
+        now_aware = now_msk.replace(tzinfo=timezone(timedelta(hours=3)))
+        await database.save_message(9501, 111, "Д-р А", None, "Перфорация 4.6 и выбор биокерамики при экссудате", now_aware - timedelta(minutes=25))
+        await database.save_message(9502, 112, "Д-р Б", None, "При кровоточивости сначала гемостаз, затем МТА.", now_aware - timedelta(minutes=15), reply_to_msg_id=9501)
+        await database.save_message(9503, 111, "Д-р А", None, "Уточняю: экссудат умеренный, коффердам стоит.", now_aware - timedelta(minutes=10), reply_to_msg_id=9502)
+
+        pings = {}
+        for uid in (401, 402, 403, 404):
+            pings[str(uid)] = {"bot_id": 7971556097, "last_activity": (now_msk - timedelta(days=3)).isoformat()}
+            await database.save_pm_message(uid, "User", "Вопрос по эндодонтии 4.6")
+            await database.save_user_memory(uid, specialty="Эндодонтист", clinical_summary="Перелечивание каналов")
+        self._write_state({"pm_pings": pings})
+
+        triage_timeouts = []
+
+        async def fake_llm(prompt, ctx, timeout=30.0):
+            if ctx.get("kind") == "pm_ping_triage":
+                triage_timeouts.append(timeout)
+                return _DummyLlmResp(json.dumps({
+                    "is_dispute_or_gold": True,
+                    "mode": "highlight",
+                    "topic": "Биокерамика 4.6",
+                    "dispute_summary": "Гемостаз перед МТА.",
+                    "root_msg_id": 9501,
+                    "participant_ids": [111, 112],
+                    "specialty_tags": ["эндодонтия"],
+                }, ensure_ascii=False)), None
+            return _DummyLlmResp("В чате разбирают перфорацию 4.6: сначала гемостаз, потом МТА."), None
+
+        class MockBot:
+            async def send_message(self, *args, **kwargs):
+                return MagicMock(id=1)
+
+        with patch("group_pm_linker.generate_gemini_text_async", side_effect=fake_llm), \
+             patch("assistant.is_ping_quiet_hours", return_value=False), \
+             patch("assistant.get_msk_now", return_value=now_msk):
+            res = await evaluate_and_send_dispute_and_highlight_pings(MockBot(), now=now_msk)
+        self.assertEqual(triage_timeouts, [90.0])
+        self.assertEqual(sorted(res["highlight_recipients"]), [401, 402, 403, 404])
 
 
 if __name__ == "__main__":

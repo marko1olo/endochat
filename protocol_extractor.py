@@ -112,41 +112,17 @@ _QUESTION_INQUIRY_STARTERS = (
 
 def is_protocol_candidate(text: str) -> bool:
     """
-    Быстрый фильтр: определяет, содержит ли текст подробное описание клинического протокола.
-    Исключает клинические вопросы врачей, споры и короткие реплики.
-    Защищен от ReDoS и перерасхода памяти на гигантских сообщениях.
+    Минимальный фильтр длины перед Decisions API пре-гейтом (`is_protocol`).
+    Не отсекает ненумерованные и украиноязычные протоколы и не режет текст по [:8000].
     """
-    if not text:
+    if not text or not isinstance(text, str):
         return False
     stripped = text.strip()
-    if len(stripped) < 120:
+    if len(stripped) < 80:
         return False
-
-    # Защита от ReDoS и перерасхода памяти: анализируем первые 8000 символов
-    t_lower = stripped[:8000].lower()
-
-    has_numbered_steps = bool(re.search(r'(?:^|\n|\s)(?:[1-9][\.\)]\s*|(?:i|ii|iii|iv|v)[\.\)]\s*|\bэтап\s*[1-9]|\bшаг\s*[1-9]|\b[1-9]\s*этап|\b[1-9]\s*шаг)', t_lower))
-    if len(stripped) < 180 and not has_numbered_steps:
-        return False
-
-    # 1. Отсекаем вопросы (если есть нумерованные шаги — протокол может начинаться с «Коллеги, подскажите...» или заканчиваться вопросом о дополнениях)
-    if not has_numbered_steps:
-        if any(t_lower.startswith(starter) or f"коллеги, {starter}" in t_lower[:70] for starter in _QUESTION_INQUIRY_STARTERS):
-            return False
-        if t_lower.endswith("?") and "?" not in t_lower[:-1] and len(t_lower.splitlines()) <= 3:
-            return False
-        if t_lower.count("?") >= 2:
-            return False
-
-    # 2. Процедурные стоматологические термины
-    has_proc_term = any(term in t_lower for term in _DENTAL_PROCEDURAL_TERMS)
-    if not has_proc_term:
-        return False
-
-    # 3. Маркеры алгоритма/шагов
-    has_step_marker = any(marker in t_lower for marker in _STEP_MARKERS)
-
-    return has_step_marker or has_numbered_steps
+    # Отсекаем строки без реальной прозы (ссылки/пунктуация/односложный мусор),
+    # остальное оценивает Decisions API `is_protocol`.
+    return len(stripped.split()) >= 8
 
 
 def _clean_json_str(text: str) -> Optional[dict]:
@@ -272,7 +248,7 @@ async def extract_protocol_from_text_async(
     try:
         import gemini_client as _gc_dec
         _dec_ans, _dec_err = await _gc_dec.create_decision_async(
-            text[:12000],
+            text[:24000],
             {
                 "is_protocol": {
                     "type": "noul",
@@ -311,7 +287,7 @@ async def extract_protocol_from_text_async(
 
 <text>
 
-{text[:12000]}
+{text[:24000]}
 
 </text>
 

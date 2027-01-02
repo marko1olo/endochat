@@ -214,6 +214,16 @@ PROTOCOL_ALVEOLITIS_DRY_SOCKET = (
     "• Контрольный осмотр через 24–48 часов."
 )
 
+def _has_unnegated_match(pattern: str, text: str) -> bool:
+    """True, если паттерн найден без ближайшего отрицания ('не', 'нет', 'без') в той же клаузе."""
+    for m in re.finditer(pattern, text):
+        prefix = text[max(0, m.start() - 18):m.start()]
+        if re.search(r'(?:^|[\s,;:—–-])(?:не|нет|без|отсутств\w*)(?:\s+ничего)?\s+$', prefix):
+            continue
+        return True
+    return False
+
+
 def get_routine_clinical_protocol(query: str) -> Optional[str]:
     """
     Распознаёт 10 базовых рутинных клинических сценариев врача у кресла.
@@ -223,11 +233,26 @@ def get_routine_clinical_protocol(query: str) -> Optional[str]:
         return None
     lower = query.lower().strip()
 
-    # 1. Альвеолит (сухая лунка 3-й день)
-    if (
-        re.search(r'\b(?:альвеолит\w*|сухая\s+лунк\w*|альвожил\w*|alvogyl)\b', lower)
-        or (re.search(r'\b(?:лунк\w*|после\s+удалени\w*)\b', lower) and re.search(r'\b(?:болит|запах|пульсир\w*|распад\w*|3\s*день|3-й\s*день|3\s*дня)\b', lower))
-    ):
+    # Неотложные осложнения (выведение силера в канал / за апекс, травма NAI) не перехватываем рутинной карточкой сравнения силеров.
+    _is_sealer_extrusion = bool(
+        re.search(r'\b(?:силер\w*|материал\w*|гуттаперч\w*|ah\s+plus|ах\s+плюс|биокерамик\w*)\b', lower)
+        and re.search(r'\b(?:выведен\w*|вывел\w*|вышел\w*|выход\w*|попал\w*|экструзи\w*|за\s+апекс\w*|нижнечелюстн\w*\s+канал\w*|мандибулярн\w*\s+канал\w*|nai|парестез\w*|онемен\w*|поврежд\w*\s+нерв\w*)\b', lower)
+    )
+    if _is_sealer_extrusion:
+        return None
+
+    # 1. Альвеолит (сухая лунка 3-й день) — с защитой от отрицаний ("не болит", "нет запаха")
+    _has_dry_socket_term = _has_unnegated_match(r'\b(?:альвеолит\w*|сухая\s+лунк\w*|альвожил\w*|alvogyl)\b', lower)
+    _has_socket_ctx = bool(re.search(r'\b(?:лунк\w*|после\s+удалени\w*)\b', lower))
+    _has_unnegated_symptom = (
+        _has_unnegated_match(r'\b(?:болит|боль\w*|запах\w*|пульсир\w*|распад\w*)\b', lower)
+    )
+    _has_negated_pain_only = (
+        bool(re.search(r'\b(?:не\s+болит|ничего\s+не\s+болит|без\s+бол\w*|нет\s+бол\w*|не\s+пульсир\w*|без\s+запах\w*|нет\s+запах\w*|зажива\w*)\b', lower))
+        and not _has_unnegated_symptom
+    )
+    _has_day3_ctx = bool(re.search(r'\b(?:3\s*день|3-й\s*день|3\s*дня)\b', lower)) and not _has_negated_pain_only
+    if _has_dry_socket_term or (_has_socket_ctx and (_has_unnegated_symptom or _has_day3_ctx)):
         return PROTOCOL_ALVEOLITIS_DRY_SOCKET
 
     # 2. Фиксация циркония
@@ -244,10 +269,28 @@ def get_routine_clinical_protocol(query: str) -> Optional[str]:
     ):
         return PROTOCOL_EMAX_FIXATION
 
-    # 4. Атравматичное удаление и луночковое кровотечение
+    # 4. Атравматичное удаление и луночковое кровотечение — исключаем снятие швов и удаление пломбы/коронки/штифта
+    _is_suture_removal = bool(re.search(r'\b(?:снима\w*|снять|сняти\w*|убрать|удалени\w*)\s+шв\w*\b', lower))
+    _is_non_tooth_removal = bool(
+        re.search(
+            r'\bудалени\w*\s+(?:(?:старо\w*|временн\w*|дефектн\w*|сломан\w*|прежн\w*)\s+)*'
+            r'(?:пломб\w*|реставраци\w*|вкладк\w*|коронк\w*|мост\w*|штифт\w*|нерв\w*|пульп\w*|налет\w*|налёт\w*|камн\w*|цемент\w*|шв\w*)\b',
+            lower,
+        )
+    )
+    _has_explicit_extraction = bool(
+        re.search(r'\bэкстракци\w*\b', lower)
+        or (
+            re.search(r'\bудалени\w*\b', lower)
+            and not _is_non_tooth_removal
+        )
+    )
+    _has_bleeding_or_ext_kw = bool(re.search(r'\b(?:моляр\w*|кровотеч\w*|губк\w*|сгусток|атравматич\w*)\b', lower))
+    _has_non_removal_sutures = bool(re.search(r'\bшвы\b', lower)) and not _is_suture_removal
     if (
-        re.search(r'\b(?:удалени\w*|экстракци\w*)\b', lower)
-        and re.search(r'\b(?:моляр\w*|кровотеч\w*|губк\w*|швы|сгусток|атравматич\w*)\b', lower)
+        _has_explicit_extraction
+        and (_has_bleeding_or_ext_kw or _has_non_removal_sutures)
+        and not (_is_suture_removal and not re.search(r'\bкровотеч\w*\b', lower))
     ):
         return PROTOCOL_EXTRACTION_BLEEDING
 

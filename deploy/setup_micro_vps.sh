@@ -36,7 +36,7 @@ echo " [2/7] Обновление пакетов и установка сист�
 echo "=========================================================="
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
-apt-get install -y -qq python3 python3-venv python3-pip sqlite3 git curl ufw tar gzip tzdata
+apt-get install -y -qq python3 python3-venv python3-pip sqlite3 ffmpeg git curl ufw tar gzip tzdata
 
 # Установка часового пояса Europe/Moscow для корректного расписания дайджестов (REPORT_HOUR=22)
 timedatectl set-timezone Europe/Moscow 2>/dev/null || ln -sf /usr/share/zoneinfo/Europe/Moscow /etc/localtime
@@ -85,6 +85,9 @@ fi
 echo "=========================================================="
 echo " [6/7] Настройка периодического резервного копирования (Cron)"
 echo "=========================================================="
+touch /var/log/endochat_backup.log
+chown "$BOT_USER:$BOT_USER" /var/log/endochat_backup.log
+chmod 640 /var/log/endochat_backup.log
 CRON_JOB="0 * * * * cd $INSTALL_DIR && ./venv/bin/python3 scripts/snapshot_backup.py --create --tag hourly >> /var/log/endochat_backup.log 2>&1"
 (crontab -u "$BOT_USER" -l 2>/dev/null | grep -v "snapshot_backup.py" || true; echo "$CRON_JOB") | crontab -u "$BOT_USER" -
 
