@@ -2214,7 +2214,7 @@ async def triage_topic_and_format(
 {antidup_topics_hint}
 СТРОЖАЙШИЙ ЗАПРЕТ на бытовой юмор, кринж и материаловедческую зубрежку (марки стали, фазы циркония, доли миллиметров).
 Выдай СТРОГО JSON:
-{{"topic": "Краткая тема опроса на русском", "rationale": "Краткое обоснование выбора"}}
+{{"chat_evidence": "Короткий факт/цитата из обсуждения в чате на русском", "topic": "Краткая тема опроса на русском", "rationale": "Краткое обоснование выбора"}}
 """
                             try:
                                 status_ctx = {"kind": "poll_triage", "thinking_level": "LOW", "temperature": 0.2}
@@ -2293,6 +2293,7 @@ async def triage_topic_and_format(
 ЯЗЫК ОТВЕТА: СТРОГО РУССКИЙ. Все текстовые поля JSON — только на русском языке.
 Выдай строго JSON:
 {{
+  "chat_evidence": "Краткие факты/цитаты обсуждения из чата или 'нет'",
   "is_from_chat": true,
   "topic": "Краткая тема опроса",
   "category": "{rubric['category']}",
@@ -2445,10 +2446,15 @@ async def generate_poll_content(
 
     cat_display = CATEGORY_NAMES.get(triage.category, triage.category)
 
-    cognitive_arch = (
-        f"{clinical_cognitive_core.MASTER_COGNITIVE_ARCHITECTURE}\n{clinical_cognitive_core.POLL_DEBRIEF_ARCHITECTURE}\n"
-        if clinical_cognitive_core else ""
-    )
+    if clinical_cognitive_core:
+        _anat_guard = getattr(clinical_cognitive_core, "ANATOMY_ORIENTATION_GUARD_PROMPT", "")
+        cognitive_arch = (
+            f"{clinical_cognitive_core.MASTER_COGNITIVE_ARCHITECTURE}\n"
+            f"{clinical_cognitive_core.POLL_DEBRIEF_ARCHITECTURE}\n"
+            f"{_anat_guard}\n"
+        )
+    else:
+        cognitive_arch = ""
 
     prompt = f"""Ты — практикующий стоматолог с 15-летним стажем. Пишешь клинический опрос для своих коллег в {_poll_brand_name()}.
 {cognitive_arch}
@@ -2546,6 +2552,7 @@ discussion_seed_question:
 ЯЗЫК: ВСЕ ПОЛЯ JSON — СТРОГО НА РУССКОМ ЯЗЫКЕ. Никакого английского, китайского или иного языка в текстовых полях.
 ВЫДАЙ СТРОГО JSON БЕЗ MARKDOWN, БЕЗ ```json:
 {{
+  "reasoning_trace": "Скрытая самопроверка до формулировки опроса: анатомия/FDI (челюсть, каналы, поверхности), биологическая суть правильного ответа и почему каждый дистрактор — реальная, но менее оптимальная тактика (без карикатур)",
   "case_intro": "Краткая виньетка в кресле 1-3 предложения или null",
   "question": "Острый вопрос про следующий шаг — ≤ 250 символов",
   "options": [
@@ -2556,7 +2563,7 @@ discussion_seed_question:
   ],
   "correct_option_id": 0,
   "explanation_brief": "Резкий вердикт — ≤ 200 символов",
-  "explanation_deep": "3–4 предложения: конкретный протокол/исследование + почему правильно + почему неверные варианты понятны но хуже",
+  "explanation_deep": "3–4 предложения: биологическое/биомеханическое обоснование + почему правильно + почему альтернативные тактики проигрывают (без штампов ESE/AAE/Cochrane)",
   "discussion_seed_question": "Острый клинический вопрос к чату для вечернего обсуждения (без обращения «коллеги») — ≤ 300 символов"
 }}
 """
@@ -2596,7 +2603,7 @@ async def review_poll_quality(
     timeout: float = 85.0
 ) -> Tuple[bool, List[str]]:
     """
-    Шаг 3.5 пайплайна — клинический контроль качества (11 критериев).
+    Шаг 3.5 пайплайна — клинический контроль качества (14 критериев).
 
     Выполняет независимый LLM-вызов для проверки сгенерированного опроса
     на галлюцинации, межсекционные ошибки, перегруз соматикой и структурные дефекты.
@@ -2619,7 +2626,7 @@ async def review_poll_quality(
     poll_type = payload.poll_type.value if payload.poll_type else "quiz"
 
     review_prompt = f"""Ты — главный врач-редактор клинического телеграм-канала для практикующих стоматологов.
-Тебе на проверку поступил автоматически сгенерированный опрос. Оцени его по 12 универсальным критериям.
+Тебе на проверку поступил автоматически сгенерированный опрос. Оцени его по 14 универсальным критериям.
 
 КАТЕГОРИЯ ОПРОСА: {cat_display} (код: {category})
 ТИП: {poll_type}
@@ -2704,16 +2711,17 @@ async def review_poll_quality(
     - Заведомо бредовые или шуточные варианты, превращающие викторину в тест с 1 очевидным ответом и 3 глупыми заглушками.
     Если среди вариантов есть хотя бы один карикатурный/глупый дистрактор → REJECT.
 
-ЕСЛИ ДЕФЕКТОВ НЕТ — верни PASS. Не придирайся к стилю, опечаткам, выбору FDI-номера зуба.
+ЕСЛИ ДЕФЕКТОВ НЕТ — верни PASS. Не придирайся к стилю и мелким опечаткам, НО проверяй анатомическую и FDI-корректность (челюсть, допустимые каналы и поверхности).
 Если REJECT — опиши дефекты кратко и конкретно, чтобы автор мог исправить каждый.
 
 ЯЗЫК ДЕФЕКТОВ: СТРОГО РУССКИЙ. Поле "defects" — только на русском языке.
 Ответь СТРОГО валидным JSON (без markdown, без пояснений):
+Сначала заполни краткий аудит ключевых критериев ("criteria_audit"), затем вынеси "verdict" и список "defects".
 Если дефектов нет:
-{{"verdict": "PASS", "defects": []}}
+{{"criteria_audit": "Кратко по 14 критериям (FDI/анатомия, дилемма, EBM, дистракторы, отсутствие зубрежки и штампов): нарушений нет", "verdict": "PASS", "defects": []}}
 
 Если есть нарушения:
-{{"verdict": "REJECT", "defects": ["описание дефекта 1", "описание дефекта 2"]}}
+{{"criteria_audit": "Какие критерии (по номерам) нарушены и почему", "verdict": "REJECT", "defects": ["описание дефекта 1", "описание дефекта 2"]}}
 """
 
     status_ctx = {"kind": "poll_clinical_review", "thinking_level": "HIGH", "temperature": 0.2}
@@ -2738,13 +2746,13 @@ async def review_poll_quality(
     try:
         result = json.loads(raw[start:end + 1], strict=False)
     except Exception as parse_exc:
-        verdict_m = re.search(r'"verdict"\s*:\s*"([^"]+)"', raw, re.IGNORECASE)
-        if verdict_m:
-            verdict_val = verdict_m.group(1).strip().upper()
+        verdict_matches = list(re.finditer(r'"verdict"\s*:\s*"([^"]+)"', raw, re.IGNORECASE))
+        if verdict_matches:
+            verdict_val = verdict_matches[-1].group(1).strip().upper()
             defects_list = []
-            defects_m = re.search(r'"defects"\s*:\s*\[(.*?)\]', raw, re.DOTALL)
-            if defects_m:
-                defects_raw = defects_m.group(1)
+            defects_matches = list(re.finditer(r'"defects"\s*:\s*\[(.*?)\]', raw, re.DOTALL))
+            if defects_matches:
+                defects_raw = defects_matches[-1].group(1)
                 defects_list = [
                     d.strip().strip('"').strip("'")
                     for d in re.split(r'",\s*"|\',\s*\'', defects_raw)
@@ -2757,11 +2765,12 @@ async def review_poll_quality(
 
     verdict = str(result.get("verdict", "")).strip().upper()
     defects: List[str] = result.get("defects", [])
+    audit_note = result.get("criteria_audit", "")
 
     if verdict != "PASS":
         logger.warning(
-            "Clinical reviewer REJECTED poll (category=%s, type=%s). Defects: %s",
-            category, poll_type, defects
+            "Clinical reviewer REJECTED poll (category=%s, type=%s). Audit: %s | Defects: %s",
+            category, poll_type, str(audit_note)[:300], defects
         )
         return False, defects or ["Опрос не прошёл клинический контроль качества"]
 

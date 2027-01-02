@@ -311,7 +311,53 @@ check("спасение объявлено в журнале",
 res_ok, _, _ = run(lambda m: Resp(GOOD))
 check("чистый ответ сбрасывает was_last_call_truncated() в False",
       res_ok == GOOD and gk.was_last_call_truncated() is False)
-# Проверка потолка Gemma 19000 символов (20k > 19k -> Gemma пропущена)
+print("\n[9b] CoT-поля ev/safe в схеме и фильтрация safe=omit")
+check("ev и safe присутствуют в схеме, не ломая обязательные c/f/s",
+      "ev" in item.properties and "safe" in item.properties and set(item.required or []) == {"c", "f", "s"},
+      f"{list(item.properties.keys())} / {item.required}")
+omit_payload = json.dumps({"facts": [
+    {"ev": "MSG_5: токсичная рекомендация", "safe": "omit", "c": "1.1.2", "f": "Мышьяк на пульпу", "s": [5]},
+    {"ev": "MSG_6: протокол ирригации", "safe": "ok", "c": "1.1.3", "f": "Ирригация 3% NaOCl.", "s": [6]},
+]}, ensure_ascii=False)
+verdict_omit, why_omit = gk.validate_fact_payload(omit_payload)
+check("safe=omit не валит валидный соседний факт по regex токсики", verdict_omit == "ok", f"{verdict_omit} / {why_omit}")
+# Red-Team проверка: нет дубля toxic_match; доверяем LLM safe="ok"|"warn", а без safe — assistant._has_toxic_practice
+neg_legacy = json.dumps({"facts": [{"c": "1.1.2", "f": "Не применять мышьяк при пульпите.", "s": [7]}]}, ensure_ascii=False)
+v_neg, w_neg = gk.validate_fact_payload(neg_legacy)
+check("без safe: отрицание 'Не применять мышьяк при пульпите.' не отклоняется", v_neg == "ok", f"{v_neg} / {w_neg}")
+solco_omit = json.dumps({"facts": [{"ev": "MSG_8: Солкосерил не рекомендован", "safe": "omit", "c": "1.1.2", "f": "Назначать Солкосерил при язвах слизистой.", "s": [8]}]}, ensure_ascii=False)
+v_sol_omit, w_sol_omit = gk.validate_fact_payload(solco_omit)
+check("safe=omit отбрасывает Солкосерил без regex-дубля", v_sol_omit == "ok", f"{v_sol_omit} / {w_sol_omit}")
+rf_legacy = json.dumps({"facts": [{"c": "1.1.2", "f": "Резорцин-формалин в каналы для мумификации.", "s": [11]}]}, ensure_ascii=False)
+v_rf, w_rf = gk.validate_fact_payload(rf_legacy)
+check("без safe: резорцин-формалин отклоняется через assistant._has_toxic_practice", v_rf == "contract", f"{v_rf} / {w_rf}")
+ars_legacy = json.dumps({"facts": [{"c": "1.1.2", "f": "Вместо устаревшего подхода ставим мышьяковистую пасту.", "s": [9]}]}, ensure_ascii=False)
+v_ars, w_ars = gk.validate_fact_payload(ars_legacy)
+check("без safe: 'Вместо устаревшего подхода ставим мышьяковистую пасту.' отклоняется", v_ars == "contract", f"{v_ars} / {w_ars}")
+warn_explicit = json.dumps({"facts": [{"ev": "MSG_10: историческое предупреждение", "safe": "warn", "c": "1.1.2", "f": "Мышьяк вызывает некроз кости и не применяется.", "s": [10]}]}, ensure_ascii=False)
+v_warn, w_warn = gk.validate_fact_payload(warn_explicit)
+check("safe=warn принимается без повторной regex-проверки", v_warn == "ok", f"{v_warn} / {w_warn}")
+# Проверка per-request timeout 120s (поднято с 60s)
+_TIMEOUTS_SEEN = []
+class _CapModels:
+    def generate_content(self, model=None, contents=None, config=None):
+        return Resp(GOOD)
+class _CapClient:
+    def __init__(self, api_key=None, http_options=None):
+        _TIMEOUTS_SEEN.append(getattr(http_options, "timeout", None))
+        self.models = _CapModels()
+_saved_genai = gk.genai
+_reset_gk_cooldowns()
+gk.genai = type("G", (), {"Client": _CapClient})()
+try:
+    CLOCK.now = 1000.0
+    gk.generate_fact_json("промпт с длинной пачкой")
+finally:
+    gk.genai = _saved_genai
+check("per-request timeout > 60s (120s = 120000ms) для thinking HIGH",
+      bool(_TIMEOUTS_SEEN) and _TIMEOUTS_SEEN[0] is not None and _TIMEOUTS_SEEN[0] >= 100_000,
+      f"got {_TIMEOUTS_SEEN}")
+# Проверка пропуска Gemma 4 при переполнении 16K TPM
 _reset_gk_cooldowns()
 REQUESTS.clear()
 LOG.rows.clear()

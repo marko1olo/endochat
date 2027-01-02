@@ -493,8 +493,8 @@ class TestCommandResolverAndTypos(unittest.IsolatedAsyncioTestCase):
             code = f.read()
 
         # Проверяем наличие блока осведомленности
-        self.assertIn("ОСВЕДОМЛЕННОСТЬ О СЕРВИСНЫХ ВОЗМОЖНОСТЯХ", code)
-        self.assertIn("Калькулятор анестезии и доз", code)
+        self.assertIn("Осведомлённость о возможностях и мягкий роутинг при опечатках", code)
+        self.assertIn("анестезия и дозы", code)
         self.assertIn("/calc", code)
         self.assertIn("/anes", code)
         self.assertIn("/web", code)
@@ -506,7 +506,7 @@ class TestCommandResolverAndTypos(unittest.IsolatedAsyncioTestCase):
         self.assertIn("/support", code)
         self.assertNotIn("@sagishida", code)
         self.assertIn("@matveyihinib", code)
-        self.assertIn("МЯГКИЙ РОУТИНГ ПРИ ОПЕЧАТКАХ", code)
+        self.assertIn("При опечатках или запросах русскими словами", code)
 
 
 class TestUXPolishAndBugFixes(unittest.IsolatedAsyncioTestCase):

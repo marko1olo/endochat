@@ -183,6 +183,65 @@ check("is_protocol_candidate детектирует наличие проток�
 safe_md = protocol_extractor._safe_html_text("Пациент принимал ***Амоксициллин*** и **Ибупрофен** 2 * 2 мл.")
 check("_safe_html_text корректно форматирует теги без ReDoS", "<b><i>Амоксициллин</i></b>" in safe_md and "<b>Ибупрофен</b>" in safe_md)
 
+print("\n[10] CoT-first safety gate в extract_protocol_from_text_async и IFU/AHA правки")
+import asyncio as _asyncio
+from unittest.mock import AsyncMock as _AsyncMock, patch as _patch
+from types import SimpleNamespace as _NS
+
+async def _test_pe_safety():
+    sample = "Протокол обработки: Этап 1: изоляция коффердамом и препарирование полости. Этап 2: протравливание эмали 15 сек и бондинг 20 сек."
+    unsafe_json = json.dumps({
+        "source_evidence": "Автор предлагает мышьяковистую пасту на 7 дней",
+        "clinical_safety": "unsafe_or_deprecated",
+        "is_protocol": True,
+        "title": "Девитализация мышьяком",
+        "category": "Эндодонтия",
+        "steps": [{"step": 1, "name": "Паста", "description": "Мышьяк"}, {"step": 2, "name": "Пломба", "description": "Временная"}],
+    }, ensure_ascii=False)
+    caution_unsafe_json = json.dumps({
+        "source_evidence": "Нестандартный тег caution_unsafe с мышьяком",
+        "clinical_safety": "caution_unsafe",
+        "is_protocol": True,
+        "title": "Девитализация",
+        "category": "Эндодонтия",
+        "steps": [{"step": 1, "name": "Паста", "description": "Мышьяковистая паста"}, {"step": 2, "name": "Пломба", "description": "Временная"}],
+    }, ensure_ascii=False)
+    nonstandard_toxic_json = json.dumps({
+        "source_evidence": "Старый тег review_needed с мышьяком",
+        "clinical_safety": "review_needed",
+        "is_protocol": True,
+        "title": "Старый протокол",
+        "category": "Эндодонтия",
+        "steps": [{"step": 1, "name": "Паста", "description": "Мышьяк"}, {"step": 2, "name": "Пломба", "description": "Временная"}],
+    }, ensure_ascii=False)
+    safe_json = json.dumps({
+        "source_evidence": "Этап 1 изоляция и Этап 2 протравливание с экспозициями 15 и 20 сек",
+        "clinical_safety": "safe",
+        "is_protocol": True,
+        "title": "Селективное травление",
+        "category": "Терапия",
+        "steps": [{"step": 1, "name": "Изоляция", "description": "Коффердам"}, {"step": 2, "name": "Травление", "description": "15 сек"}],
+    }, ensure_ascii=False)
+    with _patch("gemini_client.create_decision_async", new=_AsyncMock(return_value=({"is_protocol": {"noul": 0.9}}, None))):
+        with _patch.object(protocol_extractor, "generate_gemini_text_async", new=_AsyncMock(return_value=(_NS(text=unsafe_json), None))):
+            r_unsafe = await protocol_extractor.extract_protocol_from_text_async(sample, source_msg_id=1)
+        with _patch.object(protocol_extractor, "generate_gemini_text_async", new=_AsyncMock(return_value=(_NS(text=caution_unsafe_json), None))):
+            r_caution = await protocol_extractor.extract_protocol_from_text_async(sample, source_msg_id=3)
+        with _patch.object(protocol_extractor, "generate_gemini_text_async", new=_AsyncMock(return_value=(_NS(text=nonstandard_toxic_json), None))):
+            r_review = await protocol_extractor.extract_protocol_from_text_async(sample, source_msg_id=4)
+        with _patch.object(protocol_extractor, "generate_gemini_text_async", new=_AsyncMock(return_value=(_NS(text=safe_json), None))):
+            r_safe = await protocol_extractor.extract_protocol_from_text_async(sample, source_msg_id=2)
+    return r_unsafe, r_caution, r_review, r_safe
+
+_r_u, _r_c, _r_rv, _r_s = _asyncio.run(_test_pe_safety())
+check("extract_protocol_from_text_async отклоняет clinical_safety=unsafe_or_deprecated", _r_u is None)
+check("extract_protocol_from_text_async отклоняет clinical_safety=caution_unsafe", _r_c is None)
+check("extract_protocol_from_text_async отклоняет нестандартный clinical_safety при токсичном содержимом", _r_rv is None)
+check("extract_protocol_from_text_async пропускает clinical_safety=safe", _r_s is not None and _r_s.get("title") == "Селективное травление")
+emax_p = next((p for p in all_seeded if "E.max" in p["title"]), None)
+check("E.max IFU: 4.5–5% HF (не 4.5–9%)", emax_p is not None and "4.5–5%" in json.dumps(emax_p, ensure_ascii=False) and "4.5–9%" not in json.dumps(emax_p, ensure_ascii=False))
+check("AHA 2021 ИЭ: первая линия простой амоксициллин без Амоксиклава", proph_p is not None and "Флемоксин Солютаб / Амоксиклав" not in json.dumps(proph_p, ensure_ascii=False))
+
 print(f"\n{'='*62}\nPASSED: {len(PASS)}   FAILED: {len(FAIL)}")
 if FAIL:
     print("Провалено: " + ", ".join(FAIL))

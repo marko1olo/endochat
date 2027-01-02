@@ -279,6 +279,8 @@ _UPPER_JAW_MENTION_RE = re.compile(
     r'\b(?:верхн(?:ей|юю|яя|их|ие|ем|его|им|ими|ий)?\s+(?:челюст\w*|моляр\w*|премоляр\w*|зуб\w*|резц\w*|клык\w*|антагонист\w*|ряд\w*|дуг\w*)|сверху|maxill\w*)\b',
     re.IGNORECASE,
 )
+_MB2_TOKEN_RE = re.compile(r'\b(?:mb|мв)-?2\b', re.IGNORECASE)
+
 _GENERAL_ANATOMY_RULE_RE = re.compile(
     r'(?i)\b(?:только|лишь|лише|тільки|исключительно|виключно|бывает|бывают|буває|бувають|встречается|зустрічається|характерн\w*)\b[^.!?;]{0,40}\b(?:верхн|нижн|maxill|mandib)\w*'
 )
@@ -434,17 +436,20 @@ def verify_and_guard_anatomy(
     def _has_opposing_tooth_near(seg_text: str, pos: int, expected_jaw: str, end_pos: Optional[int] = None) -> bool:
         win_before = seg_text[max(0, pos - 22):pos]
         win_after = seg_text[end_pos:min(len(seg_text), end_pos + 24)] if end_pos is not None else ""
-        # Пост-окно: «нёбная поверхность резца 12» / «язычная стенка зуба 36»
-        for _tm in re.finditer(r'(?<![\d.,])([1-4][1-8]|[5-8][1-5])\b(?![\d.,])', win_before):
+        # Поддержка точечной нотации FDI (2.6, 3.6) и слитной (26, 36) без ложных срабатываний на десятичные размеры (12.5, 2.6 мм)
+        for _tm in re.finditer(r'(?<!\d)(?<!\d[.,])([1-4]\.?[1-8]|[5-8]\.?[1-5])\b(?!(?:[.,]\d|\d))', win_before):
             if _opposing_unit_tail_re.search(win_before[_tm.end():]):
                 continue
-            _inv = FDI_ANATOMY_INVARIANTS.get(int(_tm.group(1)))
+            _inv = FDI_ANATOMY_INVARIANTS.get(int(_tm.group(1).replace(".", "")))
             if _inv and _inv.jaw != expected_jaw:
                 return True
         if win_after:
-            _am = re.match(r'(?i)^\s*(?:зуб[а-яёіїєґ]*|резц[а-яё]*|клык[а-яё]*|премоляр[а-яё]*|моляр[а-яё]*|коронк[а-яё]*|имплант[а-яё]*|опор[а-яё]*)\s*([1-4][1-8]|[5-8][1-5])\b(?![\d.,])', win_after)
-            if _am:
-                _inv = FDI_ANATOMY_INVARIANTS.get(int(_am.group(1)))
+            _am = re.match(
+                r'(?i)^\s*(?:(?:в|у|на)\s+)?(?:зуб[а-яёіїєґ]*|резц[а-яё]*|клык[а-яё]*|премоляр[а-яё]*|моляр[а-яё]*|коронк[а-яё]*|имплант[а-яё]*|опор[а-яё]*)\s*([1-4]\.?[1-8]|[5-8]\.?[1-5])\b(?!(?:[.,]\d|\d))',
+                win_after,
+            )
+            if _am and not _opposing_unit_tail_re.search(win_after[_am.end():]):
+                _inv = FDI_ANATOMY_INVARIANTS.get(int(_am.group(1).replace(".", "")))
                 if _inv and _inv.jaw != expected_jaw:
                     return True
         return False
@@ -463,6 +468,28 @@ def verify_and_guard_anatomy(
             inv = FDI_ANATOMY_INVARIANTS.get(fdi)
             if not inv:
                 continue
+
+            mb2_forbidden = (
+                (bool(inv.permissible_canals) and "MB2" not in inv.permissible_canals)
+                or (not inv.permissible_canals and inv.jaw == "mandible")
+            )
+            if mb2_forbidden:
+                for m in _MB2_TOKEN_RE.finditer(seg_text):
+                    if _has_opposing_tooth_near(seg_text, m.start(), inv.jaw, m.end()):
+                        continue
+                    if _has_opposing_jaw_rule_near(seg_text, m.end(), inv.jaw):
+                        continue
+                    if not _is_negated_match(seg_text, m.start(), m.end()):
+                        matched_term = m.group(0).strip()
+                        ctx_win = seg_text[max(0, m.start() - 30):min(len(seg_text), m.end() + 30)].replace("\n", " ")
+                        if inv.jaw == "mandible":
+                            hint = "У нижних моляров второй мезиальный канал — MM (средний мезиальный), а не MB2."
+                        else:
+                            allowed = ", ".join(inv.permissible_canals)
+                            hint = f"Канал MB2 характерен для верхних моляров (16–18, 26–28). Допустимые каналы: {allowed}."
+                        violations.append(
+                            f"Зуб {fdi} ({inv.name_ru}): анатомическая ошибка '{matched_term}' [фрагмент: {ctx_win}]. {hint}"
+                        )
 
             if inv.jaw == "mandible":
                 for m in _MANDIBLE_FORBIDDEN_ROOT_RE.finditer(seg_text):
@@ -539,12 +566,49 @@ def verify_and_guard_anatomy(
     if not extract_fdi_teeth_from_text(text) and re.search(r'(?i)\bантагонист\w*\b', text):
         return True, []
 
-    if len(all_jaws) > 1 or _GENERAL_ANATOMY_RULE_RE.search(text):
-        clauses = [c.strip() for c in re.split(r"(?<=[.!?;])\s+|\n+|,\s*(?=(?:а|но|однако|зато|але|проте|зате)\b)", text, flags=re.IGNORECASE) if c.strip()]
+    def _mask_parenthetical_tooth_refs(seg_text: str) -> str:
+        """Маскирует пробелами скобочные ссылки на другой зуб (включая вложенные скобки,
+        напр. '(контакт с 1.6 (временная коронка))'), если внутри нет анатомического
+        термина (MB2, нёбный/язычный корень/поверхность)."""
+        if "(" not in seg_text or ")" not in seg_text:
+            return seg_text
+        chars = list(seg_text)
+        stack: list[int] = []
+        for idx, ch in enumerate(seg_text):
+            if ch == "(":
+                stack.append(idx)
+            elif ch == ")" and stack:
+                start = stack.pop()
+                if not stack:
+                    inner = seg_text[start:idx + 1]
+                    if (
+                        _MB2_TOKEN_RE.search(inner)
+                        or _MANDIBLE_FORBIDDEN_ROOT_RE.search(inner)
+                        or _MANDIBLE_FORBIDDEN_SURFACE_RE.search(inner)
+                        or _MAXILLA_FORBIDDEN_ROOT_RE.search(inner)
+                        or _MAXILLA_FORBIDDEN_SURFACE_RE.search(inner)
+                    ):
+                        continue
+                    if extract_fdi_teeth_from_text(inner):
+                        chars[start:idx + 1] = [" "] * (idx + 1 - start)
+        return "".join(chars)
+
+    if len(all_jaws) > 1 or len(target_teeth) > 1 or _GENERAL_ANATOMY_RULE_RE.search(text):
+        clauses = [
+            c.strip()
+            for c in re.split(
+                r"(?<=[.!?;])\s+|\n+|,\s*(?=(?:а|но|однако|зато|але|проте|зате)\b)"
+                r"|\s+(?:и|та)\s+(?=(?:(?:в|у|на|для)\s+)?(?:зуб\w*\s*)?(?:[1-4][.,\-]?[1-8]|[5-8][.,\-]?[1-5])\b)",
+                text,
+                flags=re.IGNORECASE,
+            )
+            if c.strip()
+        ]
         for clause in clauses:
-            c_teeth = extract_fdi_teeth_from_text(clause)
-            c_low = _has_non_occlusal_jaw(clause, _LOWER_JAW_MENTION_RE)
-            c_up = _has_non_occlusal_jaw(clause, _UPPER_JAW_MENTION_RE)
+            clause_for_check = _mask_parenthetical_tooth_refs(clause)
+            c_teeth = extract_fdi_teeth_from_text(clause_for_check)
+            c_low = _has_non_occlusal_jaw(clause_for_check, _LOWER_JAW_MENTION_RE)
+            c_up = _has_non_occlusal_jaw(clause_for_check, _UPPER_JAW_MENTION_RE)
             if not c_teeth:
                 if c_low and not c_up:
                     c_teeth = [36]
@@ -552,7 +616,7 @@ def verify_and_guard_anatomy(
                     c_teeth = [16]
                 elif c_low and c_up:
                     continue
-                elif _GENERAL_ANATOMY_RULE_RE.search(clause):
+                elif _GENERAL_ANATOMY_RULE_RE.search(clause_for_check):
                     continue
                 elif resolved_fdi:
                     c_teeth = [resolved_fdi]
@@ -567,7 +631,7 @@ def verify_and_guard_anatomy(
                 c_jaw = next(iter(c_jaws), None)
                 if (c_low and not c_up and c_jaw == "maxilla") or (c_up and not c_low and c_jaw == "mandible"):
                     continue
-                _check_segment(clause, c_teeth)
+                _check_segment(clause_for_check, c_teeth)
     else:
         _check_segment(text, target_teeth)
 

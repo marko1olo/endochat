@@ -359,13 +359,11 @@ def test_cascade_prefers_stable_lite_over_unstable_heavy_gemini():
             {"kind": "pm_web_lookup", "thinking_level": "MEDIUM"},
         ):
             models = [m for m, _p in gc.cascade_for_context(ctx)]
-            assert models.index("gemini-3.1-flash-lite") < models.index("gemini-3.8-flash"), ctx
-            assert models.index("gemini-3.5-flash-lite") < models.index("gemini-3.7-flash"), ctx
-            if ctx.get("kind") == "pm_web_lookup":
-                assert models[0] == "deepseek-v4.1-flash", ctx
-                assert models.index("gemini-3.6-flash") < models.index("gemini-3.1-flash-lite"), ctx
-            else:
-                assert models.index("gemini-3.6-flash") < models.index("gemini-3.1-flash-lite"), ctx
+            assert models[0] == "deepseek-v4.1-flash", ctx
+            for strong in ("gemini-helium", "gemini-3-flash-preview", "gemini-3.8-flash", "gemini-3.6-flash"):
+                assert models.index(strong) < models.index("gemini-3.5-flash-lite"), (ctx, strong)
+                assert models.index(strong) < models.index("gemini-3.1-flash-lite"), (ctx, strong)
+            assert models.index("gemini-3.5-flash-lite") < models.index("gemini-3.1-flash-lite"), ctx
 
 
 def test_validator_and_supplement_prompts_block_sycophancy_and_qwen():
@@ -382,7 +380,7 @@ def test_validator_and_supplement_prompts_block_sycophancy_and_qwen():
     with patch.object(assistant, "generate_gemini_text_async", side_effect=_fake_gen):
         ok, _ = asyncio.run(assistant.check_response_quality(["Врач: обошел ступеньку"], "Ступенька пройдена. Промойте 3% NaOCl.", invited=True))
     assert ok is True and seen_validator
-    assert "СИКОФАНТСТВО" in seen_validator[0]
+    assert "сикофантство" in seen_validator[0].lower()
     assert "МГНОВЕННО ОДОБРИ" not in seen_validator[0]
 
     seen_fallback = []

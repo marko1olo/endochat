@@ -12,9 +12,18 @@ clinical_insurance_protocol.py — Экспертный протокол кли�
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 import html
 import re
 from typing import Dict, List, Optional, Union, Any
+
+_MSK_TZ = timezone(timedelta(hours=3))
+
+
+def _format_msk_visit_date(visit_date: Optional[str] = None) -> str:
+    if visit_date is not None and str(visit_date).strip():
+        return str(visit_date).strip()
+    return datetime.now(_MSK_TZ).strftime("%d.%m.%Y")
 
 # ==============================================================================
 # СЛОВАРЬ ДИАГНОЗОВ МКБ-10 (СТОМАТОЛОГИЯ И ЭНДОДОНТИЯ)
@@ -385,6 +394,7 @@ def format_insurance_justification_report(
     diagnosis_icd: str,
     clinical_findings: str,
     requested_procedures: List[str],
+    visit_date: Optional[str] = None,
 ) -> str:
     """
     Формирует официальное, юридически и клинически выверенное экспертное заключение
@@ -419,8 +429,12 @@ def format_insurance_justification_report(
             # Общий фоллбэк: если передана кастомная строка, сопоставляем по смыслу
             procedures_set.add(p)
 
-    # Если список пуст — включаем стандартный комплекс дорогостоящего эндодонтического лечения
-    if not procedures_set:
+    # Если список пуст — для не-эндо кариеса K02 не подставляем дорогостоящий эндо-комплекс автоматически.
+    is_non_endo_caries = str(diag_info.get("code") or "").upper().startswith("K02") and not any(
+        w in " ".join(str(x).lower() for x in (requested_procedures or []))
+        for w in ("эндо", "канал", "микроскоп", "клкт", "кт", "cbct", "мта", "mta", "bioroot", "силер", "биокерамик")
+    )
+    if not procedures_set and not is_non_endo_caries:
         procedures_set = {"cbct", "microscope", "ultrasound_chelator", "bioceramics_calcium"}
 
     # Сборка детальных обоснований
@@ -450,16 +464,25 @@ def format_insurance_justification_report(
 
     procedures_rendered = "\n\n".join(justifications_blocks)
 
-    # Проверка наличия PAI в исходном описании
-    pai_mention = "PAI 4 (выраженная деструкция губчатой и кортикальной кости)"
-    if "pai" in clinical_findings.lower():
-        match_pai = re.search(r"pai\s*([1-5])", clinical_findings, re.IGNORECASE)
-        if match_pai:
-            pai_val = match_pai.group(1)
-            pai_mention = f"PAI {pai_val} по шкале Orstavik"
-    elif "разрежение" in clinical_findings.lower() or "деструкция" in clinical_findings.lower() or "очаг" in clinical_findings.lower():
-        pai_mention = "PAI 3-4 (очаг периапикальной костной резорбции)"
+    # Фиксация PAI и эндодонтического статуса строго по переданным данным (без выдумывания PAI 4 / облитерации).
+    findings_low = (clinical_findings or "").lower()
+    diag_low = (diag_info.get("name") or "").lower()
+    match_pai = re.search(r"pai\s*([1-5])", clinical_findings or "", re.IGNORECASE)
+    if match_pai:
+        pai_mention = f"PAI {match_pai.group(1)} по шкале Orstavik (подтверждено описанием снимка)"
+    elif any(w in findings_low for w in ("разрежение", "деструкция", "очаг", "остеолиз", "кист")):
+        pai_mention = "очаг периапикальной костной резорбции — [указать точный балл PAI 1–5 по снимку / факту осмотра]"
+    else:
+        pai_mention = "[указать балл PAI по снимку / факту осмотра]"
 
+    if any(w in findings_low for w in ("облитер", "склероз", "кальцифи", "непроходим", "дентикл")):
+        endo_status_line = "Облитерация/склероз пульповой камеры или каналов по данным осмотра/КЛКТ, риск перфорации при препарировании без микроскопа."
+    elif "пульпит" in diag_low or diag_info.get("code") in ("K04.0", "K04.03"):
+        endo_status_line = "[указать данные осмотра полости зуба, ЭОД и проходимости каналов по факту осмотра]"
+    else:
+        endo_status_line = "[указать состояние пульповой камеры и проходимость каналов по снимку / факту осмотра]"
+
+    safe_visit_date = html.escape(_format_msk_visit_date(visit_date), quote=False)
     safe_tooth_dot = html.escape(str(tooth_info['fdi_dot']), quote=False)
     safe_tooth_name = html.escape(str(tooth_info['name']), quote=False)
     safe_diag_code = html.escape(str(diag_info['code']), quote=False)
@@ -467,37 +490,70 @@ def format_insurance_justification_report(
     safe_diag_cat = html.escape(str(diag_info['category']), quote=False)
     safe_findings = html.escape(str(clinical_findings).strip(), quote=False)
 
+    if is_non_endo_caries:
+        anat_line = "[указать топографию дефекта и глубину поражения по факту осмотра]"
+        peri_line = "Не применимо при неосложнённом кариесе без жалоб/признаков вовлечения пульпы и периодонта ([уточнить по осмотру])."
+        endo_status_line = "[указать глубину полости, реакцию на термопробу/ЭОД и состояние краевого прилегания]"
+        conclusion_block = (
+            f"<b>6. ЭКСПЕРТНОЕ ЗАКЛЮЧЕНИЕ О ЦЕЛЕСООБРАЗНОСТИ ЛЕЧЕНИЯ:</b>\n"
+            f"Зуб {safe_tooth_dot} является функциональной единицей зубного ряда. "
+            f"Своевременное лечение кариеса позволяет восстановить анатомическую форму и функцию зуба "
+            f"и предотвратить прогрессирование процесса до пульпита и периодонтита.\n"
+            f"<b>Рекомендовано:</b> Согласование заявленного объёма лечения по факту осмотра."
+        )
+    else:
+        anat_line = "Вариабельность анатомии корневой системы и риск скрытых каналов/кривизны; [уточнить особенности по снимку / факту осмотра]."
+        peri_line = f"{pai_mention} (Orstavik et al., 1986)."
+        conclusion_block = (
+            f"<b>6. ЭКСПЕРТНОЕ ЗАКЛЮЧЕНИЕ О ЦЕЛЕСООБРАЗНОСТИ ЗУБОСОХРАНЯЮЩЕГО ЛЕЧЕНИЯ:</b>\n"
+            f"Зуб {safe_tooth_dot} является стратегически важной функциональной единицей жевательного отдела зубного ряда. "
+            f"Успешное ортоградное эндодонтическое лечение с применением показанных этапов диагностики и обтурации позволяет сохранить зуб "
+            f"и исключить необходимость удаления с последующей имплантацией и протезированием.\n"
+            f"<b>Рекомендовано:</b> Полное согласование запрашиваемого эндодонтического протокола страховой компанией (ДМС)."
+        )
+
+    if is_non_endo_caries:
+        status_block = (
+            f"• <b>Клинические данные:</b> {safe_findings}.\n"
+            f"• <b>Состояние твёрдых тканей и пульпы:</b> {endo_status_line}"
+        )
+        evidence_block = (
+            f"• <b>СтАР:</b> {CLINICAL_STANDARDS_CITATIONS['star']['title']} (согласованы Минздравом РФ).\n"
+            f"• <b>Законодательство РФ:</b> {CLINICAL_STANDARDS_CITATIONS['fz_323']['title']} (ст. 37 — соблюдение стандартов медицинской помощи).\n"
+            f"• <b>Форма 043/у:</b> {CLINICAL_STANDARDS_CITATIONS['mz_rf_834n']['title']}."
+        )
+    else:
+        status_block = (
+            f"• <b>Клинические данные:</b> {safe_findings}.\n"
+            f"• <b>Периапикальный статус:</b> {peri_line}\n"
+            f"• <b>Эндодонтический статус:</b> {endo_status_line}"
+        )
+        evidence_block = (
+            f"• <b>СтАР:</b> {CLINICAL_STANDARDS_CITATIONS['star']['title']} (согласованы Минздравом РФ).\n"
+            f"• <b>Законодательство РФ:</b> {CLINICAL_STANDARDS_CITATIONS['fz_323']['title']} (ст. 37 — соблюдение стандартов медицинской помощи).\n"
+            f"• <b>Форма 043/у:</b> {CLINICAL_STANDARDS_CITATIONS['mz_rf_834n']['title']}.\n"
+            f"• <b>Международный консенсус:</b> {CLINICAL_STANDARDS_CITATIONS['ese_cbct']['title']} &amp; {CLINICAL_STANDARDS_CITATIONS['aae_aaomr']['title']}.\n"
+            f"• <b>Индекс Orstavik PAI:</b> {CLINICAL_STANDARDS_CITATIONS['orstavik_pai']['title']}."
+        )
+
     report = (
         f"🏥 <b>ЭКСПЕРТНОЕ КЛИНИЧЕСКОЕ ЗАКЛЮЧЕНИЕ И ОБОСНОВАНИЕ ДЛЯ СТРАХОВОЙ КОМПАНИИ (ДМС / ФОРМА 043/У)</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
+        f"<b>Дата приёма:</b> {safe_visit_date}\n\n"
         f"<b>1. ЛОКАЛИЗАЦИЯ И АНАТОМИЧЕСКИЙ СТАТУС (FDI ISO 3950):</b>\n"
         f"• <b>Зуб:</b> {safe_tooth_dot} ({safe_tooth_name}).\n"
-        f"• <b>Анатомические особенности:</b> Высокая вариабельность корневой системы, выраженная кривизна каналов, "
-        f"высокий риск вторичной склеротической облитерации устьев и просвета каналов.\n\n"
+        f"• <b>Анатомические особенности:</b> {anat_line}\n\n"
         f"<b>2. ДИАГНОЗ ПО МКБ-10:</b>\n"
         f"• <b>Основной диагноз:</b> <code>{safe_diag_code}</code> — {safe_diag_name}.\n"
         f"• <b>Категория нозологии:</b> {safe_diag_cat}.\n"
-        f"• <b>Дифференциальный ряд:</b> Исключены необратимый пульпит (K04.03) и острый периодонтит (K04.4) "
-        f"на основании данных инструментальной пальпации, термометрии и рентгенологической картины.\n\n"
+        f"• <b>Дифференциальный ряд:</b> [указать исключённые нозологии и результаты термометрии, перкуссии, пальпации по факту осмотра].\n\n"
         f"<b>3. ОБЪЕКТИВНЫЙ КЛИНИЧЕСКИЙ СТАТУС И ДАННЫЕ ОБСЛЕДОВАНИЯ:</b>\n"
-        f"• <b>Клинические данные:</b> {safe_findings}.\n"
-        f"• <b>Периапикальный статус:</b> {pai_mention} (Orstavik et al., 1986).\n"
-        f"• <b>Эндодонтический статус:</b> Облитерация пульповой камеры и устьев каналов склерозированным дентином, "
-        f"угроза перфорации дна и стенок при препарировании без микроскопа.\n\n"
+        f"{status_block}\n\n"
         f"<b>4. ЭКСПЕРТНОЕ МЕДИКО-ЭКОНОМИЧЕСКОЕ ОБОСНОВАНИЕ ЗАПРАШИВАЕМЫХ ПРОЦЕДУР:</b>\n\n"
         f"{procedures_rendered}\n\n"
         f"<b>5. НОРМАТИВНО-ПРАВОВАЯ И ДОКАЗАТЕЛЬНАЯ БАЗА:</b>\n"
-        f"• <b>СтАР:</b> {CLINICAL_STANDARDS_CITATIONS['star']['title']} (согласованы Минздравом РФ).\n"
-        f"• <b>Законодательство РФ:</b> {CLINICAL_STANDARDS_CITATIONS['fz_323']['title']} (ст. 37 — соблюдение стандартов медицинской помощи).\n"
-        f"• <b>Форма 043/у:</b> {CLINICAL_STANDARDS_CITATIONS['mz_rf_834n']['title']}.\n"
-        f"• <b>Международный консенсус:</b> {CLINICAL_STANDARDS_CITATIONS['ese_cbct']['title']} &amp; {CLINICAL_STANDARDS_CITATIONS['aae_aaomr']['title']}.\n"
-        f"• <b>Индекс Orstavik PAI:</b> {CLINICAL_STANDARDS_CITATIONS['orstavik_pai']['title']}.\n\n"
-        f"<b>6. ЭКСПЕРТНОЕ ЗАКЛЮЧЕНИЕ О ЦЕЛЕСООБРАЗНОСТИ ЗУБОСОХРАНЯЮЩЕГО ЛЕЧЕНИЯ:</b>\n"
-        f"Зуб {safe_tooth_dot} является стратегически важной функциональной единицей жевательного отдела зубного ряда. "
-        f"Успешное ортоградное эндодонтическое лечение с применением микроскопа, КЛКТ и биокерамики позволяет сохранить зуб с долгосрочной "
-        f"выживаемостью &gt;92% (по EBM-стандартам) и исключить необходимость удаления зуба с последующей дентальной имплантацией, "
-        f"костной пластикой и протезированием, стоимость которых превышает эндодонтический этап в 3.5–5 раз.\n"
-        f"<b>Рекомендовано:</b> Полное согласование запрашиваемого эндодонтического протокола страховой компанией (ДМС)."
+        f"{evidence_block}\n\n"
+        f"{conclusion_block}"
     )
     return report
 
@@ -507,25 +563,78 @@ def build_043_insurance_entry(
     diagnosis_icd: str,
     clinical_findings: str,
     requested_procedures: List[str],
+    visit_date: Optional[str] = None,
 ) -> str:
     """
     Формирует лаконичную и строгую запись для медицинской карты Формы № 043/у
     с блоком <code> для копирования в 1 тап в МИС (IDENT, Инфодент, Dental4Windows).
+    Не подставляет выдуманные находки (PAI, облитерацию, сроки Ca(OH)2, бренды силеров),
+    если они не переданы во входе.
     """
     tooth_info = normalize_tooth_fdi(tooth_fdi)
     diag_info = normalize_diagnosis_icd(diagnosis_icd)
+    safe_date = _format_msk_visit_date(visit_date)
+    findings_clean = str(clinical_findings or "").strip()
+    findings_low = findings_clean.lower()
 
-    code_text = (
-        f"Диагноз (МКБ-10): {diag_info['code']} {diag_info['name']}.\n"
-        f"Локализация: Зуб {tooth_info['fdi_dot']} ({tooth_info['name']}).\n"
-        f"Status praesens: {clinical_findings.strip()}.\n"
-        f"Обоснование расширенного протокола эндодонтии (ДМС / Экспертиза):\n"
-        f"1. КЛКТ срезы (FOV 5x5, 75 мкм): визуализация скрытой периапикальной деструкции кости (PAI >= 3), оценка анатомии корней и соотношения с нижнечелюстным каналом.\n"
-        f"2. Операционный микроскоп (Carl Zeiss/Leica): бестеневая визуализация облитерированных устьев, сохранение перицервикального дентина (PCD), предупреждение перфорации корня.\n"
-        f"3. Ультразвуковая насадка Start-X и 17% EDTA: селективная дезобтурация склерозированного дентина, удаление смазанного слоя.\n"
-        f"4. Двухэтапный протокол: временная обтурация гидроксидом кальция Ca(OH)2 на 14 дней для бактериального гидролиза биопленки, постоянная 3D-обтурация биокерамическим силером (BioRoot RCS / MTA).\n"
-        f"Клинический протокол соответствует стандартам СтАР (МЗ РФ) и ESE Quality Guidelines. Прогноз зубосохраняющего лечения благоприятный."
-    )
+    pai_m = re.search(r"pai\s*([1-5])", findings_clean, re.IGNORECASE)
+    pai_note = f"PAI {pai_m.group(1)}" if pai_m else "[указать PAI по снимку / факту осмотра]"
+    has_oblit = any(w in findings_low for w in ("облитер", "склероз", "кальцифи", "непроходим", "дентикл"))
+
+    proc_cats = set()
+    for p in requested_procedures or []:
+        p_low = str(p).lower()
+        if re.search(r"\b(?:кт|клкт|cbct)\b|томограф", p_low):
+            proc_cats.add("cbct")
+        if any(w in p_low for w in ("микроскоп", "microscope", "оптика", "цейс", "zeiss", "лейка", "leica")):
+            proc_cats.add("microscope")
+        if any(w in p_low for w in ("ультразвук", "ultrasound", "start-x", "эдта", "edta", "хелатор")):
+            proc_cats.add("ultrasound_chelator")
+        if any(w in p_low for w in ("биокерамика", "bioceramic", "силер", "bioroot", "мта", "mta", "кальци", "calcium", "biodentine")):
+            proc_cats.add("bioceramics_calcium")
+
+    lines = [
+        f"Дата приёма: {safe_date}",
+        f"Диагноз (МКБ-10): {diag_info['code']} {diag_info['name']}.",
+        f"Локализация: Зуб {tooth_info['fdi_dot']} ({tooth_info['name']}).",
+        f"Status praesens: {findings_clean or '[указать жалобы и объективный статус по факту осмотра]'}.",
+        "Обоснование расширенного протокола (ДМС / Экспертиза):",
+    ]
+    step_idx = 1
+    if "cbct" in proc_cats:
+        lines.append(
+            f"{step_idx}. КЛКТ (малое FOV 5x5 см, воксель 75–100 мкм): оценка периапикального статуса ({pai_note}), "
+            "анатомии корней и расстояния до смежных структур."
+        )
+        step_idx += 1
+    if "microscope" in proc_cats:
+        oblit_text = (
+            "визуализация облитерированных устьев по данным осмотра/снимка"
+            if has_oblit
+            else "[указать показание к оптике по факту осмотра]"
+        )
+        lines.append(
+            f"{step_idx}. Операционный микроскоп: {oblit_text}, сохранение перицервикального дентина (PCD), "
+            "профилактика перфорации корня."
+        )
+        step_idx += 1
+    if "ultrasound_chelator" in proc_cats:
+        lines.append(
+            f"{step_idx}. Ультразвуковые насадки (Start-X / ProUltra) и 17% EDTA: селективная обработка "
+            "дентина и удаление смазанного слоя."
+        )
+        step_idx += 1
+    if "bioceramics_calcium" in proc_cats:
+        lines.append(
+            f"{step_idx}. Санация и обтурация: [указать необходимость и срок временного Ca(OH)2, а также "
+            "фактически использованный силер/биокерамику по протоколу]."
+        )
+        step_idx += 1
+    if step_idx == 1:
+        lines.append("1. [указать фактически запрашиваемые процедуры и клиническое обоснование по факту осмотра].")
+
+    lines.append("Клинический протокол соответствует стандартам СтАР (МЗ РФ) и ESE Quality Guidelines.")
+    code_text = "\n".join(lines)
 
     safe_code_text = html.escape(code_text, quote=False)
     card_text = (

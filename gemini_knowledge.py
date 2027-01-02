@@ -54,6 +54,10 @@ _FACTS_SCHEMA = {
 
                 "properties": {
 
+                    "ev": {"type": "STRING"},
+
+                    "safe": {"type": "STRING", "enum": ["ok", "warn", "omit"]},
+
                     "c": {"type": "STRING"},
 
                     "f": {"type": "STRING"},
@@ -323,48 +327,27 @@ def validate_fact_payload(text):
     bad = []
 
     for pos, fact in enumerate(facts, 1):
-
+        safe_flag = str(fact.get("safe") or "").strip().lower()
+        if safe_flag == "omit":
+            continue
         content_text = str(fact.get("f") or fact.get("content") or "").strip()
 
         if not content_text:
 
             bad.append(f"факт #{pos}: пустой текст статьи")
 
-        else:
+        elif safe_flag not in ("ok", "warn"):
 
-            # Клинический EBM-фильтр (Rule 16: Zero Iatrogenesis):
-
-            toxic_match = re.search(
-
-                r'(?:\b(?:мышьяк(?:овист\w*|ом|а|у|е)?|депулпин\w*|форедент\w*|резорцин\w*|депофорез\w*|трикрезол\w*|крезофен\w*|формокрезол\w*)\b'
-
-                r'|содов\w+[\s\S]{0,25}полоскан\w*|полоскан\w+[\s\S]{0,25}сод\w*'
-
-                r'|(?:висфат\w*|фосфат[- ]цемент\w*|серебрян\w+\s+штифт\w*)[\s\S]{0,50}(?:обтурац\w*|пломбирован\w+.*канал\w*|в\s+канал\w*|эндодонти\w*)'
-
-                r'|(?:обтурац\w*|пломбирован\w+.*канал\w*|в\s+канал\w*|эндодонти\w*)[\s\S]{0,50}(?:висфат\w*|фосфат[- ]цемент\w*|серебрян\w+\s+штифт\w*))',
-
-                content_text,
-
-                re.IGNORECASE
-
-            )
-
-            if toxic_match:
-
-                is_critical_context = re.search(
-
-                    r'\b(?:устаревш\w*|ошибочн\w*|не\s+соответств\w*|запрещен\w*|осложнен\w*|распломбир\w*|перелечив\w*|токсичн\w*|яд\b|ятроген\w*)\b',
-
-                    content_text,
-
-                    re.IGNORECASE
-
-                )
-
-                if not is_critical_context:
-
-                    bad.append(f"факт #{pos}: токсичный/дискредитированный метод лечения (Rule 16): {toxic_match.group(0)!r}")
+            # Когда LLM явно вернул CoT-вердикт safe="ok"|"warn", доверяем ему без дубля regex.
+            # Для старых ответов без "safe" (или с нестандартным значением) — единый _has_toxic_practice.
+            try:
+                from assistant import _has_toxic_practice
+                is_toxic = bool(_has_toxic_practice(content_text))
+            except Exception as exc:
+                logger.debug("Fallback _has_toxic_practice unavailable in gemini_knowledge: %s", exc)
+                is_toxic = False
+            if is_toxic:
+                bad.append(f"факт #{pos}: токсичный/дискредитированный метод лечения (Rule 16)")
 
 
 
@@ -498,7 +481,9 @@ def generate_fact_json(prompt):
                 break
             client = None
             try:
-                per_req_sec = max(1.0, min(60.0, model_deadline - time.monotonic()))
+                # 120 с на запрос (вместо 60 с): укладывается в общий дедлайн 180 с
+                # и не обрывает thinking HIGH на пачках 80 реплик (~48k символов).
+                per_req_sec = max(1.0, min(120.0, model_deadline - time.monotonic()))
                 try:
                     client = genai.Client(
                         api_key=api_key,

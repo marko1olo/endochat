@@ -445,8 +445,8 @@ def test_web_lookup_prefix_fdi_uk_tiers_and_fast_cascade_and_pm_guards():
     web_cascade = gc.cascade_for_context({"kind": "pm_web_lookup", "thinking_level": "MEDIUM"}, prompt="x" * 2000)
     assert web_cascade[0][1] in ("agentrouter", "groq", "gemini")
     assert "pm_web_lookup" in bt._INTERACTIVE_SUBPROCESS_KINDS
-    assert "pm_web_lookup" not in bt.EXHAUSTION_RETRY_KINDS
-    assert "group_web_lookup" not in bt.EXHAUSTION_RETRY_KINDS
+    assert "pm_web_lookup" in bt.EXHAUSTION_RETRY_KINDS
+    assert "group_web_lookup" in bt.EXHAUSTION_RETRY_KINDS
 
     # PM command timeout & dev-jargon & _is_keenable_primary guards.
     assert assistant.get_pm_command_timeout("/web biodentine") >= assistant.WEB_COMMAND_TIMEOUT_SECONDS

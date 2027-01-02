@@ -271,8 +271,9 @@ check("детектор зашитой цифры сработал бы",
 check("детектор подстановки различает литерал и константу",
       "{DAILY_CHAR_BUDGET}" not in "не больше 8500 символов")
 check("бюджеты обеих веток выведены из одного порога",
-      S.WEEKLY_HTML_LIMIT - S.DAILY_CHAR_BUDGET == 1000
-      and S.WEEKLY_HTML_LIMIT - S.WEEKLY_CHAR_BUDGET == 1200,
+      S.WEEKLY_HTML_LIMIT - S.DAILY_CHAR_BUDGET == 2000
+      and S.WEEKLY_HTML_LIMIT - S.WEEKLY_CHAR_BUDGET == 1000
+      and S.DAILY_CHAR_BUDGET < S.WEEKLY_CHAR_BUDGET < S.WEEKLY_HTML_LIMIT,
       f"дневной {S.DAILY_CHAR_BUDGET}, недельный {S.WEEKLY_CHAR_BUDGET}, "
       f"порог {S.WEEKLY_HTML_LIMIT}")
 

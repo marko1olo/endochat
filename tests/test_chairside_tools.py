@@ -378,7 +378,7 @@ check("Astra Tech: торк постоянного абатмента строг
 # 8. Мультиюниты (All-on-4 / All-on-6)
 multi_t = ct.get_implant_torque("multiunit")
 check("Мультиюниты: абатмент в имплантат 30-35 Нсм", "30–35 Н·см" in multi_t.permanent_abutment_torque or "30–35 Н·см" in multi_t.multiunit_torque)
-check("Мультиюниты: протетический винт моста СТРОГО 15 Нсм", "15 Н·см" in multi_t.prosthetic_screw_torque and "СТРОГО" in multi_t.prosthetic_screw_torque)
+check("Мультиюниты: протетический винт моста 15 Нсм (с оговоркой Neodent GM 10 Нсм по IFU)", "15 Н·см" in multi_t.prosthetic_screw_torque and "Neodent GM" in multi_t.prosthetic_screw_torque and "10 Н·см" in multi_t.prosthetic_screw_torque and "IFU" in multi_t.prosthetic_screw_torque)
 check("Мультиюниты: предупреждение о срезе микрорезьбы M1.4", "M1.4" in multi_t.prosthetic_screw_torque and "срезает" in multi_t.prosthetic_screw_torque)
 
 torque_card = ct.format_implant_torque_card(multi_t)

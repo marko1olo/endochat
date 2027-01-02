@@ -320,7 +320,7 @@ def run_command_checks():
           f"найдено {len(handled)}: {sorted(handled)}")
 
     menu = set(re.findall(r"types\.BotCommand\(command='([^']+)'", source))
-    help_block = source.split("💡 <b>Доступные команды в ЛС:</b>", 1)[1] \
+    help_block = source.split("💡 <b>Команды в ЛС:</b>", 1)[1] \
                        .split("await bot_client", 1)[0]
     bullets = set(re.findall(r"• /(\w+)", help_block))
     for cmd in sorted(handled):

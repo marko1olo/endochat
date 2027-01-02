@@ -249,7 +249,7 @@ def parse_clinical_query_params(text: str) -> Dict[str, Any]:
     1. Санитизирует артериальное давление (140/90, 120/80) -> предотвращает галлюцинацию веса 140 кг.
     2. Санитизирует номера зубов FDI (46 зуб, зуб 36, #46, 15 зуба) -> предотвращает галлюцинацию веса 46 кг.
     3. Санитизирует единицы объема и концентрации (2 карпулы, 1.8 мл, 4%, 3 канала).
-    4. Распознает возраст детей (7 лет) -> при отсутствии веса рассчитывает ориентировочный вес по формуле Нельсона (Age*2 + 8).
+    4. Распознает возраст детей (7 лет) без тихой подстановки веса по Нельсону в расчёт доз (возвращает ориентир отдельно в estimated_weight_ref).
     5. Детектирует беременность и лактацию.
     6. Детектирует сердечно-сосудистую патологию и гипертензию (включая цифры АД).
     """
@@ -258,6 +258,7 @@ def parse_clinical_query_params(text: str) -> Dict[str, Any]:
             "weight": None,
             "age": None,
             "is_weight_estimated": False,
+            "estimated_weight_ref": None,
             "is_cardiac": False,
             "is_hypertensive_crisis": False,
             "is_pregnant": False
@@ -328,7 +329,12 @@ def parse_clinical_query_params(text: str) -> Dict[str, Any]:
     sanitized = re.sub(r'\b([1-8][\.,\-]?[1-8])\s*(?:зуб[а-яё]*|fdi|tooth)\b', ' [TOOTH] ', sanitized, flags=re.IGNORECASE)
     sanitized = re.sub(r'\b(?:зуб[а-яё]*|#)\s*([1-8][\.,\-]?[1-8]|\d{1,2})\b', ' [TOOTH] ', sanitized, flags=re.IGNORECASE)
     sanitized = re.sub(r'(?<!\w)(?:#|fdi)\s*([1-8][\.,\-]?[1-8])\b', ' [TOOTH] ', sanitized, flags=re.IGNORECASE)
-    sanitized = re.sub(r'(?<![\d\.])\b([1-8][\.,][1-8])\b(?![\d\.])', ' [TOOTH] ', sanitized)
+    sanitized = re.sub(
+        r'(?<![\d\.])\b([1-8][\.,][1-8])\b(?![\d\.])'
+        r'(?!\s*(?:лет|год|года|годика|рок(?:ів|и|у)?|рік|кг|kg|кило|мл|ml|мг|mg|мм|mm|см|cm|нсм|%|мес|міс|нед|тиж)\b)',
+        ' [TOOTH] ',
+        sanitized,
+    )
 
     # 3.1. Маскирование срока беременности и недель/месяцев (8 недель, 12 нед, 2 триместр, 5 месяцев, 8 тижнів)
     sanitized = re.sub(r'\b\d+\s*(?:недел[а-яё]*|нед\b|тижн\w*|тиж\b|месяц[а-яё]*|місяц\w*|мес\b|міс\b|триместр[а-яё]*)\b', ' [GESTATION] ', sanitized)
@@ -347,15 +353,16 @@ def parse_clinical_query_params(text: str) -> Dict[str, Any]:
     sanitized = re.sub(r'\b\d+(?:\.\d+)?\s*%', ' [UNIT] ', sanitized)
     sanitized = re.sub(r'\b\d+\s*(?:канал[а-яё]*|корн[яей]*|корен[іїв]*)\b', ' [CANAL] ', sanitized)
 
-    # 5. Возраст в годах (RU + UK)
+    # 5. Возраст в годах (RU + UK, включая дробный возраст 3.5 года)
     age_years = None
-    age_m = re.search(r'\b(\d{1,2})\s*(?:лет|год|года|годика|рок(?:ів|и|у)?|рік)\b', sanitized)
+    _age_pat = r'\b(\d{1,2}(?:\.\d{1,2})?)\s*(?:лет|год|года|годика|рок(?:ів|и|у)?|рік)\b'
+    age_m = re.search(_age_pat, sanitized)
     if age_m:
         try:
             age_years = float(age_m.group(1))
-            sanitized = re.sub(r'\b(\d{1,2})\s*(?:лет|год|года|годика|рок(?:ів|и|у)?|рік)\b', ' [AGE] ', sanitized)
-        except Exception:
-            pass
+            sanitized = re.sub(_age_pat, ' [AGE] ', sanitized)
+        except Exception as _age_err:
+            logger.debug("parse_clinical_query_params age parse error: %s", _age_err)
 
     # 6. Извлечение массы тела
     weight = None
@@ -411,16 +418,17 @@ def parse_clinical_query_params(text: str) -> Dict[str, Any]:
             except ValueError:
                 pass
 
-    # 6.5. Расчет по возрасту формулой Нельсона (Age * 2 + 8), если вес не указан явно
-    if weight is None and age_years is not None:
-        if 1.0 <= age_years <= 14.0:
-            weight = round((age_years * 2.0) + 8.0, 1)
-            is_estimated = True
+    # 6.5. Не подставляем ориентировочный вес по формуле Нельсона в weight (P0: риск передозировки у детей).
+    # Сохраняем ориентир только справочно в estimated_weight_ref.
+    estimated_weight_ref = None
+    if weight is None and age_years is not None and 1.0 <= age_years <= 14.0:
+        estimated_weight_ref = round((age_years * 2.0) + 8.0, 1)
 
     return {
         "weight": weight,
         "age": age_years,
         "is_weight_estimated": is_estimated,
+        "estimated_weight_ref": estimated_weight_ref,
         "is_cardiac": is_cardiac,
         "is_hypertensive_crisis": is_hypertensive_crisis,
         "is_pregnant": is_pregnant
@@ -478,10 +486,10 @@ def detect_pediatric_context(text: str, weight: Optional[float] = None) -> bool:
         return False
     if weight is not None and weight < 40.0:
         return True
-    age_m = re.search(r'\b(\d{1,2})\s*(?:лет|год|года|годика|рок(?:ів|и|у)?|рік)\b', low)
+    age_m = re.search(r'\b(\d{1,2}(?:[.,]\d{1,2})?)\s*(?:лет|год|года|годика|рок(?:ів|и|у)?|рік)\b', low)
     if age_m:
         try:
-            if float(age_m.group(1)) < 14.0:
+            if float(age_m.group(1).replace(",", ".")) < 14.0:
                 return True
         except ValueError:
             pass
@@ -517,38 +525,105 @@ def calculate_anesthesia_dose(
         is_estimated_weight = parsed_params["is_weight_estimated"]
         parsed_age = parsed_params["age"]
 
-    if weight is None or not isinstance(weight, (int, float)) or not math.isfinite(weight):
-        return AnesthesiaCalculationResult(
-            is_valid=False,
-            error_message="⚠️ <i>Не удалось определить вес пациента. Укажите вес в кг (например: «артикаин на 70 кг» или «/anes 20»).</i>"
-        )
-
-    # Валидация веса (краевые случаи, 0, отрицательный, экстремальный)
-    if weight <= 0:
-        return AnesthesiaCalculationResult(
-            is_valid=False,
-            error_message="⚠️ <i>Клиническая ошибка: вес пациента должен быть строго положительным числом (> 0 кг).</i>"
-        )
-    if weight < 3.0:
-        return AnesthesiaCalculationResult(
-            is_valid=False,
-            error_message=f"⛔ <i>Масса тела {weight:g} кг недопустима для амбулаторной стоматологической анестезии (минимальный вес 3 кг).</i>"
-        )
-    if weight > 300.0:
-        return AnesthesiaCalculationResult(
-            is_valid=False,
-            error_message=f"⚠️ <i>Указан нереалистичный вес ({weight:g} кг). Допустимый диапазон: 3–300 кг.</i>"
-        )
-
-    # Определение соматического статуса
+    # Определение соматического статуса и препарата (нужны и при отсутствии веса для педиатрических стоп-факторов)
     cardiac = is_cardiac if is_cardiac is not None else parsed_params["is_cardiac"]
     pediatric = is_child if is_child is not None else detect_pediatric_context(raw_text, weight)
     pregnant = is_pregnant if is_pregnant is not None else parsed_params["is_pregnant"]
     is_crisis = parsed_params.get("is_hypertensive_crisis", False)
-
-    # Определение препарата
     selected_key = drug_key or detect_anesthetic_drug(raw_text)
     drug = DRUG_CATALOG.get(selected_key, DRUG_CATALOG["articaine_100"])
+    is_under_4_age = (parsed_age is not None and parsed_age < 4.0)
+    nelson_ref = parsed_params.get("estimated_weight_ref")
+
+    if weight is None or not isinstance(weight, (int, float)) or not math.isfinite(weight):
+        # Явное противопоказание артикаина детям < 4 лет даже без указанного веса
+        if "articaine" in drug.key and is_under_4_age and not (pregnant and not pediatric):
+            ref_line = (
+                f"• <i>Справочный ориентир по Нельсону для {parsed_age:g} лет: ~{nelson_ref:g} кг (не используется для расчёта доз и карпул!).</i>\n"
+                if nelson_ref is not None else ""
+            )
+            contra_no_weight_msg = (
+                "⛔ <b>ПЕДИАТРИЧЕСКАЯ БЕЗОПАСНОСТЬ: АРТИКАИН КАТЕГОРИЧЕСКИ ПРОТИВОПОКАЗАН!</b>\n"
+                "━━━━━━━━━━━━━━━━━━━━━\n"
+                f"• <b>Пациент:</b> Возраст {parsed_age:g} лет (&lt; 4 лет), точный вес не указан.\n"
+                "• Согласно официальной инструкции МЗ РФ, 4% артикаин (Ультракаин, Септонест, Убистезин) "
+                "<b>противопоказан детям до 4 лет (масса тела менее 15 кг)</b> независимо от расчётной дозы!\n"
+                "• <b>Расчёт безопасной дозы альтернативы (Мепивакаин 3%) не выполняется без точного веса.</b> "
+                "Взвесьте ребёнка и укажите массу тела в кг (например: «мепивакаин 14 кг»).\n"
+                f"{ref_line}"
+                "⚠️ <i>Округление доз у детей — строго ВНИЗ к меньшему целому!</i>"
+            )
+            return AnesthesiaCalculationResult(
+                is_valid=True,
+                contraindicated=True,
+                contraindication_reason="Артикаин противопоказан детям до 4 лет (< 15 кг)",
+                is_pediatric=True,
+                estimated_age_years=parsed_age,
+                weight_kg=0.0,
+                drug=drug,
+                final_safe_carpules=0,
+                effective_max_mg=0.0,
+                html_report=contra_no_weight_msg,
+            )
+
+        if pediatric or (parsed_age is not None and parsed_age < 14.0):
+            ref_note = (
+                f" (справочный ориентир по Нельсону: ~{nelson_ref:g} кг — <b>НЕ используется</b> для расчёта доз и карпул)"
+                if nelson_ref is not None else ""
+            )
+            art_note = (
+                "\n• ⚠️ <i>Для детей с массой тела &lt; 15 кг (или младше 4 лет) 4% артикаин строго противопоказан!</i>"
+                if "articaine" in drug.key and (parsed_age is None or parsed_age <= 4.0) else ""
+            )
+            ped_no_weight_msg = (
+                "⚠️ <b>Укажите точный вес ребёнка в кг для расчёта дозы и числа карпул.</b>\n"
+                "• Расчёт безопасной дозы по ориентировочному весу "
+                f"{'для возраста ' + f'{parsed_age:g} лет' if parsed_age is not None else 'без измерения массы'}"
+                f"{ref_note} <b>не выполняется</b> из-за риска токсической передозировки у детей с малой массой тела."
+                f"{art_note}\n"
+                "• <i>Взвесьте ребёнка и повторите запрос, например: «/anes артикаин 18 кг» или «мепивакаин 12 кг».</i>"
+            )
+            return AnesthesiaCalculationResult(
+                is_valid=False,
+                error_message=ped_no_weight_msg,
+                html_report=ped_no_weight_msg,
+                is_pediatric=True,
+                estimated_age_years=parsed_age,
+                weight_kg=0.0,
+                drug=drug,
+                final_safe_carpules=0,
+                effective_max_mg=0.0,
+            )
+
+        err_msg = "⚠️ <i>Не удалось определить вес пациента. Укажите вес в кг (например: «артикаин на 70 кг» или «/anes 20»).</i>"
+        return AnesthesiaCalculationResult(
+            is_valid=False,
+            error_message=err_msg,
+            html_report=err_msg,
+        )
+
+    # Валидация веса (краевые случаи, 0, отрицательный, экстремальный)
+    if weight <= 0:
+        err_msg = "⚠️ <i>Клиническая ошибка: вес пациента должен быть строго положительным числом (> 0 кг).</i>"
+        return AnesthesiaCalculationResult(
+            is_valid=False,
+            error_message=err_msg,
+            html_report=err_msg,
+        )
+    if weight < 3.0:
+        err_msg = f"⛔ <i>Масса тела {weight:g} кг недопустима для амбулаторной стоматологической анестезии (минимальный вес 3 кг).</i>"
+        return AnesthesiaCalculationResult(
+            is_valid=False,
+            error_message=err_msg,
+            html_report=err_msg,
+        )
+    if weight > 300.0:
+        err_msg = f"⚠️ <i>Указан нереалистичный вес ({weight:g} кг). Допустимый диапазон: 3–300 кг.</i>"
+        return AnesthesiaCalculationResult(
+            is_valid=False,
+            error_message=err_msg,
+            html_report=err_msg,
+        )
 
     # ── КАРДИОЛОГИЧЕСКИЙ СТОП-ФАКТОР: ГИПЕРТОНИЧЕСКИЙ КРИЗ (АД >= 180/110) ──
     if is_crisis and drug.mg_epinephrine_per_carpule > 0:
@@ -572,18 +647,30 @@ def calculate_anesthesia_dose(
         )
 
     # ── ПЕДИАТРИЧЕСКИЙ СТОП-ФАКТОР (МЗ РФ) ──
-    # Артикаин строго противопоказан детям < 4 лет / < 15 кг
-    if "articaine" in drug.key and weight < 15.0 and not (pregnant and not pediatric):
+    # Артикаин строго противопоказан детям < 4 лет ИЛИ < 15 кг
+    if "articaine" in drug.key and (weight < 15.0 or is_under_4_age) and not (pregnant and not pediatric):
         mepi_max_mg = weight * 4.4
         mepi_safe_carp = math.floor(mepi_max_mg / 54.0)
         mepi_safe_ml = math.floor((mepi_max_mg / 30.0) * 10.0) / 10.0
+        art_limit_mg = weight * 5.0
+        patient_age_label = f"{parsed_age:g} лет" if parsed_age is not None else "возраст < 4 лет"
+        if art_limit_mg < drug.mg_per_carpule:
+            art_reason_line = (
+                f"• Даже 1 стандартная карпула {drug.carpule_volume_ml:g} мл ({drug.mg_per_carpule:g} мг) "
+                f"превышает допустимый предел ({art_limit_mg:.1f} мг)!"
+            )
+        else:
+            art_reason_line = (
+                f"• Применение 4% артикаина у детей младше 4 лет противопоказано "
+                f"независимо от расчётной дозы ({art_limit_mg:.1f} мг)!"
+            )
         contra_msg = (
             f"⛔ <b>ПЕДИАТРИЧЕСКАЯ БЕЗОПАСНОСТЬ: АРТИКАИН КАТЕГОРИЧЕСКИ ПРОТИВОПОКАЗАН!</b>\n"
             f"━━━━━━━━━━━━━━━━━━━━━\n"
-            f"• <b>Пациент:</b> Вес {weight:g} кг (возраст < 4 лет).\n"
+            f"• <b>Пациент:</b> Вес {weight:g} кг ({patient_age_label}).\n"
             f"• Согласно официальной инструкции МЗ РФ, 4% артикаин (Ультракаин, Септонест, Убистезин) "
             f"<b>противопоказан детям до 4 лет (масса тела менее 15 кг)</b>!\n"
-            f"• Даже 1 стандартная карпула 1.7 мл (68 мг) превышает допустимый предел ({weight * 5.0:.1f} мг)!\n\n"
+            f"{art_reason_line}\n\n"
             f"💊 <b>Препараты выбора у детей раннего возраста:</b>\n"
             f"• <b>Мепивакаин 3% без вазоконстриктора:</b> норма 4.4 мг/кг → предел <b>{mepi_max_mg:.1f} мг</b> "
             f"(максимум <b>{mepi_safe_carp} полных карпул</b>, дробный предел <b>до {mepi_safe_ml:.1f} мл</b>).\n"
@@ -594,8 +681,11 @@ def calculate_anesthesia_dose(
             contraindicated=True,
             contraindication_reason="Артикаин противопоказан детям до 4 лет (< 15 кг)",
             is_pediatric=True,
+            estimated_age_years=parsed_age,
             weight_kg=weight,
             drug=drug,
+            final_safe_carpules=0,
+            effective_max_mg=0.0,
             html_report=contra_msg
         )
 
@@ -737,14 +827,24 @@ def calculate_anesthesia_dose(
     )
 
 
-def calculate_anesthesia_quick_card(weight_kg: float, is_cardiac: bool = False) -> str:
+def calculate_anesthesia_quick_card(
+    weight_kg: float,
+    is_cardiac: bool = False,
+    is_weight_estimated: bool = False,
+) -> str:
     """
     Формирует сводную сравнительную карточку по всем трем основным анестетикам
     (Артикаин 4%, Мепивакаин 3%, Лидокаин 2%) для команды /anes [вес].
     """
     res_art = calculate_anesthesia_dose(weight_kg, "articaine_100", is_cardiac=is_cardiac)
+    if not res_art.is_valid:
+        return res_art.error_message or res_art.html_report
+    est_warning = (
+        f"⚠️ <b>ВНИМАНИЕ:</b> Масса тела <b>{weight_kg:g} кг</b> указана ориентировочно (не измерена). "
+        "Перед введением анестетика обязательно взвесьте пациента!"
+    )
     if res_art.contraindicated:
-        return res_art.html_report
+        return f"{est_warning}\n\n{res_art.html_report}" if is_weight_estimated else res_art.html_report
 
     res_mepi = calculate_anesthesia_dose(weight_kg, "mepivacaine_3", is_cardiac=is_cardiac)
     res_lido = calculate_anesthesia_dose(weight_kg, "lidocaine_2_epi", is_cardiac=is_cardiac)
@@ -756,6 +856,10 @@ def calculate_anesthesia_quick_card(weight_kg: float, is_cardiac: bool = False) 
     lines = [
         f"💉 <b>Сводный расчет предельных доз анестезии ({cat_label}, вес: {weight_kg:g} кг{cardio_label})</b>",
         "━━━━━━━━━━━━━━━━━━━━━",
+    ]
+    if is_weight_estimated:
+        lines.append(est_warning)
+    lines.extend([
         "• <b>4% Артикаин (Ультракаин / Септонест / Убистезин 1:100 000):</b>",
         f"  — Потолок дозы: <b>{res_art.effective_max_mg:g} мг</b> ({res_art.mg_per_kg_applied:g} мг/кг, макс 500 мг)",
         f"  — Карпула <b>1.7 мл</b> (68 мг): <b>{res_art.final_safe_carpules} карп.</b>" + (" (лимит адреналина!)" if res_art.hit_epinephrine_ceiling else f" | если <b>1.8 мл</b> (72 мг): <b>{min(art_18_carp, res_art.safe_carpules_by_epi) if res_art.safe_carpules_by_epi is not None else art_18_carp} карп.</b>"),
@@ -775,7 +879,7 @@ def calculate_anesthesia_quick_card(weight_kg: float, is_cardiac: bool = False) 
         "  — Адреналин 1:200 000 (0.0085-0.009 мг/карп) → <b>СТРОГО ДО 4 КАРПУЛ</b>",
         "",
         "💡 <i>Если не берёт при «горячем» пульпите — буферизация 8.4% NaHCO3 (/anes сода) или блокада Гоу-Гейтса (/anes гоу-гейтс).</i>"
-    ]
+    ])
     return "\n".join(lines)
 
 

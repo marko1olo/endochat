@@ -36,10 +36,10 @@ TELEGRAPH_SAFE_HTML_LIMIT = 11500
 WEEKLY_HTML_LIMIT = TELEGRAPH_SAFE_HTML_LIMIT
 
 # Бюджет символов для ДНЕВНОГО отчета (обзор за 1 день переписки)
-DAILY_CHAR_BUDGET = WEEKLY_HTML_LIMIT - 1000
+DAILY_CHAR_BUDGET = WEEKLY_HTML_LIMIT - 2000
 
 # Бюджет символов для НЕДЕЛЬНОГО отчета (масштабный клинический лонгрид за 7 дней).
-WEEKLY_CHAR_BUDGET = WEEKLY_HTML_LIMIT - 1200
+WEEKLY_CHAR_BUDGET = WEEKLY_HTML_LIMIT - 1000
 MAX_USERS_CONTEXT_CHARS = 4000
 MAX_SUMMARY_LOG_CHARS = 300_000
 
@@ -1321,7 +1321,7 @@ BONUS_VARIANTS = [
     """,
     """
     БЛОК "🧬 ДОКАЗАТЕЛЬНАЯ БАЗА (EBM)" (После теории):
-    Возьми ключевую тему дня и подкрепи её данными из мировых исследований (PubMed, Cochrane).
+    Возьми ключевую тему дня и объясни её через проверенные биологические механизмы и доказательную логику (без выдуманных ссылок, авторов, годов и PMID/DOI).
     """,
     """
     БЛОК "📐 ЭРГОНОМИКА И ТЕХНИКА" (В любое место):
@@ -1504,7 +1504,11 @@ _BOT_DIGEST_PREFIXES = (
 )
 
 _VISION_WRAPPER_TAG_RE = re.compile(r'</?(?:разбор|до\s+\d+\s+симв|\d+\s+симв)>', re.IGNORECASE)
-_VISION_JSON_RE = re.compile(r'\{\s*"modality"\s*:[\s\S]*?\}\s*$', re.MULTILINE)
+_VISION_JSON_RE = re.compile(r'\{\s*"modality"\s*:[\s\S]*?\}\s*(?=\n|$)', re.MULTILINE)
+_VISION_SECTION_HEADERS_RE = re.compile(
+    r'(?:^|\n)[ \t]*\[(?:МЕТАДАННЫЕ|METADATA|ПОДРОБНОЕ\s+ОПИСАНИЕ|КРАТКАЯ\s+ПОДПИСЬ)\][ \t]*',
+    re.IGNORECASE,
+)
 
 
 def _is_bot_digest_message(text: str) -> bool:
@@ -1520,12 +1524,19 @@ def _is_bot_digest_message(text: str) -> bool:
 
 
 def _clean_vision_desc_for_log(desc: str) -> str:
-    """Убирает служебные XML-теги разбора и JSON-метаданные из Vision-описания."""
+    """Убирает служебные XML-теги разбора, заголовки секций и JSON-метаданные из Vision-описания."""
     if not desc:
         return ""
-    cleaned = _VISION_JSON_RE.sub("", str(desc))
+    raw = str(desc)
+    try:
+        import vision as _vision
+        cleaned = _vision._strip_modality_json_blocks(raw)
+    except Exception as exc:
+        logger.debug("vision._strip_modality_json_blocks unavailable, using fallback: %s", exc)
+        cleaned = _VISION_JSON_RE.sub("", raw)
     cleaned = _VISION_WRAPPER_TAG_RE.sub("", cleaned)
-    cleaned = re.sub(r'\[КРАТКАЯ ПОДПИСЬ\]\s*', '', cleaned, flags=re.IGNORECASE)
+    cleaned = _VISION_SECTION_HEADERS_RE.sub("\n", cleaned)
+    cleaned = re.sub(r'```(?:json)?\s*```', '', cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(r'\n{3,}', '\n\n', cleaned).strip()
     return cleaned
 

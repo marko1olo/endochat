@@ -71,7 +71,6 @@ def run_redos_stress_suite():
         "_PORTRAIT_SECTION_STRIP_RE": user_memory._PORTRAIT_SECTION_STRIP_RE,
         "_PORTRAIT_HANGING_TAIL_RE": user_memory._PORTRAIT_HANGING_TAIL_RE,
         "_PORTRAIT_STUTTER_SEP_RE": user_memory._PORTRAIT_STUTTER_SEP_RE,
-        "_HALLUCINATED_INVERTED_FACT_RE": user_memory._HALLUCINATED_INVERTED_FACT_RE,
     }
 
     payloads = [
@@ -92,7 +91,6 @@ def run_redos_stress_suite():
         ("portrait_stutter_attack_1", "- " * 5000 + "!"),
         ("portrait_stutter_attack_2", "слово, " * 1000 + "клинический профиль : " + "а" * 5000 + "!"),
         ("portrait_stutter_attack_3", "- " * 5000 + "специализация: ортопед"),
-        ("hallucinated_inverted_attack", "владеет техникой " + "слово " * 2000 + "!"),
     ]
 
     for r_name, r_obj in regexes.items():

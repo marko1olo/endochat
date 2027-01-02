@@ -322,7 +322,13 @@ def test_group_pm_linker_prompts_ground_hyperdent_and_thread_corrections(tmp_pat
         await database.save_message(2305, 101, "Д-р Кравцов", "kr", "Ошибся, 0,045 в hyperDENT!", now_aware - timedelta(minutes=22), reply_to_msg_id=2304)
         await database.save_message(2306, 102, "Д-р Смирнова", "sm", "В hyperDENT лучше ставить 0,045 на чистовом, иначе край скалывает.", now_aware - timedelta(minutes=15), reply_to_msg_id=2305)
 
+        async def fake_decision(_evidence, questions, timeout=10.0):
+            if "batch_kind" in questions:
+                return {"batch_kind": {"choice": "dispute"}}, None
+            return {k: {"noul": 0.95} for k in questions}, None
+
         with patch("group_pm_linker.generate_gemini_text_async", side_effect=fake_llm), \
+             patch("group_pm_linker.create_decision_async", new=AsyncMock(side_effect=fake_decision)), \
              patch("assistant.is_ping_quiet_hours", return_value=False), \
              patch("assistant.get_msk_now", return_value=now_msk):
             return await group_pm_linker.evaluate_and_send_dispute_and_highlight_pings(FakeBot(), now=now_msk)

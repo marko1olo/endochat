@@ -414,9 +414,11 @@ async def test_pm_semantic_triage_kind_and_exhaustion_and_lang_lock():
 
 
 @pytest.mark.asyncio
-async def test_pm_validator_unavailable_keeps_supplement_enabled():
+async def test_pm_validator_unavailable_fails_closed_and_defers():
     bot = _RecordingBot()
     spawned = []
+    send_chunks_mock = AsyncMock(return_value=SimpleNamespace(ok=True))
+    enqueue_mock = AsyncMock(return_value=42)
 
     def _capture_task(coro, name=None):
         spawned.append(name)
@@ -433,6 +435,7 @@ async def test_pm_validator_unavailable_keeps_supplement_enabled():
              patch.object(assistant, "BOT_ID", 999111), \
              patch.object(assistant, "check_user_cooldown", return_value=0), \
              patch.object(assistant.database, "save_pm_message", AsyncMock(return_value=1)), \
+             patch.object(assistant.database, "enqueue_deferred_pm_job", enqueue_mock), \
              patch.object(assistant.database, "get_last_pm_messages", AsyncMock(return_value=[])), \
              patch.object(assistant.database, "get_user_recent_group_messages", AsyncMock(return_value=[])), \
              patch.object(assistant.database, "get_user_profile", AsyncMock(return_value={})), \
@@ -442,12 +445,16 @@ async def test_pm_validator_unavailable_keeps_supplement_enabled():
              patch.object(user_memory, "get_clinician_memory", AsyncMock(return_value={"clinical_summary": "Терапевт"})), \
              patch.object(assistant, "generate_gemini_text_async", AsyncMock(return_value=(SimpleNamespace(text="Протокол іригації 3% NaOCl.", model="deepseek-v4.1-flash"), None))), \
              patch.object(assistant, "check_response_quality", AsyncMock(return_value=(True, "validator_unavailable: timeout"))), \
-             patch.object(assistant, "send_message_chunks_async", AsyncMock(return_value=SimpleNamespace(ok=True))), \
+             patch.object(assistant, "send_message_chunks_async", send_chunks_mock), \
              patch("runtime_guard.create_task", side_effect=_capture_task):
             ev = _make_pm_event(703, 11, "Яка іригація потрібна для каналу 36 зуба?")
             await assistant.handle_private_message(bot, ev)
 
-    assert any(n and n.startswith("pm_supplement_") for n in spawned), f"Expected supplement job spawn, got {spawned}"
+    assert not send_chunks_mock.called, "Fail-closed must NOT send an unvalidated draft"
+    assert not any(n and n.startswith("pm_supplement_") for n in spawned), f"Unexpected supplement spawn on fail-closed: {spawned}"
+    enqueue_mock.assert_awaited_once()
+    assert enqueue_mock.await_args.kwargs["chat_id"] == 703
+    assert bot.sent and "поставлено в чергу на автоповтор" in (bot.sent[-1]["message"] or "").lower()
 
 
 @pytest.mark.asyncio

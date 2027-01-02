@@ -640,6 +640,15 @@ _r6, _n6 = D.prepare_fact(
 check("протечка примера промпта отмечается (замер: 23 факта в базе)",
       any("ПРОТЕЧКА ПРОМПТА" in n for n in _n6), f"got {_n6}")
 check("протечка не удаляет факт молча — решает человек", _r6 is not None)
+_r_omit, _n_omit = D.prepare_fact(
+    {"ev": "MSG_100: опасный метод без критики", "safe": "omit", "c": "1.1.2", "f": "Опасный совет", "s": [100]},
+    {100}, set())
+check("prepare_fact отбрасывает факт с safe=omit", _r_omit is None and any("safe=omit" in n for n in _n_omit), f"{_r_omit} / {_n_omit}")
+_cot_broken = '{"ev": "MSG_55: поправка \\"3%\\" -> 5.25%\\nитог", "safe": "ok", "c": "1.1.3", "f": "Ирригация 5.25% NaOCl.", "s": [55]}'
+_cot_facts = D._extract_facts_by_regex(_cot_broken)
+check("_extract_facts_by_regex устойчив к CoT-полям ev/safe и декодирует escape в ev",
+      len(_cot_facts) == 1 and _cot_facts[0].get("safe") == "ok" and _cot_facts[0]["c"] == "1.1.3"
+      and _cot_facts[0].get("ev") == 'MSG_55: поправка "3%" -> 5.25%\nитог', f"{_cot_facts}")
 
 
 # ==============================================================================

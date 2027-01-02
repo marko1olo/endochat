@@ -2569,8 +2569,80 @@ async def get_last_pm_messages(user_id, limit=25, include_proactive=True):
     return await _run_db(operation)
 
 
-async def get_pm_user_messages_since(user_id: int, after_id: int = 0, limit: int = 10):
-    """Возвращает последние реплики врача (не Assistant/Proactive) из pm_messages с id > after_id в хронологическом порядке."""
+_EMBEDDED_ATTACHMENT_IMAGE_PREFIXES = (
+    "[Прикреплён клинический снимок",
+    "[Прикреплен клинический снимок",
+    "[Прикреплён снимок",
+    "[Прикреплен снимок",
+    "[Клинический снимок:",
+)
+_EMBEDDED_ATTACHMENT_DOC_PREFIXES = (
+    "[Прикреплён документ:",
+    "[Прикреплен документ:",
+)
+_EMBEDDED_ATTACHMENT_ALL_PREFIXES = _EMBEDDED_ATTACHMENT_IMAGE_PREFIXES + _EMBEDDED_ATTACHMENT_DOC_PREFIXES
+
+
+def strip_embedded_attachment_ai_text(text: str) -> str:
+    """Удаляет встроенные блоки Vision AI / фрагментов документов из текста pm_messages,
+    сохраняя подпись/вопрос врача и компактный 1-строчный маркер вложения."""
+    if not text:
+        return ""
+    raw = str(text)
+    if not any(prefix in raw for prefix in _EMBEDDED_ATTACHMENT_ALL_PREFIXES):
+        return raw
+
+    lines = raw.splitlines()
+    marker_idx = None
+    for idx, line in enumerate(lines):
+        if line.lstrip().startswith(_EMBEDDED_ATTACHMENT_ALL_PREFIXES):
+            marker_idx = idx
+            break
+    if marker_idx is None:
+        return raw
+
+    lead = "\n".join(lines[:marker_idx]).strip()
+    tail_block = "\n".join(lines[marker_idx:])
+    question_marker = "\nВопрос врача:"
+    if question_marker in tail_block:
+        prefix_block, doctor_raw = tail_block.rsplit(question_marker, 1)
+        doctor_tail = doctor_raw.strip()
+    else:
+        prefix_block = tail_block
+        doctor_tail = ""
+        if tail_block.lstrip().startswith(_EMBEDDED_ATTACHMENT_IMAGE_PREFIXES):
+            start_br = tail_block.find("[")
+            depth = 0
+            end_br = -1
+            for pos in range(start_br, len(tail_block)):
+                ch = tail_block[pos]
+                if ch == "[":
+                    depth += 1
+                elif ch == "]":
+                    depth -= 1
+                    if depth == 0:
+                        end_br = pos
+                        break
+            if end_br != -1:
+                prefix_block = tail_block[: end_br + 1]
+                doctor_tail = tail_block[end_br + 1 :].strip()
+
+    has_image = any(m in prefix_block for m in _EMBEDDED_ATTACHMENT_IMAGE_PREFIXES)
+    has_doc = any(m in prefix_block for m in _EMBEDDED_ATTACHMENT_DOC_PREFIXES)
+    short_markers = []
+    if has_image:
+        short_markers.append("[прикреплён снимок]")
+    if has_doc:
+        short_markers.append("[прикреплён документ]")
+    marker_line = "\n".join(short_markers) if short_markers else "[прикреплён снимок]"
+
+    parts = [p for p in (lead, marker_line, doctor_tail) if p]
+    return "\n".join(parts)
+
+
+async def get_pm_user_messages_since(user_id: int, after_id: int = 0, limit: int = 10, strip_vision: bool = False):
+    """Возвращает последние реплики врача (не Assistant/Proactive) из pm_messages с id > after_id в хронологическом порядке.
+    При strip_vision=True вырезает встроенные блоки Vision AI / документов (БД не изменяется)."""
     if not user_id:
         return []
 
@@ -2579,14 +2651,19 @@ async def get_pm_user_messages_since(user_id: int, after_id: int = 0, limit: int
             rows = db.execute(
                 "SELECT id, sender_name, text, date FROM pm_messages "
                 "WHERE user_id = ? AND id > ? "
-                "AND LOWER(COALESCE(sender_name, '')) NOT IN ('assistant', 'bot', 'бот', 'Бот', 'proactive', 'stomchat', 'endochat') "
+                "AND LOWER(COALESCE(sender_name, '')) NOT IN ('assistant', 'bot', 'бот', 'proactive', 'stomchat', 'endochat') "
                 "AND LOWER(COALESCE(message_kind, '')) != 'proactive' "
                 "ORDER BY id DESC LIMIT ?",
                 (user_id, int(after_id or 0), max(1, min(int(limit or 10), 30))),
             ).fetchall()
             rows.reverse()
             return [
-                {"id": row[0], "sender_name": row[1], "text": row[2], "date": str(row[3]) if row[3] else ""}
+                {
+                    "id": row[0],
+                    "sender_name": row[1],
+                    "text": strip_embedded_attachment_ai_text(row[2]) if strip_vision else row[2],
+                    "date": str(row[3]) if row[3] else "",
+                }
                 for row in rows
             ]
 
@@ -2765,6 +2842,17 @@ async def save_user_memory(
     if user_id in _resolve_known_bot_ids():
         logger.warning(f"save_user_memory called for known bot id {user_id}, ignoring")
         return
+    # Санитизация PII (телефоны, @username, email, URL/t.me) до записи в БД
+    try:
+        from user_memory import _scrub_memory_pii
+    except ImportError as exc:
+        logger.warning("save_user_memory could not import _scrub_memory_pii: %s", exc)
+        _scrub_memory_pii = None
+    if _scrub_memory_pii is not None:
+        if clinical_summary is not None:
+            clinical_summary = _scrub_memory_pii(clinical_summary)
+        if group_summary is not None:
+            group_summary = _scrub_memory_pii(group_summary)
     # Лимит объема на одного пользователя в БД: строго до 64 КБ для ЛС и до 8 КБ для беседы
     if clinical_summary and len(clinical_summary) > 64000:
         import html_safe
@@ -2777,8 +2865,17 @@ async def save_user_memory(
     if facts_json:
         try:
             f_list = json.loads(facts_json) if isinstance(facts_json, str) else facts_json
-            if isinstance(f_list, list) and len(f_list) > 30:
-                facts_json = json.dumps(f_list[-30:], ensure_ascii=False)
+            if isinstance(f_list, list):
+                if _scrub_memory_pii is not None:
+                    cleaned_facts_list = []
+                    for item in f_list:
+                        scrubbed_item = _scrub_memory_pii(str(item)).strip()
+                        if scrubbed_item:
+                            cleaned_facts_list.append(scrubbed_item)
+                    f_list = cleaned_facts_list
+                if len(f_list) > 30:
+                    f_list = f_list[-30:]
+                facts_json = json.dumps(f_list, ensure_ascii=False)
         except (json.JSONDecodeError, TypeError, ValueError) as exc:
             logger.debug("save_user_memory facts_json parse failed user_id=%s: %s", user_id, exc)
     def operation():

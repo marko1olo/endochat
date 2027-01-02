@@ -273,7 +273,7 @@ CEMENTATION_PROTOCOLS: Dict[str, CementationProtocol] = {
     "emax": CementationProtocol(
         material_key="emax",
         material_name="Дисиликат лития (IPS e.max CAD / Press, LiSi)",
-        etching_agent="Плавиковая кислота 4.5%–9% (HF, Hydrofluoric acid)",
+        etching_agent="Плавиковая кислота 4.5%–5% (HF, Hydrofluoric acid; 9% — для полевошпатной керамики)",
         etching_time="Строго 20 секунд (не перетравливать!)",
         cleaning_protocol="Промыть водой 60 сек + ультразвуковая ванна в 96% спирте или дистиллированной воде 3–5 мин (удаление солей фторсиликата).",
         priming_protocol="Силан (Silane) 60 секунд -> высушивание теплым воздухом 50°C (активация мостиков Si-O-Si).",
@@ -509,12 +509,12 @@ IMPLANT_TORQUE_CATALOG: Dict[str, ImplantTorqueSpec] = {
         implant_insertion_torque="35–45 Н·см (Drive GM для немедленной нагрузки требует >=35 Н·см, допустимый пик до 60 Н·см в плотной кости).",
         healing_abutment_torque="Ручная затяжка отверткой Neo (10–15 Н·см).",
         temporary_abutment_torque="15–20 Н·см (отвертка Neo).",
-        permanent_abutment_torque="32 Н·см (затяжка титанового основания GM / абатмента строго 32 Н·см).",
-        multiunit_torque="32 Н·см (мультиюнит GM в имплантат).",
-        prosthetic_screw_torque="15 Н·см (винт протетической конструкции к GM мультиюниту).",
+        permanent_abutment_torque="Прямой GM Mini Conical Abutment (MUA) — 32 Н·см; угловой 17°/30° — 20 Н·см; GM Titanium Base (Ti-Base) — 20 Н·см (не 32 Н·см!).",
+        multiunit_torque="Прямой GM Mini Conical Abutment (MUA) — 32 Н·см; угловой GM MUA 17°/30° — 20 Н·см.",
+        prosthetic_screw_torque="10 Н·см (протетический винт конструкции к GM Mini Conical Abutment / MUA по официальному IFU Neodent).",
         screwdriver_profile="Отвертка Neo (шестилучевой профиль типа Torx). Не путать с обычным шестигранником!",
-        mis_snippet="Neodent Grand Morse: Установка прямого титанового основания GM. Затяжка ключом 32 Н·см отверткой Neo. Рентген-контроль полного сопоставления конуса 16°. Закрытие шахты PTFE и композитом.",
-        warning_and_pearl="КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО затягивать винты Neodent GM шестигранником 1.2 / 1.27 мм — шестилучевой профиль Neo слизывается мгновенно!"
+        mis_snippet="Neodent Grand Morse: Установка GM Titanium Base (Ti-Base) — затяжка ключом 20 Н·см отверткой Neo (прямой GM Mini Conical Abutment / MUA — 32 Н·см, угловой 17°/30° — 20 Н·см, протетический винт MUA — 10 Н·см). Рентген-контроль полного сопоставления конуса 16°. Закрытие шахты PTFE и композитом.",
+        warning_and_pearl="КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО затягивать винты Neodent GM шестигранником 1.2 / 1.27 мм — шестилучевой профиль Neo слизывается мгновенно! Не путать торки по IFU: прямой GM MUA = 32 Н·см, угловой 17°/30° и Ti-Base = 20 Н·см, протетический винт MUA = 10 Н·см."
     ),
     "osstem": ImplantTorqueSpec(
         system_key="osstem",
@@ -574,12 +574,12 @@ IMPLANT_TORQUE_CATALOG: Dict[str, ImplantTorqueSpec] = {
         implant_insertion_torque=">=35–45 Н·см для каждого опорного имплантата под немедленную нагрузку (All-on-4/6). Суммарный торк на 4 имплантата >= 140 Н·см.",
         healing_abutment_torque="Защитный колпачок (Healing cap) на мультиюнит: ручная затяжка 10–12 Н·см.",
         temporary_abutment_torque="15 Н·см (титановый цилиндр временного моста к мультиюниту).",
-        permanent_abutment_torque="30–35 Н·см (вкручивание тела прямого или углового мультиюнита в имплантат).",
-        multiunit_torque="Прямой мультиюнит: 30–35 Н·см специальной четырехгранной или шестигранной головкой. Угловой мультиюнит (17°/30°): винт 25–30 Н·см.",
-        prosthetic_screw_torque="КРИТИЧЕСКОЕ ПРАВИЛО: Протетический винт моста к мультиюниту (M1.4) затягивается СТРОГО на 15 Н·см! Превышение 15 Н·см необратимо срезает резьбу внутри мультиюнита!",
-        screwdriver_profile="Окклюзионный винт моста: 1.2 Hex / Unigrip / 1.27 Hex (в зависимости от платформы).",
-        mis_snippet="Протокол Multi-Unit (All-on-4): Затяжка угловых и прямых мультиюнитов в имплантаты 30-32 Н·см. Примерка каркаса. Окклюзионные винты затянуты динамометрическим ключом строго на 15 Н·см. Защита шахт PTFE, пломбирование временным композитом.",
-        warning_and_pearl="Никогда не путайте торк мультиюнита (30–35 Н·см) и торк протетического винта моста (строго 15 Н·см). 15 Н·см — золотой стандарт ортопедии на мультиюнитах!"
+        permanent_abutment_torque="30–35 Н·см (прямой мультиюнит в имплантат; угловой 20–25 Н·см; кроме Neodent GM: угловой MUA 20 Н·см, винт MUA 10 Н·см, Ti-Base 20 Н·см — строго по IFU системы).",
+        multiunit_torque="Прямой мультиюнит: 30–35 Н·см специальной четырехгранной или шестигранной головкой. Угловой мультиюнит (17°/30°): 20–25 Н·см (кроме Neodent GM: угловой MUA 20 Н·см, винт MUA 10 Н·см, Ti-Base 20 Н·см — строго по IFU системы).",
+        prosthetic_screw_torque="Протетический винт моста к мультиюниту (M1.4): обычно 15 Н·см (кроме Neodent GM: угловой MUA 20 Н·см, винт MUA 10 Н·см, Ti-Base 20 Н·см — строго по IFU системы). Превышение паспортного торка срезает микрорезьбу!",
+        screwdriver_profile="Окклюзионный винт моста: 1.2 Hex / Unigrip / 1.27 Hex / Neo (в зависимости от платформы).",
+        mis_snippet="Протокол Multi-Unit (All-on-4): Затяжка прямых мультиюнитов в имплантаты 30-32 Н·см, угловых — 20-25 Н·см (кроме Neodent GM: угловой MUA 20 Н·см, винт MUA 10 Н·см, Ti-Base 20 Н·см — строго по IFU системы). Примерка каркаса. Окклюзионные винты затянуты динамометрическим ключом на 15 Н·см (кроме Neodent GM — 10 Н·см строго по IFU). Защита шахт PTFE, пломбирование временным композитом.",
+        warning_and_pearl="Никогда не путайте торк мультиюнита (30–35 Н·см прямой, 20–25 Н·см угловой) и торк протетического винта моста (15 Н·см у большинства систем; кроме Neodent GM: угловой MUA 20 Н·см, винт MUA 10 Н·см, Ti-Base 20 Н·см — строго по IFU системы)."
     )
 }
 
@@ -1749,7 +1749,7 @@ def build_implant_torque_menu_markup():
         ],
         [
             Button.inline("🇨🇭 Straumann (35 Н·см)", data="torque_imp:straumann"),
-            Button.inline("🇧🇷 Neodent GM (32 Н·см)", data="torque_imp:neodent")
+            Button.inline("🇧🇷 Neodent GM (MUA 32 / Ti-Base 20 Н·см)", data="torque_imp:neodent")
         ],
         [
             Button.inline("🇰🇷 Osstem TSIII (30 Н·см)", data="torque_imp:osstem"),
@@ -3770,27 +3770,79 @@ async def handle_anes_command(bot_client, event, arg: str = ""):
                 await _safe_send_chairside(bot_client, event, proto.card_text, buttons=buttons)
                 return
 
-        # Парсинг веса через универсальный клинический парсер
-        weight = ac.parse_weight_from_text(clean_arg)
-        if weight is not None:
-            is_cardiac = ac.detect_cardiac_risk(clean_arg)
-            has_drug_name = any(d in clean_arg for d in [
-                "артикаин", "артикаїн", "ультракаин", "ультракаїн",
-                "убистезин", "убістезин", "септонест",
-                "мепивакаин", "мепівакаїн", "скандонест",
-                "лидокаин", "лідокаїн", "бупивакаин", "бупівакаїн",
-            ])
-            if has_drug_name:
-                calc_res = ac.calculate_anesthesia_dose(clean_arg)
-                text = calc_res.html_report
-            else:
-                text = ac.calculate_anesthesia_quick_card(weight, is_cardiac=is_cardiac)
+        # Парсинг параметров через универсальный клинический парсер + педиатрический гард до расчёта карпул
+        parsed = ac.parse_clinical_query_params(clean_arg)
+        weight = parsed.get("weight")
+        age = parsed.get("age")
+        is_cardiac = bool(parsed.get("is_cardiac"))
+        is_pregnant = bool(parsed.get("is_pregnant"))
+        has_bupivacaine = any(d in clean_arg for d in (
+            "бупивакаин", "бупівакаїн", "маркаин", "маркаїн", "bupivacaine",
+        ))
+        has_drug_name = any(d in clean_arg for d in [
+            "артикаин", "артикаїн", "ультракаин", "ультракаїн", "ultracaine", "ultracain",
+            "убистезин", "убістезин", "ubistesin", "септонест", "septonest", "septanest",
+            "мепивакаин", "мепівакаїн", "скандонест", "scandonest",
+            "лидокаин", "лідокаїн", "ксилокаин", "ксилокаїн", "xylocaine",
+            "бупивакаин", "бупівакаїн", "маркаин", "маркаїн",
+            "articaine", "mepivacaine", "lidocaine", "bupivacaine",
+        ])
 
-            buttons = [
-                [Button.inline("⚡ Буферизация 8.4% содой", data="anes_sos:buffering")],
-                [Button.inline("🎯 Блокада Gow-Gates", data="anes_sos:gow_gates")],
-                [Button.inline("⬅️ В Chairside меню", data="chairside:hub")]
-            ]
+        buttons = [
+            [Button.inline("⚡ Буферизация 8.4% содой", data="anes_sos:buffering")],
+            [Button.inline("🎯 Блокада Gow-Gates", data="anes_sos:gow_gates")],
+            [Button.inline("⬅️ В Chairside меню", data="chairside:hub")]
+        ]
+
+        if not has_bupivacaine and not is_pregnant:
+            try:
+                import assistant as _a
+                _ped_fn = getattr(_a, "check_pediatric_anesthesia_safety", None)
+                if callable(_ped_fn):
+                    ped_guard = _ped_fn(clean_arg)
+                    if ped_guard and ped_guard.get("is_pediatric") and (
+                        ped_guard.get("contraindicated")
+                        or (age is not None and age < 4.0 and ped_guard.get("weight") is None)
+                        or not is_cardiac
+                    ):
+                        if (
+                            weight is None
+                            and age is not None
+                            and age < 4.0
+                            and not ped_guard.get("contraindicated")
+                            and ped_guard.get("drug") != "stopfactor"
+                        ):
+                            calc_res = ac.calculate_anesthesia_dose(clean_arg)
+                            text = calc_res.html_report or calc_res.error_message or ped_guard.direct_response
+                        else:
+                            text = ped_guard.direct_response
+                        await _safe_send_chairside(bot_client, event, text, buttons=buttons)
+                        return
+            except Exception as _ped_err:
+                logger.debug("handle_anes_command pediatric guard unavailable: %s", _ped_err)
+
+        if weight is not None:
+            if (
+                has_drug_name
+                or is_pregnant
+                or parsed.get("is_hypertensive_crisis")
+                or (age is not None and age < 4.0)
+            ):
+                calc_res = ac.calculate_anesthesia_dose(clean_arg)
+                text = calc_res.html_report or calc_res.error_message or ""
+            else:
+                text = ac.calculate_anesthesia_quick_card(
+                    weight,
+                    is_cardiac=is_cardiac,
+                    is_weight_estimated=bool(parsed.get("is_weight_estimated")),
+                )
+
+            await _safe_send_chairside(bot_client, event, text, buttons=buttons)
+            return
+
+        if age is not None and age < 12.0:
+            calc_res = ac.calculate_anesthesia_dose(clean_arg)
+            text = calc_res.html_report or calc_res.error_message or ""
             await _safe_send_chairside(bot_client, event, text, buttons=buttons)
             return
 

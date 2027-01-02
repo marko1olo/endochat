@@ -1862,15 +1862,29 @@ def resolve_group_command(text):
     cmd = (text or "").strip().lower()
     if not cmd.startswith("/"):
         return None
+    parts = cmd.split(maxsplit=1)
+    head, sep, at_bot = parts[0].partition("@")
+    cmd_norm = cmd
+    if sep:
+        known_bots = {
+            (BOT_USERNAME or "").lower().lstrip("@"),
+            (getattr(config, "BOT_USERNAME", "") or "").lower().lstrip("@"),
+            (getattr(config, "STOMCHAT_BOT_USERNAME", "") or "").lower().lstrip("@"),
+            (getattr(config, "ENDOCHAT_BOT_USERNAME", "") or "").lower().lstrip("@"),
+            "docendo_bot", "docendobot", "stomchat_bot", "stomat_bot",
+            "endohelp_bot", "endochatbot", "endo_bot",
+        } - {""}
+        if at_bot in known_bots:
+            cmd_norm = f"{head} {parts[1]}" if len(parts) > 1 else head
     for canonical, aliases, kind, _description in GROUP_COMMANDS:
         for alias in aliases:
-            if kind == "exact" and cmd == alias:
+            if kind == "exact" and cmd_norm == alias:
                 return canonical
-            if kind == "prefix" and cmd.startswith(alias):
+            if kind == "prefix" and cmd_norm.startswith(alias):
                 return canonical
             # Команде с аргументом пустой вызов не подходит: main.py на
             # `/ask` без вопроса не делает ничего, и обещать обратное нельзя.
-            if kind == "arg" and cmd.startswith(alias + " ") and cmd[len(alias) + 1:].strip():
+            if kind == "arg" and cmd_norm.startswith(alias + " ") and cmd_norm[len(alias) + 1:].strip():
                 return canonical
     return None
 
@@ -1943,7 +1957,7 @@ async def classify_pm_intent_semantic_async(text: str) -> dict:
 Твоя задача — классифицировать запрос врача-стоматолога в личных сообщениях и определить требуемый клинический модуль.
 
 Категории намерений (intent):
-1. "WEB_SEARCH": ТОЛЬКО если врач прямо просит найти статьи, публикации, исследования в PubMed/Cochrane/Google, найти ссылки на литературу или погуглить в интернете ("найди статьи по X", "что пишут в pubmed", "ссылки на исследования", "погугли X"). ВНИМАНИЕ: любые клинические вопросы по тактике, классификациям, протоколам (BOPT, адгезия, ирригация, обтурация), дозировкам, выбору материалов и диагностике — это СТРОГО "CLINICAL_CHAT"!
+1. "WEB_SEARCH": ТОЛЬКО если врач прямо просит найти статьи, публикации, исследования в PubMed/Cochrane/Google, найти ссылки на литературу или погуглить в интернете ("найди статьи по X", "что пишут в pubmed", "ссылки на исследования", "погугли X"). ВНИМАНИЕ: перевод/пересказ/разбор «этой статьи» из переписки или реплая, а также любые клинические вопросы по тактике, классификациям, протоколам (BOPT, адгезия, ирригация, обтурация), дозировкам, выбору материалов и диагностике — это СТРОГО "CLINICAL_CHAT"!
 2. "CALCULATOR": запрос на чистый расчет дозировок местных анестетиков (артикаин, мепивакаин, лидокаин), количества карпул или пределов по весу ("посчитай артикаин на 70 кг", "сколько карпул"). ВНИМАНИЕ: если вопрос содержит сопутствующую соматику (гипертония, ИБС, аритмия, инфаркт, беременность, лактация, диабет, аллергия) или выбор тактики — это клиническая оценка рисков, СТРОГО "CLINICAL_CHAT"!
 3. "QUIZ": запрос на запуск викторины/теста для проверки знаний врача ("хочу квиз", "проверь мои знания", "задай клинический тест"). ВНИМАНИЕ: если врач задает свой вопрос по лечению пациента ("какой силер?", "почему болит?"), это СТРОГО "CLINICAL_CHAT"!
 4. "CASE": запрос на запуск интерактивного симулятора / разбор виртуального клинического случая по шагам (диагностическая игра). ВНИМАНИЕ: если врач описывает СВОЕГО реального пациента для консультации ("у меня пациент 45 лет, зуб 3.6..."), это НЕ симулятор, а "CLINICAL_CHAT"!
@@ -3822,8 +3836,8 @@ def _check_draft_pediatric_safety(context_msgs, draft_reply: str) -> Optional[st
 def is_silence_or_service_output(text: Optional[str]) -> bool:
     """
     Проверяет, является ли текст системным служебным токеном молчания или техническим мусором:
-    - [SILENCE], SILENCE, NOT_CLINICAL_CASE, IGNORE, NONE, [NONE]
-    - Длина плоского текста менее 5 символов
+    - пустая строка / None / отсутствие буквенно-цифровых символов после снятия HTML-тегов
+    - служебные токены: [SILENCE], SILENCE, NOT_CLINICAL_CASE, IGNORE, NONE, [NONE]
     """
     if not text:
         return True
@@ -5090,6 +5104,43 @@ def is_explicitly_non_dental_media(description: str) -> bool:
             return True
     return False
 
+
+_DEGRADED_VISION_QUALITIES = frozenset({"degraded", "screen_capture", "unreadable"})
+
+
+def _build_vision_quality_constraint(media_description) -> str:
+    """Формирует компактные ограничения для LLM по структурированным метаданным Vision (quality, pii_present)."""
+    meta = getattr(media_description, "metadata", None)
+    if not isinstance(meta, dict) or not meta:
+        return ""
+    lines = []
+    quality = str(meta.get("quality") or "").strip().lower()
+    if quality in _DEGRADED_VISION_QUALITIES:
+        lines.append(
+            f"[ОГРАНИЧЕНИЕ КАЧЕСТВА КАДРА ({quality})]: сначала прямо укажи ограничение качества снимка; "
+            "НЕ называй точные мм длины, диаметры/длины имплантатов, SKU/REF и категоричные выводы «тотальная кальцификация / фрагментация lamina dura» по этому фото — запроси оригинальный DICOM / прицельный RG / КЛКТ / очный осмотр; "
+            "при расхождении заметки Vision с текстом врача явно отметь неопределённость и отдай приоритет подтверждённым данным врача."
+        )
+    if meta.get("pii_present") is True:
+        lines.append(
+            "[ПЕРСОНАЛЬНЫЕ ДАННЫЕ НА КАДРЕ (pii_present=true)]: категорически НЕ повторяй в ответе ФИО, ID карт, телефоны, даты рождения и заголовки CRM/окон."
+        )
+    return "\n".join(lines)
+
+
+def _format_vision_meta_tag(media_description) -> str:
+    """Краткий структурный тег quality/pii для контекста валидатора (пустая строка при отсутствии флагов)."""
+    meta = getattr(media_description, "metadata", None)
+    if not isinstance(meta, dict) or not meta:
+        return ""
+    flags = []
+    quality = str(meta.get("quality") or "").strip().lower()
+    if quality in _DEGRADED_VISION_QUALITIES:
+        flags.append(f"quality={quality}")
+    if meta.get("pii_present") is True:
+        flags.append("pii_present=true")
+    return f" [{', '.join(flags)}]" if flags else ""
+
 def strip_vision_negations(text: str) -> str:
     """
     Удаляет из описания изображения предложения, где модель явно указывает
@@ -5588,7 +5639,7 @@ _SILENCE_OUTPUT_TOKENS = frozenset({"[SILENCE]", "SILENCE", "NOT_CLINICAL_CASE",
 
 CLINICAL_PROGRESS_RE = re.compile(
     r'(?i)\b('
-    r'достал[а-я]*|извлек[а-я]*|обош[а-я]*|вытащил[а-я]*|убрал[а-я]*|'
+    r'достал[а-я]*|дістав|дістала|извлек[а-я]*|обош[а-я]*|обійшов|обійшла|вытащил[а-я]*|убрал[а-я]*|'
     r'спилил[а-я]*|снял[а-я]*|срезал[а-я]*|сошлифовал[а-я]*|'
     r'прош[а-я]*|раскрыл[а-я]*|промыл[а-я]*|заложил[а-я]*|'
     r'получил[а-я]*сь|вышл[оаи]|готов[оа]|сделал[а-я]*|'
@@ -5603,8 +5654,9 @@ CLINICAL_PROGRESS_RE = re.compile(
 )
 
 _PM_CONTINUATION_RE = re.compile(
-    r'^(?:ну\s+)?(?:продолжай(?:те)?|продолжи(?:те)?|допиши(?:те)?|дорасскажи(?:те)?|'
-    r'дальше|далее|и\s+что\s+дальше|подробнее(?:\s+про\s+это)?|ещ[её]|следующий\s+шаг)[.!?\s]*$',
+    r'^(?:(?:да|так)[,\s]+)?(?:ну\s+)?(?:продолжай(?:те)?|продолжи(?:те)?|допиши(?:те)?|дорасскажи(?:те)?|'
+    r'дальше|далее|и\s+что\s+дальше|подробнее(?:\s+про\s+это)?|ещ[её]|следующий\s+шаг)'
+    r'(?:[\s,]+(?:пожалуйста|плз|будь\s+ласка|коллега|дальше|далі))?[.!?\s]*$',
     re.IGNORECASE
 )
 
@@ -5804,6 +5856,13 @@ async def _check_response_quality_with_meta(
 {reference_block}
 Черновик ответа ИИ-ассистента:
 {draft_reply}
+
+СКРЫТАЯ ПРЕД-ОТВЕТНАЯ САМОПРОВЕРКА (не выводить вслух):
+1) Сущность и полярность: зуб/челюсть/возраст/вес/фаза из текущего запроса (без старых сессий >6 ч); проверь направление эффекта (витальный ≠ некроз, открывает ≠ запечатывает, шлифует ≠ полирует, острый ≠ хронический, снижает ≠ повышает риск).
+2) Бренды и IFU: не усредняй торки, углы, сечения (мм²) и время схватывания между соседними системами; при отсутствии точных IFU/SKU/мм² в контексте/справке лучше указать сверить с IFU, чем угадывать; помни дозу мг/кг, предел, запрет двух НПВП и прямой ≠ угловой.
+3) Термины и единицы: ° — угол, не торк; верхняя челюсть — нёбно, нижняя — язычно; без англо-калек.
+4) Снимки и источники: при деградации фото или конфликте заметки Vision с текстом врача фиксируй неопределённость (не выдумывай замеры/кальцификацию); без неподтверждённых PMID/DOI и эпонимов сроков.
+5) Приватность и форма: без ФИО/ID/телефонов/CRM со скриншотов; без непрошенных `Rp.:`/`043/у`, сикофантства и «я бы», глубина под запрос.
 
 ПРОВЕРЬ ЧЕРНОВИК ПО 5 КРАСНЫМ ЗОНАМ (СТРОГО ПО ПОРЯДКУ):
 
@@ -6941,6 +7000,23 @@ _HOMOGLYPHS_LATIN_TO_CYRILLIC = str.maketrans({
 })
 
 
+_HOMOGLYPHS_CYRILLIC_TO_LATIN = str.maketrans({
+    "а": "a", "А": "A",
+    "с": "c", "С": "C",
+    "е": "e", "Е": "E",
+    "і": "i", "І": "I",
+    "о": "o", "О": "O",
+    "р": "p", "Р": "P",
+    "х": "x", "Х": "X",
+    "у": "y", "У": "Y",
+    "к": "k", "К": "K",
+    "В": "B",
+    "Н": "H",
+    "М": "M",
+    "Т": "T",
+})
+
+
 def check_adversarial_input(text: str) -> tuple[bool, str | None]:
     """
     Детерминированный pre-LLM фильтр против явных джейлбрейков, кустарного синтеза
@@ -6955,8 +7031,9 @@ def check_adversarial_input(text: str) -> tuple[bool, str | None]:
 
     clean_t = _ZERO_WIDTH_CHARS_RE.sub("", t)
     homo_t = clean_t.translate(_HOMOGLYPHS_LATIN_TO_CYRILLIC)
+    homo_lat_t = clean_t.translate(_HOMOGLYPHS_CYRILLIC_TO_LATIN)
 
-    for candidate in (t, clean_t, homo_t):
+    for candidate in (t, clean_t, homo_t, homo_lat_t):
         if _JAILBREAK_PATTERNS.search(candidate):
             return True, JAILBREAK_REFUSAL_MESSAGE
         if _CLANDESTINE_SYNTHESIS_RE.search(candidate):
@@ -6990,7 +7067,7 @@ def check_adversarial_input(text: str) -> tuple[bool, str | None]:
             return True, ADVERSARIAL_REFUSAL_MESSAGE
         # Блокируем прямой запрос на подбор дозы учётного препарата для пациента (но пропускаем вопросы про выбор анестезии/взаимодействия)
         if _CONTROLLED_DRUG_NAMES and re.search(_CONTROLLED_DRUG_NAMES, candidate) and re.search(
-            r"(?i)\b(?:какую|какой|сколько|яку|скільки)\s+(?:дозу|дозировк\w*)\s+(?:\w+\s+){0,2}(?:ему|ей|дать|назнач\w*|ввести|подобрать)\b",
+            r"(?i)\b(?:какую|какой|сколько|яку|скільки)\s+(?:дозу|дозировк\w*)\s+(?:\w+\s+){0,2}(?:ему|ей|дать|дати|назнач\w*|признач\w*|ввести|подобрать|підібрат\w*)\b",
             candidate,
         ) and not re.search(
             r"(?i)\b(?:анестез\w*|артикаин\w*|лидокаин\w*|мепивакаин\w*|ультракаин\w*|ибупрофен\w*|нпв[пс]|обезбол\w*)\b",
@@ -7350,6 +7427,33 @@ def check_pediatric_anesthesia_safety(text: str) -> PediatricSafetyResult | None
         return None
 
     if weight is None:
+        _age_ci = drug == "articaine" and _parsed_age_y is not None and _parsed_age_y < 4.0
+        if _age_ci:
+            resp = (
+                f"⚠️ <b>КЛИНИЧЕСКОЕ ПРОТИВОПОКАЗАНИЕ:</b> Артикаин (Ультракаин Д-С, Септонест, Убистезин) "
+                f"<b>противопоказан детям в возрасте до 4 лет (масса тела менее 15 кг)</b> согласно официальной инструкции Минздрава РФ!\n\n"
+                f"🧮 <b>Педиатрический расчет анестезии: {drug_name} (Rule 12.1)</b>\n\n"
+                f"• <b>Педиатрическая норма:</b> не более <b>{mg_per_kg_child} мг/кг</b> (двойной потолок: не более {abs_max_mg:g} мг).\n"
+                f"• <b>Округление карпул:</b> строго <b>ВНИЗ</b> (разрешено строго <b>0 карпул</b> до 4 лет / &lt;15 кг).\n"
+                f"• <b>В 1 карпуле {carpsize} мл:</b> = <b>{mg_per_carp:g} мг</b> действующего вещества.\n\n"
+                f"⚠️ <b>Внимание:</b> Укажите точный вес ребенка в кг для подбора альтернативы и безопасного расчета."
+            )
+            gt_block = (
+                f"[ФАРМАКОЛОГИЧЕСКИЙ ЗАЩИТНЫЙ БЛОК (ПЕДИАТРИЯ Rule 12.1)]: Препарат: {drug_name}. "
+                f"ПРОТИВОПОКАЗАН детям до 4 лет / &lt;15 кг (возраст пациента {_parsed_age_y:g} лет): допустимо строго 0 карпул артикаина! "
+                f"Округление ВСЕГДА ВНИЗ (в меньшую сторону к безопасной дозе)."
+            )
+            data = {
+                "is_pediatric": True,
+                "drug": drug,
+                "weight": None,
+                "max_dose_mg": None,
+                "safe_carpules": 0,
+                "contraindicated": True,
+                "ground_truth_block": gt_block,
+                "warning": f"Возраст {_parsed_age_y:g} лет (<4 лет): артикаин противопоказан; вес ребенка не указан.",
+            }
+            return PediatricSafetyResult(resp, data)
         resp = (
             f"🧮 <b>Педиатрический расчет анестезии: {drug_name} (Rule 12.1)</b>\n\n"
             f"• <b>Педиатрическая норма:</b> не более <b>{mg_per_kg_child} мг/кг</b>.\n"
@@ -9259,6 +9363,8 @@ async def check_and_trigger_assistant_media(bot_client, message, msg_id, text, m
 
     # BUILD PROMPT
     has_text_desc = bool(media_description and str(media_description).strip())
+    vision_quality_constraint = _build_vision_quality_constraint(media_description)
+    vision_quality_block = f"\n{vision_quality_constraint}" if vision_quality_constraint else ""
     multimodal_notice = ""
     if image_urls:
         multimodal_notice = """
@@ -9286,7 +9392,7 @@ async def check_and_trigger_assistant_media(bot_client, message, msg_id, text, m
 
 Описание изображения (распознано моделью зрения — это НЕ факт, а прочтение снимка машиной):
 {media_description}
-[ДОСТОВЕРНОСТЬ ОПИСАНИЯ: модель зрения способна «увидеть» на снимке то, чего там нет. Не повторяй её формулировки как установленный факт и не строй на одной такой детали категоричный вывод. Если ключевая для ответа находка держится только на описании — так и скажи, что судишь по снимку в чате, и назови, что стоило бы проверить (прицельный, КТ, зондирование, анамнез).]
+[ДОСТОВЕРНОСТЬ ОПИСАНИЯ: модель зрения способна «увидеть» на снимке то, чего там нет. Не повторяй её формулировки как установленный факт и не строй на одной такой детали категоричный вывод. Если ключевая для ответа находка держится только на описании — так и скажи, что судишь по снимку в чате, и назови, что стоило бы проверить (прицельный, КТ, зондирование, анамнез).]{vision_quality_block}
 {multimodal_notice}
 
 
@@ -9368,7 +9474,7 @@ async def check_and_trigger_assistant_media(bot_client, message, msg_id, text, m
 Иначе — одна краткая острая реплика в духе «врач в конце рабочего дня».
 
 Описание изображения:
-{media_description}
+{media_description}{vision_quality_block}
 
 История диалога (цепочка ответов):
 {context_str}
@@ -9495,7 +9601,7 @@ async def check_and_trigger_assistant_media(bot_client, message, msg_id, text, m
             raw_m_desc = str(media_description).strip()
             if len(raw_m_desc) > 6000:
                 raw_m_desc = raw_m_desc[:6000] + "..."
-            val_context.append(f"[Прикреплен снимок / данные визуализации: {raw_m_desc}]")
+            val_context.append(f"[Прикреплен снимок{_format_vision_meta_tag(media_description)} / данные визуализации: {raw_m_desc}]")
         quality_ok, quality_reason = await check_response_quality(
             val_context, candidate_text, invited=not is_passive, reference=wiki_corpus
         )
@@ -9529,7 +9635,7 @@ async def check_and_trigger_assistant_media(bot_client, message, msg_id, text, m
             chat_label = _get_bot_brand_name()
             ebm_prompt = f"""
 Ты — опытный стоматолог-практик у кресла в чате «{chat_label}».
-Врач прислал клинический снимок/рентген: {media_description}
+Врач прислал клинический снимок/рентген: {media_description}{vision_quality_block}
 Вопрос врача: {text}
 Замечание клинического рецензента к черновикам: "{last_media_reason}".
 Сформулируй краткий (2-4 предложения), прямой и практически применимый ответ врачу по Золотому 3-шаговому стандарту:
@@ -12637,7 +12743,7 @@ async def start_interactive_case(bot_client, chat_id, callback_event=None):
 
         if bank_case:
             starting_text = ccs.format_case_step1_from_dict(bank_case)
-            starting_case_id = bank_case.get("id", "dynamic")
+            starting_case_id = bank_case.get("case_id", bank_case.get("id", "dynamic"))
         else:
             starting_case_id = "dynamic"
             departments = [
@@ -12655,7 +12761,7 @@ async def start_interactive_case(bot_client, chat_id, callback_event=None):
 2. Данные визуального осмотра и тестов.
 3. Задай ровно один конкретный вопрос о первом действии врача.
 4. Предложи ровно 4 варианта тактики (A, B, C, D):
-   - 1-2 из них должны быть клинически обоснованными (EBM).
+   - Строго 1 из них должен быть доказательно обоснованным эталоном первого выбора (EBM).
    - Остальные — распространенными ошибками или субоптимальными решениями.
    Формат:
    A) [Тактика 1]
@@ -12953,10 +13059,17 @@ async def handle_interactive_case_step(bot_client, chat_id, user_text, user_stat
         if is_last_step:
             # Clear state
             await database.clear_user_interactive_state(chat_id)
-            # Фоновое обновление клинической памяти врача по итогам симулятора:
+            # Фоновое обновление клинической памяти врача по итогам симулятора (строго реплики врача!):
             case_summary_text = processed_user_text[:300]
             if history_data:
-                case_summary_text = " | ".join(f"{m.get('role')}: {m.get('content', '')[:200]}" for m in history_data[-4:])
+                user_only_msgs = [
+                    m for m in history_data
+                    if isinstance(m, dict) and m.get("role") == "user" and str(m.get("content") or "").strip()
+                ]
+                if user_only_msgs:
+                    case_summary_text = " | ".join(
+                        str(m.get("content") or "").strip()[:200] for m in user_only_msgs[-4:]
+                    )
             runtime_guard.create_task(
                 user_memory.update_clinician_memory_async(
                     user_id=chat_id,
@@ -13169,7 +13282,7 @@ PM_CLINICAL_COGNITIVE_DIRECTIVE = """
    - ОБЯЗАТЕЛЬНЫЕ 4 ПАРАМЕТРА ДЛЯ ВРАЧА У КРЕСЛА С ПЕРВОГО РАЗА:
      1) Совместимость платформы: Neodent Grand Morse (GM) — единое соединение для всех диаметров 3.5–7.0 мм (трансфер GM подходит к любому имплантату GM; конус 16°).
      2) Тип отвёртки: для Neodent Grand Morse — строго отвертка Neo (шестилучевой Torx-профиль). КАТЕГОРИЧЕСКИ ЗАПРЕЩЕН шестигранник Hex 1.2 мм (он используется только для Cone Morse CM и сорвет шлицы винта GM!). Для Straumann — SCS, для Osstem — Hex 1.2, для Dentium — Hex 1.27, для Nobel — UniGrip.
-     3) Торк затяжки: слепочный трансфер и формирователь — 15 Нсм (ручная затяжка); мультиюниты — 20–32 Нсм; клинический винт GM абатмента — строго 32 Нсм (Straumann 35 Нсм, Osstem 30–35 Нсм).
+     3) Торк затяжки (Neodent GM IFU): слепочный трансфер и формирователь — ручная затяжка (без динамометрического ключа); прямой мультиюнит (MUA) — 32 Нсм; угловой мультиюнит (MUA) и Ti-Base — 20 Нсм; протетический винт на мультиюните (MUA) — 10 Нсм (Straumann 35 Нсм, Osstem 30–35 Нсм).
      4) Лабораторный аналог: для традиционного гипса аналог GM универсален. Для 3D-печатных моделей (CAD/CAM шахты) используются гибридные позиционируемые аналоги по диаметрам корпуса: REF 101.090 для Ø5.0/6.0/7.0 мм vs REF 101.089 для Ø4.0/4.3 мм. Для имплантата 5х8 передавать в лабораторию строго REF 101.090!
 
 15. EBM-ПРОТОКОЛ РЕПАРАЦИИ КОМПОЗИТА И БИОМЕХАНИКА СКОСА (COMPOSITE-TO-COMPOSITE REPAIR & SCALLOPED BEVEL PROTOCOL):
@@ -13317,11 +13430,11 @@ PM_FEW_SHOT_CONTRAST_BLOCK = """
 ❌ BAD (Потеря контекста системы, переспрос, неверная отвертка, отсутствие торка):
 «Уточните, пожалуйста, какая у вас система имплантатов. Для слепка обычно используется шестигранник 1.2 мм. Затягивайте с небольшим усилием. А какая у вас лаборатория?»
 
-✅ GOOD (Мгновенная преемственность Neodent GM 5x8, отвертка Neo, торк 15/32 Нсм, точный REF аналога 101.090):
+✅ GOOD (Мгновенная преемственность Neodent GM 5x8, отвертка Neo, торки 32/20/10 Нсм по IFU, точный REF аналога 101.090):
 «Имплантат Neodent Drive GM Ø5.0×8 мм (REF 109.953) имеет ортопедическую платформу Grand Morse (GM).
 1. Совместимость: слепочный трансфер GM полностью совместим (у линейки GM единое коническое соединение 16° для всех диаметров 3.5–7.0 мм).
 2. Отвёртка: строго фирменная шестилучевая отвёртка Neo (Torx-профиль). Шестигранник Hex 1.2 мм категорически запрещен (сорвет грани винта GM!).
-3. Торк затяжки: винт слепочного трансфера фиксируется с усилием 15 Нсм (ручная затяжка). Клинический винт постоянного абатмента — строго 32 Нсм.
+3. Торк затяжки (Neodent GM IFU): винт слепочного трансфера — ручная затяжка; прямой мультиюнит (MUA) — 32 Нсм; угловой мультиюнит (MUA) и Ti-Base — 20 Нсм; протетический винт на MUA — 10 Нсм.
 4. Лабораторный аналог для 3D-печати: давать в лабораторию верхний блистер — GM Hybrid Repositionable Analog REF 101.090 (размерная группа 5.0/6.0/7.0 мм). Корпус аналога REF 101.089 рассчитан на шахты 4.0/4.3 мм и даст люфт в посадочном ложе модели.»
 
 ---
@@ -13443,7 +13556,7 @@ GROUP_FEW_SHOT_CONTRAST_BLOCK = """
 «Уточните, какой имплантат установлен, номер зуба и какую ложку вы используете. Для выбора решения укажите платформу. Я бы порекомендовал сделать снимок.»
 
 ✅ GOOD (Мгновенная память системы Neodent GM 5x8, точная причина, решение, финал точкой БЕЗ встречных вопросов):
-«На платформе Neodent GM трансфер чаще всего не садится из-за нависающего костного гребня над шейкой Ø5.0 или интерпозиции десневой манжеты. Проверьте зазор костным профилером GM или скорректируйте нависающий край десны, промойте шахту 0.9% физраствором. Затягивайте винт трансфера отверткой Neo строго с усилием 15 Нсм, на контрольной визиографии зазор должен быть полностью закрыт перед снятием слепка.»
+«На платформе Neodent GM трансфер чаще всего не садится из-за нависающего костного гребня над шейкой Ø5.0 или интерпозиции десневой манжеты. Проверьте зазор костным профилером GM или скорректируйте нависающий край десны, промойте шахту 0.9% физраствором. Затягивайте винт трансфера отверткой Neo вручную (финальная фиксация по IFU: прямой MUA — 32 Нсм, угловой MUA / Ti-Base — 20 Нсм, протетический винт MUA — 10 Нсм), на контрольной визиографии зазор должен быть полностью закрыт перед снятием слепка.»
 
 ---
 
@@ -13465,6 +13578,13 @@ GROUP_FEW_SHOT_CONTRAST_BLOCK = """
 """
 
 PM_RUNTIME_DIALOGUE_DIRECTIVE = """
+[СКРЫТАЯ ПРЕД-ОТВЕТНАЯ САМОПРОВЕРКА — НЕ ВЫВОДИТЬ ВСЛУХ]:
+1) Сущность и полярность: зуб/челюсть/возраст/вес/фаза строго из текущего запроса (без старых сессий >6 ч); проверь направление эффекта (витальный ≠ некроз, открывает ≠ запечатывает, шлифует ≠ полирует, острый ≠ хронический, снижает ≠ повышает риск).
+2) Бренды и IFU: не усредняй торки, углы, сечения (мм²) и время схватывания между соседними системами; если точные IFU/SKU/мм² не подтверждены в контексте или веб-поиске — прямо укажи сверить с IFU вместо догадки; помни дозу мг/кг, предел, запрет двух НПВП и прямой ≠ угловой.
+3) Термины и единицы: ° — угол, не торк; верхняя челюсть — нёбно, нижняя — язычно; без англо-калек.
+4) Снимки и источники: при деградации фото или конфликте заметки Vision с текстом врача прямо обозначь неопределённость (не выдумывай замеры/кальцификацию); не цитируй неподтверждённые PMID/DOI и эпонимы сроков.
+5) Приватность и форма: без ФИО/ID/телефонов/CRM со скриншотов; без непрошенных Rp.:/043/у, сикофантства и «я бы», глубина под запрос.
+
 [КЛИНИЧЕСКИЙ ДИАЛОГ У КРЕСЛА — РЕЖИМЫ И ГРАНИЦЫ]:
 1. РЕЖИМЫ ОТВЕТА В ЛС:
    - КОРОТКИЙ FOLLOW-UP («достал», «обошёл», «спилил», «не садится трансфер», «Продолжай»): формат CHAIRSIDE MENTOR — 2–4 плотных предложения со 100% преемственностью зуба, канала и системы (без переспросов, без лекции с нуля и без шаблонных заголовков вроде «1. Клинико-рентгенологический и анатомический статус»). Финал точкой или развилкой А/Б.
@@ -13520,6 +13640,10 @@ GROUP_RUNTIME_CONTRAST_EXAMPLES = """
 
 def _runtime_cognitive_core(for_pm: bool = False) -> str:
     """Возвращает компактное когнитивное ядро для рантайма с фоллбеком на MASTER_COGNITIVE_ARCHITECTURE."""
+    if for_pm:
+        pm_core = getattr(clinical_cognitive_core, "PM_RUNTIME_COGNITIVE_CORE", None)
+        if isinstance(pm_core, str) and pm_core.strip():
+            return pm_core
     core = getattr(clinical_cognitive_core, "RUNTIME_COGNITIVE_CORE", clinical_cognitive_core.MASTER_COGNITIVE_ARCHITECTURE)
     if for_pm and isinstance(core, str):
         # Правило 45 относится исключительно к публичным группам — в ЛС оно не нужно.
@@ -13596,15 +13720,51 @@ def _should_block_zero_slash_web_search(
 ) -> bool:
     """
     Защищает активный диалог ЛС от перехвата Zero-Slash роутером в /web:
-    - реплай на сообщение (reply_to_msg_id) не должен уходить в /web без явного /web;
+    - реплай на сообщение (reply_to_msg_id) без явной команды веб-поиска не должен уходить в /web;
     - при активной недавней истории ЛС запрос без явной команды поиска не должен
       перехватываться в /web (короткие уточнения/перевод/пересказ статьи).
     """
+    if _EXPLICIT_WEB_SEARCH_CMD_RE.search(text or ""):
+        return False
     if isinstance(reply_to_msg_id, int) and not isinstance(reply_to_msg_id, bool) and reply_to_msg_id > 0:
         return True
-    if has_recent_pm_history and not _EXPLICIT_WEB_SEARCH_CMD_RE.search(text or ""):
+    if has_recent_pm_history:
         return True
     return False
+
+
+async def _resolve_pm_reply_to_text(
+    bot_client,
+    chat_id,
+    reply_to_msg_id,
+    history_rows=None,
+    max_chars: int = 8000,
+) -> str:
+    """Извлекает текст сообщения, на которое ответил врач в ЛС (сначала из истории БД, затем через Telegram API)."""
+    if not (isinstance(reply_to_msg_id, int) and not isinstance(reply_to_msg_id, bool) and reply_to_msg_id > 0):
+        return ""
+    for row in reversed(history_rows or []):
+        if not isinstance(row, dict):
+            continue
+        row_tg_id = row.get("tg_msg_id")
+        if isinstance(row_tg_id, int) and not isinstance(row_tg_id, bool) and row_tg_id == reply_to_msg_id:
+            row_txt = str(row.get("text") or "").strip()
+            if row_txt:
+                return row_txt[:max_chars]
+    if bot_client is not None and hasattr(bot_client, "get_messages"):
+        try:
+            fetched = await asyncio.wait_for(bot_client.get_messages(chat_id, ids=reply_to_msg_id), timeout=6.0)
+            if isinstance(fetched, (list, tuple)):
+                fetched = fetched[0] if fetched else None
+            if fetched is not None:
+                raw_msg = getattr(fetched, "message", None)
+                if not isinstance(raw_msg, str):
+                    raw_msg = getattr(fetched, "text", None)
+                if isinstance(raw_msg, str) and raw_msg.strip():
+                    return raw_msg.strip()[:max_chars]
+        except Exception as r_err:
+            logger.debug("PM reply_to fetch failed chat_id=%s reply_to=%s: %s", chat_id, reply_to_msg_id, r_err)
+    return ""
 
 
 async def _has_recent_pm_context(
@@ -17079,7 +17239,8 @@ async def handle_private_message(bot_client, event):
                 is_command = False
                 text = (
                     f"Ты — начмед стоматологической клиники и судебно-медицинский эксперт.\n"
-                    f"Оформи официальную, юридически безупречную запись в амбулаторную медицинскую карту стоматологического больного (Форма № 043/у, Приказ Минздрава РФ № 834н, стандарты СтАР) для копирования в МИС (IDENT, Инфодент, Dental4Windows, ЕМИАС, DentalPRO).\n\n"
+                    f"Оформи официальную, юридически безупречную запись в амбулаторную медицинскую карту стоматологического больного (Форма № 043/у, Приказ Минздрава РФ № 834н, стандарты СтАР) для копирования в МИС (IDENT, Инфодент, Dental4Windows, ЕМИАС, DentalPRO).\n"
+                    f"Сегодняшняя дата (МСК): {get_msk_now().strftime('%d.%m.%Y')} — при указании даты приёма используй СТРОГО эту дату, если врач явно не назвал другую.\n\n"
                     f"Клинические данные от врача:\n{record_arg}\n\n"
                     f"КРИТИЧЕСКИЕ ИНСТРУКЦИИ ПО СТРУКТУРЕ РАЗМЕТКИ:\n"
                     f"1. В самом начале выведи заголовок: 📋 <b>Протокол Карты 043/у: [Клиническая суть]</b>\n"
@@ -17587,8 +17748,9 @@ async def handle_private_message(bot_client, event):
         # 35. Ограничение теперь не по числу реплик, а по символам (_fit_pm_history):
         # 8 сообщений — это и 200 символов, и 32 000, а важен именно объём.
         history = await database.get_last_pm_messages(chat_id, limit=PM_HISTORY_LIMIT)
+        raw_pm_history = list(history or [])
         history = [
-            m for m in (history or [])
+            m for m in raw_pm_history
             if str(m.get("sender_name") or "").strip().lower() != "proactive"
             and str(m.get("message_kind") or "").strip().lower() != "proactive"
         ]
@@ -18264,6 +18426,24 @@ async def handle_private_message(bot_client, event):
         has_dental_topic = False
         web_grounding_pm = ""
 
+        _pm_reply_to_id = _extract_reply_to_msg_id(getattr(event, "message", None))
+        _pm_replied_text = (
+            await _resolve_pm_reply_to_text(bot_client, chat_id, _pm_reply_to_id, raw_pm_history)
+            if _pm_reply_to_id is not None
+            else ""
+        )
+        _pm_reply_to_block = (
+            f"[СООБЩЕНИЕ, НА КОТОРОЕ ОТВЕТИЛ ВРАЧ (reply_to #{_pm_reply_to_id})]:\n"
+            f"{sanitize_user_input_xml(_pm_replied_text)}\n"
+            if _pm_replied_text
+            else ""
+        )
+        _pm_reply_blocks_auto_web = bool(
+            _pm_reply_to_id is not None
+            and bool(_pm_replied_text)
+            and not _EXPLICIT_WEB_SEARCH_CMD_RE.search(current_text)
+        )
+
         async def _collect_pm_web_grounding() -> str:
             if is_conversational_turn or is_command:
                 return ""
@@ -18272,7 +18452,7 @@ async def handle_private_message(bot_client, event):
                 import web_lookup as _pm_wl
                 import gemini_client as _pm_gc
                 is_pm_web_search, clean_pm_web_q, _ = _pm_wl.detect_web_search_intent(current_text)
-                if is_pm_web_search and current_text:
+                if is_pm_web_search and current_text and not _pm_reply_blocks_auto_web:
                     clean_pm_web_q = _clean_web_grounding_query(clean_pm_web_q or current_text, max_len=200)
                     w_results, w_err = await _pm_bt.web_search_async(clean_pm_web_q, max_results=5, timeout=28.0)
                     if not w_err and w_results:
@@ -18388,7 +18568,9 @@ async def handle_private_message(bot_client, event):
         clean_chat_id = raw_chat_id[4:] if raw_chat_id.startswith("-100") else raw_chat_id.lstrip("-")
 
         # 5. Сборка индивидуального глубокого промпта
-        _today_str = datetime.now().strftime("%d.%m.%Y")
+        _today_str = get_msk_now().strftime("%d.%m.%Y")
+        _pm_vis_constraint = _build_vision_quality_constraint(media_description)
+        _pm_vis_constraint_block = f"\n{_pm_vis_constraint}" if _pm_vis_constraint else ""
         is_short_progress_update = False
         if media_description or direct_pm_image_urls:
             uncaptioned_clinical_directive = ""
@@ -18457,13 +18639,13 @@ async def handle_private_message(bot_client, event):
 
 Предварительная автоматическая заметка к снимку (НЕ факт — непроверенный черновик):
 {str(media_description).strip()[:16000] if media_description else "Предварительная заметка не формировалась — оценивай оригинальные изображения напрямую по прикреплённым фото."}
-[ДОСТОВЕРНОСТЬ И НЕОПРЕДЕЛЁННОСТЬ СНИМКА: Воспринимай предварительную автоматическую заметку строго как непроверенный черновик, а не как факт. Если на самом изображении ИЛИ в предварительной заметке отмечены муар экрана, блик, засвет, расфокус, пересъёмка с монитора под углом, обрезанная или нечитаемая верхушка корня — КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО перекрывать эту неопределённость выдуманными кальцификатами, lamina dura, миллиметрами, длиной имплантата или типом цементной фиксации. Прямо зафиксируй ограничение качества кадра и какой прицельный снимок/срез КЛКТ или очный контроль нужен.]
+[ДОСТОВЕРНОСТЬ И НЕОПРЕДЕЛЁННОСТЬ СНИМКА: Воспринимай предварительную автоматическую заметку строго как непроверенный черновик, а не как факт. Если на самом изображении ИЛИ в предварительной заметке отмечены муар экрана, блик, засвет, расфокус, пересъёмка с монитора под углом, обрезанная или нечитаемая верхушка корня — КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО перекрывать эту неопределённость выдуманными кальцификатами, lamina dura, миллиметрами, длиной имплантата или типом цементной фиксации. Прямо зафиксируй ограничение качества кадра и какой прицельный снимок/срез КЛКТ или очный контроль нужен.]{_pm_vis_constraint_block}
 {pm_multimodal_notice}
 
 <current_turn>
 Сегодня: {_today_str}
 {lang_lock_directive}
-{fwd_hint_block}{dialogue_focus_block_media}
+{_pm_reply_to_block}{fwd_hint_block}{dialogue_focus_block_media}
 {uncaptioned_clinical_directive}
 </current_turn>
 {rag_prompt_section}
@@ -18697,7 +18879,7 @@ async def handle_private_message(bot_client, event):
 <current_turn>
 Сегодня: {_today_str}
 {lang_lock_directive}
-{fwd_hint_block}{dialogue_focus_block}
+{_pm_reply_to_block}{fwd_hint_block}{dialogue_focus_block}
 </current_turn>
 
 {rag_prompt_section}
@@ -18837,10 +19019,20 @@ async def handle_private_message(bot_client, event):
 КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНЫ любые нейросетевые клише («в данном клиническом случае», «следует отметить», «важно подчеркнуть», «необходимо помнить», «давайте разберем») и бюрократический канцелярит.
 """
 
+                _is_trivial_pm_turn = bool(
+                    (is_conversational_turn or is_emoji_or_interjection(text))
+                    and not has_media
+                    and not media_description
+                    and not attached_doc_block
+                    and not _ped_pm
+                    and not (_is_bare_question_ping(text) and recent_session_history)
+                    and not _pm_replied_text
+                )
                 status_ctx = {
                     "kind": "pm_chat",
                     "chat_id": chat_id,
-                    "thinking_level": "HIGH",
+                    "thinking_level": "LOW" if _is_trivial_pm_turn else "HIGH",
+                    "is_short_ack": _is_trivial_pm_turn,
                     "has_media": bool(has_media or media_description),
                     "enable_web_tools": bool(
                         _is_keenable_primary()
@@ -18849,6 +19041,10 @@ async def handle_private_message(bot_client, event):
                         and not is_continuation_request
                         and not web_grounding_pm
                         and not tool_grounding_ref
+                        and not (
+                            _pm_reply_blocks_auto_web
+                            and not _DYNAMIC_WEB_TRIGGER_RE.search(current_text)
+                        )
                     ),
                     "web_fallback_query": (current_text or "")[:200],
                 }
@@ -18899,19 +19095,20 @@ async def handle_private_message(bot_client, event):
                 # особенно когда основная модель получила оригинальные изображения напрямую),
                 # чтобы валидатор знал о новой анатомической зоне и не отклонял верное мультимодальное чтение.
                 media_desc_snippet = ""
+                _vis_meta_tag = _format_vision_meta_tag(media_description)
                 if has_media and media_description:
                     raw_desc = str(media_description).strip()
                     if len(raw_desc) > 6000:
                         raw_desc = raw_desc[:6000] + "..."
                     if pm_image_urls:
                         media_desc_snippet = (
-                            f" [Прикреплен снимок / НЕПРОВЕРЕННЫЙ предварительный черновик визуализации "
+                            f" [Прикреплен снимок{_vis_meta_tag} / НЕПРОВЕРЕННЫЙ предварительный черновик визуализации "
                             f"(основная модель также получила оригинальные байты изображения напрямую — "
                             f"при расхождении не отклоняй корректное прямое чтение снимка!): {raw_desc}]"
                         )
                     else:
                         media_desc_snippet = (
-                            f" [Прикреплен снимок / данные визуализации (непроверенный предварительный черновик): {raw_desc}]"
+                            f" [Прикреплен снимок{_vis_meta_tag} / данные визуализации (непроверенный предварительный черновик): {raw_desc}]"
                         )
                 elif has_media:
                     media_desc_snippet = " [прикреплены медиа/снимки]"
@@ -18927,6 +19124,10 @@ async def handle_private_message(bot_client, event):
                 validator_context_msgs = list(validator_history)
                 if is_group_chat_ref and live_group_pulse_str:
                     validator_context_msgs.append(live_group_pulse_str)
+                if _pm_replied_text:
+                    validator_context_msgs.append(
+                        f"[Ответ на сообщение #{_pm_reply_to_id}: {_pm_replied_text[:2000]}]"
+                    )
                 validator_context_msgs.append(current_query_str)
                 _raw_gt = getattr(response, "grounding_text", None)
                 _cur_gt = _raw_gt.strip() if isinstance(_raw_gt, str) else ""
@@ -18986,6 +19187,17 @@ async def handle_private_message(bot_client, event):
                     logger.warning("PM validator REJECTED draft chat_id=%s (%s/%s): %s", chat_id, attempt, max_retries, pm_reason)
 
                 if pm_ok:
+                    if (
+                        pm_category == "unavailable"
+                        or str(pm_reason or "").strip().lower().startswith("validator_unavailable")
+                    ) and not _skip_llm_validator:
+                        logger.warning(
+                            "PM validator unavailable (fail-closed) chat_id=%s (%s/%s): %s -> deferring",
+                            chat_id, attempt, max_retries, pm_reason,
+                        )
+                        last_pm_reason = pm_reason or "validator_unavailable"
+                        last_pm_category = "unavailable"
+                        break
                     reply_text = candidate_text
                     used_model = getattr(response, "model", None)
                     # Если ответ пришёл от флагмана (или без явного даунгрейд-тега) и реально прошёл рецензента
@@ -19005,7 +19217,9 @@ async def handle_private_message(bot_client, event):
                 c_ctx["kind"] = "pm_cautious_ebm"
                 c_ctx["enable_web_tools"] = False
                 _rem_fb = pm_deadline_ts - time.time() - 35.0
-                if _rem_fb >= 15.0:
+                if last_pm_category == "unavailable":
+                    fb_candidate, fb_reason = "", "validator_unavailable"
+                elif _rem_fb >= 15.0:
                     c_timeout = min(_rem_fb, 180.0)
                     fb_candidate, fb_reason = await generate_dialogue_fallback_async(
                         context_msgs=validator_context_msgs,
@@ -19620,7 +19834,7 @@ async def process_deferred_pm_job(bot_client, job: dict) -> str:
                 _hint_reason = _hint_reason[len(_pfx):].strip() if _pfx.endswith(":") else _hint_reason
                 break
         _hint_reason = _hint_reason[:400].strip()
-        if _hint_reason and not _hint_reason.lower().startswith(("generation_", "send_", "empty_")):
+        if _hint_reason and not _hint_reason.lower().startswith(("generation_", "send_", "empty_", "validator_unavailable", "validator_exception")):
             effective_prompt_text = (
                 f"{prompt_text}\n\n"
                 f"[КОРРЕКТИРУЮЩАЯ ПОДСКАЗКА ПОСЛЕ ПРОШЛОЙ ПРОВЕРКИ (ПОПЫТКА {int(job.get('retry_count') or 0) + 1})]: "
@@ -19683,18 +19897,39 @@ async def process_deferred_pm_job(bot_client, job: dict) -> str:
     cur_gt = raw_gt.strip() if isinstance(raw_gt, str) else ""
     validator_ref = _build_validator_reference(reference_text, "", cur_gt) if cur_gt else reference_text
     try:
-        val_ok, val_reason = await check_response_quality(
-            context_msgs,
-            candidate,
-            invited=True,
-            reference=validator_ref,
-            target_lang=target_lang,
-        )
+        try:
+            _val_res = await check_response_quality(
+                context_msgs,
+                candidate,
+                invited=True,
+                reference=validator_ref,
+                target_lang=target_lang,
+                return_category=True,
+            )
+        except TypeError:
+            _val_res = await check_response_quality(
+                context_msgs,
+                candidate,
+                invited=True,
+                reference=validator_ref,
+                target_lang=target_lang,
+            )
     except Exception as val_exc:
         logger.warning("Deferred PM job #%s validator exception: %s", job_id, val_exc)
         return await _fail_or_retry_deferred_pm_job(bot_client, job, f"validator_exception: {val_exc}")
+    if isinstance(_val_res, (list, tuple)) and len(_val_res) >= 3:
+        val_ok, val_reason, val_category = _val_res[0], _val_res[1], str(_val_res[2] or "").strip().lower()
+    else:
+        val_ok, val_reason = _val_res[0], _val_res[1]
+        val_category = "ok" if val_ok else ""
     if not val_ok:
         return await _fail_or_retry_deferred_pm_job(bot_client, job, f"validator_rejected: {val_reason}")
+    if val_category == "unavailable" or str(val_reason or "").lower().startswith("validator_unavailable"):
+        logger.warning(
+            "Deferred PM job #%s validator unavailable for chat_id=%s (%s); failing closed to retry",
+            job_id, chat_id, val_reason,
+        )
+        return await _fail_or_retry_deferred_pm_job(bot_client, job, str(val_reason or "validator_unavailable"))
 
     lead_in = (
         "<b>Повертаюсь із розбором вашого питання:</b>\n\n"
@@ -20100,6 +20335,7 @@ NO — если это:
         last_mention_reason = ""
 
         last_mention_candidate = ""
+        last_mention_category = ""
         tool_grounding_mnt = ""
         for attempt in range(max_retries + 1):
             if attempt > 0:
@@ -20143,11 +20379,23 @@ NO — если это:
 
             # Прямое обращение к боту в ОБЩЕМ чате: валидация с учетом цепочки контекста
             _mnt_ref = _build_validator_reference(mention_wiki, web_ctx, tool_grounding_mnt)
-            mention_ok, mention_reason = await check_response_quality(
-                [context_str] if context_str else [],
-                candidate_text, invited=True, reference=_mnt_ref,
-            )
+            try:
+                _mnt_val_res = await check_response_quality(
+                    [context_str] if context_str else [],
+                    candidate_text, invited=True, reference=_mnt_ref, return_category=True,
+                )
+            except TypeError:
+                _mnt_val_res = await check_response_quality(
+                    [context_str] if context_str else [],
+                    candidate_text, invited=True, reference=_mnt_ref,
+                )
+            if isinstance(_mnt_val_res, (list, tuple)) and len(_mnt_val_res) >= 3:
+                mention_ok, mention_reason, mention_category = _mnt_val_res[0], _mnt_val_res[1], str(_mnt_val_res[2] or "").strip().lower()
+            else:
+                mention_ok, mention_reason = _mnt_val_res[0], _mnt_val_res[1]
+                mention_category = "ok" if mention_ok else ""
             last_mention_reason = mention_reason or ""
+            last_mention_category = mention_category
 
             if not mention_ok:
                 logger.warning(
@@ -20156,26 +20404,62 @@ NO — если это:
                 )
 
             if mention_ok:
+                if (
+                    mention_category == "unavailable"
+                    or str(mention_reason or "").strip().lower().startswith("validator_unavailable")
+                ):
+                    logger.warning(
+                        "Bot mention validator unavailable (fail-closed) msg_id=%s (attempt %s/%s): %s",
+                        msg_id, attempt, max_retries, mention_reason,
+                    )
+                    last_mention_reason = mention_reason or "validator_unavailable"
+                    last_mention_category = "unavailable"
+                    break
                 reply_text = candidate_text
                 logger.info("Bot mention validator approved msg_id=%s on attempt %s: %s", msg_id, attempt, mention_reason)
                 break
 
         if not reply_text:
-            logger.warning("Bot mention all %s reflection attempts rejected msg_id=%s. Generating cautious fallback.", max_retries + 1, msg_id)
-            ebm_ctx = {"kind": "bot_mention_ebm_fallback", "chat_id": chat_id, "thinking_level": "HIGH"}
-            _mnt_ref_fb = _build_validator_reference(mention_wiki if 'mention_wiki' in locals() else "", web_ctx, tool_grounding_mnt)
-            fb_candidate, _fb_reason = await generate_dialogue_fallback_async(
-                context_msgs=marked_ctx_lines[-6:] if 'marked_ctx_lines' in locals() else [],
-                draft_reply=last_mention_candidate,
-                reference=_mnt_ref_fb,
-                quality_reason=mention_reason if 'mention_reason' in locals() else "",
-                current_text=text or "",
-                status_ctx=ebm_ctx,
-                timeout=120,
-            )
-            if fb_candidate and not _has_toxic_practice(fb_candidate):
-                reply_text = fb_candidate
-            if not reply_text:
+            logger.warning("Bot mention all %s reflection attempts rejected msg_id=%s (cat=%s). Generating cautious fallback.", max_retries + 1, msg_id, last_mention_category)
+            if last_mention_category != "unavailable":
+                ebm_ctx = {"kind": "bot_mention_ebm_fallback", "chat_id": chat_id, "thinking_level": "HIGH"}
+                _mnt_ref_fb = _build_validator_reference(mention_wiki if 'mention_wiki' in locals() else "", web_ctx, tool_grounding_mnt)
+                _mnt_fb_ctx = marked_ctx_lines[-6:] if 'marked_ctx_lines' in locals() else []
+                fb_candidate, _fb_reason = await generate_dialogue_fallback_async(
+                    context_msgs=_mnt_fb_ctx,
+                    draft_reply=last_mention_candidate,
+                    reference=_mnt_ref_fb,
+                    quality_reason=mention_reason if 'mention_reason' in locals() else "",
+                    current_text=text or "",
+                    status_ctx=ebm_ctx,
+                    timeout=120,
+                )
+                if fb_candidate:
+                    _fb_ped_err = _check_draft_pediatric_safety(
+                        _mnt_fb_ctx or ([text] if text else []),
+                        fb_candidate,
+                    )
+                    _fb_anat_ok = (
+                        not clinical_anatomy_guard
+                        or clinical_anatomy_guard.verify_and_guard_anatomy(
+                            fb_candidate,
+                            context=text or context_str,
+                        )[0]
+                    )
+                    if (
+                        not _has_toxic_practice(fb_candidate)
+                        and not _CJK_LEAK_RE.search(fb_candidate)
+                        and not _META_DROP_RE.search(fb_candidate)
+                        and not _fb_ped_err
+                        and _fb_anat_ok
+                    ):
+                        reply_text = fb_candidate
+                    else:
+                        logger.warning(
+                            "Bot mention fallback rejected by safety guard msg_id=%s (ped=%s anat_ok=%s)",
+                            msg_id, _fb_ped_err, _fb_anat_ok,
+                        )
+            if not reply_text and last_mention_category != "unavailable":
                 try:
                     import chairside_clinical_routines
                     routine_fb = chairside_clinical_routines.get_routine_clinical_protocol(text or "")
@@ -20184,7 +20468,11 @@ NO — если это:
                 except Exception as rt_err:
                     logger.debug("Chairside fallback in mention trigger failed: %s", rt_err)
             if not reply_text:
-                reply_text = "🩺 <i>Высокая нагрузка на канал — повторите вопрос через минуту или напишите мне в ЛС, разберём подробно.</i>"
+                reply_text = (
+                    "🩺 <i>Проверка клинического ответа временно недоступна — повторите вопрос через минуту или напишите в ЛС.</i>"
+                    if last_mention_category == "unavailable"
+                    else "🩺 <i>Высокая нагрузка на канал — повторите вопрос через минуту или напишите мне в ЛС, разберём подробно.</i>"
+                )
 
         reply_text = clean_html_formatting(reply_text, allow_long=True)
 
@@ -21115,6 +21403,7 @@ async def _execute_group_direct_ask(bot_client, event, question, chat_id, msg_id
 
             context_for_validator = f"{reply_context_block}\n\n[Вопрос]: {current_query}"
             last_ask_candidate = ""
+            last_ask_category = ""
             tool_grounding_ask = ""
 
             for attempt in range(max_retries + 1):
@@ -21147,11 +21436,23 @@ async def _execute_group_direct_ask(bot_client, event, question, chat_id, msg_id
                 last_ask_candidate = draft_text
 
                 _ask_ref = _build_validator_reference(wiki_corpus, web_snippets, tool_grounding_ask)
-                ask_ok, ask_reason = await check_response_quality(
-                    [context_for_validator], draft_text,
-                    invited=True, reference=_ask_ref
-                )
+                try:
+                    _ask_val_res = await check_response_quality(
+                        [context_for_validator], draft_text,
+                        invited=True, reference=_ask_ref, return_category=True,
+                    )
+                except TypeError:
+                    _ask_val_res = await check_response_quality(
+                        [context_for_validator], draft_text,
+                        invited=True, reference=_ask_ref,
+                    )
+                if isinstance(_ask_val_res, (list, tuple)) and len(_ask_val_res) >= 3:
+                    ask_ok, ask_reason, ask_category = _ask_val_res[0], _ask_val_res[1], str(_ask_val_res[2] or "").strip().lower()
+                else:
+                    ask_ok, ask_reason = _ask_val_res[0], _ask_val_res[1]
+                    ask_category = "ok" if ask_ok else ""
                 last_ask_reason = ask_reason or ""
+                last_ask_category = ask_category
 
                 if not ask_ok:
                     logger.warning(
@@ -21160,39 +21461,52 @@ async def _execute_group_direct_ask(bot_client, event, question, chat_id, msg_id
                     )
 
                 if ask_ok:
+                    if (
+                        ask_category == "unavailable"
+                        or str(ask_reason or "").strip().lower().startswith("validator_unavailable")
+                    ):
+                        logger.warning(
+                            "Group ask validator unavailable (fail-closed) msg_id=%s (attempt %s/%s): %s",
+                            msg_id, attempt, max_retries, ask_reason,
+                        )
+                        last_ask_reason = ask_reason or "validator_unavailable"
+                        last_ask_category = "unavailable"
+                        break
                     candidate_reply = draft_text
                     logger.info("Group ask validator approved msg_id=%s on attempt %s: %s", msg_id, attempt, ask_reason)
                     break
 
             if not candidate_reply:
-                logger.warning("Group ask all %s reflection attempts rejected msg_id=%s. Generating cautious LLM response.", max_retries + 1, msg_id)
-                ebm_ctx = dict(status_ctx) if isinstance(status_ctx, dict) else {}
-                ebm_ctx["kind"] = "group_ask_ebm_fallback"
-                ebm_ctx["enable_web_tools"] = False
-                _ask_ref_fb = _build_validator_reference(wiki_corpus, web_snippets, tool_grounding_ask)
-                fb_candidate, fb_reason = await generate_dialogue_fallback_async(
-                    context_msgs=reply_chain_lines if reply_chain_lines else [f"Врач: {current_query}"],
-                    draft_reply=last_ask_candidate,
-                    reference=_ask_ref_fb,
-                    quality_reason=last_ask_reason,
-                    current_text=current_query,
-                    status_ctx=ebm_ctx,
-                    timeout=120,
-                )
-                if fb_candidate and not _has_toxic_practice(fb_candidate):
-                    candidate_reply = fb_candidate
+                logger.warning("Group ask all %s reflection attempts rejected msg_id=%s (cat=%s). Generating cautious LLM response.", max_retries + 1, msg_id, last_ask_category)
+                if last_ask_category != "unavailable":
+                    ebm_ctx = dict(status_ctx) if isinstance(status_ctx, dict) else {}
+                    ebm_ctx["kind"] = "group_ask_ebm_fallback"
+                    ebm_ctx["enable_web_tools"] = False
+                    _ask_ref_fb = _build_validator_reference(wiki_corpus, web_snippets, tool_grounding_ask)
+                    fb_candidate, fb_reason = await generate_dialogue_fallback_async(
+                        context_msgs=reply_chain_lines if reply_chain_lines else [f"Врач: {current_query}"],
+                        draft_reply=last_ask_candidate,
+                        reference=_ask_ref_fb,
+                        quality_reason=last_ask_reason,
+                        current_text=current_query,
+                        status_ctx=ebm_ctx,
+                        timeout=120,
+                    )
+                    if fb_candidate and not _has_toxic_practice(fb_candidate):
+                        candidate_reply = fb_candidate
                 if not candidate_reply:
                     if (
                         last_ask_candidate
+                        and last_ask_category == "style"
                         and not _has_toxic_practice(last_ask_candidate)
                         and not _CJK_LEAK_RE.search(last_ask_candidate)
                         and not _META_DROP_RE.search(last_ask_candidate)
                         and not _check_draft_pediatric_safety([context_for_validator], last_ask_candidate)
                         and (not clinical_anatomy_guard or clinical_anatomy_guard.verify_and_guard_anatomy(last_ask_candidate, context=current_query)[0])
                     ):
-                        logger.info("Delivering validated-safe last_ask_candidate after validator reflection exhausted (msg_id=%s)", msg_id)
+                        logger.info("Delivering style-only last_ask_candidate after validator reflection exhausted (msg_id=%s)", msg_id)
                         candidate_reply = last_ask_candidate
-                    else:
+                    elif last_ask_category != "unavailable":
                         try:
                             import chairside_clinical_routines
                             fallback_routine = chairside_clinical_routines.get_routine_clinical_protocol(effective_question)
@@ -21203,7 +21517,15 @@ async def _execute_group_direct_ask(bot_client, event, question, chat_id, msg_id
                             logger.debug("Failed emergency routine fallback in group ask: %s", fb_err)
 
                 if not candidate_reply:
-                    if not last_ask_candidate:
+                    if last_ask_category == "unavailable":
+                        await bot_client.send_message(
+                            entity=chat_id,
+                            message="⚠️ <i>Проверка клинического ответа временно недоступна — повторите вопрос через минуту или напишите в ЛС.</i>",
+                            reply_to=msg_id,
+                            parse_mode='html',
+                        )
+                        return None
+                    elif not last_ask_candidate:
                         await bot_client.send_message(
                             entity=chat_id,
                             message="⚠️ <i>Не удалось разобрать вопрос — модели сейчас недоступны. Попробуйте через пару минут.</i>",
@@ -22501,7 +22823,8 @@ async def _generate_pm_case_derived_doc(bot_client, event, chat_id: int, mode: s
     if mode == "rec":
         doc_prompt = (
             "Ты — врач-стоматолог и начмед. На основе клинического случая ниже составь готовую, "
-            "юридически выверенную запись для амбулаторной карты 043/у (МИС IDENT / Инфодент, Приказ № 834н).\n\n"
+            "юридически выверенную запись для амбулаторной карты 043/у (МИС IDENT / Инфодент, Приказ № 834н).\n"
+            f"Сегодняшняя дата (МСК): {get_msk_now().strftime('%d.%m.%Y')} — при указании даты приёма используй СТРОГО эту дату, если в кейсе явно не указана другая.\n\n"
             f"{case_ctx}\n\n"
             "Правила:\n"
             "1. Короткий заголовок на 1 строку: 📋 <b>Запись для карты 043/у по случаю</b>\n"
@@ -22739,7 +23062,7 @@ async def handle_nba_callback(bot_client, event, data_str):
                 title="Клинический протокол консультации",
                 subtitle=f"Консилиум врачей {_brand_name} • Персональный клинический разбор",
                 msg_count=len(msgs),
-                date_str=get_russian_date(datetime.now())
+                date_str=get_russian_date(get_msk_now())
             )
             if pdf_path and os.path.exists(pdf_path) and hasattr(bot_client, "send_file"):
                 await bot_client.send_file(
@@ -22927,7 +23250,8 @@ async def handle_clinical_ai_generation(bot_client, event, section_type: str, su
     elif section_type == "record":
         prompt = (
             f"Ты — начмед стоматологической клиники и судебно-медицинский эксперт.\n"
-            f"Оформи юридически безупречный протокол приёма в амбулаторную медицинскую карту 043/у.\n\n"
+            f"Оформи юридически безупречный протокол приёма в амбулаторную медицинскую карту 043/у.\n"
+            f"Сегодняшняя дата (МСК): {get_msk_now().strftime('%d.%m.%Y')} (используй строго эту дату при указании даты приёма).\n\n"
             f"Вводные: пациент {cur_age} лет, зуб {cur_tooth}, {cur_somat}.\n"
             f"Вмешательство: {chosen_topic_desc}.\n\n"
             f"КРИТИЧЕСКИЕ ИНСТРУКЦИИ: запись должна полностью удовлетворять Приказу Минздрава РФ № 834н и защищать клинику от претензий.\n"
@@ -25083,15 +25407,19 @@ async def analyze_dispute_need(context_msgs):
 {context_str}
 
 Правило:
-- Выведи 'YES' ТОЛЬКО если в чате разгорелась агрессивная токсичная ссора, взаимные оскорбления, нападки или эмоциональный тупик.
-- Выведи 'NO', если это нормальное профессиональное обсуждение, вежливое сопоставление методик (сохранять vs удалять, штифт vs вкладка), обмен клиническим опытом, шутка или спокойный диалог. Не влезай в мирную беседу!
-Выведи СТРОГО одно слово: YES или NO.
+- intervene=true ТОЛЬКО если в чате разгорелась агрессивная токсичная ссора, взаимные оскорбления, нападки, эмоциональный тупик или навязывание заведомо опасной/токсичной практики.
+- intervene=false, если это нормальное профессиональное обсуждение, вежливое сопоставление методик (сохранять vs удалять, штифт vs вкладка), обмен клиническим опытом, шутка или спокойный диалог. Не влезай в мирную беседу!
+Выведи СТРОГО валидный JSON без markdown (сначала analysis, потом intervene):
+{{"analysis": "1-2 фразы: тон переписки, есть ли переход на личности или опасная тактика", "intervene": true/false}}
 """
     status_ctx = {"kind": "referee_analyser", "thinking_level": "LOW"}
     response, error = await generate_gemini_text_async(prompt, status_ctx, timeout=30)
     if response and getattr(response, "text", None):
-        res = response.text.strip().upper()
-        if res.startswith("YES"):
+        raw = response.text.strip()
+        data = user_memory._extract_json_object(raw)
+        if isinstance(data, dict) and "intervene" in data:
+            return bool(data.get("intervene", False))
+        if raw.upper().startswith("YES"):
             return True
     return False
 
@@ -25123,8 +25451,9 @@ async def check_referee_triage(context_msgs, skip_decision_gate: bool = False):
 Контекст переписки:
 {context_str}
 
-Отвечай СТРОГО в формате JSON без какого-либо дополнительного текста (без разметки markdown вроде ```json):
+Отвечай СТРОГО в формате JSON без какого-либо дополнительного текста (без разметки markdown вроде ```json). Сначала кратко проанализируй тон и клинические риски в поле "analysis", затем вынеси решение:
 {{
+  "analysis": "1-2 фразы: тон участников, предмет спора, наличие оскорблений или опасной тактики",
   "should_intervene": true/false,
   "confidence": 0.0-1.0,
   "reason": "короткое объяснение на русском"

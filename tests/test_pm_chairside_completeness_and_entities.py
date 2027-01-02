@@ -263,7 +263,7 @@ class TestPMChairsideCompletenessAndEntities(unittest.IsolatedAsyncioTestCase):
         self.assertIn("подкожная эмфизема", final_prompt.lower())
         self.assertIn("снежный хруст", final_prompt.lower())
         self.assertNotIn("<active_case_anchors>", final_prompt)
-        self.assertIn("ДИРЕКТИВА CHAIRSIDE COMPLETENESS", final_prompt)
+        self.assertIn("ДИРЕКТИВА CHAIRSIDE MENTOR", final_prompt)
         self.assertIn("НЕРАЗРЫВНОСТЬ КОНТЕКСТА", final_prompt)
 
     def test_implant_entity_extraction_universal_multisystem(self):
@@ -400,18 +400,20 @@ class TestPMChairsideCompletenessAndEntities(unittest.IsolatedAsyncioTestCase):
         self.assertIn("5х8", final_prompt)
         self.assertNotIn("<active_case_anchors>", final_prompt)
 
-        # 2. Директивы преемственности и полноты
-        self.assertIn("ДИРЕКТИВА CHAIRSIDE COMPLETENESS", final_prompt)
-        self.assertIn("CLINICAL ENTITY CONTINUITY", final_prompt)
-        self.assertIn("ПРОТОКОЛ ИДЕНТИФИКАЦИИ И ПОДБОРА ИМПЛАНТАЦИОННЫХ КОМПОНЕНТОВ", final_prompt)
+        # 2. Директивы преемственности и лаконичного ведения у кресла
+        self.assertIn("ДИРЕКТИВА CHAIRSIDE MENTOR", final_prompt)
+        self.assertIn("НЕРАЗРЫВНОСТЬ КОНТЕКСТА", final_prompt)
 
-        # 3. Запрет повторного переспроса системы
-        self.assertIn("КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО требовать повторно назвать систему", final_prompt)
+        # 3. Запрет повторного переспроса и сверка с IFU (без старого монолитного блока в каждом PM)
+        self.assertIn("без переспросов", final_prompt.lower())
+        self.assertIn("IFU", final_prompt)
 
-        # 4. Протокольные параметры (отвертка Neo, торк 32 Нсм, аналог REF 101.090)
-        self.assertIn("отвертка Neo", final_prompt)
-        self.assertIn("32 Нсм", final_prompt)
-        self.assertIn("101.090", final_prompt)
+        # 4. Официальные параметры Neodent GM живут в едином источнике chairside_tools (32/20/10/20 Н·см)
+        import chairside_tools as _ct
+        neodent_card = _ct.get_implant_torque("neodent")
+        self.assertIn("32 Н·см", str(neodent_card))
+        self.assertIn("20 Н·см", str(neodent_card))
+        self.assertIn("10 Н·см", str(neodent_card))
 
 
 if __name__ == "__main__":

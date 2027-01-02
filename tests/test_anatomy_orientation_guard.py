@@ -256,6 +256,85 @@ class TestAnatomyOrientationGuard(unittest.TestCase):
         )
         self.assertTrue(is_valid, f"Анатомический фильтр должен пропустить валидный черновик: {violations}")
 
+    # ==========================================================================
+    # 9. СТРУКТУРНАЯ ПРОВЕРКА ТОКЕНА MB2/МВ2/MB-2 И ТОЧЕЧНОГО FDI (2.6, 3.6)
+    # ==========================================================================
+
+    def test_mb2_rejects_invalid_teeth(self):
+        """MB2/МВ2/MB-2 отклоняется для нижних зубов, верхних премоляров/резцов и временных нижних."""
+        bad_cases = [
+            "В зубе 3.6 есть MB2 канал.",
+            "В зубе 36 обнаружили MB2.",
+            "MB2 в зубе 1.4",
+            "В зубе 3.6 обнаружен МВ2.",
+            "В зубе 46 найден MB-2 канал.",
+            "В зубе 75 обнаружен MB2.",
+            "В зубе 2.5 найден MB2.",
+            "В зубе 1.1 найден MB2.",
+            "В зубе 1.6 есть MB2. В зубе 1.4 тоже есть MB2.",
+            "В 1.6 есть MB2 и в 3.6 тоже есть MB2.",
+            "В 3.6 (напротив 1.6) найден MB2.",
+            "В зубе 3.6 (контакт с 1.6 (временная коронка)) найден MB2.",
+        ]
+        for text in bad_cases:
+            is_valid, violations = cag.verify_and_guard_anatomy(text)
+            self.assertFalse(is_valid, f"Ожидалась блокировка MB2 для: {text!r}")
+            self.assertTrue(
+                any("MB2" in v or "МВ2" in v or "MB-2" in v for v in violations),
+                f"Нарушение должно упоминать MB2 для {text!r}: {violations}",
+            )
+
+    def test_mb2_no_false_positives(self):
+        """Корректные упоминания, контрасты (слитный и точечный FDI) и отрицания MB2 проходят."""
+        ok_cases = [
+            "MB2 в зубе 26, а не в 36",
+            "MB2 в зубе 2.6, а не в 3.6",
+            "на нижней челюсти MB2 не бывает",
+            "В зубе 3.6 MB2 отсутствует",
+            "В зубе 2.6 найден MB2",
+            "MB-2 найден в зубе 2.6.",
+            "Зуб 3.6: МВ2 отсутствует.",
+            "В зубе 1.6 найден MB2, а в зубе 1.4 его нет.",
+            "В зубе 1.6 найден MB2. В зубе 1.4 кариес.",
+            "В зубе 3.6 пройден средний мезиальный канал (MM).",
+            "У 1.6 есть MB2, а у 3.6 его нет.",
+            "В отличие от 1.6, в зубе 3.6 MB2 не бывает.",
+            "В зубе 1.6 (в сравнении с 3.6) найден MB2.",
+            "В зубе 1.6 (контакт с 3.6 (временная коронка)) найден MB2.",
+            "В зубе 3.6 (в сравнении с 1.6 (где есть MB2)) кариес.",
+        ]
+        for text in ok_cases:
+            is_valid, violations = cag.verify_and_guard_anatomy(text)
+            self.assertTrue(is_valid, f"Ложное срабатывание на {text!r}: {violations}")
+            self.assertEqual(violations, [])
+
+        # Даже при явном tooth_fdi=36 контрастный текст про 2.6/26 не должен давать ложное срабатывание
+        is_valid, violations = cag.verify_and_guard_anatomy("MB2 в зубе 2.6, а не в 3.6", tooth_fdi=36)
+        self.assertTrue(is_valid, f"Ложное срабатывание при tooth_fdi=36: {violations}")
+        is_valid, violations = cag.verify_and_guard_anatomy("MB2 бывает только на верхней челюсти.", tooth_fdi=36)
+        self.assertTrue(is_valid, f"Ложное срабатывание на общем правиле про верхнюю челюсть: {violations}")
+
+    def test_dotted_fdi_opposing_tooth_guard(self):
+        """Точечный FDI (2.6, 1.2) распознаётся как противоположный зуб, а размеры (2.6 мм) — нет."""
+        for ok_text in (
+            "При контакте с нижней челюстью проверьте небную поверхность резца 1.2.",
+            "В зубе 3.6 (с антагонистом 2.6): небная поверхность резца 1.2.",
+        ):
+            is_valid, violations = cag.verify_and_guard_anatomy(ok_text)
+            self.assertTrue(is_valid, f"Ложное срабатывание на {ok_text!r}: {violations}")
+
+        is_valid, _ = cag.verify_and_guard_anatomy("У зуба 3.6 небный корень 2.6 мм.")
+        self.assertFalse(is_valid, "Десятичный размер '2.6 мм' не должен маскировать нарушение зуба 3.6")
+
+    def test_optional_preposition_conjunction_split(self):
+        """Союз 'и'/'та' без повторного предлога делит клаузы разных зубов ('В зубе X и зубе Y ...')."""
+        ok_valid, viols_valid = cag.verify_and_guard_anatomy("В зубе 3.6 и зубе 2.6 есть небный корень.")
+        self.assertTrue(ok_valid, f"Небный корень относится к клаузе зуба 2.6: {viols_valid}")
+
+        ok_bad, viols_bad = cag.verify_and_guard_anatomy("В зубе 2.6 и зубе 3.6 есть небный корень.")
+        self.assertFalse(ok_bad, "Небный корень в клаузе зуба 3.6 должен блокироваться")
+        self.assertTrue(any("36" in v for v in viols_bad), f"Ожидалось упоминание зуба 36: {viols_bad}")
+
 
 if __name__ == "__main__":
     unittest.main()

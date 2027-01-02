@@ -474,7 +474,7 @@ def build_prompt_log(messages, parent_lookup=None):
         msg_id, _date, name, text, vision, _url = m[0], m[1], m[2], m[3], m[4], m[5]
         reply_to = m[6] if len(m) > 6 else None
         body = (text or "").strip()
-        img = f" [ИЗОБРАЖЕНИЕ: {vision}]" if vision else ""
+        img = f" [АВТООПИСАНИЕ ИЗОБРАЖЕНИЯ — предварительно, при расхождении приоритет у текста автора: {vision}]" if vision else ""
         if not body and not img:
             stats["empty"] += 1
             continue
@@ -697,50 +697,51 @@ def _try_parse_candidate(candidate: str) -> Optional[Union[dict, list]]:
     return None
 
 
-def _extract_facts_by_regex(text: str) -> list[dict]:
-    """Резервное regex-извлечение фактов из тяжело повреждённого ответа модели."""
-    facts = []
-    pattern = re.compile(
-        r'\{\s*(?:'
-        r'"c"\s*:\s*"([^"]+)"\s*,\s*"f"\s*:\s*"((?:[^"\\]|\\.)*)"\s*,\s*"s"\s*:\s*\[([^\]]*)\]'
-        r'|'
-        r'"f"\s*:\s*"((?:[^"\\]|\\.)*)"\s*,\s*"c"\s*:\s*"([^"]+)"\s*,\s*"s"\s*:\s*\[([^\]]*)\]'
-        r')'
-        r'(?:\s*,\s*"case"\s*:\s*(true|false|True|False))?'
-        r'\s*\}',
-        re.DOTALL
-    )
-    for m in pattern.finditer(text):
-        if m.group(1) is not None:
-            c_code = m.group(1).strip()
-            f_raw = m.group(2)
-            s_raw = m.group(3)
-        else:
-            f_raw = m.group(4)
-            c_code = m.group(5).strip()
-            s_raw = m.group(6)
+def _unescape_json_str(raw_val: str) -> str:
+    """Декодирует escape-последовательности внутри извлечённой JSON-строки."""
+    if '\\' not in raw_val:
+        return raw_val
+    try:
+        return json.loads(f'"{raw_val}"')
+    except Exception:
+        _esc_map = {"n": "\n", "r": "\r", "t": "\t", '"': '"', "\\": "\\", "/": "/"}
+        return re.sub(
+            r'\\(?:u([0-9a-fA-F]{4})|([nrt"\\/]))',
+            lambda em: chr(int(em.group(1), 16)) if em.group(1) else _esc_map[em.group(2)],
+            raw_val,
+        )
 
-        if '\\' in f_raw:
-            try:
-                f_text = json.loads(f'"{f_raw}"')
-            except Exception:
-                _esc_map = {"n": "\n", "r": "\r", "t": "\t", '"': '"', "\\": "\\", "/": "/"}
-                f_text = re.sub(
-                    r'\\(?:u([0-9a-fA-F]{4})|([nrt"\\/]))',
-                    lambda em: chr(int(em.group(1), 16)) if em.group(1) else _esc_map[em.group(2)],
-                    f_raw,
-                )
-        else:
-            f_text = f_raw
+
+def _extract_facts_by_regex(text: str) -> list[dict]:
+    """Резервное regex-извлечение фактов из тяжело повреждённого ответа модели (устойчиво к CoT-полям ev/safe)."""
+    facts = []
+    # Общий поиск строковых/числовых полей внутри каждого {...}-фрагмента (не зависит от порядка ключей и ev/safe)
+    for m in re.finditer(r'\{[^{}]*"c"\s*:[^{}]*"f"\s*:[^{}]*\}|\{[^{}]*"f"\s*:[^{}]*"c"\s*:[^{}]*\}', text, re.DOTALL):
+        chunk = m.group(0)
+        c_m = re.search(r'"c"\s*:\s*"([^"]+)"', chunk)
+        f_m = re.search(r'"f"\s*:\s*"((?:[^"\\]|\\.)*)"', chunk, re.DOTALL)
+        s_m = re.search(r'"s"\s*:\s*\[([^\]]*)\]', chunk, re.DOTALL)
+        if not (c_m and f_m and s_m):
+            continue
+        c_code = c_m.group(1).strip()
+        f_text = _unescape_json_str(f_m.group(1))
+        s_raw = s_m.group(1)
         s_ids = [int(x.strip()) for x in re.findall(r'\d+', s_raw)]
-        case_val = m.group(7)
-        is_case = case_val.lower() == 'true' if case_val else False
-        facts.append({
+        case_m = re.search(r'"case"\s*:\s*(true|false|True|False)', chunk)
+        is_case = case_m.group(1).lower() == 'true' if case_m else False
+        safe_m = re.search(r'"safe"\s*:\s*"(ok|warn|omit)"', chunk, re.IGNORECASE)
+        item = {
             "c": c_code,
             "f": f_text,
             "s": s_ids,
-            "case": is_case
-        })
+            "case": is_case,
+        }
+        if safe_m:
+            item["safe"] = safe_m.group(1).lower()
+        ev_m = re.search(r'"ev"\s*:\s*"((?:[^"\\]|\\.)*)"', chunk, re.DOTALL)
+        if ev_m:
+            item["ev"] = _unescape_json_str(ev_m.group(1))
+        facts.append(item)
     return facts
 
 
@@ -919,7 +920,7 @@ def parse_facts(raw_res):
     # Спасаем целые объекты фактов на любой глубине вложенности.
     salvaged, seen = [], set()
     for chunk in _iter_json_objects(raw_res):
-        obj = extract_resilient_json(chunk)
+        obj = extract_resilient_json(chunk, fallback_to_regex=False)
         if not isinstance(obj, dict):
             continue
         if "facts" in obj and isinstance(obj["facts"], list):
@@ -1024,14 +1025,18 @@ async def process_batch(messages, parent_lookup=None):
     === СТРУКТУРА ЛОГА ===
     Строка вида `MSG_100 -> MSG_98 | Имя: текст` означает, что реплика 100 является ОТВЕТОМ на реплику 98.
     Опирайся на эти связи: в окне идут несколько параллельных обсуждений, и склеивать их в одну статью нельзя.
+    Если автор ниже поправил число/бренд/зуб — бери финальное исправленное значение. При конфликте между текстом автора и `[АВТООПИСАНИЕ ИЗОБРАЖЕНИЯ]` верь тексту автора. Не включай ФИО пациентов/заголовки CRM и не выдумывай отсутствующие в логе цифры.
 
-    === ПРИМЕР КАЧЕСТВА (образец стиля, не факт) ===
-    "Методика BOPT (Biologically Oriented Preparation Technique): позволяет добиться прироста мягких тканей и коррекции зенитов за счет создания вертикального уступа без финишной линии..."
+    === ФОРМАТ ЗАПИСИ (абстрактный шаблон, НЕ копируй тему шаблона) ===
+    "[Название протокола/явления]: [механизм/показание] -> [конкретные параметры, концентрации, экспозиции из лога] -> [ограничения и профилактика осложнений]."
 
     ЛОГ СООБЩЕНИЙ:
     {formatted_msgs}
 
-    Выдай JSON (facts: [ {{c: "код_из_дерева", f: "ТЕКСТ_СТАТЬИ", s: [ID], case: bool}} ]).
+    Для КАЖДОГО факта сначала заполни краткие проверочные поля:
+    - "ev": 1 короткая фраза (какие msg_id, финальные значения после самопоправок, есть ли конфликт с автоописанием фото);
+    - "safe": "ok" (доказательно безопасно) | "warn" (устаревший/опасный метод описан с явным предупреждением) | "omit" (опасная рекомендация без критики — не сохранять).
+    Выдай JSON (facts: [ {{ev: "...", safe: "ok|warn|omit", c: "код_из_дерева", f: "ТЕКСТ_СТАТЬИ", s: [ID], case: bool}} ]).
     Если полезной информации нет — верни {{"facts": []}}.
 
     Дерево кодов: {KNOWLEDGE_TREE}
@@ -1064,6 +1069,8 @@ def prepare_fact(f, allowed_ids, known_hashes):
     обрезка текста по границе предложения, детектор протечки промпта (F6).
     """
     notes = []
+    if str(f.get("safe") or "").strip().lower() == "omit":
+        return None, ["факт отброшен по самооценке безопасности модели (safe=omit)"]
     content = str(f.get("f") or f.get("content") or "").strip()
     if not content:
         return None, ["факт без текста отброшен"]

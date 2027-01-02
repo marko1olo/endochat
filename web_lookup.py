@@ -1009,12 +1009,16 @@ def strip_search_prefixes(text):
     cleaned = text.strip()
     if (cleaned.startswith(("«", '"', "'")) and cleaned.endswith(("»", '"', "'"))) and len(cleaned) > 2:
         cleaned = cleaned[1:-1].strip()
+    stripped_any = False
     for _ in range(3):
         prev = cleaned
         cleaned = _SEARCH_PREFIX_COMBINED_RE.sub("", cleaned).strip()
         cleaned = re.sub(r"^[\s:,\-–—]+", "", cleaned).strip()
         if cleaned == prev:
             break
+        stripped_any = True
+    if stripped_any:
+        cleaned = re.sub(r"^(?:про|по|щодо|о|об)\s+", "", cleaned, flags=re.IGNORECASE).strip()
     cleaned = re.sub(r"[\s?!.,;]+$", "", cleaned).strip()
     return cleaned
 
@@ -1212,9 +1216,27 @@ CLINICAL_EN_TRANSLATIONS = {
     "температуры": "temperature",
     "установка": "placement",
     "установки": "placement",
+    "герпетический": "herpetic",
+    "молочный": "primary deciduous",
+    "молочный зуб": "primary tooth",
+    "перелом": "fracture",
+    "обзор": "review",
+    "обзоры": "review",
+    "огляд": "review",
+    "свежий": "recent",
+    "свежие": "recent",
+    "свіжий": "recent",
+    "свіжі": "recent",
+    "сравнение": "comparison",
+    "порівняння": "comparison",
+    "подогрев": "preheating warming",
+    "підігрів": "preheating warming",
     "год": "year",
     "года": "years",
     "лет": "years",
+    "роки": "years",
+    "року": "year",
+    "років": "years",
     "зуб": "tooth",
     "зуба": "tooth",
     "зубы": "teeth",
@@ -1352,6 +1374,8 @@ _CLINICAL_STEM_EN = (
     ("протокол", "protocol"),
     ("сумісн", "compatibility"),
     ("рекомендац", "guidelines recommendations"),
+    ("герпетич", "herpetic"),
+    ("перелом", "fracture"),
 )
 _CLINICAL_STEM_EN_SORTED = tuple(sorted(((s, e) for s, e in _CLINICAL_STEM_EN if e), key=lambda x: len(x[0]), reverse=True))
 _FDI_DOT_RE = re.compile(r"^([1-8])\.([1-8])$")
@@ -1370,7 +1394,7 @@ _SCIENTIFIC_UNIT_EN = {
     "мкм": "um", "µm": "um", "μm": "um", "нм": "nm",
     "кг": "kg", "мм": "mm", "см": "cm", "мг": "mg", "мкг": "mcg", "мл": "ml",
     "нсм": "Ncm", "н-см": "Ncm", "мпа": "MPa", "гпа": "GPa", "бар": "bar",
-    "°c": "C", "°с": "C",
+    "сек": "sec", "°c": "C", "°с": "C",
 }
 _FDI_TOOTH_CONTEXT_RE = re.compile(
     r"^(?:зуб\w*|tooth|teeth|моляр\w*|премоляр\w*|резец|різец|клык|ікло|fdi|"
@@ -1417,6 +1441,7 @@ _RU_UK_QUERY_STOPWORDS = frozenset({
     "и", "а", "но", "не", "ни", "ли", "же", "бы", "да", "нет", "так", "уже", "еще", "ещё",
     "очень", "можно", "нужно", "надо", "сколько", "какой", "какая", "какие", "какое", "такой",
     "після", "щоб", "або", "які", "яка", "який", "яке", "чи", "ще", "вже", "це", "цей", "ця", "ці", "що",
+    "вижу", "зубе", "бачу", "зубі",
 })
 
 
@@ -1433,6 +1458,7 @@ def build_scientific_query(query: str) -> str:
     cleaned = clean_query(pre_q).lower()
     tokens = cleaned.split()
     translated_tokens = []
+    seen_fdi_keys = set()
     i = 0
     while i < len(tokens):
         if i + 1 < len(tokens):
@@ -1462,7 +1488,25 @@ def build_scientific_query(query: str) -> str:
         # Строго требуем явный зубной контекст (зуб/tooth/fdi/моляр и т.п.) и отсутствие
         # единиц измерения/размеров, чтобы 14 мкм, 32 Н·см, 4.3, 38°C и 15 кг не стали зубами FDI.
         if is_fdi_match:
-            translated_tokens.append(_FDI_TOOTH_MAP[fdi_key])
+            fdi_en = _FDI_TOOTH_MAP[fdi_key]
+            fdi_words = fdi_en.lower().split()
+            while translated_tokens:
+                prev_en_words = translated_tokens[-1].lower().split()
+                if prev_en_words and prev_en_words[-1] == "tooth" and " ".join(prev_en_words) in fdi_en.lower():
+                    translated_tokens.pop()
+                elif prev_en_words == ["tooth"] and "tooth" in fdi_words:
+                    translated_tokens.pop()
+                else:
+                    break
+            if fdi_key not in seen_fdi_keys:
+                translated_tokens.append(fdi_en)
+                seen_fdi_keys.add(fdi_key)
+            if next_tok and (
+                next_tok.lower() in ("tooth", "teeth")
+                or _translate_ru_token(next_tok).lower() == "tooth"
+            ):
+                i += 2
+                continue
         elif m_temp:
             translated_tokens.append(f"{m_temp.group(1)}°C")
         elif w in ("°c", "°с"):
@@ -1484,27 +1528,78 @@ def build_scientific_query(query: str) -> str:
         i += 1
 
     if translated_tokens:
-        # Сохраняем порядок без точных дублей подряд
+        # Пословная дедупликация подряд идущих 1- и 2-грамм
+        words = " ".join(translated_tokens).split()
         deduped = []
-        for t in translated_tokens:
-            if not deduped or deduped[-1] != t:
-                deduped.append(t)
+        idx = 0
+        while idx < len(words):
+            if deduped and deduped[-1].lower() == words[idx].lower():
+                idx += 1
+                continue
+            if (
+                len(deduped) >= 2
+                and idx + 1 < len(words)
+                and [deduped[-2].lower(), deduped[-1].lower()] == [words[idx].lower(), words[idx + 1].lower()]
+            ):
+                idx += 2
+                continue
+            deduped.append(words[idx])
+            idx += 1
         result = " ".join(deduped)
         return re.sub(r"\s+", " ", result).strip()
     return cleaned
+
+
+_COMPARISON_SEP_RE = re.compile(r"\s+(?:vs\.?|versus|против|и|і|та)\s+", re.IGNORECASE)
+_COMPARISON_LEAD_RE = re.compile(r"^(?:сравнение|порівняння|что\s+лучше|що\s+краще)\s+", re.IGNORECASE)
+
+
+def _build_short_variant(query: str) -> str:
+    """Строит короткий вариант запроса (<= SEARCH_SHORT_WORDS), сохраняя оба бренда при сравнении."""
+    q_clean = (query or "").strip()
+    m_sep = _COMPARISON_SEP_RE.search(q_clean)
+    if m_sep:
+        left = _COMPARISON_LEAD_RE.sub("", q_clean[:m_sep.start()]).strip()
+        right = q_clean[m_sep.end():].strip()
+        left_words = [w for w in left.split() if w]
+        right_words = [w for w in right.split() if w]
+        if left_words and right_words:
+            right_budget = min(len(right_words), max(1, SEARCH_SHORT_WORDS // 2))
+            left_budget = max(1, SEARCH_SHORT_WORDS - right_budget)
+            right_pick = right_words[:right_budget]
+            if len(left_words) > left_budget:
+                left_pick = [left_words[0]]
+                right_low = {w.lower() for w in right_pick}
+                if left_budget >= 2:
+                    if left_words[-1].lower() not in right_low:
+                        left_pick.append(left_words[-1])
+                    elif len(left_words) >= 2:
+                        left_pick.append(left_words[1])
+            else:
+                left_pick = left_words[:left_budget]
+            combined = []
+            seen_low = set()
+            for tok in left_pick + right_pick:
+                low_t = tok.lower()
+                if low_t not in seen_low:
+                    seen_low.add(low_t)
+                    combined.append(tok)
+            if len(combined) >= 2:
+                return " ".join(combined[:SEARCH_SHORT_WORDS])
+    return " ".join(q_clean.split()[:SEARCH_SHORT_WORDS])
 
 
 def query_variants(query):
     """
     Варианты запроса:
     1. Исходный чистый запрос.
-    2. Укороченный запрос (первые 4 слова).
+    2. Укороченный запрос (первые 4 слова, при сравнении — оба бренда).
     3. Международный англо-латинский эквивалент для клинических терминов и зубов FDI.
     """
     variants = []
     q_words = set(query.lower().split())
     sci_query = clean_query(build_scientific_query(query))
-    short_query = " ".join(query.split()[:SEARCH_SHORT_WORDS])
+    short_query = _build_short_variant(query)
     has_scientific_translation = bool(
         sci_query and any(
             tok.isascii() and any(ch.isalpha() for ch in tok) and tok not in q_words

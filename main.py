@@ -2251,7 +2251,7 @@ async def outbox_worker_task(bot_client):
         except asyncio.CancelledError:
             break
         except Exception as e:
-            runtime_guard.throttled_log(logging.WARNING, "outbox_worker_loop_err", "Outbox worker loop error: %s", e, logger=logger)
+            runtime_guard.throttled_log(logging.WARNING, "outbox_worker_loop_err", "Outbox worker loop error: %s: %r", type(e).__name__, e, logger=logger)
         try:
             await asyncio.wait_for(_OUTBOX_WAKEUP_EVENT.wait(), timeout=5.0)
             _OUTBOX_WAKEUP_EVENT.clear()
@@ -2362,7 +2362,8 @@ async def deferred_pm_worker_task(bot_client):
             runtime_guard.throttled_log(
                 logging.WARNING,
                 "deferred_pm_worker_loop_err",
-                "Deferred PM worker loop error: %s",
+                "Deferred PM worker loop error: %s: %r",
+                type(e).__name__,
                 e,
                 logger=logger,
             )
@@ -4244,7 +4245,7 @@ async def handle_new_message(event):
                 return
 
             # Check bookmark saving command
-            cmd_clean = text.strip().lower()
+            cmd_clean = strip_bot_mention(text.strip())[1].strip().lower()
             if cmd_clean in ("/save", "/сохранить") and reply_to_msg_id:
                 try:
                     parent_msg = await asyncio.wait_for(
@@ -4446,7 +4447,7 @@ async def handle_new_message(event):
         async def run_group_features():
             try:
                 cmd = text.strip()
-                cmd_lower = cmd.lower()
+                cmd_lower = strip_bot_mention(cmd)[1].strip().lower()
 
                 # Перехват команд лички с перенаправлением в ЛС
                 if await assistant.handle_group_pm_redirect(bot_client, event, cmd):
@@ -4513,10 +4514,13 @@ async def handle_new_message(event):
                 # Поддерживаем любые варианты команды /ask:
                 # /ask, /ask <вопрос>, /ask@botname, /ask@botname <вопрос>
                 # а также прямое обращение к боту через @username.
-                is_ask = cmd_lower.startswith("/ask")
-                ask_match = re.match(r"^/ask(?:@\w+)?(?:\s+(.*))?$", cmd, re.DOTALL | re.IGNORECASE) if is_ask else None
                 mentioned, without_mention = strip_bot_mention(cmd)
-                if ask_match or mentioned:
+                is_ask = cmd_lower.startswith("/ask")
+                ask_match = (
+                    re.match(r"^/ask(?:\s+(.*))?$", without_mention, re.DOTALL | re.IGNORECASE)
+                    if is_ask else None
+                )
+                if ask_match:
                     if is_any_bot:
                         logger.info(f"Ignoring direct ask from bot msg_id={msg_id} sender_id={sender_id}")
                         return True
@@ -4526,28 +4530,13 @@ async def handle_new_message(event):
                             msg_id, sender_name
                         )
                         return True
-                    if ask_match:
-                        raw_q = ask_match.group(1) or ""
-                        _, question = strip_bot_mention(raw_q)
-                        question = question.strip()
-                        if await assistant.check_and_apply_silence(event, question or text, reply_to_msg_id):
-                            return True
-                        await assistant.handle_group_direct_ask(bot_client, event, question)
+                    raw_q = ask_match.group(1) or ""
+                    _, question = strip_bot_mention(raw_q)
+                    question = question.strip()
+                    if await assistant.check_and_apply_silence(event, question or text, reply_to_msg_id):
                         return True
-                    else:
-                        question = without_mention.strip()
-                        if await assistant.check_and_apply_silence(event, question or text, reply_to_msg_id):
-                            return True
-                        has_event_media = bool(
-                            getattr(event, "photo", None)
-                            or getattr(event, "video", None)
-                            or snapshot_document is not None
-                            or getattr(event, "voice", None)
-                            or getattr(event, "video_note", None)
-                        )
-                        if question or reply_to_msg_id or has_event_media:
-                            await assistant.handle_group_direct_ask(bot_client, event, question)
-                        return True
+                    await assistant.handle_group_direct_ask(bot_client, event, question)
+                    return True
 
                 # 3. Викторина/Опрос в группе — тоже только со слешем.
                 # Тот же класс: «Опрос» одним словом в архиве встречается как
@@ -4590,7 +4579,7 @@ async def handle_new_message(event):
 
                 # 4. Толковый словарь (объяснение терминов)
                 if cmd_lower == "/what" or cmd_lower.startswith("/what ") or cmd_lower == "/что" or cmd_lower.startswith("/что "):
-                    parts = cmd.split(maxsplit=1)
+                    parts = without_mention.split(maxsplit=1)
                     term = parts[1].strip() if len(parts) > 1 else ""
                     await assistant.handle_term_explainer(bot_client, event, term)
                     return True
@@ -4615,6 +4604,33 @@ async def handle_new_message(event):
                 web_query = assistant.extract_group_web_query(cmd_no_mention)
                 if web_query is not None:
                     await assistant.handle_group_web_search(bot_client, event, web_query)
+                    return True
+
+                # 8. Прямое обращение к боту через @username — строго после всех слэш-команд,
+                # чтобы /poll@bot, /кейс@bot, /what@bot, /calc@bot, /xray@bot, /web@bot и /save@bot
+                # (без reply_to_msg_id) не перехватывались в handle_group_direct_ask.
+                if mentioned and not cmd_lower.startswith("/"):
+                    if is_any_bot:
+                        logger.info(f"Ignoring direct ask from bot msg_id={msg_id} sender_id={sender_id}")
+                        return True
+                    if active_inflight_session:
+                        logger.info(
+                            "Direct ask msg_id=%s from %s captured in active in-flight session. Skipping duplicate handler.",
+                            msg_id, sender_name
+                        )
+                        return True
+                    question = without_mention.strip()
+                    if await assistant.check_and_apply_silence(event, question or text, reply_to_msg_id):
+                        return True
+                    has_event_media = bool(
+                        getattr(event, "photo", None)
+                        or getattr(event, "video", None)
+                        or snapshot_document is not None
+                        or getattr(event, "voice", None)
+                        or getattr(event, "video_note", None)
+                    )
+                    if question or reply_to_msg_id or has_event_media:
+                        await assistant.handle_group_direct_ask(bot_client, event, question)
                     return True
 
                 pass
@@ -6457,7 +6473,8 @@ async def _sync_recent_messages_locked(bot_client, max_lookback_hours: int = 24,
             elif text_lower.startswith("бот,") or text_lower.startswith("бот ") or text_lower == "бот":
                 is_mention = True
 
-            is_ask = text_lower.startswith("/ask")
+            is_ask_match = re.match(r"^/ask(?:\s+(.*))?$", without_mention, re.DOTALL | re.IGNORECASE)
+            is_ask = bool(is_ask_match)
 
             is_reply_to_bot = False
             if reply_to_msg_id:
@@ -6493,8 +6510,7 @@ async def _sync_recent_messages_locked(bot_client, max_lookback_hours: int = 24,
 
             try:
                 if is_ask:
-                    ask_match = re.match(r"^/ask(?:@\w+)?(?:\s+(.*))?$", text_clean, re.DOTALL | re.IGNORECASE)
-                    raw_q = ask_match.group(1) if ask_match else text_clean[len("/ask"):].strip()
+                    raw_q = is_ask_match.group(1) if is_ask_match else ""
                     _, question = strip_bot_mention(raw_q or "")
                     question = question.strip()
                     await asyncio.wait_for(

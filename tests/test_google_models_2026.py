@@ -226,14 +226,16 @@ def test_protocol_extraction_and_poll_review_cascades():
     with patch.object(gc, "provider_pool", side_effect=lambda p: ["sk-ar"] if p == "agentrouter" else ["k"]):
         pe_c = gc.cascade_for_context({"kind": "protocol_extraction", "thinking_level": "HIGH"})
         pe_models = [m for m, _ in pe_c]
-        assert pe_c[0] == ("gemini-3.5-flash-lite", "gemini")
-        assert pe_c[1] == ("gemini-3.1-flash-lite", "gemini")
-        assert pe_c[2] == ("openai/gpt-oss-120b", "groq")
-        assert pe_c[3] == ("gemini-3-flash-preview", "gemini")
-        assert pe_c[4] == ("gemma-4-31b-it", "gemini")
-        assert pe_models.index("gemini-3.6-flash") < pe_models.index("gemini-4-hydrogen")
-        assert pe_models.index("gemini-3.6-flash") < pe_models.index("gemini-helium")
-        assert ("deepseek-v4.1-flash", "agentrouter") == pe_c[-1]
+        assert pe_c == [
+            ("gemini-3.5-flash-lite", "gemini"),
+            ("gemini-3.1-flash-lite", "gemini"),
+            ("openai/gpt-oss-120b", "groq"),
+            ("gemma-4-31b-it", "gemini"),
+            ("gemma-4-26b-a4b-it", "gemini"),
+            ("deepseek-v4.1-flash", "agentrouter"),
+        ]
+        for heavy_20rpd in ("gemini-3-flash-preview", "gemini-3.6-flash", "gemini-4-hydrogen", "gemini-helium"):
+            assert heavy_20rpd not in pe_models
 
         pr_c = gc.cascade_for_context({"kind": "poll_clinical_review", "thinking_level": "HIGH"})
         models = [m for m, _ in pr_c]
@@ -594,7 +596,7 @@ def test_fast_tail_reserve_single_timeout_per_heavy_and_grounding_preserved():
             seen_calls.append((model, self.key, round(self.timeout, 2), round(rem_at_start, 2), kwargs["messages"]))
             if model == "gemini-helium" and helium_503[0]:
                 raise RuntimeError("503 Service Unavailable")
-            if model in ("deepseek-v4.1-flash", "gemini-helium", "gemini-4-hydrogen", "gemini-3.6-flash"):
+            if model in ("deepseek-v4.1-flash", "gemini-helium", "gemini-3.8-flash", "gemini-4-hydrogen", "gemini-3.6-flash"):
                 clock_t[0] += self.timeout
                 raise TimeoutError("Request timed out.")
             if model == "gemini-3-flash-preview":
@@ -651,6 +653,7 @@ def test_fast_tail_reserve_single_timeout_per_heavy_and_grounding_preserved():
     models_called = [m for m, _, _, _, _ in seen_calls]
     assert models_called.count("deepseek-v4.1-flash") == 1
     assert models_called.count("gemini-helium") == 1
+    assert models_called.count("gemini-3.8-flash") == 1
     assert models_called.count("gemini-4-hydrogen") == 1
     assert "gemini-3.5-flash-lite" in models_called
     lite_call = next(c for c in seen_calls if c[0] == "gemini-3.5-flash-lite")
@@ -702,4 +705,4 @@ def test_fast_tail_reserve_single_timeout_per_heavy_and_grounding_preserved():
     assert res_31 is not None and res_31.text == "OK_LITE_GROUNDED"
     retry_models = [m for m, _, _, _, _ in seen_calls]
     assert retry_models[0] == "gemini-3-flash-preview"
-    assert not (set(retry_models) & {"deepseek-v4.1-flash", "gemini-helium", "gemini-4-hydrogen", "gemini-3.6-flash"})
+    assert not (set(retry_models) & {"deepseek-v4.1-flash", "gemini-helium", "gemini-3.8-flash", "gemini-4-hydrogen", "gemini-3.6-flash"})

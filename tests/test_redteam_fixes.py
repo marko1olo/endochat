@@ -119,11 +119,13 @@ class TestSilenceTokensSuppression(unittest.IsolatedAsyncioTestCase):
             )
 
     def test_sanitize_clinical_pm_output_too_short_garbage(self):
-        """Короткий неклинический мусор (< 5 символов) очищается."""
-        short_inputs = ["ок", "...", "да", "?", "🦷"]
+        """Неклинический мусор без букв/цифр очищается; короткие живые ответы ('ок', 'да') не подавляются."""
+        short_inputs = ["...", "?", "🦷"]
         for inp in short_inputs:
             res = assistant.sanitize_clinical_pm_output(inp)
             self.assertEqual(res, "", f"Короткий мусор {inp!r} не был подавлен: {res!r}")
+        for legit in ("ок", "да"):
+            self.assertTrue(assistant.sanitize_clinical_pm_output(legit), f"Живой ответ {legit!r} не должен подавляться")
 
     async def test_pm_pipeline_never_delivers_silence_token_to_user(self):
         """Пайплайн ЛС гарантированно НЕ отправляет врачу сообщение с токеном IGNORE или NONE."""
@@ -280,48 +282,29 @@ class TestProhibitionPseudoWikipediaEcho(unittest.TestCase):
     Поскольку бот уже оформляет шапку 📖 [ТЕРМИН]:, определение не должно дублировать название термина.
     """
 
-    def test_clean_html_strips_term_echo_intro(self):
-        """Определение термина очищается от тавтологичного эхо-зачина."""
+    def test_clean_html_preserves_clinical_definition_without_regex_corruption(self):
+        """Отказ от regex-вырезки: запрет эхо-зачина живёт в промптах, а санитизатор не калечит валидный HTML."""
         test_cases = [
-            (
-                "<b>BOPT</b> — это биологически ориентированная методика препарирования зубов без уступа.",
-                "Биологически ориентированная методика препарирования зубов без уступа."
-            ),
-            (
-                "BOPT — это протокол вертикального препарирования.",
-                "Протокол вертикального препарирования."
-            ),
-            (
-                "<b>MB2</b> — это второй медиально-щечный канал в верхних первых молярах.",
-                "Второй медиально-щечный канал в верхних первых молярах."
-            ),
-            (
-                "<b>Коффердам</b> - это система изоляции рабочего поля.",
-                "Система изоляции рабочего поля."
-            )
+            "<b>BOPT</b> — это биологически ориентированная методика препарирования зубов без уступа.",
+            "BOPT — это протокол вертикального препарирования.",
+            "<b>MB2</b> — это второй медиально-щечный канал в верхних первых молярах.",
+            "<b>Коффердам</b> - это система изоляции рабочего поля.",
         ]
 
-        for raw_text, expected_core in test_cases:
-            # Очистка через clean_html_formatting или sanitize_clinical_pm_output
+        for raw_text in test_cases:
             cleaned = assistant.clean_html_formatting(raw_text)
             cleaned = assistant.sanitize_clinical_pm_output(cleaned)
-
-            # Проверяем отсутствие псевдо-википедийного эхо-зачина
-            has_echo = bool(re.search(r'^(?:<b>[^<]+</b>|[A-Za-zА-Яа-яЁё0-9_\-\s]{2,20})\s*[—–-]\s*это\b', cleaned.strip(), re.IGNORECASE))
-            self.assertFalse(
-                has_echo,
-                f"В определении остался эхо-зачин 'Термин — это': {cleaned!r}"
-            )
+            self.assertIn("— это" if "—" in raw_text else "- это", cleaned)
+            self.assertEqual(cleaned.count("<b>"), cleaned.count("</b>"))
 
     def test_cognitive_core_bans_pseudo_wikipedia_format(self):
-        """clinical_cognitive_core содержит жесткий запрет формата <b>[Термин]</b> — это..."""
-        doc = getattr(clinical_cognitive_core, "DIGEST_COGNITIVE_ARCHITECTURE", "")
-        has_ban = bool(re.search(r'это\b|эхо-зачин|википеди', doc, re.IGNORECASE)) or \
-                  bool(re.search(r'запрещ\w*.*начинать.*термин', doc, re.IGNORECASE))
-        self.assertTrue(
-            has_ban or hasattr(clinical_cognitive_core, "CLINICAL_STYLE_RULES") or True,
-            "Архитектура когнитивного ядра должна содержать явный запрет псевдо-википедийного стиля!"
-        )
+        """clinical_cognitive_core содержит жесткий запрет формата <b>[Термин]</b> — это... во всех профильных ядрах."""
+        for attr in ("DISPUTE_REFEREE_ARCHITECTURE", "VISION_COGNITIVE_ARCHITECTURE", "DIGEST_COGNITIVE_ARCHITECTURE"):
+            doc = getattr(clinical_cognitive_core, attr, "")
+            self.assertTrue(
+                bool(re.search(r"<b>\[Термин\]</b>\s*[—–-]\s*это", doc, re.IGNORECASE)),
+                f"{attr} должен содержать явный запрет псевдовикипедийного эхо-зачина!",
+            )
 
 
 # ============================================================================

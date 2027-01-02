@@ -232,8 +232,137 @@ async def run_tests():
     if captured_mem_prompts:
         mp = captured_mem_prompts[0]
         check("используется тег doctor_utterance", "<doctor_utterance>" in mp and "</doctor_utterance>" in mp)
-        check("assistant_utterance помечен как запрещённый для извлечения арсенала", 'role="bot_context_do_not_extract_as_doctor_arsenal"' in mp)
+        check(
+            "assistant_reference_only_do_not_attribute_to_doctor помечен как запрещённый для извлечения арсенала",
+            "<assistant_reference_only_do_not_attribute_to_doctor" in mp
+            and 'role="bot_context_do_not_extract_as_doctor_arsenal"' in mp,
+        )
+        schema_block = mp.split("5. Верни СТРОГО JSON", 1)[1] if "5. Верни СТРОГО JSON" in mp else ""
+        check(
+            "evidence_audit идёт первым полем в JSON-схеме ЛС",
+            schema_block.find('"evidence_audit"') != -1 and schema_block.find('"evidence_audit"') < schema_block.find('"rewritten_summary"'),
+        )
         check("Ketac Molar не попал в doctor_utterance", "Ketac Molar" not in mp.split("<doctor_utterance>")[1].split("</doctor_utterance>")[0])
+
+    print("\n[13] Регрессии аудита памяти: Vision strip, PII scrubber, truncation skip, clean facts, group prompt")
+    # 13a. strip_embedded_attachment_ai_text + get_pm_user_messages_since(strip_vision=True) не меняет БД
+    vision_uid = 666701
+    raw_vision_msg = (
+        "[Прикреплён клинический снимок: Выраженный стоматит, дифференцировать сифилом и пемфигоид. "
+        "Тактика: назначить ИФА, РПГА.]\n"
+        "Вопрос врача: Работаю под микроскопом Leica M320, какой алгоритм осмотра слизистой?"
+    )
+    await database.save_pm_message(vision_uid, "User", raw_vision_msg, tg_msg_id=901, message_kind="pm_user")
+    raw_rows = await database.get_pm_user_messages_since(vision_uid, after_id=0, limit=5)
+    stripped_rows = await database.get_pm_user_messages_since(vision_uid, after_id=0, limit=5, strip_vision=True)
+    check("по умолчанию get_pm_user_messages_since возвращает сырой Vision-текст", "сифилом" in raw_rows[0]["text"])
+    check("strip_vision=True убирает Vision AI текст (сифилом/пемфигоид/ИФА/РПГА)", all(w not in stripped_rows[0]["text"] for w in ("сифилом", "пемфигоид", "ИФА", "РПГА")))
+    check("strip_vision=True сохраняет маркер и вопрос врача", "[прикреплён снимок]" in stripped_rows[0]["text"] and "Leica M320" in stripped_rows[0]["text"])
+    raw_rows_after = await database.get_pm_user_messages_since(vision_uid, after_id=0, limit=5)
+    check("strip_vision=True не мутирует строки БД", raw_rows_after[0]["text"] == raw_vision_msg)
+
+    # 13b. PII scrubber вычищает PII, но сохраняет клинические числа/FDI/REF
+    dirty_pii = (
+        "Иван (@doc_ivan_99) тел +7 999 123-45-67, запасной 8-916-555-44-33, "
+        "email doctor@clinic.ru, канал https://t.me/stom_channel и t.me/endo_chat. "
+        "Зуб 3.6, торк 32 Н·см, 4% NaOCl, 17% ЭДТА, контроль 2026, REF 101.090, лот REF 1234567890."
+    )
+    scrubbed_pii = user_memory._scrub_memory_pii(dirty_pii)
+    check("PII: @handle удалён", "@doc_ivan_99" not in scrubbed_pii)
+    check("PII: +7 телефон удалён", "999" not in scrubbed_pii and "123-45-67" not in scrubbed_pii)
+    check("PII: 8-916 телефон удалён", "916" not in scrubbed_pii and "555-44-33" not in scrubbed_pii)
+    check("PII: email удалён", "doctor@clinic.ru" not in scrubbed_pii)
+    check("PII: URL и t.me удалены", "https://t.me" not in scrubbed_pii and "t.me/endo_chat" not in scrubbed_pii)
+    for keep_tok in ("3.6", "32 Н·см", "4%", "17% ЭДТА", "2026", "REF 101.090", "REF 1234567890"):
+        check(f"PII сохраняет клинический токен '{keep_tok}'", keep_tok in scrubbed_pii, f"got={scrubbed_pii}")
+
+    # 13c. save_user_memory прогоняет PII scrubber перед записью в БД
+    pii_uid = 666702
+    await database.save_user_memory(
+        user_id=pii_uid,
+        clinical_summary="Врач (@secret_doc) +7 999 123-45-67, зуб 3.6, 17% ЭДТА.",
+        group_summary="Связаться https://t.me/secret_grp или doc@mail.ru. Торк 32 Н·см.",
+        facts_json=json.dumps(["Использует BioRoot RCS на 3.6 (@secret_doc) +7 999 123-45-67"], ensure_ascii=False),
+    )
+    pii_saved = await database.get_user_memory(pii_uid)
+    check("save_user_memory чистит PII из clinical_summary", "@secret_doc" not in pii_saved["clinical_summary"] and "999" not in pii_saved["clinical_summary"] and "3.6" in pii_saved["clinical_summary"])
+    check("save_user_memory чистит PII из group_summary", "t.me" not in pii_saved["group_summary"] and "doc@mail.ru" not in pii_saved["group_summary"] and "32 Н·см" in pii_saved["group_summary"])
+    check("save_user_memory чистит PII из facts_json", "@secret_doc" not in pii_saved["facts_json"] and "BioRoot RCS" in pii_saved["facts_json"])
+
+    # 13d. was_truncated (вкл. незакрытый code-fence после текста и finish_reason=length) не перезаписывает БД
+    trunc_uid = 666703
+    orig_trunc_sum = "Специализация:\n• Эндодонтист.\n\nАрсенал и оснащение:\n• Биокерамика BioRoot RCS."
+    await database.save_user_memory(user_id=trunc_uid, specialty="Эндодонтист", clinical_summary=orig_trunc_sum, facts_json=json.dumps(["Использует BioRoot RCS"], ensure_ascii=False), pm_message_count=3)
+    user_memory._PM_SHRINK_REJECT_STATE.clear()
+    user_memory.reset_pm_memory_cooldown(trunc_uid)
+    trunc_fence_resp = type("R", (), {"text": 'Результат:\n```json\n{"specialty": "Ортопед", "rewritten_summary": "Проявляет интерес к неста'})()
+    orig_gen2 = user_memory.generate_gemini_text_async
+    user_memory.generate_gemini_text_async = lambda *_a, **_kw: asyncio.sleep(0, result=(trunc_fence_resp, None))
+    try:
+        await user_memory.update_clinician_memory_async(
+            user_id=trunc_uid,
+            user_message="Подскажите по ревизии зуба 3.6 с BioRoot RCS и материалу для закрытия.",
+            bot_response="Используйте МТА.",
+        )
+    finally:
+        user_memory.generate_gemini_text_async = orig_gen2
+    mem_after_trunc = await database.get_user_memory(trunc_uid)
+    check("truncated fenced JSON не перезаписывает clinical_summary", mem_after_trunc["clinical_summary"] == orig_trunc_sum)
+    check("truncated fenced JSON не перезаписывает specialty", mem_after_trunc["specialty"] == "Эндодонтист")
+
+    # 13e. clean_clinician_facts сохраняет короткие стоматологические токены и отсекает обрывки
+    dirty_fragments = ["", "   ", "Применяет", "Уверен", "Использует протокол с", "BioRoot RCS", "MTA", "BOPT", "MB2", "E.max", "КЛКТ", "Оборвано:"]
+    cleaned_fragments = user_memory.clean_clinician_facts(dirty_fragments)
+    for keep_f in ("BioRoot RCS", "MTA", "BOPT", "MB2", "E.max", "КЛКТ"):
+        check(f"clean_clinician_facts сохраняет '{keep_f}'", keep_f in cleaned_fragments, f"got={cleaned_fragments}")
+    for drop_f in ("", "Применяет", "Уверен", "Использует протокол с", "Оборвано:"):
+        check(f"clean_clinician_facts отсекает '{drop_f}'", drop_f not in cleaned_fragments, f"got={cleaned_fragments}")
+
+    # 13f. Group memory daemon prompt не сливает raw @username и имя, ставит evidence_audit первым
+    grp_uid = 666704
+    captured_grp_prompts = []
+    for mid, txt in [
+        (5001, "Работаю под микроскопом Leica M320 на зубе 3.6."),
+        (5002, "Обтурирую силером BioRoot RCS, пишите @private_grp_handle +7 999 111-22-33."),
+        (5003, "Использую файлы WaveOne Gold Primary."),
+    ]:
+        await database.save_message(msg_id=mid, sender_id=grp_uid, sender_name="СекретноеИмя", sender_username="private_grp_handle", text=txt, date=now_dt)
+
+    async def _fake_grp_llm(prompt, ctx, timeout=180):
+        captured_grp_prompts.append(prompt)
+        return type("R", (), {"text": json.dumps({
+            "evidence_audit": "BioRoot RCS из сообщения врача.",
+            "specialty": "",
+            "group_summary": "Использует BioRoot RCS и Leica M320 на 3.6.",
+            "new_facts": ["Использует BioRoot RCS"],
+            "fact_evidence": [{"fact": "Использует BioRoot RCS", "quote": "силером BioRoot RCS"}],
+        }, ensure_ascii=False)})(), None
+
+    import gemini_client as _gc_grp
+    orig_dec = _gc_grp.create_decision_async
+    orig_gen3 = user_memory.generate_gemini_text_async
+    orig_sleep = user_memory.asyncio.sleep
+    async def _no_sleep(_s):
+        return None
+    async def _fake_dec(*_a, **_kw):
+        return None, "test_skip"
+    _gc_grp.create_decision_async = _fake_dec
+    user_memory.generate_gemini_text_async = _fake_grp_llm
+    user_memory.asyncio.sleep = _no_sleep
+    try:
+        await user_memory.process_group_memory_daemon_batch(min_new_messages=3, limit=5)
+    finally:
+        _gc_grp.create_decision_async = orig_dec
+        user_memory.generate_gemini_text_async = orig_gen3
+        user_memory.asyncio.sleep = orig_sleep
+    check("group daemon prompt вызван", len(captured_grp_prompts) == 1)
+    if captured_grp_prompts:
+        gp = captured_grp_prompts[0]
+        check("group daemon prompt не содержит raw @username", "private_grp_handle" not in gp)
+        check("group daemon prompt не содержит raw first_name", "СекретноеИмя" not in gp)
+        check("group daemon prompt использует обезличенное 'Врач: Доктор'", "Врач: Доктор" in gp)
+        check("group daemon prompt вычищает телефон из сообщений", "111-22-33" not in gp)
+        check("group daemon prompt ставит evidence_audit первым", gp.find('"evidence_audit"') != -1 and gp.find('"evidence_audit"') < gp.find('"group_summary"'))
 
     print("\n" + "=" * 62)
     print(f"PASSED: {len(PASS)}   FAILED: {len(FAIL)}")

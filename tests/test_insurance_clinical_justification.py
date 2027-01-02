@@ -206,6 +206,35 @@ class TestInsuranceClinicalJustification(unittest.TestCase):
         code_entities = [e for e in entities if type(e).__name__ == "MessageEntityCode"]
         self.assertTrue(len(code_entities) >= 1, "Telethon должен обнаружить MessageEntityCode в карточке ДМС")
 
+    def test_form_043_entry_no_fabricated_findings_and_has_msk_date(self):
+        """Проверка: пустой/неполный вход не фабрикует PAI 4, облитерацию, Ca(OH)2 14 дней или BioRoot."""
+        entry = cip.build_043_insurance_entry(
+            tooth_fdi="2.1",
+            diagnosis_icd="K02.1",
+            clinical_findings="Глубокая кариозная полость на мезиальной поверхности",
+            requested_procedures=["microscope"],
+            visit_date="02.01.2027",
+        )
+        self.assertIn("02.01.2027", entry)
+        self.assertNotIn("PAI 4", entry)
+        self.assertNotIn("PAI &gt;= 3", entry)
+        self.assertNotIn("облитерированных устьев", entry)
+        self.assertNotIn("14 дней", entry)
+        self.assertNotIn("BioRoot", entry)
+        self.assertIn("указать показание к оптике", entry)
+
+        report = cip.format_insurance_justification_report(
+            tooth_fdi="2.1",
+            diagnosis_icd="K04.03",
+            clinical_findings="Боли от температурных раздражителей",
+            requested_procedures=["microscope"],
+            visit_date="02.01.2027",
+        )
+        self.assertIn("02.01.2027", report)
+        self.assertNotIn("PAI 4", report)
+        self.assertNotIn("Облитерация пульповой камеры", report)
+        self.assertIn("указать балл PAI", report)
+
     def test_consultation_command_routing(self):
         """
         Тест 7: Маршрутизация команды /consultation и ее синонимов в TEXT_MENU_COMMAND_MAP.

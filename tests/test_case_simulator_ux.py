@@ -270,7 +270,9 @@ class TestCaseSimulatorFlowAndSafety(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(set_kwargs["user_id"], chat_id)
         self.assertEqual(set_kwargs["state_type"], "case")
         self.assertEqual(set_kwargs["current_step"], 1)
-        self.assertEqual(set_kwargs["case_id"], "dynamic")
+        import clinical_case_simulator as _ccs
+        valid_case_ids = {c["case_id"] for c in _ccs.CLINICAL_CASE_BANK}
+        self.assertIn(set_kwargs["case_id"], valid_case_ids)
 
         hist = json.loads(set_kwargs["history"])
         self.assertEqual(hist["last_msg_id"], 5551)

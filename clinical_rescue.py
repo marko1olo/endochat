@@ -421,13 +421,70 @@ def find_unanswered_clinical_candidates(
                                 break
                 if matched_group is not None:
                     matched_group.setdefault("album_peer_ids", []).append(c["msg_id"])
-                    if c.get("text") and not matched_group.get("text"):
-                        matched_group["text"] = c["text"]
-                        matched_group["message"] = c["message"]
+                    if c.get("text"):
+                        if not matched_group.get("text"):
+                            matched_group["text"] = c["text"]
+                            matched_group["message"] = c["message"]
+                        elif c["text"].strip() not in matched_group["text"]:
+                            merged_txt = f"{matched_group['text']}\n[Уточнение/дополнение автора]: {c['text'].strip()}"
+                            matched_group["text"] = merged_txt
+                            matched_group["message"] = merged_txt
                 else:
                     c.setdefault("album_peer_ids", [])
                     grouped_candidates.append(c)
             candidates = grouped_candidates
+
+            # Подтягиваем текстовые уточнения/поправки того же автора (без '?' и self-reply),
+            # которые не попали в raw_candidates, но уточняют кейс (напр. «Ошибся, это 3.6, не 3.7»).
+            if candidates:
+                f_chat_filter = "AND chat_id = ?" if "chat_id" in cols else ""
+                for gc in candidates:
+                    s_id = gc.get("sender_id")
+                    gc_ts = gc.get("timestamp")
+                    if s_id is None or not gc_ts:
+                        continue
+                    known_ids = {gc["msg_id"]} | set(gc.get("album_peer_ids") or [])
+                    reply_placeholders = ",".join("?" for _ in known_ids)
+                    f_params: List[Any] = [s_id]
+                    if "chat_id" in cols:
+                        f_params.append(chat_id)
+                    f_params.extend(sorted(known_ids))
+                    f_params.extend([str(gc_ts), str(gc_ts)])
+                    f_query = f"""
+                        SELECT {id_col} as f_msg_id, {text_col} as f_text
+                        FROM messages
+                        WHERE sender_id = ?
+                          {f_chat_filter}
+                          AND (
+                              reply_to_msg_id IN ({reply_placeholders})
+                              OR (
+                                  reply_to_msg_id IS NULL
+                                  AND {date_col} >= datetime(?)
+                                  AND {date_col} <= datetime(?, '+10 minutes')
+                              )
+                          )
+                          AND {text_col} IS NOT NULL
+                          AND TRIM({text_col}) != ''
+                        ORDER BY {date_col} ASC, {id_col} ASC
+                    """
+                    try:
+                        cursor.execute(f_query, tuple(f_params))
+                        for fr in cursor.fetchall():
+                            f_id = fr["f_msg_id"]
+                            f_txt = (fr["f_text"] or "").strip()
+                            if f_id in known_ids or not f_txt or f_txt.startswith(("/", "!")):
+                                continue
+                            known_ids.add(f_id)
+                            gc.setdefault("album_peer_ids", []).append(f_id)
+                            if not gc.get("text"):
+                                gc["text"] = f_txt
+                                gc["message"] = f_txt
+                            elif f_txt not in gc["text"]:
+                                merged_txt = f"{gc['text']}\n[Уточнение/дополнение автора]: {f_txt}"
+                                gc["text"] = merged_txt
+                                gc["message"] = merged_txt
+                    except Exception as fu_err:
+                        logger.debug("Failed to fetch same-author followups for msg_id=%s: %s", gc.get("msg_id"), fu_err)
     except Exception as e:
         logger.error("Error querying unanswered clinical candidates: %s", e)
     return candidates
@@ -604,7 +661,15 @@ async def generate_clinical_rescue_text(candidate: Dict[str, Any], db_path: str,
     is_endo = "endo" in db_path.lower()
     specialty = "врач стоматолог-эндодонтист у кресла" if is_endo else "врач-стоматолог у кресла"
     chat_title = "EndoChat" if is_endo else "StomChat"
-    standards = "стандартам ESE/AAE/FDI" if is_endo else "клиническим протоколам Стоматологической Ассоциации (СтАР) и стандартам доказательной медицины (EBM)"
+    standards = "биологической и клинической логике" if is_endo else "клиническим протоколам Стоматологической Ассоциации (СтАР), биологической и клинической логике"
+
+    anatomy_guard = ""
+    try:
+        import clinical_anatomy_guard
+        anatomy_guard = (clinical_anatomy_guard.get_anatomy_guard_prompt() or "").strip()
+    except Exception as exc:
+        logger.debug("anatomy_guard unavailable in clinical_rescue: %s", exc)
+    anatomy_block = f"\n{anatomy_guard}\n" if anatomy_guard else ""
 
     if has_text:
         desc_part = f"\n[Описание рентгеновского снимка/фото: {clean_d}]" if has_desc else ""
@@ -629,7 +694,11 @@ async def generate_clinical_rescue_text(candidate: Dict[str, Any], db_path: str,
         "ты ОБЯЗАН ответить РОВНО ОДНИМ МАРКЕРОМ:\n"
         "NOT_CLINICAL_CASE\n"
         "КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО выдумывать клинические диагнозы, зубы по FDI, писать «Зуб по FDI: отсутствует» или предлагать протоколы лечения для не-стоматологических изображений!\n\n"
-        f"Дай конкретный, краткий, высокоточный доказательный разбор по {standards}.\n\n"
+        f"Дай конкретный, краткий, высокоточный доказательный разбор по {standards}.\n"
+        f"{anatomy_block}\n"
+        "СКРЫТАЯ САМОПРОВЕРКА ДО ОТВЕТА (не выводить вслух):\n"
+        "1) Сверь челюсть/FDI/сторону пациента и допустимые каналы (на нижней челюсти нет MB2/нёбного; на верхней нет язычного).\n"
+        "2) Сверь качество кадра (муар/блики/пересъёмка — не выдумывай мм и очаги) и отсутствие противоречий тексту/уточнениям автора.\n\n"
         "СТРОГИЕ ПРАВИЛА ОФОРМЛЕНИЯ:\n"
         "1. Начни ответ сразу по существу с клинического вердикта: анатомия, зуб FDI, патология (никаких шаблонных преамбул «Доктор, по вашему снимку», никаких эмодзи вроде 👨‍⚕️).\n"
         "   КАТЕГОРИЧЕСКИЙ ЗАПРЕТ ЗЕРКАЛИРОВАНИЯ И ПЕРЕСКАЗА (ZERO MIRRORING & DEEP SYNTHESIS): запрещено пересказывать текст кейса/вопроса автора с другого ракурса («Вы описываете...», «Итак, в случае...»). Давай НОВЫЙ ВДУМЧИВЫЙ СИНТЕЗ от первопричин: скрытые риски, не упомянутые автором развилки и точный пошаговый алгоритм действий.\n"

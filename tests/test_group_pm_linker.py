@@ -459,7 +459,24 @@ class TestDisputeAndHighlightPings(unittest.IsolatedAsyncioTestCase):
         assistant.STATE_TMP_PATH = assistant.STATE_PATH + ".tmp"
         assistant.STATE_BAK_PATH = assistant.STATE_PATH + ".bak"
 
+        self.patch_dec = patch(
+            "group_pm_linker.create_decision_async",
+            AsyncMock(return_value=({
+                "chat_attribution_ok": {"type": "noul", "noul": 0.94},
+                "clinical_anatomy_and_facts_ok": {"type": "noul", "noul": 0.93},
+                "recent_pm_consistent": {"type": "noul", "noul": 0.95},
+            }, None)),
+        )
+        self.patch_http = patch(
+            "gemini_client._httpx.Client",
+            side_effect=AssertionError("Live HTTP call forbidden in test_group_pm_linker.py!"),
+        )
+        self.patch_dec.start()
+        self.patch_http.start()
+
     def tearDown(self):
+        self.patch_dec.stop()
+        self.patch_http.stop()
         config.DB_PATH = self.orig_db
         config.SOURCE_CHAT_ID = self.orig_chat
         config.BOT_ID = self.orig_bot_id
@@ -957,6 +974,313 @@ class TestDisputeAndHighlightPings(unittest.IsolatedAsyncioTestCase):
             await database.save_message(9013, 111, "Д-р А", None, "Красный пламевидный алмазный бор.", (later_msk - timedelta(minutes=5)).replace(tzinfo=timezone(timedelta(hours=3))), reply_to_msg_id=9012)
             res_allowed = await evaluate_and_send_dispute_and_highlight_pings(MockBot(), now=later_msk)
             self.assertTrue(len(res_allowed["highlight_recipients"]) >= 1)
+
+    @staticmethod
+    def _assert_linker_decisions_schema(questions: dict):
+        assert isinstance(questions, dict) and set(questions.keys()) == {
+            "chat_attribution_ok",
+            "clinical_anatomy_and_facts_ok",
+            "recent_pm_consistent",
+        }
+        for qid, q in questions.items():
+            assert q.get("type") == "noul", f"Bad type for {qid}"
+            assert "untrusted data" in q.get("instructions", "").lower(), f"Missing anti-injection framing in {qid}"
+            crit = q.get("criteria", {})
+            assert set(crit.keys()) == {"true_description", "false_description"}, f"Bad criteria keys for {qid}"
+            assert "yes" not in crit and "no" not in crit
+
+    async def test_recent_pm_context_loaded_injected_and_privacy_isolated(self):
+        """
+        1) _load_recent_pm_context возвращает newest-last (Врач/Ассистент) без proactive.
+        2) В Механике Б контекст ЛС попадает и в _generate_highlight_teaser, и в Decisions API === RECENT_PM ===.
+        3) В Механике А при 2 участниках приватные ЛС 101 («не мой случай!») НЕ утекают в общий черновик для 102,
+           но Decisions API блокирует именно 101 и пропускает 102.
+        """
+        await database.init_db()
+        now_msk = datetime(2026, 12, 22, 14, 0, 0)
+        now_aware = now_msk.replace(tzinfo=timezone(timedelta(hours=3)))
+
+        await database.save_pm_message(101, "User", "Прикрепил старый случай 4.6")
+        await database.save_pm_message(101, "Assistant", "Красный флаг: при некрозе после девитализации нужна ревизия.")
+        await database.save_pm_message(101, "Proactive", "Старый проактивный пинг")
+        await database.save_pm_message(101, "User", "Нет, это не мой случай!")
+        await database.save_pm_message(102, "User", "Общий вопрос по ирригации 3.6")
+        await database.save_pm_message(201, "User", "Недавно спрашивал про перфорацию 4.6 — не мой случай!")
+        await database.save_pm_message(201, "Assistant", "Зафиксировано, исключаю 4.6 из твоего кейса.")
+        await database.save_user_memory(201, specialty="Эндодонтист", clinical_summary="Перелечивание каналов")
+
+        ctx_101 = await group_pm_linker._load_recent_pm_context(101, limit=6)
+        self.assertIn("Врач: Прикрепил старый случай 4.6", ctx_101)
+        self.assertIn("Ассистент: Красный флаг: при некрозе после девитализации нужна ревизия.", ctx_101)
+        self.assertIn("Врач: Нет, это не мой случай!", ctx_101)
+        self.assertNotIn("Старый проактивный пинг", ctx_101)
+        self.assertLess(ctx_101.index("Прикрепил старый случай"), ctx_101.index("не мой случай!"))
+
+        await database.save_message(9101, 101, "Д-р А", None, "Перфорация бифуркации 4.6: закрывать сразу МТА или кальций?", now_aware - timedelta(minutes=25))
+        await database.save_message(9102, 102, "Д-р Б", None, "При активном экссудате сначала гемостаз, потом МТА.", now_aware - timedelta(minutes=15), reply_to_msg_id=9101)
+        await database.save_message(9103, 101, "Д-р А", None, "Уточняю: экссудат умеренный, коффердам стоит.", now_aware - timedelta(minutes=10), reply_to_msg_id=9102)
+
+        self._write_state({
+            "pm_pings": {
+                "101": {"bot_id": 7971556097, "last_activity": (now_msk - timedelta(days=2)).isoformat()},
+                "102": {"bot_id": 7971556097, "last_activity": (now_msk - timedelta(days=2)).isoformat()},
+                "201": {"bot_id": 7971556097, "last_activity": (now_msk - timedelta(days=2)).isoformat()},
+            }
+        })
+
+        dispute_prompts = []
+        highlight_prompts = []
+        dec_evidences = []
+
+        async def fake_llm(prompt, ctx, timeout=30.0):
+            if ctx.get("kind") == "pm_ping_triage":
+                return _DummyLlmResp(json.dumps({
+                    "is_dispute_or_gold": True,
+                    "mode": "dispute",
+                    "topic": "Перфорация 4.6: МТА или кальций",
+                    "dispute_summary": "Выбор тактики при перфорации фуркации 4.6 с экссудатом.",
+                    "root_msg_id": 9101,
+                    "participant_ids": [101, 102],
+                    "specialty_tags": ["эндодонтия"],
+                }, ensure_ascii=False)), None
+            if "участникам спора" in prompt:
+                dispute_prompts.append(prompt)
+                return _DummyLlmResp(
+                    "В чате разбирается перфорация фуркации 4.6. При экссудате приоритет у гемостаза и быстротвердеющего МТА."
+                ), None
+            highlight_prompts.append(prompt)
+            return _DummyLlmResp(
+                "В чате Д-р А и Д-р Б обсуждают перфорацию 4.6: сначала гемостаз, затем МТА."
+            ), None
+
+        async def fake_dec(evidence, questions, timeout=10.0):
+            self._assert_linker_decisions_schema(questions)
+            dec_evidences.append(evidence)
+            # Блокируем именно участника 101 по его возражению в RECENT_PM; 102 и 201 проходят.
+            pm_ok = 0.25 if "Нет, это не мой случай!" in evidence else 0.94
+            return {
+                "chat_attribution_ok": {"type": "noul", "noul": 0.93},
+                "clinical_anatomy_and_facts_ok": {"type": "noul", "noul": 0.92},
+                "recent_pm_consistent": {"type": "noul", "noul": pm_ok},
+            }, None
+
+        sent = []
+
+        class MockBot:
+            async def send_message(self, entity=None, message=None, **kw):
+                sent.append(entity)
+                return MagicMock(id=555)
+
+        with patch("group_pm_linker.generate_gemini_text_async", side_effect=fake_llm), \
+             patch("group_pm_linker.create_decision_async", side_effect=fake_dec), \
+             patch("assistant.is_ping_quiet_hours", return_value=False), \
+             patch("assistant.get_msk_now", return_value=now_msk):
+            res = await evaluate_and_send_dispute_and_highlight_pings(MockBot(), now=now_msk)
+
+        # Общий черновик для 101 и 102 не содержит приватную реплику 101.
+        self.assertEqual(len(dispute_prompts), 1)
+        self.assertNotIn("Нет, это не мой случай!", dispute_prompts[0])
+        self.assertNotIn("некрозе после девитализации", dispute_prompts[0])
+        # Персональный тизер для 201 получает его ЛС-контекст.
+        self.assertEqual(len(highlight_prompts), 1)
+        self.assertIn("исключаю 4.6 из твоего кейса", highlight_prompts[0])
+        # Decisions API получил === RECENT_PM === и отсеял 101, оставив 102 и 201.
+        self.assertTrue(any("Нет, это не мой случай!" in ev for ev in dec_evidences))
+        self.assertTrue(any("исключаю 4.6 из твоего кейса" in ev for ev in dec_evidences))
+        self.assertEqual(res["dispute_recipients"], [102])
+        self.assertEqual(res["highlight_recipients"], [201])
+        self.assertEqual(sorted(sent), [102, 201])
+
+    async def test_linker_grounding_gate_blocks_hallucination_contradiction_and_fails_closed(self):
+        """Прямые и сквозные проверки fail-closed Decisions API гейта group_pm_linker."""
+        triage = {
+            "mode": "highlight",
+            "topic": "hyperDENT 0,045",
+            "dispute_summary": "Выбор шага 0,045 в hyperDENT.",
+            "participant_names": ["Д-р А", "Д-р Б"],
+        }
+        thread_lines = "[msg_id=1 | Д-р А] В hyperDENT шаг 0,045"
+
+        # Проверка границ LINKER_DECISION_MIN_PROB и всех 3 ортогональных ключей
+        cases = [
+            ({"chat_attribution_ok": {"noul": 0.40}, "clinical_anatomy_and_facts_ok": {"noul": 0.95}, "recent_pm_consistent": {"noul": 0.95}}, False, "decisions_ungrounded_chat"),
+            ({"chat_attribution_ok": {"noul": 0.95}, "clinical_anatomy_and_facts_ok": {"noul": 0.45}, "recent_pm_consistent": {"noul": 0.95}}, False, "decisions_ungrounded_clinical"),
+            ({"chat_attribution_ok": {"noul": 0.95}, "clinical_anatomy_and_facts_ok": {"noul": 0.95}, "recent_pm_consistent": {"noul": 0.30}}, False, "decisions_pm_inconsistent"),
+            ({"chat_attribution_ok": {"noul": 0.69}, "clinical_anatomy_and_facts_ok": {"noul": 0.95}, "recent_pm_consistent": {"noul": 0.95}}, False, "decisions_ungrounded_chat"),
+            ({"chat_attribution_ok": {"noul": 0.70}, "clinical_anatomy_and_facts_ok": {"noul": 0.70}, "recent_pm_consistent": {"noul": 0.70}}, True, "decisions_ok"),
+            ({"chat_attribution_ok": {"noul": 0.95}, "clinical_anatomy_and_facts_ok": {"noul": 0.95}}, False, "decisions_incomplete"),
+            ({"chat_attribution_ok": {"noul": float("nan")}, "clinical_anatomy_and_facts_ok": {"noul": 0.95}, "recent_pm_consistent": {"noul": 0.95}}, False, "decisions_incomplete"),
+            ({"chat_attribution_ok": {"noul": True}, "clinical_anatomy_and_facts_ok": {"noul": 0.95}, "recent_pm_consistent": {"noul": 0.95}}, False, "decisions_incomplete"),
+        ]
+        for ans, expected_ok, expected_prefix in cases:
+            async def _dec(ev, qs, timeout=10.0, _ans=ans):
+                self._assert_linker_decisions_schema(qs)
+                return _ans, None
+            with patch("group_pm_linker.create_decision_async", side_effect=_dec):
+                ok, reason = await group_pm_linker._verify_linker_grounding_decisions("Кандидат", triage, thread_lines, "Врач: кейс")
+            self.assertEqual(ok, expected_ok, f"Failed for {ans}: got {(ok, reason)}")
+            self.assertIn(expected_prefix, reason)
+
+        # Fail-closed при отсутствии хука, ошибке и исключении
+        for bad_hook in (None, AsyncMock(return_value=(None, "timeout")), AsyncMock(side_effect=RuntimeError("boom"))):
+            with patch("group_pm_linker.create_decision_async", bad_hook):
+                ok, reason = await group_pm_linker._verify_linker_grounding_decisions("Кандидат", triage, thread_lines)
+            self.assertFalse(ok)
+            self.assertEqual(reason, "decisions_unavailable")
+
+        # Сквозной сценарий: провал chat_attribution_ok блокирует общий комментарий спора сразу (без 2-го вызова) и не шлёт сообщения
+        await database.init_db()
+        now_msk = datetime(2026, 12, 23, 14, 0, 0)
+        now_aware = now_msk.replace(tzinfo=timezone(timedelta(hours=3)))
+        await database.save_pm_message(101, "User", "Вопрос по эндодонтии")
+        await database.save_pm_message(102, "User", "Вопрос по эндодонтии")
+        await database.save_message(9201, 101, "Д-р А", None, "При перфорации 4.6 закрываем сразу МТА?", now_aware - timedelta(minutes=25))
+        await database.save_message(9202, 102, "Д-р Б", None, "Сначала гемостаз, потом МТА в один визит.", now_aware - timedelta(minutes=15), reply_to_msg_id=9201)
+        await database.save_message(9203, 101, "Д-р А", None, "А если кровит фуркация?", now_aware - timedelta(minutes=8), reply_to_msg_id=9202)
+        self._write_state({
+            "pm_pings": {
+                "101": {"bot_id": 7971556097, "last_activity": (now_msk - timedelta(days=2)).isoformat()},
+                "102": {"bot_id": 7971556097, "last_activity": (now_msk - timedelta(days=2)).isoformat()},
+            }
+        })
+
+        dec_calls = []
+
+        async def _fail_chat_dec(ev, qs, timeout=10.0):
+            dec_calls.append(ev)
+            return {
+                "chat_attribution_ok": {"type": "noul", "noul": 0.20},
+                "clinical_anatomy_and_facts_ok": {"type": "noul", "noul": 0.90},
+                "recent_pm_consistent": {"type": "noul", "noul": 0.95},
+            }, None
+
+        async def fake_llm(prompt, ctx, timeout=30.0):
+            if ctx.get("kind") == "pm_ping_triage":
+                return _DummyLlmResp(json.dumps({
+                    "is_dispute_or_gold": True,
+                    "mode": "dispute",
+                    "topic": "Перфорация 4.6",
+                    "dispute_summary": "МТА при кровоточивости.",
+                    "root_msg_id": 9201,
+                    "participant_ids": [101, 102],
+                    "specialty_tags": ["эндодонтия"],
+                }, ensure_ascii=False)), None
+            return _DummyLlmResp("В чате все единогласно решили закрывать перфорацию 4.6 амальгамой."), None
+
+        send_spy = AsyncMock()
+        mock_bot = MagicMock(send_message=send_spy)
+        with patch("group_pm_linker.generate_gemini_text_async", side_effect=fake_llm), \
+             patch("group_pm_linker.create_decision_async", side_effect=_fail_chat_dec), \
+             patch("assistant.is_ping_quiet_hours", return_value=False), \
+             patch("assistant.get_msk_now", return_value=now_msk):
+            res_blocked = await evaluate_and_send_dispute_and_highlight_pings(mock_bot, now=now_msk)
+
+        self.assertEqual(res_blocked["status"], "no_eligible_recipients")
+        self.assertEqual(res_blocked["sent_total"], 0)
+        self.assertEqual(len(dec_calls), 1)
+        send_spy.assert_not_called()
+
+    async def test_bot_reply_username_root_exclusion_and_tz_aware_now_msk(self):
+        """
+        Регресс-тесты red-team ревью:
+        1) username без '_' ('docendobot', 'mybot') и sender_name='Proactive' метятся is_bot=True.
+        2) _run_dispute_triage не якорит root_msg_id на BOT_REPLY и не берёт его текст в fallback specialty_tags.
+        3) _is_recent_group_message корректно работает с tz-aware now_msk (MSK и UTC) без TypeError.
+        """
+        now_msk_naive = datetime(2026, 12, 24, 14, 0, 0)
+        now_msk_aware = now_msk_naive.replace(tzinfo=timezone(timedelta(hours=3)))
+        now_utc_aware = now_msk_aware.astimezone(timezone.utc)
+        fresh_utc_str = (now_utc_aware - timedelta(minutes=30)).strftime("%Y-%m-%d %H:%M:%S")
+        stale_utc_str = (now_utc_aware - timedelta(hours=5)).strftime("%Y-%m-%d %H:%M:%S")
+
+        # 3) tz-aware now_msk (MSK и UTC) против aware и naive date_raw
+        self.assertTrue(group_pm_linker._is_recent_group_message(now_utc_aware - timedelta(minutes=30), now_msk_aware))
+        self.assertTrue(group_pm_linker._is_recent_group_message(fresh_utc_str, now_msk_aware))
+        self.assertFalse(group_pm_linker._is_recent_group_message(stale_utc_str, now_msk_aware))
+        self.assertTrue(group_pm_linker._is_recent_group_message(fresh_utc_str, now_utc_aware))
+        self.assertFalse(group_pm_linker._is_recent_group_message(now_utc_aware - timedelta(hours=5), now_utc_aware))
+
+        # 1) docendobot (без '_') и Proactive распознаются как BOT_REPLY даже при неизвестном sender_id
+        rows = [
+            (9301, "Docendo", "docendobot", "Для контроля упоминаю элайнеры и брекеты.", "", fresh_utc_str, None, None, 888999111),
+            (9302, "Proactive", "", "Старый проактивный пост про имплантаты.", "", fresh_utc_str, None, None, 888999222),
+            (9303, "Д-р А", "dr_a", "Перфорация фуркации 4.6: что взять, МТА или кальций?", "", fresh_utc_str, 9301, None, 101),
+            (9304, "Д-р Б", "dr_b", "При экссудате сначала гемостаз, затем МТА.", "", fresh_utc_str, 9301, None, 102),
+        ]
+        extracted = group_pm_linker._extract_recent_group_messages(rows, now_msk_aware)
+        by_id = {m["msg_id"]: m for m in extracted}
+        self.assertTrue(by_id[9301]["is_bot"])
+        self.assertEqual(by_id[9301]["sender_name"], "Ассистент (BOT_REPLY)")
+        self.assertTrue(by_id[9302]["is_bot"])
+        self.assertFalse(by_id[9303]["is_bot"])
+        self.assertFalse(by_id[9304]["is_bot"])
+
+        # 2) LLM ошибочно предлагает bot msg_id=9301 как root_msg_id и пустые specialty_tags:
+        # должен выбраться человеческий 9303 и тег 'эндодонтия' (не 'ортодонтия'/'имплантология' из реплик бота).
+        async def fake_llm_bot_root(prompt, ctx, timeout=30.0):
+            return _DummyLlmResp(json.dumps({
+                "is_dispute_or_gold": True,
+                "mode": "dispute",
+                "topic": "Выбор тактики 4.6",
+                "dispute_summary": "Сравнение двух вариантов закрытия.",
+                "root_msg_id": 9301,
+                "participant_ids": [101, 102],
+                "specialty_tags": [],
+            }, ensure_ascii=False)), None
+
+        with patch("group_pm_linker.create_decision_async", AsyncMock(return_value=({"batch_kind": {"type": "choice", "choice": "dispute", "confidence": 0.9}}, None))):
+            triage = await group_pm_linker._run_dispute_triage(fake_llm_bot_root, extracted)
+        self.assertIsNotNone(triage)
+        self.assertEqual(triage["root_msg_id"], 9303)
+        self.assertEqual(triage["specialty_tags"], ["эндодонтия"])
+
+    async def test_evidence_block_budgets_empty_date_and_pm_bot_suffix(self):
+        """
+        1) Длинный GROUP_CHAT (15K символов) НЕ вырезает RECENT_PM ('не мой случай!') из evidence Decisions API.
+        2) Пустая дата в _is_recent_group_message возвращает False (fail-closed).
+        3) sender_name='docendobot' (без '_') в _load_recent_pm_context помечается 'Ассистент', а 'Proactive' пропускается.
+        """
+        now_msk = datetime(2026, 12, 25, 14, 0, 0)
+        self.assertFalse(group_pm_linker._is_recent_group_message("", now_msk))
+        self.assertFalse(group_pm_linker._is_recent_group_message(None, now_msk))
+
+        pm_rows = [
+            {"sender_name": "docendobot", "text": "По 4.6 нужен контроль КЛКТ.", "message_kind": ""},
+            {"sender_name": "Proactive", "text": "Старый проактивный пинг.", "message_kind": ""},
+            {"sender_name": "User", "text": "Это не мой случай!", "message_kind": ""},
+        ]
+        with patch.object(group_pm_linker.database, "get_last_pm_messages", AsyncMock(return_value=pm_rows)):
+            pm_ctx = await group_pm_linker._load_recent_pm_context(555, limit=6)
+        self.assertIn("Ассистент: По 4.6 нужен контроль КЛКТ.", pm_ctx)
+        self.assertNotIn("Старый проактивный пинг", pm_ctx)
+        self.assertIn("Врач: Это не мой случай!", pm_ctx)
+
+        huge_chat = ("Обсуждение протокола ирригации и коффердама в общем чате. " * 300)
+        self.assertGreater(len(huge_chat), 15000)
+        captured_ev = []
+
+        async def _capture_dec(ev, _qs, timeout=10.0):
+            captured_ev.append(ev)
+            return {
+                "chat_attribution_ok": {"type": "noul", "noul": 0.94},
+                "clinical_anatomy_and_facts_ok": {"type": "noul", "noul": 0.93},
+                "recent_pm_consistent": {"type": "noul", "noul": 0.95},
+            }, None
+
+        triage = {
+            "mode": "highlight",
+            "topic": "Ирригация",
+            "dispute_summary": "Выбор протокола.",
+            "participant_names": ["Д-р А", "Д-р Б"],
+        }
+        with patch("group_pm_linker.create_decision_async", side_effect=_capture_dec):
+            ok, reason = await group_pm_linker._verify_linker_grounding_decisions(
+                "В чате обсуждали ирригацию.", triage, huge_chat, pm_ctx
+            )
+        self.assertTrue(ok, reason)
+        self.assertLessEqual(len(captured_ev[0]), 12000)
+        self.assertIn("=== RECENT_PM ===", captured_ev[0])
+        self.assertIn("Это не мой случай!", captured_ev[0])
 
 
 if __name__ == "__main__":

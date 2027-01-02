@@ -47,7 +47,7 @@ class TestPollPedantryGuardrail(unittest.TestCase):
     def test_reviewer_criterion_12_present(self):
         """review_poll_quality must evaluate Criterion 12 for anti-pedantry guardrail."""
         source = inspect.getsource(poll_engine.review_poll_quality)
-        self.assertIn("12 универсальным критериям", source)
+        self.assertIn("14 универсальным критериям", source)
         self.assertIn("12. ЗАПРЕТ НА МАТЕРИАЛОВЕДЧЕСКУЮ ЗУБРЕЖКУ И МИЛЛИМЕТРОВЫЙ ФАНАТИЗМ", source)
         self.assertIn("3Y-TZP", source)
         self.assertIn("M-Wire", source)

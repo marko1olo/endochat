@@ -509,6 +509,76 @@ def _run_tests_impl():
     check("album_peer_ids содержит второй кадр альбома 21",
           21 in cand_album.get("album_peer_ids", []))
 
+    # Проверка склейки последующих текстовых уточнений внутри альбома (не теряем поправку "ошибся, 3.6"!)
+    corr_tmp_dir = tempfile.mkdtemp()
+    corr_db_path = os.path.join(corr_tmp_dir, "test_corr.db")
+    with sqlite3.connect(corr_db_path) as conn:
+        conn.execute("""
+            CREATE TABLE messages (
+                id INTEGER PRIMARY KEY, msg_id INTEGER, sender_id INTEGER, sender_name TEXT,
+                text TEXT, date TEXT, reply_to_msg_id INTEGER, has_media INTEGER DEFAULT 0, media_description TEXT
+            )
+        """)
+        conn.execute("CREATE TABLE bot_sent_messages (id INTEGER PRIMARY KEY AUTOINCREMENT, msg_id INTEGER, chat_id INTEGER)")
+        conn.execute("INSERT INTO messages (id, msg_id, sender_id, sender_name, text, date, has_media, media_description) "
+                     "VALUES (30, 30, 7777, 'Dr Corr', 'Снимок 4.6, перфорация?', ?, 1, ?)", (t_album, real_dental_desc))
+        conn.execute("INSERT INTO messages (id, msg_id, sender_id, sender_name, text, date, has_media, media_description) "
+                     "VALUES (31, 31, 7777, 'Dr Corr', 'Ошибся, зуб 3.6', ?, 1, ?)", (t_album, real_dental_desc))
+        conn.commit()
+    corr_cands = cr.find_unanswered_clinical_candidates(corr_db_path, chat_id=-10012345, bot_id=1111)
+    check("альбом склеивает текстовое уточнение автора (не теряет 'Ошибся, зуб 3.6')",
+          len(corr_cands) == 1 and "Ошибся, зуб 3.6" in corr_cands[0].get("message", ""),
+          str(corr_cands))
+    # Проверка склейки standalone-поправки БЕЗ '?' и self-reply (reply_to_msg_id == candidate_id)
+    fu_tmp_dir = tempfile.mkdtemp()
+    fu_db_path = os.path.join(fu_tmp_dir, "test_followup.db")
+    t_fu_1 = (t_now - datetime.timedelta(minutes=34)).strftime("%Y-%m-%d %H:%M:%S")
+    t_fu_2 = (t_now - datetime.timedelta(minutes=32)).strftime("%Y-%m-%d %H:%M:%S")
+    with sqlite3.connect(fu_db_path) as conn:
+        conn.execute("""
+            CREATE TABLE messages (
+                id INTEGER PRIMARY KEY, msg_id INTEGER, sender_id INTEGER, sender_name TEXT,
+                text TEXT, date TEXT, reply_to_msg_id INTEGER, has_media INTEGER DEFAULT 0, media_description TEXT
+            )
+        """)
+        conn.execute("CREATE TABLE bot_sent_messages (id INTEGER PRIMARY KEY AUTOINCREMENT, msg_id INTEGER, chat_id INTEGER)")
+        # Кандидат 40 + standalone поправка 41 без '?' и без медиа
+        conn.execute("INSERT INTO messages (id, msg_id, sender_id, sender_name, text, date, has_media, media_description) "
+                     "VALUES (40, 40, 7701, 'Dr Standalone', 'Коллеги, подскажите тактику по зубу 3.7?', ?, 0, NULL)", (t_album,))
+        conn.execute("INSERT INTO messages (id, msg_id, sender_id, sender_name, text, date, reply_to_msg_id, has_media, media_description) "
+                     "VALUES (41, 41, 7701, 'Dr Standalone', 'Ошибся, это 3.6, не 3.7', ?, NULL, 0, NULL)", (t_fu_1,))
+        # Кандидат 50 + self-reply 51 (reply_to_msg_id == 50)
+        conn.execute("INSERT INTO messages (id, msg_id, sender_id, sender_name, text, date, has_media, media_description) "
+                     "VALUES (50, 50, 7702, 'Dr SelfReply', 'Коллеги, какой силер выбрать для зуба 4.6?', ?, 0, NULL)", (t_album,))
+        conn.execute("INSERT INTO messages (id, msg_id, sender_id, sender_name, text, date, reply_to_msg_id, has_media, media_description) "
+                     "VALUES (51, 51, 7702, 'Dr SelfReply', 'Уточнение: канал сухой, апекс широкий', ?, 50, 0, NULL)", (t_fu_2,))
+        conn.commit()
+    fu_cands = cr.find_unanswered_clinical_candidates(fu_db_path, chat_id=-10012345, bot_id=1111)
+    c_40 = next((c for c in fu_cands if c["msg_id"] == 40), None)
+    c_50 = next((c for c in fu_cands if c["msg_id"] == 50), None)
+    check("standalone-поправка без '?' приклеивается к кандидату и не дублирует кандидата",
+          len([c for c in fu_cands if c["sender_id"] == 7701]) == 1
+          and c_40 is not None
+          and "Ошибся, это 3.6, не 3.7" in c_40.get("message", "")
+          and 41 in c_40.get("album_peer_ids", []),
+          str(fu_cands))
+    check("self-reply (reply_to_msg_id == candidate_id) приклеивается к кандидату",
+          len([c for c in fu_cands if c["sender_id"] == 7702]) == 1
+          and c_50 is not None
+          and "канал сухой, апекс широкий" in c_50.get("message", "")
+          and 51 in c_50.get("album_peer_ids", []),
+          str(fu_cands))
+    try:
+        os.remove(fu_db_path)
+        os.rmdir(fu_tmp_dir)
+    except Exception:
+        pass
+    try:
+        os.remove(corr_db_path)
+        os.rmdir(corr_tmp_dir)
+    except Exception:
+        pass
+
     # Очистка
     try:
         os.remove(inc_db_path)

@@ -223,13 +223,122 @@ class TestInputParsingRobustness(unittest.TestCase):
         self.assertIsNone(p2["weight"])
 
     def test_pediatric_age_nelson_formula(self):
-        """При указании возраста (7 лет) без веса применяется формула Нельсона (7*2+8 = 22 кг)."""
+        """Без явного веса формула Нельсона НЕ подставляется в расчёт карпул/мг (только справочный ориентир)."""
+        parsed = ac.parse_clinical_query_params("девочка 7 лет ультракаин")
+        self.assertIsNone(parsed["weight"])
+        self.assertFalse(parsed["is_weight_estimated"])
+        self.assertEqual(parsed["estimated_weight_ref"], 22.0)
+
         res = ac.calculate_anesthesia_dose("девочка 7 лет ультракаин")
-        self.assertTrue(res.is_valid)
-        self.assertEqual(res.weight_kg, 22.0)
-        self.assertTrue(res.is_weight_estimated)
+        self.assertFalse(res.is_valid)
+        self.assertTrue(res.is_pediatric)
+        self.assertEqual(res.weight_kg, 0.0)
+        self.assertEqual(res.final_safe_carpules, 0)
+        self.assertEqual(res.effective_max_mg, 0.0)
+        self.assertFalse(res.is_weight_estimated)
         self.assertEqual(res.estimated_age_years, 7.0)
-        self.assertIn("формуле Нельсона", res.html_report)
+        self.assertIn("точный вес", res.error_message)
+        self.assertIn("22 кг", res.error_message)
+        self.assertIn("НЕ используется", res.error_message)
+
+    def test_pediatric_4yo_no_weight_no_silent_16kg(self):
+        """4 года без веса: НЕ подставлять 16 кг и НЕ выдавать 1 карп. артикаина."""
+        parsed = ac.parse_clinical_query_params("артикаин ребенку 4 года")
+        self.assertIsNone(parsed["weight"])
+        self.assertEqual(parsed["age"], 4.0)
+        self.assertEqual(parsed["estimated_weight_ref"], 16.0)
+
+        res = ac.calculate_anesthesia_dose("артикаин ребенку 4 года")
+        self.assertFalse(res.is_valid)
+        self.assertTrue(res.is_pediatric)
+        self.assertEqual(res.final_safe_carpules, 0)
+        self.assertEqual(res.effective_max_mg, 0.0)
+        self.assertIn("точный вес", res.error_message)
+        self.assertIn("15 кг", res.error_message)
+
+    def test_pediatric_4yo_12kg_contraindicated(self):
+        """4 года, 12 кг: артикаин строго противопоказан (< 15 кг), 0 карпул."""
+        res = ac.calculate_anesthesia_dose("артикаин ребенку 4 года 12 кг")
+        self.assertTrue(res.is_valid)
+        self.assertTrue(res.contraindicated)
+        self.assertTrue(res.is_pediatric)
+        self.assertEqual(res.weight_kg, 12.0)
+        self.assertEqual(res.final_safe_carpules, 0)
+        self.assertIn("ПРОТИВОПОКАЗАН", res.html_report)
+        self.assertIn("Мепивакаин 3%", res.html_report)
+
+    def test_pediatric_4yo_18kg_allowed_one_carpule(self):
+        """4 года, 18 кг: артикаин 18 * 5 = 90 мг -> строго 1 карпула."""
+        res = ac.calculate_anesthesia_dose("артикаин ребенку 4 года 18 кг")
+        self.assertTrue(res.is_valid)
+        self.assertFalse(res.contraindicated)
+        self.assertTrue(res.is_pediatric)
+        self.assertEqual(res.weight_kg, 18.0)
+        self.assertEqual(res.effective_max_mg, 90.0)
+        self.assertEqual(res.final_safe_carpules, 1)
+        self.assertIn("до 1 карпулы", res.html_report)
+
+    def test_pediatric_3yo_14kg_and_16kg_explicit_age_contraindicated(self):
+        """< 4 лет противопоказание артикаина проверяется явно по age < 4.0, даже при весе >= 15 кг."""
+        r12 = ac.calculate_anesthesia_dose("артикаин ребенку 3 года 12 кг")
+        self.assertTrue(r12.is_valid)
+        self.assertTrue(r12.contraindicated)
+        self.assertEqual(r12.final_safe_carpules, 0)
+        self.assertIn("превышает допустимый предел", r12.html_report)
+
+        r14 = ac.calculate_anesthesia_dose("артикаин ребенку 3 года 14 кг")
+        self.assertTrue(r14.is_valid)
+        self.assertTrue(r14.contraindicated)
+        self.assertEqual(r14.final_safe_carpules, 0)
+        self.assertIn("независимо от расчётной дозы", r14.html_report)
+        self.assertNotIn("превышает допустимый предел", r14.html_report)
+
+        r16 = ac.calculate_anesthesia_dose("артикаин ребенку 3 года 16 кг")
+        self.assertTrue(r16.is_valid)
+        self.assertTrue(r16.contraindicated)
+        self.assertEqual(r16.final_safe_carpules, 0)
+        self.assertIn("независимо от расчётной дозы", r16.html_report)
+        self.assertNotIn("превышает допустимый предел", r16.html_report)
+
+    def test_pediatric_3_5yo_decimal_age_parsed_and_blocked(self):
+        """Дробный возраст 3.5 года не превращается в 5 лет и 3 кг."""
+        parsed = ac.parse_clinical_query_params("артикаин ребенку 3.5 года")
+        self.assertEqual(parsed["age"], 3.5)
+        self.assertIsNone(parsed["weight"])
+        r = ac.calculate_anesthesia_dose("артикаин ребенку 3.5 года")
+        self.assertTrue(r.contraindicated)
+        self.assertEqual(r.final_safe_carpules, 0)
+
+    def test_pediatric_3yo_no_weight_contraindicated_and_asks_weight(self):
+        """3 года без веса: артикаин противопоказан И запрашивается точный вес (без расчёта по Нельсону)."""
+        res = ac.calculate_anesthesia_dose("артикаин ребенку 3 года")
+        self.assertTrue(res.is_valid)
+        self.assertTrue(res.contraindicated)
+        self.assertTrue(res.is_pediatric)
+        self.assertEqual(res.weight_kg, 0.0)
+        self.assertEqual(res.final_safe_carpules, 0)
+        self.assertIn("ПРОТИВОПОКАЗАН", res.html_report)
+        self.assertIn("без точного веса", res.html_report)
+
+    def test_adult_35yo_70kg_unchanged(self):
+        """Взрослый 35 лет 70 кг: 490 мг, 7 карпул."""
+        res = ac.calculate_anesthesia_dose("артикаин 35 лет 70 кг")
+        self.assertTrue(res.is_valid)
+        self.assertFalse(res.is_pediatric)
+        self.assertFalse(res.contraindicated)
+        self.assertEqual(res.effective_max_mg, 490.0)
+        self.assertEqual(res.final_safe_carpules, 7)
+
+    def test_quick_card_is_weight_estimated_warning_preserved(self):
+        """Предупреждение о расчётном весе не теряется в calculate_anesthesia_quick_card."""
+        card_est = ac.calculate_anesthesia_quick_card(18.0, is_weight_estimated=True)
+        self.assertIn("ориентировочно", card_est)
+        self.assertIn("обязательно взвесьте", card_est)
+        card_contra_est = ac.calculate_anesthesia_quick_card(12.0, is_weight_estimated=True)
+        self.assertIn("ориентировочно", card_contra_est)
+        self.assertIn("ПРОТИВОПОКАЗАН", card_contra_est)
+        card_bad = ac.calculate_anesthesia_quick_card(-5.0)
+        self.assertIn("строго положительным", card_bad)
 
     def test_pregnancy_guidance_alert(self):
         """Беременность детектируется и выводит протокол безопасности FDA B/C."""
@@ -381,6 +490,106 @@ class TestChairsideToolsIntegration(unittest.TestCase):
         res = ac.calculate_cumulative_remaining_dose(70.0, {"articaine_100": 2.0}, "mepivacaine_3")
         self.assertIn("Кумулятивный расчет", res)
         self.assertIn("до 4 карпул", res)
+
+    def test_handle_anes_command_pediatric_and_uk_cases(self):
+        """Проверка /anes через handle_anes_command: 4 года без веса, 4г 12кг, 4г 18кг, 3г 14кг, 3г без веса, 35л 70кг, UK."""
+        import intent_router
+
+        async def _call_anes(arg: str) -> str:
+            bot = MagicMock()
+            bot.send_message = AsyncMock()
+            event = MagicMock()
+            event.chat_id = 123456
+            event.reply = AsyncMock()
+            await ct.handle_anes_command(bot, event, arg)
+            if bot.send_message.called:
+                ca = bot.send_message.call_args
+                return ca.kwargs.get("message") or (ca.args[1] if len(ca.args) > 1 else "")
+            if event.reply.called:
+                ca = event.reply.call_args
+                return ca.kwargs.get("message") or (ca.args[0] if ca.args else "")
+            return ""
+
+        async def _run():
+            # 4 года без веса -> отказ, просит точный вес, никаких 16 кг в карпулах
+            t_4_now = await _call_anes("4 года")
+            self.assertIn("точный вес", t_4_now.lower())
+            self.assertNotIn("1 карп", t_4_now.lower())
+
+            t_4_art_now = await _call_anes("артикаин 4 года")
+            self.assertIn("точный вес", t_4_art_now.lower())
+            self.assertNotIn("1 карпул", t_4_art_now.lower())
+
+            # 4 года 12 кг -> противопоказано, 0 карп.
+            t_4_12 = await _call_anes("артикаин 4 года 12 кг")
+            self.assertIn("противопоказан", t_4_12.lower())
+            self.assertIn("0", t_4_12)
+
+            # 4 года 18 кг -> 90 мг, 1 карпула
+            t_4_18 = await _call_anes("артикаин 4 года 18 кг")
+            self.assertIn("90 мг", t_4_18)
+            self.assertIn("1 карпул", t_4_18.lower())
+
+            # 3 года 14 кг -> противопоказано, 0 карп.
+            t_3_14 = await _call_anes("артикаин 3 года 14 кг")
+            self.assertIn("противопоказан", t_3_14.lower())
+            self.assertIn("0", t_3_14)
+
+            # 3 года без веса -> противопоказано И просит вес
+            t_3_now = await _call_anes("артикаин 3 года")
+            self.assertIn("противопоказан", t_3_now.lower())
+            self.assertIn("вес", t_3_now.lower())
+
+            # Взрослый 35 лет 70 кг -> 490 мг, 7 карп.
+            t_35_70 = await _call_anes("35 лет 70 кг")
+            self.assertIn("490 мг", t_35_70)
+            self.assertIn("7 карп", t_35_70.lower())
+
+            # UK /anes артикаїн 18 кг -> 90 мг, 1 карпула
+            t_uk_18 = await _call_anes("артикаїн 18 кг")
+            self.assertIn("90 мг", t_uk_18)
+            self.assertIn("1 карпул", t_uk_18.lower())
+
+            # intent_router parity: 4 года без веса не подставляет 16 кг; 3 года без веса показывает противопоказание
+            ir_4 = intent_router.calculate_anesthesia_instant("артикаин ребенку 4 года")
+            self.assertIsNotNone(ir_4)
+            self.assertIn("точный вес", ir_4.lower())
+            self.assertNotIn("1 карпул", ir_4.lower())
+
+            ir_3 = intent_router.calculate_anesthesia_instant("артикаин ребенку 3 года")
+            self.assertIsNotNone(ir_3)
+            self.assertIn("противопоказан", ir_3.lower())
+
+            ir_uk = intent_router.calculate_anesthesia_instant("артикаїн 18 кг")
+            self.assertIsNotNone(ir_uk)
+            self.assertIn("90 мг", ir_uk)
+
+        asyncio.run(_run())
+
+    def test_neodent_gm_official_ifu_torques(self):
+        """Официальный IFU Neodent GM: прямой MUA 32, угловой 17°/30° 20, винт MUA 10, Ti-Base 20 Н·см."""
+        spec = ct.get_implant_torque("neodent")
+        self.assertIsNotNone(spec)
+        self.assertIn("32 Н·см", spec.permanent_abutment_torque)
+        self.assertIn("Ti-Base", spec.permanent_abutment_torque)
+        self.assertIn("20 Н·см", spec.permanent_abutment_torque)
+        self.assertIn("17°/30°", spec.multiunit_torque)
+        self.assertIn("20 Н·см", spec.multiunit_torque)
+        self.assertIn("10 Н·см", spec.prosthetic_screw_torque)
+        self.assertNotIn("15 Н·см", spec.prosthetic_screw_torque)
+        self.assertIn("20 Н·см", spec.mis_snippet)
+        self.assertIn("Ti-Base", spec.mis_snippet)
+        self.assertIn("10 Н·см", spec.mis_snippet)
+        self.assertIn("ЗАПРЕЩЕНО затягивать винты Neodent GM шестигранником", spec.warning_and_pearl)
+
+        markup = ct.build_implant_torque_menu_markup()
+        btn_texts = [
+            btn.text for row in markup for btn in row
+            if (btn.data.decode("utf-8") if isinstance(btn.data, bytes) else btn.data) == "torque_imp:neodent"
+        ]
+        self.assertEqual(len(btn_texts), 1)
+        self.assertIn("MUA 32", btn_texts[0])
+        self.assertIn("Ti-Base 20", btn_texts[0])
 
 
 if __name__ == "__main__":

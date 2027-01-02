@@ -157,9 +157,11 @@ async def test_user_memory_pm_and_group_daemon_windows_and_max_tokens(tmp_path, 
     assert "CURHEAD" in pm_prompt
     assert "BOTHEAD" in pm_prompt
     assert "ответ ассистента " in pm_prompt
-    # bot_response[:3000] retains content beyond old 1000-char cutoff
-    assistant_block = pm_prompt.split("<assistant_utterance>\n", 1)[1].split("\n</assistant_utterance>", 1)[0]
-    assert len(assistant_block) >= 2000
+    # bot_response ограничен кратким контекстом (<=500) в <assistant_reference_only_do_not_attribute_to_doctor>
+    assistant_block = pm_prompt.split(
+        '<assistant_reference_only_do_not_attribute_to_doctor role="bot_context_do_not_extract_as_doctor_arsenal">\n', 1
+    )[1].split("\n</assistant_reference_only_do_not_attribute_to_doctor>", 1)[0]
+    assert 0 < len(assistant_block) <= 500
 
     # Group memory daemon uses max_tokens=4096
     captured_grp = []

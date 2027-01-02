@@ -331,31 +331,45 @@ def detect_user_intent(text: str) -> UserIntent:
         q = clean[prefix_len:].strip()
         return UserIntent(INTENT_WEB_SEARCH, q)
 
-    m_net = re.match(r'^(?:поищи|найди|поиск)\s+в\s+(?:интернете|инете|сети|гугле|google)\s*(.*)$', norm, re.IGNORECASE)
+    m_net = re.match(
+        r'^(?:поищи|найди|поиск|пошукай|знайди|пошук)\s+(?:в|у)\s+'
+        r'(?:интернете|инете|сети|гугле|google|інтернеті|інеті|мережі|гуглі|pubmed|пабмед[еі]?|cochrane|кокрейн[еі]?)'
+        r'(?:\s+(?:про|по|о|об|щодо))?\s*(.*)$',
+        norm,
+        re.IGNORECASE,
+    )
     if m_net:
         prefix_len = len(norm) - len(m_net.group(1))
         q = clean[prefix_len:].strip()
         return UserIntent(INTENT_WEB_SEARCH, q)
 
-    m_art = re.match(r'^(?:найди|поищи)\s+(?:статьи|статью|публикации|публикацию|исследования|исследование|информацию|инфу)(?:\s+(?:про|о|об|по|для)\b)?\s*(.*)$', norm, re.IGNORECASE)
+    m_art = re.match(
+        r'^(?:найди|поищи|знайди|пошукай)\s+'
+        r'(?:статьи|статью|статті|статтю|публикации|публикацию|публікації|публікацію|'
+        r'исследования|исследование|дослідження|информацию|инфу|інформацію|інфу)'
+        r'(?:\s+(?:про|о|об|по|для|щодо))?\s*(.*)$',
+        norm,
+        re.IGNORECASE,
+    )
     if m_art:
         prefix_len = len(norm) - len(m_art.group(1))
         raw_q = clean[prefix_len:].strip()
-        raw_q = re.sub(r'^(?:про|о|об|по|для)\s+', '', raw_q, flags=re.IGNORECASE).strip()
+        raw_q = re.sub(r'^(?:про|о|об|по|для|щодо)\s+', '', raw_q, flags=re.IGNORECASE).strip()
         return UserIntent(INTENT_WEB_SEARCH, raw_q)
 
-    # Прямые команды поиска /search, /поиск, поиск <запрос>, поищи <запрос>
-    m_search_cmd = re.match(r'^(?:/search|/поиск|/find|поиск|поищи)\s*(.*)$', norm, re.IGNORECASE)
+    # Прямые команды поиска /search, /поиск, /пошук, поиск/пошук <запрос>, поищи/пошукай/знайди <запрос>
+    m_search_cmd = re.match(r'^(?:/search|/поиск|/пошук|/find|поиск|поищи|пошукай|пошук|знайди)(?:\s+|$)(.*)$', norm, re.IGNORECASE)
     if m_search_cmd:
         prefix_len = len(norm) - len(m_search_cmd.group(1))
         q = clean[prefix_len:].strip()
         if norm.startswith('/') or not re.match(
-            r'^(?:ошибк|патологи|причин|mb\s*[12]|мб\s*[12]|канал\w*|усть\w*|трещин\w*|перфорац\w*|'
-            r'дополнительн\w*\s+канал|кальцифиц\w*|облитер\w*|апекс\w*|верхуш\w*|'
-            r'корн\w*\s+канал|ступеньк|инструмент|обломк|файл|перелом|свищ|очаг|дефект|контак)',
+            r'^(?:ошибк|помилк|патологи|патолог|причин|mb\s*[12]|мб\s*[12]|канал\w*|усть\w*|трещин\w*|тріщин\w*|перфорац\w*|'
+            r'дополнительн\w*\s+канал|додатков\w*\s+канал|кальцифиц\w*|кальцифік\w*|облитер\w*|облітер\w*|апекс\w*|верхуш\w*|'
+            r'корн\w*\s+канал|корен\w*\s+канал|ступеньк|інструмент|инструмент|обломк|відломк|файл|перелом|свищ|нориц|очаг|дефект|контак)',
             q,
             re.IGNORECASE,
         ):
+            q = re.sub(r'^(?:про|о|об|по|щодо)\s+', '', q, flags=re.IGNORECASE).strip()
             return UserIntent(INTENT_WEB_SEARCH, q)
 
     m_pub_full = re.match(r'^(?:статьи\s+на\s+pubmed|публикации\s+на\s+pubmed)(?:\s+(?:про|о|об|по|для)\b)?\s*(.*)$', norm, re.IGNORECASE)
@@ -405,36 +419,62 @@ def calculate_anesthesia_instant(text: str) -> Optional[str]:
     if not text:
         return None
 
-    try:
-        import assistant
-        ped_guard = getattr(assistant, "check_pediatric_anesthesia_safety", None)
-        if ped_guard:
-            res_ped = ped_guard(text)
-            if res_ped and getattr(res_ped, "get", None) and res_ped.get("is_pediatric"):
-                return res_ped.direct_response
-    except Exception:
-        pass
+    _has_bupivacaine = bool(re.search(
+        r'\b(?:бупивакаин|бупівакаїн|маркаин|маркаїн|анекаин|анекаїн|bupivacaine)\w*',
+        text.lower(),
+    ))
+    if not _has_bupivacaine:
+        try:
+            import assistant
+            ped_guard = getattr(assistant, "check_pediatric_anesthesia_safety", None)
+            if ped_guard:
+                res_ped = ped_guard(text)
+                if res_ped and getattr(res_ped, "get", None) and res_ped.get("is_pediatric"):
+                    import anesthesia_calc as _ac_chk
+                    _p_chk = _ac_chk.parse_clinical_query_params(text)
+                    _age_chk = _p_chk.get("age")
+                    if (
+                        _p_chk.get("weight") is None
+                        and _age_chk is not None
+                        and _age_chk < 4.0
+                        and not res_ped.get("contraindicated")
+                        and res_ped.get("drug") != "stopfactor"
+                    ):
+                        _r_u4 = _ac_chk.calculate_anesthesia_dose(text)
+                        return _r_u4.html_report or _r_u4.error_message or res_ped.direct_response
+                    return res_ped.direct_response
+        except Exception as _ped_err:
+            logger.debug("check_pediatric_anesthesia_safety unavailable in intent_router: %s", _ped_err)
 
     try:
         import anesthesia_calc
         explicit_drug = bool(re.search(
-            r'\b(?:артикаин|ультракаин|убистезин|септонест|брилокаин|мепивакаин|скандонест|мепивастезин|мепидонт|изокаин|лидокаин|ксилокаин|ксилонор|бупивакаин|маркаин|анекаин|articaine|mepivacaine|lidocaine|bupivacaine|1:200|1/200)\w*',
+            r'\b(?:артикаин|артикаїн|ультракаин|ультракаїн|убистезин|убістезин|септонест|брилокаин|брилокаїн|мепивакаин|мепівакаїн|скандонест|мепивастезин|мепівастезін|мепидонт|мепідонт|изокаин|ізокаїн|лидокаин|лідокаїн|ксилокаин|ксилокаїн|ксилонор|бупивакаин|бупівакаїн|маркаин|маркаїн|анекаин|анекаїн|articaine|mepivacaine|lidocaine|bupivacaine|1:200|1/200)\w*',
             text.lower()
         ))
         parsed = anesthesia_calc.parse_clinical_query_params(text)
         w = parsed.get("weight")
+        age = parsed.get("age")
         if (
             not explicit_drug
             and w is not None
+            and not parsed.get("is_weight_estimated")
             and 3.0 <= w <= 300.0
             and not parsed.get("is_pregnant")
             and not parsed.get("is_hypertensive_crisis")
+            and not (age is not None and age < 4.0)
         ):
-            return anesthesia_calc.calculate_anesthesia_quick_card(w, is_cardiac=bool(parsed.get("is_cardiac")))
+            return anesthesia_calc.calculate_anesthesia_quick_card(
+                w,
+                is_cardiac=bool(parsed.get("is_cardiac")),
+                is_weight_estimated=bool(parsed.get("is_weight_estimated")),
+            )
 
         res = anesthesia_calc.calculate_anesthesia_dose(text)
         if res.is_valid:
             return res.html_report
+        if res.is_pediatric and (res.html_report or res.error_message):
+            return res.html_report or res.error_message
 
         drug_key = anesthesia_calc.detect_anesthetic_drug(text)
         if "mepivacaine" in drug_key:

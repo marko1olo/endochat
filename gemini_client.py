@@ -1280,6 +1280,7 @@ CHAT_KINDS = frozenset({
     "pm_nba_rec",
     "pm_nba_memo",
     "daemon_memory",
+    "daemon_memory_pm",
     "pm_personalized_outreach",
     "dialogue_fallback",
     "media_fallback",
@@ -2014,6 +2015,21 @@ def cascade_for_context(status_context=None, prompt=None):
     is_chatbot = kind in CHAT_KINDS
     is_clinical_review = (kind == "poll_clinical_review")
     is_poll_gen = kind in POLL_GEN_KINDS
+    if kind == "daemon_memory_pm":
+        # Редкое обновление 64КБ PM-досье врача: AgentRouter DeepSeek первым (если доступен),
+        # затем высококвотные lite -> GPT-OSS-120B -> Gemma 4 (без Qwen и без 20-RPD пула).
+        daemon_groq = groq_secondary if "qwen" in groq_primary.lower() else groq_primary
+        cascade = []
+        if has_agentrouter:
+            cascade.append((agentrouter_model, "agentrouter"))
+        cascade.extend([
+            ("gemini-3.5-flash-lite", "gemini"),
+            ("gemini-3.1-flash-lite", "gemini"),
+            (daemon_groq, "groq"),
+            ("gemma-4-31b-it", "gemini"),
+            ("gemma-4-26b-a4b-it", "gemini"),
+        ])
+        return cascade
     if kind == "daemon_memory":
         # Фоновое обновление досье врача: пропускаем Qwen (лимит 950 OTPM режет JSON на середине)
         # и исключаем 20-RPD пул SMART_20RPD_MODELS из фонового каскада.
@@ -2234,6 +2250,12 @@ def _resolve_agentrouter_reasoning_effort(status_context, prompt=None) -> str:
         return "medium"
     if isinstance(status_context, dict) and status_context.get("kind") == "response_validator":
         return "high"
+    if (
+        isinstance(status_context, dict)
+        and status_context.get("is_short_ack") is True
+        and not is_media_task(status_context, prompt)
+    ):
+        return "low"
     if isinstance(prompt, str) and prompt.strip():
         m_turn = _CURRENT_TURN_RE.search(prompt)
         turn_text = m_turn.group(1).strip() if m_turn else (prompt.strip() if (len(prompt.strip()) <= 60 and "<" not in prompt) else "")
@@ -2666,8 +2688,8 @@ def generate_text(prompt, status_context=None, timeout=None):
                             model_name, provider, est_gemma_tok, len(call_prompt),
                         )
                         break
-                if provider == "groq" and "qwen" in model_name.lower() and kind == "daemon_memory":
-                    logger.info("Skipping %s for daemon_memory to avoid 950-token JSON truncation.", model_name)
+                if provider == "groq" and "qwen" in model_name.lower() and kind in ("daemon_memory", "daemon_memory_pm"):
+                    logger.info("Skipping %s for %s to avoid 950-token JSON truncation.", model_name, kind)
                     break
                 if provider == "groq" and "qwen" in model_name.lower():
                     est_qwen_tok = _estimate_groq_tokens(call_prompt, model_name)
@@ -2839,7 +2861,7 @@ def generate_text(prompt, status_context=None, timeout=None):
                         eff_temp = float(ctx_temp)
                     elif kind == "response_validator":
                         eff_temp = 0.1
-                    elif is_triage or is_clinical_review or kind in ("pm_web_lookup", "group_web_lookup", "daemon_memory"):
+                    elif is_triage or is_clinical_review or kind in ("pm_web_lookup", "group_web_lookup", "daemon_memory", "daemon_memory_pm"):
                         eff_temp = 0.2
                     elif kind in ("poll_content_gen", "pm_nba_rec", "pm_nba_memo"):
                         eff_temp = 0.25

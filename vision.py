@@ -251,11 +251,24 @@ def _enrich_vision_metadata(parsed: dict, raw_text: str) -> dict:
     """Обогащает метаданные снимка и гарантирует корректную клиническую автомаршрутизацию."""
     if not isinstance(parsed, dict):
         parsed = {}
+    raw_quality = parsed.get("quality")
+    if isinstance(raw_quality, str):
+        q_norm = raw_quality.strip().lower()
+        if q_norm in {"good", "degraded", "screen_capture", "unreadable"}:
+            parsed["quality"] = q_norm
+        else:
+            parsed.pop("quality", None)
+    elif "quality" in parsed:
+        parsed.pop("quality", None)
+    if "pii_present" in parsed and not isinstance(parsed["pii_present"], bool):
+        parsed["pii_present"] = str(parsed["pii_present"]).strip().lower() in ("true", "1", "yes")
     if str(parsed.get("modality") or "").upper() == "NON_DENTAL":
         parsed["has_clinical_doubt"] = False
         parsed["target_tooth"] = None
         parsed["doubt_subject"] = None
         parsed["recommended_quadrant"] = None
+        return parsed
+    if parsed.get("has_clinical_doubt") is False:
         return parsed
     raw_lower = (raw_text or "").lower()
     subject_lower = str(parsed.get("doubt_subject") or "").lower()
@@ -300,21 +313,26 @@ def extract_vision_metadata(raw_text: str) -> dict:
     if not raw_text:
         return {}
 
-    # 1. Секция [МЕТАДАННЫЕ]
-    meta_m = re.search(r"\[(?:МЕТАДАННЫЕ|METADATA)\]\s*(\{[\s\S]*?\})", raw_text, re.IGNORECASE)
+    # 1. Секция [МЕТАДАННЫЕ] (balanced-brace, устойчиво к вложенным {} внутри строк)
+    meta_m = re.search(r"\[(?:МЕТАДАННЫЕ|METADATA)\]\s*\{", raw_text, re.IGNORECASE)
     if meta_m:
-        try:
-            parsed = json.loads(meta_m.group(1).strip())
-            if isinstance(parsed, dict):
-                return _enrich_vision_metadata(parsed, raw_text)
-        except Exception as exc:
-            logger.debug("Vision metadata JSON block parse failed: %s", exc)
+        brace_start = meta_m.end() - 1
+        brace_end = _find_json_object_end(raw_text, brace_start)
+        if brace_end != -1:
+            try:
+                parsed = json.loads(raw_text[brace_start:brace_end].strip())
+                if isinstance(parsed, dict):
+                    return _enrich_vision_metadata(parsed, raw_text)
+            except Exception as exc:
+                logger.debug("Vision metadata JSON block parse failed: %s", exc)
 
-    # 2. Поиск любого JSON блока с modality (независимо от порядка ключей)
-    m_json = re.search(r'\{[^{}]*"modality"\s*:\s*"([^"]+)"[^{}]*\}', raw_text, re.DOTALL)
-    if m_json:
+    # 2. Поиск любого JSON блока с modality (balanced-brace, независимо от порядка ключей и вложенных {})
+    for m_json in _MODALITY_JSON_START_RE.finditer(raw_text):
+        brace_end = _find_json_object_end(raw_text, m_json.start())
+        if brace_end == -1:
+            continue
         try:
-            parsed = json.loads(m_json.group(0).strip())
+            parsed = json.loads(raw_text[m_json.start():brace_end].strip())
             if isinstance(parsed, dict):
                 return _enrich_vision_metadata(parsed, raw_text)
         except Exception as exc:
@@ -362,10 +380,20 @@ def extract_vision_metadata(raw_text: str) -> dict:
             "шарик в центре коронки", "шарик в коронке", "интрапульпарн",
             "облитераци", "минерализаци"
         ]
-        parsed["has_clinical_doubt"] = any(w in sec_lower for w in [
-            "сомнени", "деструкци", "воспален", "осложнен", "дефект", "патологи",
-            "отломок", "сепарац", "перфораци", "резорбци", "true"
-        ] + denticle_keywords)
+        doubt_m = re.search(r'(?i)"?has_clinical_doubt"?\s*[:=]\s*"?(true|false)\b', sec_text)
+        if doubt_m:
+            parsed["has_clinical_doubt"] = doubt_m.group(1).lower() == "true"
+        else:
+            parsed["has_clinical_doubt"] = any(w in sec_lower for w in [
+                "сомнени", "деструкци", "воспален", "осложнен", "дефект", "патологи",
+                "отломок", "сепарац", "перфораци", "резорбци"
+            ] + denticle_keywords)
+        qual_m = re.search(r'(?i)"?quality"?\s*[:=]\s*"?(good|degraded|screen_capture|unreadable)\b', sec_text)
+        if qual_m:
+            parsed["quality"] = qual_m.group(1).lower()
+        pii_m = re.search(r'(?i)"?pii_present"?\s*[:=]\s*"?(true|false)\b', sec_text)
+        if pii_m:
+            parsed["pii_present"] = pii_m.group(1).lower() == "true"
         return _enrich_vision_metadata(parsed, raw_text)
 
     return {}
@@ -453,6 +481,35 @@ def extract_fallback_short_caption(text: str, max_len: int = 160) -> str:
 _MODALITY_JSON_START_RE = re.compile(r'\{\s*"modality"\s*:\s*["\'][^"\']+["\']', re.IGNORECASE)
 
 
+def _find_json_object_end(text: str, start: int) -> int:
+    """Возвращает индекс сразу после закрывающей '}' JSON-объекта (с учётом строк и экранирования), либо -1."""
+    length = len(text)
+    if start < 0 or start >= length or text[start] != "{":
+        return -1
+    depth = 0
+    in_str = None
+    escape = False
+    for i in range(start, length):
+        ch = text[i]
+        if in_str is not None:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == in_str:
+                in_str = None
+            continue
+        if ch in ('"', "'"):
+            in_str = ch
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+    return -1
+
+
 def _strip_modality_json_blocks(text: str) -> str:
     """Удаляет JSON-блоки метаданных modality с учётом вложенных фигурных скобок и строк."""
     if not text:
@@ -466,29 +523,7 @@ def _strip_modality_json_blocks(text: str) -> str:
             out.append(text[pos:])
             break
         start = m.start()
-        depth = 0
-        in_str = None
-        escape = False
-        end_idx = -1
-        for i in range(start, length):
-            ch = text[i]
-            if in_str is not None:
-                if escape:
-                    escape = False
-                elif ch == "\\":
-                    escape = True
-                elif ch == in_str:
-                    in_str = None
-                continue
-            if ch in ('"', "'"):
-                in_str = ch
-            elif ch == "{":
-                depth += 1
-            elif ch == "}":
-                depth -= 1
-                if depth == 0:
-                    end_idx = i + 1
-                    break
+        end_idx = _find_json_object_end(text, start)
         if end_idx == -1:
             out.append(text[pos:m.end()])
             pos = m.end()
@@ -496,6 +531,89 @@ def _strip_modality_json_blocks(text: str) -> str:
             out.append(text[pos:start])
             pos = end_idx
     return "".join(out)
+
+
+_META_HEADER_RE = re.compile(
+    r"(?:^|\n)[ \t]*\[(?:МЕТАДАННЫЕ|METADATA)\][ \t]*(?::[ \t]*)?",
+    re.IGNORECASE,
+)
+
+
+_META_KV_KEY_RE = re.compile(
+    r"^[*_]{0,2}(?:modality|quality|pii_present|has_clinical_doubt|target_tooth|doubt_subject|recommended_quadrant|"
+    r"тип(?:\s+изображения)?|модальность|качество|область(?:\s+исследования)?|зуб|клиническ\w*\s+сомнени\w*|"
+    r"пдн|персональн\w*\s+данн\w*)[*_]{0,2}\s*:",
+    re.IGNORECASE,
+)
+
+
+def _strip_metadata_section(raw_text: str) -> str:
+    """Удаляет только реальные секции [МЕТАДАННЫЕ]/[METADATA] (JSON с опциональным ```json или allowlist key:val строки), не трогая основной текст."""
+    if not raw_text:
+        return ""
+    out = []
+    pos = 0
+    length = len(raw_text)
+    while pos < length:
+        m = _META_HEADER_RE.search(raw_text, pos)
+        if not m:
+            out.append(raw_text[pos:])
+            break
+        out.append(raw_text[pos:m.start()])
+        after = m.end()
+        ws_end = after
+        while ws_end < length and raw_text[ws_end] in " \t\r\n":
+            ws_end += 1
+        fence_m = re.match(r"```(?:json)?[ \t]*\r?\n?", raw_text[ws_end:], re.IGNORECASE)
+        json_start = ws_end + (fence_m.end() if fence_m else 0)
+        while json_start < length and raw_text[json_start] in " \t\r\n":
+            json_start += 1
+        if json_start < length and raw_text[json_start] == "{":
+            obj_end = _find_json_object_end(raw_text, json_start)
+            if obj_end != -1:
+                pos = obj_end
+                while pos < length and raw_text[pos] in " \t\r\n":
+                    pos += 1
+                if fence_m and raw_text[pos:].startswith("```"):
+                    pos += 3
+                    while pos < length and raw_text[pos] in " \t\r\n":
+                        pos += 1
+                if out and out[-1] and not out[-1].endswith("\n") and pos < length:
+                    out.append("\n")
+                continue
+            pos = after
+            continue
+        # Не-JSON секция: удаляем только подряд идущие bullet / allowlist key: value строки до заголовка [...] или обычного абзаца
+        cur = after
+        if cur < length and raw_text[cur] == "\n":
+            cur += 1
+        elif cur + 1 < length and raw_text[cur:cur + 2] == "\r\n":
+            cur += 2
+        while cur < length:
+            nl = raw_text.find("\n", cur)
+            line_end = nl if nl != -1 else length
+            line = raw_text[cur:line_end].rstrip("\r")
+            stripped = line.strip()
+            if not stripped:
+                next_pos = line_end + 1 if nl != -1 else length
+                peek_end = raw_text.find("\n", next_pos)
+                peek_line = raw_text[next_pos:peek_end if peek_end != -1 else length].strip()
+                if peek_line.startswith(("*", "-", "•")) and not peek_line.startswith("["):
+                    cur = next_pos
+                    continue
+                cur = next_pos
+                break
+            if stripped.startswith("["):
+                break
+            is_bullet = stripped.startswith(("*", "-", "•"))
+            if is_bullet or _META_KV_KEY_RE.match(stripped):
+                cur = line_end + 1 if nl != -1 else length
+            else:
+                break
+        pos = cur
+        if out and out[-1] and not out[-1].endswith("\n") and pos < length:
+            out.append("\n")
+    return "".join(out).strip()
 
 
 def clean_vision_artifacts(text: str) -> str:
@@ -506,6 +624,7 @@ def clean_vision_artifacts(text: str) -> str:
     text = re.sub(r'</?(?:разбор|до\s*\d+\s*симв|\d+\s*симв|мета[лд]анные|metadata|clinical_protocol)[^>]*>', '', text, flags=re.IGNORECASE)
     # 2. Удаляем любые сырые JSON блоки с метаданными modality (balanced-brace, без осиротевших })
     text = _strip_modality_json_blocks(text)
+    text = re.sub(r'```(?:json)?\s*```', '', text, flags=re.IGNORECASE)
     # 3. Удаляем служебные заголовки секций и утёкшие плейсхолдеры промпта "(разбор)", "(без кавычек)"
     text = re.sub(r'\[(?:ПОДРОБНОЕ\s+ОПИСАНИЕ|КРАТКАЯ\s+ПОДПИСЬ|МЕТАДАННЫЕ|METADATA)\]', '', text, flags=re.IGNORECASE)
     text = re.sub(r'(?im)^[ \t]*\((?:подробный\s+разбор|клинический\s+разбор|разбор|без\s+кавычек|краткая\s+подпись|подпись)\)[ \t]*$', '', text)
@@ -534,8 +653,8 @@ def parse_dual_vision_description(raw_text: str) -> tuple[str, str]:
     if not raw_text:
         return "", ""
 
-    # Очищаем текст от секции [МЕТАДАННЫЕ] (как JSON, так и Markdown/списки)
-    text = re.sub(r"(?:^|\n)[\[\]#*\s\d.)-]*(?:МЕТАДАННЫЕ|METADATA)[\s\S]*?(?=\n\s*\[(?:ПОДРОБНОЕ|КРАТКАЯ)|\Z)", "", raw_text.strip(), flags=re.IGNORECASE).strip()
+    # Очищаем текст только от реальных секций [МЕТАДАННЫЕ]/[METADATA], не съедая основной текст
+    text = _strip_metadata_section(raw_text.strip())
 
     detailed_re = re.compile(
         r"(?:^|\n)[\[\]#*\s\d.)-]*(?:ПОДРОБНОЕ\s+ОПИСАНИЕ|КЛИНИЧЕСКОЕ\s+ОПИСАНИЕ|ПОДРОБНЫЙ\s+РАЗБОР)[\[\]#*\s:\-]*",
@@ -830,7 +949,14 @@ def _merge_album_descriptions(
         "UNKNOWN": 1,
         "NON_DENTAL": 0,
     }
+    quality_severity = {
+        "good": 0,
+        "screen_capture": 1,
+        "degraded": 2,
+        "unreadable": 3,
+    }
     best_mod_score = -1
+    worst_quality_score = -1
 
     for frame_idx, desc in frame_results:
         d_text = str(desc).strip()
@@ -848,6 +974,23 @@ def _merge_album_descriptions(
         if score > best_mod_score:
             best_mod_score = score
             merged_meta["modality"] = mod
+        q_raw = meta.get("quality")
+        if isinstance(q_raw, str):
+            q_norm = q_raw.strip().lower()
+            q_score = quality_severity.get(q_norm)
+            if q_score is not None and q_score > worst_quality_score:
+                worst_quality_score = q_score
+                merged_meta["quality"] = q_norm
+        if "pii_present" in meta:
+            frame_pii = (
+                meta["pii_present"]
+                if isinstance(meta["pii_present"], bool)
+                else str(meta["pii_present"]).strip().lower() in ("true", "1", "yes")
+            )
+            if frame_pii:
+                merged_meta["pii_present"] = True
+            else:
+                merged_meta.setdefault("pii_present", False)
         if meta.get("has_clinical_doubt"):
             merged_meta["has_clinical_doubt"] = True
             if not merged_meta.get("doubt_subject") and meta.get("doubt_subject"):
@@ -1635,10 +1778,10 @@ async def describe_image(file_paths, caption: str = None, is_passive: bool = Fal
                 f"Оцени любой кадр (фото, RG, ОПТГ, КЛКТ, скан). "
                 f"НЕМЕДИЦИНСКИЕ (мем, котик, еда, чат, прайс, реклама, бытовой скриншот): разбери их смысл, не выдумывай зубы. "
                 f"Стоматологические CAD/CAM-скрины и 3D-просмотрщики (Exocad, 3Shape, Bluecam, iTero, Medit, hyperDENT, CEREC, просмотрщики КЛКТ/РВГ) — клинический кадр, ставь CLINICAL_PHOTO (или модальность снимка), НЕ NON_DENTAL. "
-                f"Не выводи заголовки окон/CRM, ФИО пациентов со скриншота и служебные ярлыки/заглушки в скобках. "
+                f"Не выводи заголовки окон/CRM (Bitrix24, IDENT, Инфодент, Exocad, 3Shape и др.), ФИО, ID карт, телефоны, даты рождения и служебные ярлыки/заглушки в скобках; если на кадре видны такие персональные данные пациента, обязательно поставь pii_present: true. "
                 f"КАТЕГОРИЧЕСКИЙ ЗАПРЕТ ЗЕРКАЛИРОВАНИЯ И ПЕРЕСКАЗА (ZERO MIRRORING & DEEP SYNTHESIS): не повторяй подпись. "
                 f"клинико-рентгенологический статус (Macro+Micro): прикус, материалы, этап лечения, фасад/орально. "
-                f"4 ЗОНЫ (RG/КТ/ОПТГ; 4.8 не отменяет дентикль 4.7): "
+                f"4 ЗОНЫ (RG/КТ/ОПТГ; оценивай все заметные зубы в кадре, не игнорируя соседние): "
                 f"1) Коронка/пульпа: дентикли, скрытый кариес, нависающие края; после фиксации — излишки цемента, посадка, open margin. "
                 f"2) Каналы: Вертуччи, Шнайдер, отломки, перфорации, обтурация. "
                 f"3) Периапикально/кость: lamina dura, ПЩ, PAI 1-5, резорбция. "
@@ -1648,11 +1791,14 @@ async def describe_image(file_paths, caption: str = None, is_passive: bool = Fal
                 f"ПРАВИЛА ДОСТОВЕРНОСТИ: Отделяй наблюдение от истолкования; НЕ ставь диагноз по одному снимку; "
                 f"если кадр переснят с монитора/ноутбука, есть муар, пикселизация, завал экспозиции, смаз, блики или нет анатомических ориентиров — "
                 f"ОБЯЗАТЕЛЬНО начни описание с прямого указания ограничения качества кадра (непригодности для достоверной оценки дефектов/очагов) и ЗАПРЕЩЕНО уверенно утверждать «выраженный дефект» или «очаги разрежения» без пометки о недостоверности, рекомендуй оригинальный DICOM/прицельный/КЛКТ/осмотр; "
+                f"если подпись врача противоречит видимому на снимке (например, «файл в канале» vs пустые просветы), явно укажи расхождение и неопределённость, не перезаписывай молча; "
                 f"«не видно» — полноценный ответ; без выдуманных чисел (миллиметры, длина, дефект), если не читаются на снимке. "
                 f"Фото: 3-6 фраз. "
                 f"{clinical_cognitive_core.VISION_COGNITIVE_ARCHITECTURE} "
-                f"{language_directive}\n"f"[ПОДРОБНОЕ ОПИСАНИЕ]\n"f"[КРАТКАЯ ПОДПИСЬ]\n"f"[МЕТАДАННЫЕ]\n"
-                f'{{"modality":"PERIAPICAL_XRAY|CBCT|PANORAMIC_OPG|CLINICAL_PHOTO|NON_DENTAL","has_clinical_doubt":bool,"target_tooth":11-48 or 51-85|null,"doubt_subject":str|null,"recommended_quadrant":2|3|4|null}}'
+                f"Сначала классифицируй кадр, качество и наличие ПДн в [МЕТАДАННЫЕ], и только затем пиши описание. "
+                f"{language_directive}\n"f"[МЕТАДАННЫЕ]\n"
+                f'{{"modality":"PERIAPICAL_XRAY|CBCT|PANORAMIC_OPG|CLINICAL_PHOTO|NON_DENTAL","quality":"good|degraded|screen_capture|unreadable","pii_present":bool,"has_clinical_doubt":bool,"target_tooth":11-48 or 51-85|null,"doubt_subject":str|null,"recommended_quadrant":2|3|4|null}}\n'
+                f"[ПОДРОБНОЕ ОПИСАНИЕ]\n"f"[КРАТКАЯ ПОДПИСЬ]"
             )
 
             result = await _describe_bytes_cascade(
@@ -1669,11 +1815,16 @@ async def describe_image(file_paths, caption: str = None, is_passive: bool = Fal
                 _remember_recent_image_urls(str(result), res_urls)
                 res_text = str(result)
                 res_short = getattr(result, "short_caption", None) or ""
+                res_meta = getattr(result, "metadata", None) or {}
+                has_pii = res_meta.get("pii_present") is True
                 is_clean_cacheable = (
                     not getattr(result, "_is_fallback", False)
+                    and not has_pii
                     and _is_valid_vision_cache_text(res_text, res_short)
                 )
-                if not skip_cache and cache_key and is_clean_cacheable:
+                if has_pii and not skip_cache and cache_key:
+                    logger.info("Vision cache skip: pii_present=True for key=%s", cache_key[:12])
+                elif not skip_cache and cache_key and is_clean_cacheable:
                     cache_payload = {
                         "schema_version": CACHE_SCHEMA_VERSION,
                         "text": res_text,
